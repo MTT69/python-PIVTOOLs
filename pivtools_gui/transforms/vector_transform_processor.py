@@ -17,7 +17,7 @@ Usage (CLI):
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Optional
+from typing import Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from loguru import logger
@@ -83,6 +83,9 @@ class VectorTransformProcessor:
         type_name: str = "instantaneous",
         use_merged: bool = False,
         config: Optional[Config] = None,
+        use_uncalibrated: bool = False,
+        use_stereo: bool = False,
+        stereo_camera_pair: Optional[Tuple[int, int]] = None,
     ):
         """
         Initialize the processor with transformation parameters.
@@ -94,12 +97,22 @@ class VectorTransformProcessor:
             type_name: Data type ('instantaneous', 'ensemble', 'statistics')
             use_merged: Whether to use merged data
             config: Optional config object (loads default if None)
+            use_uncalibrated: Whether to use the uncalibrated tree
+            use_stereo: Whether to use the stereo tree of ``stereo_camera_pair``.
+                That tree is one per pair, so the batch transform rewrites it once
+                instead of once per camera.
+            stereo_camera_pair: ``(cam1, cam2)``, required with ``use_stereo``
         """
+        if use_stereo and stereo_camera_pair is None:
+            raise ValueError("stereo_camera_pair is required with use_stereo")
         self.base_path = Path(base_path)
         self.transformations = transformations
         self.camera = camera
         self.type_name = type_name
         self.use_merged = use_merged
+        self.use_uncalibrated = use_uncalibrated
+        self.use_stereo = use_stereo
+        self.stereo_camera_pair = stereo_camera_pair
         self.config = config or get_config()
 
         # Validate transformations on init (allow empty for status/clear operations)
@@ -125,6 +138,9 @@ class VectorTransformProcessor:
             cam=camera,
             type_name=self.type_name,
             use_merged=self.use_merged,
+            use_uncalibrated=self.use_uncalibrated,
+            use_stereo=self.use_stereo,
+            stereo_camera_pair=self.stereo_camera_pair,
         )
 
     def _get_mat_file_path(self, data_dir: Path, frame: int) -> Path:
@@ -430,6 +446,13 @@ class VectorTransformProcessor:
             - error: str (if failed)
         """
         start_time = time.time()
+        if self.use_stereo and cameras:
+            # Refused before any file is touched.
+            return {
+                "success": False,
+                "error": "a camera selection does not apply to stereo data: the "
+                f"pair {self.stereo_camera_pair} is one tree",
+            }
 
         try:
             # Load source frame to get pending transformations
@@ -489,7 +512,10 @@ class VectorTransformProcessor:
                     )
 
             # Get cameras to process
-            if cameras:
+            if self.use_stereo:
+                # One stereo tree per camera pair: rewrite it once.
+                all_cameras = [source_camera]
+            elif cameras:
                 all_cameras = cameras
             elif self.camera is not None:
                 all_cameras = [self.camera]

@@ -92,6 +92,7 @@ from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
     camera_number,
     get_display_contrast_stats,
+    location_from_body,
     numpy_to_base64,
 )
 from pivtools_gui.utils.worker_pool import get_max_workers
@@ -2607,10 +2608,11 @@ def calibration_set_datum():
     coordinates (``statistics/.../mean_stats/coordinates.mat``) are NOT modified — the
     viewer hides coordinate editing for mean-stats variables.
 
-    JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``; ``camera``;
-    ``run`` (logging only); ``type_name`` (default ``instantaneous``); ``x``/``y``
-    (optional datum, both required together); ``x_offset``/``y_offset`` (default 0);
-    ``merged``; ``use_stereo`` + ``camera_pair``.
+    JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``; ``run``
+    (logging only); ``x``/``y`` (optional datum, both required together);
+    ``x_offset``/``y_offset`` (default 0); and the viewer's location (``camera``,
+    ``merged``, ``is_uncalibrated``, ``type_name``, ``is_stereo``, ``camera_pair``),
+    required, see ``utils.location_from_body``.
     """
     data = request.get_json() or {}
     full_cfg = get_config()
@@ -2631,29 +2633,23 @@ def calibration_set_datum():
                 400,
             )
 
-    camera = camera_number(data.get("camera", 1))
+    try:
+        location = location_from_body(data)
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    camera = location["cam"]
+    type_name = location["type_name"]
     run = int(data.get("run", 1))  # logging only: the update spans all runs
-    type_name = data.get("type_name", "instantaneous")
     x0 = data.get("x")
     y0 = data.get("y")
     x_offset = float(data.get("x_offset") or 0)
     y_offset = float(data.get("y_offset") or 0)
-    use_merged = bool(data.get("merged"))
-    use_stereo = bool(data.get("use_stereo"))
-    camera_pair = data.get("camera_pair")
-    stereo_camera_pair = None
-    if use_stereo and isinstance(camera_pair, (list, tuple)) and len(camera_pair) >= 2:
-        stereo_camera_pair = (int(camera_pair[0]), int(camera_pair[1]))
 
     try:
         paths = get_data_paths(
             base_dir=Path(base_path),
             num_frame_pairs=full_cfg.num_frame_pairs,
-            cam=camera,
-            type_name=type_name,
-            use_merged=use_merged,
-            use_stereo=use_stereo,
-            stereo_camera_pair=stereo_camera_pair,
+            **location,
         )
         coords_path = Path(paths["data_dir"]) / "coordinates.mat"
         if not coords_path.exists():

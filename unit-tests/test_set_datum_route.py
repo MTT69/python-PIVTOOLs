@@ -50,6 +50,19 @@ def _read_coords(path, run):
     return el
 
 
+def _location(**overrides):
+    """The location the viewer sends (useVectorViewer's locationOf): mono Cam1."""
+    loc = {
+        "camera": 1,
+        "merged": False,
+        "is_uncalibrated": False,
+        "type_name": "instantaneous",
+        "is_stereo": False,
+    }
+    loc.update(overrides)
+    return loc
+
+
 def _grid(x0=0.0, y0=0.0):
     x, y = np.meshgrid(np.arange(4, dtype=float) + x0, np.arange(3, dtype=float) + y0)
     return x, y
@@ -81,12 +94,10 @@ def test_offset_adds_to_all_runs_and_is_additive(env):
 
     body = {
         "base_path_idx": 0,
-        "camera": 1,
         "run": 1,
-        "type_name": "instantaneous",
         "x_offset": 5.0,
         "y_offset": -2.0,
-        "merged": 0,
+        **_location(),
     }
     r = client.post("/calibration/set_datum", json=body)
     assert r.status_code == 200 and r.get_json()["num_runs_updated"] == 2
@@ -115,7 +126,7 @@ def test_datum_subtracts_then_offset_adds(env):
         "/calibration/set_datum",
         json={
             "base_path_idx": 0,
-            "camera": 1,
+            **_location(),
             "x": 2.0,
             "y": 1.0,
             "x_offset": 0.5,
@@ -145,11 +156,9 @@ def test_stereo_z_preserved(env):
         "/calibration/set_datum",
         json={
             "base_path_idx": 0,
-            "camera": 1,
             "x_offset": 3.0,
             "y_offset": 3.0,
-            "use_stereo": True,
-            "camera_pair": [1, 2],
+            **_location(is_stereo=True, camera_pair=[1, 2]),
         },
     )
     assert r.status_code == 200
@@ -175,10 +184,9 @@ def test_merged_path_honored(env):
         "/calibration/set_datum",
         json={
             "base_path_idx": 0,
-            "camera": 1,
             "x_offset": 1.0,
             "y_offset": 0.0,
-            "merged": 1,
+            **_location(merged=True),
         },
     )
     assert r.status_code == 200
@@ -193,8 +201,7 @@ def test_missing_coordinates_is_404(env):
         "/calibration/set_datum",
         json={
             "base_path_idx": 0,
-            "camera": 1,
-            "type_name": "ensemble",
+            **_location(type_name="ensemble"),
             "x_offset": 1.0,
         },
     )
@@ -214,7 +221,7 @@ def test_explicit_base_path_wins_over_idx(env):
         json={
             "base_path": str(other),
             "base_path_idx": 0,
-            "camera": 1,
+            **_location(),
             "x_offset": 2.0,
             "y_offset": 0.0,
         },

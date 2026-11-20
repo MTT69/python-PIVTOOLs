@@ -21,9 +21,20 @@ from pivtools_gui.transforms import (
     VectorTransformProcessor,
 )
 
-from ...utils import camera_number
+from ...utils import camera_number, location_from_body
 
 transform_bp = Blueprint("transform", __name__)
+
+
+def _processor_location(data: dict) -> dict:
+    """The body's result-tree location as VectorTransformProcessor kwargs.
+
+    ``camera`` is returned under its own key; the rest are the processor's
+    ``type_name`` / ``use_merged`` / ``use_uncalibrated`` / ``use_stereo`` /
+    ``stereo_camera_pair``. Raises ``ValueError`` naming a missing field.
+    """
+    loc = location_from_body(data)
+    return {"camera": loc.pop("cam"), **loc}
 
 
 # =============================================================================
@@ -38,11 +49,10 @@ def transform_frame():
 
     Request JSON:
         base_path: str
-        camera: int
         frame: int
         transformation: str (one of VALID_TRANSFORMATIONS)
-        merged: bool (optional)
-        type_name: str (optional, default "instantaneous")
+        the viewer's location (camera, merged, is_uncalibrated, type_name,
+        is_stereo, camera_pair), required; see utils.location_from_body
 
     Returns:
         JSON with success, pending_transformations, has_original
@@ -50,22 +60,15 @@ def transform_frame():
     logger.info("transform_frame endpoint called")
     try:
         data = request.get_json() or {}
-        config = get_config()
         base_path = data.get("base_path", "")
-        camera = camera_number(data.get("camera", 1))
         frame = int(data.get("frame", 1))
         transformation = data.get("transformation", "")
-        merged_raw = data.get("merged")
-        if merged_raw is None:
-            # Fall back to config source_endpoint
-            merged = config.transforms_source_endpoint == "merged"
-        else:
-            merged = bool(merged_raw)
-        type_name = data.get("type_name", config.transforms_type_name)
+        location = _processor_location(data)
+        camera = location.pop("camera")
 
         logger.info(
             f"transform_frame: base_path={base_path}, camera={camera}, "
-            f"frame={frame}, transformation={transformation}, merged={merged}"
+            f"frame={frame}, transformation={transformation}, location={location}"
         )
 
         if not base_path:
@@ -87,8 +90,7 @@ def transform_frame():
             base_path=base_path,
             transformations=[transformation],
             camera=camera,
-            type_name=type_name,
-            use_merged=merged,
+            **location,
         )
 
         result = processor.transform_single_frame(
@@ -136,10 +138,9 @@ def clear_transform():
 
     Request JSON:
         base_path: str
-        camera: int
         frame: int
-        merged: bool (optional)
-        type_name: str (optional)
+        the viewer's location (camera, merged, is_uncalibrated, type_name,
+        is_stereo, camera_pair), required; see utils.location_from_body
 
     Returns:
         JSON with success, has_original
@@ -147,20 +148,14 @@ def clear_transform():
     logger.info("clear_transform endpoint called")
     try:
         data = request.get_json() or {}
-        config = get_config()
         base_path = data.get("base_path", "")
-        camera = camera_number(data.get("camera", 1))
         frame = int(data.get("frame", 1))
-        merged_raw = data.get("merged")
-        if merged_raw is None:
-            # Fall back to config source_endpoint
-            merged = config.transforms_source_endpoint == "merged"
-        else:
-            merged = bool(merged_raw)
-        type_name = data.get("type_name", config.transforms_type_name)
+        location = _processor_location(data)
+        camera = location.pop("camera")
 
         logger.info(
-            f"clear_transform: base_path={base_path}, camera={camera}, frame={frame}, merged={merged}"
+            f"clear_transform: base_path={base_path}, camera={camera}, frame={frame}, "
+            f"location={location}"
         )
 
         if not base_path:
@@ -170,8 +165,7 @@ def clear_transform():
             base_path=base_path,
             transformations=[],  # No transformations needed for clear
             camera=camera,
-            type_name=type_name,
-            use_merged=merged,
+            **location,
         )
 
         result = processor.clear_transformations(frame=frame, camera=camera)
@@ -284,34 +278,43 @@ def transform_all_frames():
 
     Request JSON:
         base_path: str
-        camera: int (source camera)
         frame: int (source frame with pending transformations)
-        merged: bool (optional)
-        type_name: str (optional)
+        cameras: list of camera numbers (optional; not on stereo data, whose pair
+            is one tree)
+        the viewer's location (camera = source camera, merged, is_uncalibrated,
+        type_name, is_stereo, camera_pair), required; see utils.location_from_body
 
     Returns:
         JSON with job_id, status
     """
     logger.info("transform_all_frames endpoint called")
     data = request.get_json() or {}
-    config = get_config()
     base_path = data.get("base_path", "")
-    source_camera = camera_number(data.get("camera", 1))
     source_frame = int(data.get("frame", 1))
-    merged_raw = data.get("merged")
-    if merged_raw is None:
-        # Fall back to config source_endpoint
-        merged = config.transforms_source_endpoint == "merged"
-    else:
-        merged = bool(merged_raw)
-    type_name = data.get("type_name", config.transforms_type_name)
+    try:
+        location = _processor_location(data)
+    except ValueError as e:
+        return jsonify({"success": False, "error": str(e)}), 400
+    source_camera = location.pop("camera")
     # Optional camera selection (list of camera numbers)
     cameras_raw = data.get("cameras")
     selected_cameras = [camera_number(c) for c in cameras_raw] if cameras_raw else None
+    if selected_cameras and location["use_stereo"]:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": "a camera selection does not apply to stereo data: the "
+                    f"pair {location['stereo_camera_pair']} is one tree",
+                }
+            ),
+            400,
+        )
 
     logger.info(
         f"transform_all_frames: base_path={base_path}, "
-        f"source_camera={source_camera}, source_frame={source_frame}, merged={merged}"
+        f"source_camera={source_camera}, source_frame={source_frame}, "
+        f"location={location}"
     )
 
     if not base_path:
@@ -323,8 +326,7 @@ def transform_all_frames():
             base_path=base_path,
             transformations=[],  # Will get from source frame
             camera=None,  # Process all cameras
-            type_name=type_name,
-            use_merged=merged,
+            **location,
         )
 
         status_result = processor.get_transform_status(
@@ -382,8 +384,7 @@ def transform_all_frames():
                 base_path=base_path,
                 transformations=transformations,
                 camera=None,  # All cameras
-                type_name=type_name,
-                use_merged=merged,
+                **location,
             )
 
             def progress_callback(info):

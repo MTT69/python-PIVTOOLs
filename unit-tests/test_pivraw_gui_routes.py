@@ -230,7 +230,14 @@ def test_run_piv_starts_a_clean_run(tmp_path, monkeypatch):
         ("/backend/video/start_batch", {}),
         (
             "/backend/plot/transform_all_frames",
-            {"camera": 1, "frame": 1},
+            {
+                "frame": 1,
+                "camera": 1,
+                "merged": False,
+                "is_uncalibrated": False,
+                "type_name": "instantaneous",
+                "is_stereo": False,
+            },
         ),
     ],
 )

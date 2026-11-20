@@ -53,6 +53,61 @@ _PERCENTILE_SUBSAMPLE_ABOVE = 4_000_000
 _DISPLAY_LEVELS = 255
 
 
+# Fields of the result-tree location every vector-viewer request carries
+# (useVectorViewer's locationOf). camera_pair is required on stereo data only.
+LOCATION_FIELDS = ("camera", "merged", "is_uncalibrated", "type_name", "is_stereo")
+LOCATION_TYPE_NAMES = ("instantaneous", "ensemble")
+
+
+def location_from_body(data: dict) -> dict:
+    """The result-tree location in a vector-viewer POST body, as ``get_data_paths`` kwargs.
+
+    The viewer sends one location with every request: ``camera``, ``merged``,
+    ``is_uncalibrated`` and ``is_stereo`` (JSON booleans), ``type_name``
+    (``instantaneous`` or ``ensemble``) and, when ``is_stereo``, ``camera_pair``
+    ``[cam1, cam2]``. Every field is required, so a route cannot fall back to a
+    config default and act on a tree other than the one on screen.
+
+    Returns:
+        ``{"cam", "type_name", "use_merged", "use_uncalibrated", "use_stereo",
+        "stereo_camera_pair"}``
+
+    Raises:
+        ValueError: a field is missing or malformed; the message names it.
+    """
+    missing = [k for k in LOCATION_FIELDS if k not in data]
+    if missing:
+        raise ValueError(
+            f"request body lacks the location field(s) {', '.join(missing)}"
+        )
+    flags = {}
+    for key in ("merged", "is_uncalibrated", "is_stereo"):
+        if not isinstance(data[key], bool):
+            raise ValueError(f"'{key}' must be true or false (got {data[key]!r})")
+        flags[key] = data[key]
+    type_name = data["type_name"]
+    if type_name not in LOCATION_TYPE_NAMES:
+        raise ValueError(
+            f"'type_name' must be one of {LOCATION_TYPE_NAMES} (got {type_name!r})"
+        )
+    pair = None
+    if flags["is_stereo"]:
+        raw = data.get("camera_pair")
+        if not (isinstance(raw, (list, tuple)) and len(raw) == 2):
+            raise ValueError(
+                f"stereo data needs 'camera_pair' as [cam1, cam2] (got {raw!r})"
+            )
+        pair = (camera_number(raw[0]), camera_number(raw[1]))
+    return {
+        "cam": camera_number(data["camera"]),
+        "type_name": type_name,
+        "use_merged": flags["merged"],
+        "use_uncalibrated": flags["is_uncalibrated"],
+        "use_stereo": flags["is_stereo"],
+        "stereo_camera_pair": pair,
+    }
+
+
 def camera_number(camera: Union[str, int]) -> int:
     """Return the numeric camera id from a value like 1, "1", "Cam1".
 
