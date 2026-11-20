@@ -522,28 +522,28 @@ def check_all_vars():
 def _viewed_pass_values(
     mat_path: Path, var: str, run: int, struct_name: str = "piv_result"
 ) -> np.ndarray:
-    """Finite values of ``var`` in pass ``run`` (1-based) of one sampled result file.
+    """Finite values of ``var`` in the pass the image draws for ``run`` in one file.
 
-    The pass is chosen by :func:`find_non_empty_run` with the arguments the image
-    routes (``load_and_plot_data``, ``plot_ensemble``) give it, so the range comes
-    from the pass the picture draws. A file without ``var``, without pass ``run``,
-    or whose pass ``run`` is empty or all-NaN, a file that cannot be loaded or has
-    no ``struct_name``, and a non-numeric ``var`` raise ``ValueError`` naming the
-    file: colour limits drawn from another pass, or from fewer files than sampled,
-    are a wrong answer.
+    The pass is resolved by :func:`find_non_empty_run` with the arguments the image
+    routes (``load_and_plot_data``, ``plot_ensemble``) give it: pass ``run`` (1-based),
+    or when that is empty or all-NaN the next non-empty pass, so the range always
+    comes from the pass the picture draws. A file without ``var``, a file in which
+    no pass resolves, a file that cannot be loaded or has no ``struct_name``, and a
+    non-numeric ``var`` raise ``ValueError`` naming the file: colour limits drawn
+    from another pass, or from fewer files than sampled, are a wrong answer.
     """
     result = load_result_mat(mat_path, struct_name)
     first = result.flat[0] if isinstance(result, np.ndarray) else result
     # Every pass element of a result struct shares one set of fields.
     if var not in getattr(first, "_fieldnames", ()):
         raise ValueError(f"{mat_path}: {struct_name} has no variable '{var}'")
-    pr, effective_run = find_non_empty_run(
+    pr, _ = find_non_empty_run(
         result, var, run=run, require_2d=False, reject_all_nan=True
     )
-    if pr is None or effective_run != run:
+    if pr is None:
         raise ValueError(
-            f"{mat_path}: pass {run} of '{var}' is absent or empty, so it has no "
-            "colour range"
+            f"{mat_path}: no non-empty pass of '{var}' from pass {run} on, so it has "
+            "no colour range"
         )
     arr = np.asarray(getattr(pr, var)).ravel()
     try:
@@ -567,9 +567,9 @@ def check_limits():
     ensemble (``ens``) variables ``ensemble_result.mat``. Correlation-quality
     (``corrq``) figures are rendered server-side and have no colour range.
 
-    ``run`` is the 1-based pass the view draws and is required: only that pass of
-    each file is read (:func:`_viewed_pass_values`), so passes at other
-    resolutions never enter the range.
+    ``run`` is the 1-based pass the view requests and is required: each file
+    contributes only the pass the image draws for it (:func:`_viewed_pass_values`),
+    so passes at other resolutions never enter the range.
     """
     try:
         if "run" not in request.args:

@@ -1,7 +1,8 @@
 """``/plot/check_limits`` (the viewer's Auto-Calculate) reads the pass the view draws.
 
 The dropdown sends a prefixed name (``inst:ux``, ``mean:ux``, ``inst_stat:uu_inst``,
-``ens:ux``) and the pass being viewed (``run``). These tests build a small two-pass
+``ens:ux``) and the pass being viewed (``run``); the range comes from the pass the image
+draws for it. These tests build a small two-pass
 run with the production writers, calibrated and uncalibrated, and send what the
 viewer's ``fetchLimits`` sends. The two passes sit on different grids, as the passes
 of a multi-pass or ensemble result do.
@@ -252,7 +253,7 @@ def test_limits_come_from_the_viewed_pass_only(
 
 
 @pytest.mark.parametrize(("var", "type_name"), SOURCES)
-def test_a_pass_the_files_do_not_have_is_an_error_naming_file_and_pass(
+def test_a_file_in_which_no_pass_resolves_is_an_error_naming_file_and_pass(
     client, run_dir, var, type_name
 ):
     absent = len(GRIDS) + 1
@@ -261,21 +262,27 @@ def test_a_pass_the_files_do_not_have_is_an_error_naming_file_and_pass(
 
     assert res.status_code == 400
     error = res.get_json()["error"]
-    assert ".mat" in error
+    assert re.search(r"(0000[1-4]|mean_stats|ensemble_result)\.mat", error), error
     assert f"pass {absent}" in error
 
 
-def test_an_empty_viewed_pass_is_an_error_not_the_next_pass(tmp_path, monkeypatch):
-    """A pass outside runs_to_save is written empty; viewing it is not pass 2's range."""
+def test_an_empty_requested_pass_gives_the_range_of_the_pass_the_image_draws(
+    tmp_path, monkeypatch
+):
+    """A pass outside runs_to_save is written empty, and the image walks to pass 2.
+
+    plot_vector draws the next non-empty pass (find_non_empty_run), so the range
+    is pass 2's: 102..108, not pass 1's 1..4 and not both pooled.
+    """
     _write_frames(tmp_path, "uncalibrated", runs_to_save=[1])
     client = _app(tmp_path, monkeypatch)
 
     res = _view_limits(client, tmp_path, "inst:ux", "uncalibrated", "instantaneous", 1)
 
-    assert res.status_code == 400
-    error = res.get_json()["error"]
-    assert re.search(r"0000[1-4]\.mat", error), error
-    assert "pass 1" in error
+    assert res.status_code == 200, res.get_data(as_text=True)
+    payload = res.get_json()
+    assert payload["min"] == pytest.approx(102.0)
+    assert payload["max"] == pytest.approx(108.0)
 
 
 def test_limits_without_the_viewed_pass_are_refused(client, run_dir):
