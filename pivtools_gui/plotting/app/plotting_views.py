@@ -10,7 +10,6 @@ Contains endpoints for:
 
 import random
 from pathlib import Path
-from typing import List
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -520,31 +519,37 @@ def check_all_vars():
         return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
-def _sampled_var_values(
-    mat_path: Path, var: str, struct_name: str = "piv_result"
-) -> List[np.ndarray]:
-    """Finite values of ``var`` in every pass element of one sampled result file.
+def _viewed_pass_values(
+    mat_path: Path, var: str, run: int, struct_name: str = "piv_result"
+) -> np.ndarray:
+    """Finite values of ``var`` in pass ``run`` (1-based) of one sampled result file.
 
-    Every pass element of a result struct shares one set of fields, so an element
-    without ``var`` means the file does not carry it. That, a file that cannot be
-    loaded, a file without ``struct_name`` and a non-numeric ``var`` raise
-    ``ValueError`` naming the file: colour limits silently drawn from fewer files
-    than sampled are a wrong answer.
+    The pass is chosen by :func:`find_non_empty_run` with the arguments the image
+    routes (``load_and_plot_data``, ``plot_ensemble``) give it, so the range comes
+    from the pass the picture draws. A file without ``var``, without pass ``run``,
+    or whose pass ``run`` is empty or all-NaN, a file that cannot be loaded or has
+    no ``struct_name``, and a non-numeric ``var`` raise ``ValueError`` naming the
+    file: colour limits drawn from another pass, or from fewer files than sampled,
+    are a wrong answer.
     """
     result = load_result_mat(mat_path, struct_name)
-    elements = list(result.flat) if isinstance(result, np.ndarray) else [result]
-    arrays = []
-    for el in elements:
-        if var not in getattr(el, "_fieldnames", ()):
-            raise ValueError(f"{mat_path}: {struct_name} has no variable '{var}'")
-        arr = np.asarray(getattr(el, var)).ravel()
-        try:
-            arrays.append(arr[np.isfinite(arr)])
-        except TypeError as err:
-            raise ValueError(
-                f"{mat_path}: '{var}' is not numeric ({arr.dtype})"
-            ) from err
-    return arrays
+    first = result.flat[0] if isinstance(result, np.ndarray) else result
+    # Every pass element of a result struct shares one set of fields.
+    if var not in getattr(first, "_fieldnames", ()):
+        raise ValueError(f"{mat_path}: {struct_name} has no variable '{var}'")
+    pr, effective_run = find_non_empty_run(
+        result, var, run=run, require_2d=False, reject_all_nan=True
+    )
+    if pr is None or effective_run != run:
+        raise ValueError(
+            f"{mat_path}: pass {run} of '{var}' is absent or empty, so it has no "
+            "colour range"
+        )
+    arr = np.asarray(getattr(pr, var)).ravel()
+    try:
+        return arr[np.isfinite(arr)]
+    except TypeError as err:
+        raise ValueError(f"{mat_path}: '{var}' is not numeric ({arr.dtype})") from err
 
 
 # Cap on the per-frame files sampled for a colour range, so a long run is not read
@@ -561,9 +566,16 @@ def check_limits():
     of their per-frame files; mean statistics (``mean``) read ``mean_stats.mat`` and
     ensemble (``ens``) variables ``ensemble_result.mat``. Correlation-quality
     (``corrq``) figures are rendered server-side and have no colour range.
+
+    ``run`` is the 1-based pass the view draws and is required: only that pass of
+    each file is read (:func:`_viewed_pass_values`), so passes at other
+    resolutions never enter the range.
     """
     try:
+        if "run" not in request.args:
+            raise ValueError("check_limits needs 'run', the pass the view draws")
         params = parse_plot_params(request)
+        run = params["run"]
         source, var = split_var_source(params["var"])
         if source == "corrq":
             raise ValueError(
@@ -618,19 +630,12 @@ def check_limits():
             else all_mats
         )
 
-        all_values = []
-        files_checked = 0
+        all_values = np.concatenate(
+            [_viewed_pass_values(p, var, run, struct_name) for p in sampled]
+        )
+        files_checked = len(sampled)
 
-        for mat_path in sampled:
-            vals = _sampled_var_values(mat_path, var, struct_name)
-            # A pass outside runs_to_save holds an empty array, the normal layout
-            # written by save_results; it contributes no values and is skipped.
-            vals = [v for v in vals if v.size > 0]
-            if vals:
-                files_checked += 1
-                all_values.extend(np.concatenate(vals))
-
-        if files_checked == 0 or not all_values:
+        if all_values.size == 0:
             return (
                 jsonify(
                     {
@@ -641,7 +646,6 @@ def check_limits():
                 404,
             )
 
-        all_values = np.asarray(all_values)
         p5 = float(np.percentile(all_values, 5))
         p95 = float(np.percentile(all_values, 95))
         min_val = float(np.min(all_values))

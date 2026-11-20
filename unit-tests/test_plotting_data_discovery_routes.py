@@ -196,9 +196,9 @@ def test_calibrated_and_uncalibrated_are_reported_independently(env):
 # --------------------------------------------------------------------------
 
 
-def _limits(client, base, uncalibrated=True, var="ux"):
+def _limits(client, base, uncalibrated=True, var="ux", run=1):
     return client.get(
-        f"/plot/check_limits?base_path={base}&camera=1&var={var}"
+        f"/plot/check_limits?base_path={base}&camera=1&var={var}&run={run}"
         f"&is_uncalibrated={'1' if uncalibrated else '0'}"
     )
 
@@ -346,8 +346,8 @@ def test_limits_fail_loudly_when_a_file_lacks_the_variable(env):
     assert VECTOR_FORMAT % 1 in error and "not_a_field" in error
 
 
-def test_limits_skip_an_unsaved_pass(env):
-    """Passes outside runs_to_save hold empty arrays; that is the normal layout."""
+def test_limits_read_the_saved_pass_beside_an_unsaved_one(env):
+    """Passes outside runs_to_save hold empty arrays; the view draws the saved one."""
     client, base = env
     folder = _uncal_dir(base)
     folder.mkdir(parents=True)
@@ -356,7 +356,7 @@ def test_limits_skip_an_unsaved_pass(env):
     struct["ux"][1] = struct["uy"][1] = np.full((3, 4), 7.0)
     scipy.io.savemat(str(folder / (VECTOR_FORMAT % 1)), {"piv_result": struct})
 
-    res = _limits(client, base)
+    res = _limits(client, base, run=2)
 
     assert res.status_code == 200, res.get_data(as_text=True)
     payload = res.get_json()
