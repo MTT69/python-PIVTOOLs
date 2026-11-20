@@ -321,3 +321,148 @@ def test_an_unknown_source_prefix_is_refused(client, run_dir):
 
     assert res.status_code == 400
     assert "bogus" in res.get_json()["error"]
+
+
+# --------------------------------------------------------------------------
+# Frames that contribute no finite values, bad files, peak_mag, run validation
+# --------------------------------------------------------------------------
+
+
+def _frames_dir(base: Path) -> Path:
+    folder = _dir(base, "instantaneous", True)
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _save_frame(folder: Path, frame: int, passes) -> None:
+    """One frame with the PIV writer; ``passes`` is a list of PIVPassResult."""
+    result = PIVResult()
+    for p in passes:
+        result.add_pass(p)
+    save_piv_result_distributed(
+        result, folder, frame, vector_fmt=VECTOR_FORMAT, save_mode="minimal"
+    )
+
+
+def _flat_pass(grid, value) -> PIVPassResult:
+    ux = np.full(grid, value)
+    return PIVPassResult(ux_mat=ux, uy_mat=ux, b_mask=np.zeros(grid, dtype=bool))
+
+
+def _limits(client, base, var="inst:ux", run="1"):
+    return client.get(
+        "/plot/check_limits",
+        query_string={
+            "base_path": str(base),
+            "camera": "1",
+            "merged": "0",
+            "is_uncalibrated": "1",
+            "type_name": "instantaneous",
+            "var": var,
+            "run": run,
+        },
+    )
+
+
+def test_an_all_nan_frame_is_skipped_and_leaves_the_range_unchanged(
+    tmp_path, monkeypatch
+):
+    """A laser-misfire frame (every pass all-NaN) adds no finite values to the range.
+
+    Frames 1..3 hold ux = 1, 2, 3 on both passes; frame 4 is all-NaN on both, so
+    no pass resolves in it. The range is 1..3 with or without it.
+    """
+    with_nan, without = tmp_path / "with_nan", tmp_path / "without"
+    for base in (with_nan, without):
+        folder = _frames_dir(base)
+        for f in (1, 2, 3):
+            _save_frame(folder, f, [_flat_pass(g, float(f)) for g in GRIDS])
+    _save_frame(_frames_dir(with_nan), 4, [_flat_pass(g, np.nan) for g in GRIDS])
+
+    payloads = []
+    for base in (with_nan, without):
+        res = _limits(_app(base, monkeypatch), base)
+        assert res.status_code == 200, res.get_data(as_text=True)
+        payloads.append(res.get_json())
+
+    for key in ("min", "max", "p5", "p95"):
+        assert payloads[0][key] == pytest.approx(payloads[1][key]), key
+    assert (payloads[0]["min"], payloads[0]["max"]) == pytest.approx((1.0, 3.0))
+
+
+def test_a_run_whose_every_sampled_frame_is_all_nan_is_an_error(tmp_path, monkeypatch):
+    folder = _frames_dir(tmp_path)
+    for f in (1, 2):
+        _save_frame(folder, f, [_flat_pass(g, np.nan) for g in GRIDS])
+
+    res = _limits(_app(tmp_path, monkeypatch), tmp_path)
+
+    assert res.status_code == 400
+    assert "no finite values" in res.get_json()["error"]
+
+
+def test_a_non_numeric_variable_is_an_error_naming_the_file(tmp_path, monkeypatch):
+    folder = _frames_dir(tmp_path)
+    struct = np.empty((1,), dtype=[("ux", object), ("label", object)])
+    struct["ux"][0] = np.ones((2, 3))
+    struct["label"][0] = "not a field of numbers"
+    scipy.io.savemat(str(folder / (VECTOR_FORMAT % 1)), {"piv_result": struct})
+
+    res = _limits(_app(tmp_path, monkeypatch), tmp_path, var="inst:label")
+
+    assert res.status_code == 400
+    error = res.get_json()["error"]
+    assert VECTOR_FORMAT % 1 in error and "not numeric" in error
+
+
+def test_a_zero_size_result_struct_is_an_error_naming_the_file(tmp_path, monkeypatch):
+    folder = _frames_dir(tmp_path)
+    scipy.io.savemat(
+        str(folder / (VECTOR_FORMAT % 1)),
+        {"piv_result": np.empty((0,), dtype=[("ux", object)])},
+    )
+
+    res = _limits(_app(tmp_path, monkeypatch), tmp_path)
+
+    assert res.status_code == 400
+    error = res.get_json()["error"]
+    assert VECTOR_FORMAT % 1 in error and "no pass" in error
+
+
+def test_peak_mag_limits_use_the_chosen_peak_the_image_draws(tmp_path, monkeypatch):
+    """A 3-peak stack: the image draws peak_mag[peak_choice], not all three peaks.
+
+    Peaks hold 10, 20 and 30 everywhere; peak_choice picks peak 1 (20) on the top
+    row and peak 2 (30) on the bottom one, so the range is 20..30, not 10..30.
+    """
+    grid = (2, 3)
+    peak_mag = np.stack([np.full(grid, v) for v in (10.0, 20.0, 30.0)])
+    peak_choice = np.array([[1, 1, 1], [2, 2, 2]])
+    ux = np.ones(grid)
+    result = PIVResult()
+    result.add_pass(
+        PIVPassResult(
+            ux_mat=ux,
+            uy_mat=ux,
+            b_mask=np.zeros(grid, dtype=bool),
+            peak_mag=peak_mag,
+            peak_choice=peak_choice,
+        )
+    )
+    save_piv_result_distributed(
+        result, _frames_dir(tmp_path), 1, vector_fmt=VECTOR_FORMAT, save_mode="full"
+    )
+
+    res = _limits(_app(tmp_path, monkeypatch), tmp_path, var="inst:peak_mag")
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    payload = res.get_json()
+    assert (payload["min"], payload["max"]) == pytest.approx((20.0, 30.0))
+
+
+@pytest.mark.parametrize("run", ["abc", "1.5", "0", "-1"])
+def test_a_run_that_is_not_a_positive_integer_is_refused(client, run_dir, run):
+    res = _limits(client, run_dir, run=run)
+
+    assert res.status_code == 400
+    assert "run" in res.get_json()["error"]

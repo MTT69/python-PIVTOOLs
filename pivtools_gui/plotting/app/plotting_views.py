@@ -10,6 +10,7 @@ Contains endpoints for:
 
 import random
 from pathlib import Path
+from typing import Optional, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -20,6 +21,7 @@ from pivtools_core.config import get_config
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.vector_loading import (
+    PEAK_STACK_VAR,
     find_non_empty_run,
     get_plottable_vars,
     load_result_mat,
@@ -41,6 +43,7 @@ from .shared_utils import (
     load_and_plot_data,
     load_piv_result,
     parse_plot_params,
+    peak_mag_as_drawn,
     split_var_source,
     units_for_var,
     validate_and_get_paths,
@@ -416,6 +419,18 @@ def check_vars():
         return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
+def _camera_pair_arg(name: str) -> Tuple[int, int]:
+    """A required "cam1,cam2" request argument as a pair of ints; else ``ValueError``."""
+    raw = request.args.get(name, default=None, type=str)
+    try:
+        first, second = (int(p) for p in (raw or "").split(","))
+    except ValueError as err:
+        raise ValueError(
+            f"'{name}' must be two camera numbers 'cam1,cam2' (got {raw!r})"
+        ) from err
+    return first, second
+
+
 @vector_plot_bp.route("/check_all_vars", methods=["GET"])
 def check_all_vars():
     """
@@ -428,6 +443,10 @@ def check_all_vars():
             "mean_stats": ["ux", "uu", "tke", ...]   # From mean_stats.mat
             "ensemble": ["ux", "uy", "UU_stress", ...] # From ensemble_result.mat
         }
+
+    On stereo data (``is_stereo``) the instantaneous sources are read on
+    ``camera_pair`` and the ensemble on ``ensemble_camera_pair`` ("cam1,cam2",
+    required): the two results can come from different camera pairs.
     """
     try:
         frame = request.args.get("frame", default=1, type=int)
@@ -494,6 +513,9 @@ def check_all_vars():
 
         # 4. Check ensemble_result.mat. Path resolution already passed for the same
         # parameters above, and a file that exists but cannot be read is an error.
+        ensemble_pair = None
+        if params.get("use_stereo", False):
+            ensemble_pair = _camera_pair_arg("ensemble_camera_pair")
         ens_paths = get_data_paths(
             base_dir=params["base_path"],
             num_frame_pairs=get_config().num_frame_pairs,
@@ -502,7 +524,7 @@ def check_all_vars():
             use_uncalibrated=params["use_uncalibrated"],
             use_merged=params["use_merged"],
             use_stereo=params.get("use_stereo", False),
-            stereo_camera_pair=params.get("stereo_camera_pair"),
+            stereo_camera_pair=ensemble_pair,
         )
         ensemble_file = Path(ens_paths["data_dir"]) / "ensemble_result.mat"
         result["ensemble"] = get_plottable_vars(
@@ -519,37 +541,55 @@ def check_all_vars():
         return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
+def _is_numeric(arr: np.ndarray) -> bool:
+    return np.issubdtype(arr.dtype, np.number) or arr.dtype == np.bool_
+
+
 def _viewed_pass_values(
     mat_path: Path, var: str, run: int, struct_name: str = "piv_result"
-) -> np.ndarray:
+) -> Optional[np.ndarray]:
     """Finite values of ``var`` in the pass the image draws for ``run`` in one file.
 
     The pass is resolved by :func:`find_non_empty_run` with the arguments the image
     routes (``load_and_plot_data``, ``plot_ensemble``) give it: pass ``run`` (1-based),
     or when that is empty or all-NaN the next non-empty pass, so the range always
-    comes from the pass the picture draws. A file without ``var``, a file in which
-    no pass resolves, a file that cannot be loaded or has no ``struct_name``, and a
-    non-numeric ``var`` raise ``ValueError`` naming the file: colour limits drawn
-    from another pass, or from fewer files than sampled, are a wrong answer.
+    comes from the pass the picture draws. ``peak_mag`` is taken through
+    :func:`peak_mag_as_drawn`, as the image takes it.
+
+    Returns ``None`` when no pass resolves because every pass from ``run`` on is
+    empty or all-NaN (a laser-misfire frame): the file has no finite values, so
+    the percentiles are the same without it, and the caller skips it.
+
+    Raises:
+        ValueError: naming the file, when it cannot be loaded or has no
+            ``struct_name``, holds no pass, lacks ``var``, holds ``var`` as a
+            non-numeric field, or has fewer passes than ``run``. Colour limits
+            drawn from another pass, or from fewer readable files than sampled,
+            are a wrong answer.
     """
     result = load_result_mat(mat_path, struct_name)
-    first = result.flat[0] if isinstance(result, np.ndarray) else result
+    elements = list(result.flat) if isinstance(result, np.ndarray) else [result]
+    if not elements:
+        raise ValueError(f"{mat_path}: {struct_name} holds no pass")
     # Every pass element of a result struct shares one set of fields.
-    if var not in getattr(first, "_fieldnames", ()):
+    if var not in getattr(elements[0], "_fieldnames", ()):
         raise ValueError(f"{mat_path}: {struct_name} has no variable '{var}'")
+    for el in elements:
+        field = np.asarray(getattr(el, var))
+        if not _is_numeric(field):
+            raise ValueError(f"{mat_path}: '{var}' is not numeric ({field.dtype})")
+    if isinstance(result, np.ndarray) and run > result.size:
+        raise ValueError(
+            f"{mat_path}: {struct_name} has {result.size} passes, no pass {run}"
+        )
     pr, _ = find_non_empty_run(
         result, var, run=run, require_2d=False, reject_all_nan=True
     )
     if pr is None:
-        raise ValueError(
-            f"{mat_path}: no non-empty pass of '{var}' from pass {run} on, so it has "
-            "no colour range"
-        )
-    arr = np.asarray(getattr(pr, var)).ravel()
-    try:
-        return arr[np.isfinite(arr)]
-    except TypeError as err:
-        raise ValueError(f"{mat_path}: '{var}' is not numeric ({arr.dtype})") from err
+        return None
+    drawn = peak_mag_as_drawn(pr) if var == PEAK_STACK_VAR else getattr(pr, var)
+    arr = np.asarray(drawn).ravel()
+    return arr[np.isfinite(arr)]
 
 
 # Cap on the per-frame files sampled for a colour range, so a long run is not read
@@ -572,10 +612,13 @@ def check_limits():
     so passes at other resolutions never enter the range.
     """
     try:
-        if "run" not in request.args:
-            raise ValueError("check_limits needs 'run', the pass the view draws")
+        run = request.args.get("run", type=int)
+        if run is None or run < 1:
+            raise ValueError(
+                "check_limits needs 'run', the 1-based pass the view draws, as a "
+                f"positive integer (got {request.args.get('run')!r})"
+            )
         params = parse_plot_params(request)
-        run = params["run"]
         source, var = split_var_source(params["var"])
         if source == "corrq":
             raise ValueError(
@@ -630,20 +673,17 @@ def check_limits():
             else all_mats
         )
 
-        all_values = np.concatenate(
-            [_viewed_pass_values(p, var, run, struct_name) for p in sampled]
-        )
-        files_checked = len(sampled)
+        # A frame with no resolvable pass (every pass all-NaN) adds no finite values,
+        # so the percentiles are the same without it; it is skipped, not an error.
+        per_file = [_viewed_pass_values(p, var, run, struct_name) for p in sampled]
+        contributing = [v for v in per_file if v is not None]
+        files_checked = len(contributing)
+        all_values = np.concatenate(contributing) if contributing else np.empty(0)
 
         if all_values.size == 0:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": f"No valid values found for var '{var}'",
-                    }
-                ),
-                404,
+            raise ValueError(
+                f"no finite values of '{var}' from pass {run} on in the "
+                f"{len(sampled)} sampled file(s)"
             )
 
         p5 = float(np.percentile(all_values, 5))
