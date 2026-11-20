@@ -430,14 +430,17 @@ def test_a_zero_size_result_struct_is_an_error_naming_the_file(tmp_path, monkeyp
 
 
 def test_peak_mag_limits_use_the_chosen_peak_the_image_draws(tmp_path, monkeypatch):
-    """A 3-peak stack: the image draws peak_mag[peak_choice], not all three peaks.
+    """A 3-peak stack: the image draws each vector's chosen peak, not all three.
 
-    Peaks hold 10, 20 and 30 everywhere; peak_choice picks peak 1 (20) on the top
-    row and peak 2 (30) on the bottom one, so the range is 20..30, not 10..30.
+    peak_choice is 1-based and 0 marks an invalid vector, as cpu_instantaneous
+    writes it (np.ones init, idx = peak_choice - 1, peak_choice[nan_mask] = 0).
+    Peaks hold 10, 20 and 30 everywhere; the top row chooses peak 2 (20), the
+    bottom row peak 3 (30), and one vector is invalid (0, drawn as NaN). The
+    range is 20..30: not 10..30 (the whole stack) and not 30..30 (0-based).
     """
     grid = (2, 3)
     peak_mag = np.stack([np.full(grid, v) for v in (10.0, 20.0, 30.0)])
-    peak_choice = np.array([[1, 1, 1], [2, 2, 2]])
+    peak_choice = np.array([[2, 2, 0], [3, 3, 3]])
     ux = np.ones(grid)
     result = PIVResult()
     result.add_pass(

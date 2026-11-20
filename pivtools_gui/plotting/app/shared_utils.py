@@ -637,11 +637,14 @@ def validate_and_get_paths(params: Dict) -> Dict[str, Path]:
 def peak_mag_as_drawn(pr: Any) -> np.ndarray:
     """The ``peak_mag`` field the viewer draws: each vector's chosen peak.
 
-    A multi-peak ``peak_mag`` is stored ``(n_peaks, H, W)`` and ``peak_choice``
-    ``(H, W)`` picks the plane per vector; a one-peak stack is squeezed and a 2-D
-    ``peak_mag`` is returned as stored. Shared by the image route
-    (:func:`load_and_plot_data`) and Auto-Calculate (``check_limits``), so the
-    colour range is taken over exactly the values on screen.
+    A multi-peak ``peak_mag`` is stored ``(n_peaks, H, W)`` with ``peak_choice``
+    ``(H, W)``, which is 1-based and 0 for an invalid vector, as
+    ``cpu_instantaneous`` writes it (``peak_choice = np.ones(...)``, then
+    ``idx = peak_choice - 1`` and ``peak_choice[nan_mask] = 0``). Each vector takes
+    plane ``peak_choice - 1``; an invalid vector is NaN. A 2-D ``peak_mag`` is
+    returned as stored. Shared by the image route (:func:`load_and_plot_data`) and
+    Auto-Calculate (``check_limits``), so the colour range is taken over exactly
+    the values on screen.
 
     Raises:
         ValueError: The element has no ``peak_mag`` or no ``peak_choice``.
@@ -657,10 +660,13 @@ def peak_mag_as_drawn(pr: Any) -> np.ndarray:
 
     if peak_mag.ndim != 3:
         return peak_mag
-    if peak_mag.shape[0] == 1:
-        return np.squeeze(peak_mag, axis=0)
+    invalid = peak_choice == 0
+    plane = np.where(invalid, 0, peak_choice - 1).astype(np.intp)
     h, w = peak_choice.shape
-    return peak_mag[peak_choice, np.arange(h)[:, None], np.arange(w)[None, :]]
+    drawn = peak_mag[plane, np.arange(h)[:, None], np.arange(w)[None, :]]
+    drawn = drawn.astype(np.result_type(drawn.dtype, np.float32))
+    drawn[invalid] = np.nan
+    return drawn
 
 
 def load_and_plot_data(
