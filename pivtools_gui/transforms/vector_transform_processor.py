@@ -17,7 +17,7 @@ Usage (CLI):
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Callable, Dict, List, Optional
 
 import numpy as np
 from loguru import logger
@@ -83,9 +83,6 @@ class VectorTransformProcessor:
         type_name: str = "instantaneous",
         use_merged: bool = False,
         config: Optional[Config] = None,
-        use_uncalibrated: bool = False,
-        use_stereo: bool = False,
-        stereo_camera_pair: Optional[Tuple[int, int]] = None,
     ):
         """
         Initialize the processor with transformation parameters.
@@ -95,24 +92,19 @@ class VectorTransformProcessor:
             transformations: List of transformations to apply (in order)
             camera: Camera number (None for all cameras from config)
             type_name: Data type ('instantaneous', 'ensemble', 'statistics')
-            use_merged: Whether to use merged data
+            use_merged: Whether to use the Merged tree. It is one tree for all
+                cameras, so the batch transform rewrites it once.
             config: Optional config object (loads default if None)
-            use_uncalibrated: Whether to use the uncalibrated tree
-            use_stereo: Whether to use the stereo tree of ``stereo_camera_pair``.
-                That tree is one per pair, so the batch transform rewrites it once
-                instead of once per camera.
-            stereo_camera_pair: ``(cam1, cam2)``, required with ``use_stereo``
+
+        Only calibrated per-camera and Merged trees are transformed: the
+        operations are written for 2C calibrated fields (the routes refuse
+        stereo and uncalibrated data).
         """
-        if use_stereo and stereo_camera_pair is None:
-            raise ValueError("stereo_camera_pair is required with use_stereo")
         self.base_path = Path(base_path)
         self.transformations = transformations
         self.camera = camera
         self.type_name = type_name
         self.use_merged = use_merged
-        self.use_uncalibrated = use_uncalibrated
-        self.use_stereo = use_stereo
-        self.stereo_camera_pair = stereo_camera_pair
         self.config = config or get_config()
 
         # Validate transformations on init (allow empty for status/clear operations)
@@ -138,9 +130,6 @@ class VectorTransformProcessor:
             cam=camera,
             type_name=self.type_name,
             use_merged=self.use_merged,
-            use_uncalibrated=self.use_uncalibrated,
-            use_stereo=self.use_stereo,
-            stereo_camera_pair=self.stereo_camera_pair,
         )
 
     def _get_mat_file_path(self, data_dir: Path, frame: int) -> Path:
@@ -413,6 +402,31 @@ class VectorTransformProcessor:
             logger.exception(f"Error getting transform status: {e}")
             return {"success": False, "error": str(e)}
 
+    @staticmethod
+    def _commit_source_frame(
+        source_mat_file: Path, source_mat: Dict, source_data_dir: Path
+    ) -> None:
+        """Drop the source frame's backups and pending list once the batch is done.
+
+        Called only after every other frame was written: until then the source
+        frame's ``*_original`` backups are what clear_transform restores from.
+        """
+        if "piv_result_original" in source_mat:
+            del source_mat["piv_result_original"]
+        if "ensemble_result_original" in source_mat:
+            del source_mat["ensemble_result_original"]
+        source_mat["pending_transformations"] = []
+        save_mat_from_transform(source_mat_file, mat_dict_to_saveable(source_mat))
+
+        source_coords_file = source_data_dir / COORDINATES_FILENAME
+        if source_coords_file.exists():
+            coords_mat = load_mat_for_transform(source_coords_file)
+            if "coordinates_original" in coords_mat:
+                del coords_mat["coordinates_original"]
+                save_mat_from_transform(
+                    source_coords_file, coords_mat_to_saveable(coords_mat)
+                )
+
     def transform_all_frames(
         self,
         source_frame: int,
@@ -446,12 +460,12 @@ class VectorTransformProcessor:
             - error: str (if failed)
         """
         start_time = time.time()
-        if self.use_stereo and cameras:
+        if self.use_merged and cameras:
             # Refused before any file is touched.
             return {
                 "success": False,
-                "error": "a camera selection does not apply to stereo data: the "
-                f"pair {self.stereo_camera_pair} is one tree",
+                "error": "a camera selection does not apply to the Merged tree, "
+                "which is one tree for all cameras",
             }
 
         try:
@@ -491,29 +505,9 @@ class VectorTransformProcessor:
 
             logger.info(f"Applying transformations: {transformations}")
 
-            # Remove backups from source frame (it's already transformed)
-            # Handle both piv_result and ensemble_result
-            if "piv_result_original" in source_mat:
-                del source_mat["piv_result_original"]
-            if "ensemble_result_original" in source_mat:
-                del source_mat["ensemble_result_original"]
-            source_mat["pending_transformations"] = []
-
-            save_mat_from_transform(source_mat_file, mat_dict_to_saveable(source_mat))
-
-            # Remove original from source coordinates
-            source_coords_file = source_data_dir / COORDINATES_FILENAME
-            if source_coords_file.exists():
-                coords_mat = load_mat_for_transform(source_coords_file)
-                if "coordinates_original" in coords_mat:
-                    del coords_mat["coordinates_original"]
-                    save_mat_from_transform(
-                        source_coords_file, coords_mat_to_saveable(coords_mat)
-                    )
-
             # Get cameras to process
-            if self.use_stereo:
-                # One stereo tree per camera pair: rewrite it once.
+            if self.use_merged:
+                # The Merged tree is one tree for all cameras: rewrite it once.
                 all_cameras = [source_camera]
             elif cameras:
                 all_cameras = cameras
@@ -561,12 +555,16 @@ class VectorTransformProcessor:
             total_frames_to_process += 1
 
             if total_frames_to_process <= 1:
+                self._commit_source_frame(source_mat_file, source_mat, source_data_dir)
                 return {
                     "success": True,
                     "total_frames": 1,
                     "total_cameras": len(all_cameras),
                     "elapsed_time": time.time() - start_time,
                 }
+
+            # Frames a worker reports as not written; the job fails naming them.
+            not_written: List[Path] = []
 
             # Start at 1 to account for the already-processed source frame
             processed_frames = 1
@@ -596,10 +594,11 @@ class VectorTransformProcessor:
                     processed_cameras += 1
                     continue
 
-                # Process coordinates for this camera
+                # Process coordinates for this camera. The source tree's were
+                # transformed with the source frame (transform_single_frame).
                 coords_file = data_dir / COORDINATES_FILENAME
 
-                if coords_file.exists():
+                if coords_file.exists() and data_dir != source_data_dir:
                     logger.info(f"Transforming coordinates for camera {cam}")
                     coords_mat = load_mat_for_transform(coords_file)
                     coords = coords_mat["coordinates"]
@@ -625,19 +624,21 @@ class VectorTransformProcessor:
                 with ProcessPoolExecutor(
                     max_workers=num_workers, initializer=worker_initializer
                 ) as executor:
-                    futures = [
+                    futures = {
                         executor.submit(
                             process_frame_worker,
                             frame,
                             mat_file,
                             None,  # Coordinates already transformed above; don't pass to workers
                             transformations,
-                        )
+                        ): mat_file
                         for frame, mat_file in vector_files
-                    ]
+                    }
 
                     for future in as_completed(futures):
-                        future.result()  # Check for exceptions
+                        # The worker returns False when it could not write the frame.
+                        if not future.result():
+                            not_written.append(futures[future])
                         processed_frames += 1
 
                         if progress_callback:
@@ -661,6 +662,17 @@ class VectorTransformProcessor:
                 )
 
             elapsed_time = time.time() - start_time
+            if not_written:
+                # The source frame keeps its backup and pending list, so the
+                # transformation can still be cleared there.
+                names = ", ".join(str(p) for p in sorted(not_written))
+                return {
+                    "success": False,
+                    "error": f"{len(not_written)} of {total_frames_to_process} frames "
+                    f"were not transformed: {names}",
+                    "elapsed_time": elapsed_time,
+                }
+            self._commit_source_frame(source_mat_file, source_mat, source_data_dir)
             logger.info(
                 f"Transformations complete: {total_frames_to_process} frames "
                 f"across {len(all_cameras)} cameras in {elapsed_time:.1f}s"
