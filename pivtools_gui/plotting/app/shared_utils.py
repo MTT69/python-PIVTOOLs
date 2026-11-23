@@ -21,7 +21,11 @@ from scipy.io import loadmat
 from pivtools_core.config import get_config
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths
-from pivtools_core.vector_loading import find_non_empty_run
+from pivtools_core.vector_loading import (
+    PEAK_STACK_INDEX_VAR,
+    PEAK_STACK_VAR,
+    find_non_empty_run,
+)
 
 from ...utils import camera_number
 from ..plot_maker import make_scalar_settings
@@ -630,6 +634,41 @@ def validate_and_get_paths(params: Dict) -> Dict[str, Path]:
         raise ValueError(f"Failed to resolve paths: {e}") from e
 
 
+def peak_mag_as_drawn(pr: Any) -> np.ndarray:
+    """The ``peak_mag`` field the viewer draws: each vector's chosen peak.
+
+    A multi-peak ``peak_mag`` is stored ``(n_peaks, H, W)`` with ``peak_choice``
+    ``(H, W)``, which is 1-based and 0 for an invalid vector, as
+    ``cpu_instantaneous`` writes it (``peak_choice = np.ones(...)``, then
+    ``idx = peak_choice - 1`` and ``peak_choice[nan_mask] = 0``). Each vector takes
+    plane ``peak_choice - 1``; an invalid vector is NaN. A 2-D ``peak_mag`` is
+    returned as stored. Shared by the image route (:func:`load_and_plot_data`) and
+    Auto-Calculate (``check_limits``), so the colour range is taken over exactly
+    the values on screen.
+
+    Raises:
+        ValueError: The element has no ``peak_mag`` or no ``peak_choice``.
+    """
+    try:
+        peak_mag = np.asarray(getattr(pr, PEAK_STACK_VAR))
+        peak_choice = np.asarray(getattr(pr, PEAK_STACK_INDEX_VAR))
+    except AttributeError as err:
+        raise ValueError(
+            f"{PEAK_STACK_VAR} or {PEAK_STACK_INDEX_VAR} not found in piv_result "
+            "element"
+        ) from err
+
+    if peak_mag.ndim != 3:
+        return peak_mag
+    invalid = peak_choice == 0
+    plane = np.where(invalid, 0, peak_choice - 1).astype(np.intp)
+    h, w = peak_choice.shape
+    drawn = peak_mag[plane, np.arange(h)[:, None], np.arange(w)[None, :]]
+    drawn = drawn.astype(np.result_type(drawn.dtype, np.float32))
+    drawn[invalid] = np.nan
+    return drawn
+
+
 def load_and_plot_data(
     mat_path: Path,
     coords_path: Optional[Path],
@@ -657,25 +696,8 @@ def load_and_plot_data(
     if pr is None:
         raise ValueError(f"No non-empty run found for variable {var}")
 
-    # Special handling for peak_mag (requires indexing via peak_choice)
-    if var == "peak_mag":
-        try:
-            peak_mag = np.asarray(pr.peak_mag)
-            peak_choice = np.asarray(pr.peak_choice)
-        except Exception as err:
-            raise ValueError(
-                "peak_mag or peak_choice not found in piv_result element"
-            ) from err
-
-        if peak_mag.ndim == 3:
-            if peak_mag.shape[0] == 1:
-                var_arr = np.squeeze(peak_mag, axis=0)
-            else:
-                h, w = peak_choice.shape
-                idx = peak_choice
-                var_arr = peak_mag[idx, np.arange(h)[:, None], np.arange(w)[None, :]]
-        else:
-            var_arr = peak_mag
+    if var == PEAK_STACK_VAR:
+        var_arr = peak_mag_as_drawn(pr)
         mask_arr = np.zeros_like(var_arr, dtype=bool)
     else:
         var_arr, mask_arr = extract_var_and_mask(pr, var, mat_path)

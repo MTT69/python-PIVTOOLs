@@ -196,9 +196,9 @@ def test_calibrated_and_uncalibrated_are_reported_independently(env):
 # --------------------------------------------------------------------------
 
 
-def _limits(client, base, uncalibrated=True, var="ux"):
+def _limits(client, base, uncalibrated=True, var="ux", run=1):
     return client.get(
-        f"/plot/check_limits?base_path={base}&camera=1&var={var}"
+        f"/plot/check_limits?base_path={base}&camera=1&var={var}&run={run}"
         f"&is_uncalibrated={'1' if uncalibrated else '0'}"
     )
 
@@ -346,8 +346,8 @@ def test_limits_fail_loudly_when_a_file_lacks_the_variable(env):
     assert VECTOR_FORMAT % 1 in error and "not_a_field" in error
 
 
-def test_limits_skip_an_unsaved_pass(env):
-    """Passes outside runs_to_save hold empty arrays; that is the normal layout."""
+def test_limits_read_the_saved_pass_beside_an_unsaved_one(env):
+    """Passes outside runs_to_save hold empty arrays; the view draws the saved one."""
     client, base = env
     folder = _uncal_dir(base)
     folder.mkdir(parents=True)
@@ -356,9 +356,55 @@ def test_limits_skip_an_unsaved_pass(env):
     struct["ux"][1] = struct["uy"][1] = np.full((3, 4), 7.0)
     scipy.io.savemat(str(folder / (VECTOR_FORMAT % 1)), {"piv_result": struct})
 
-    res = _limits(client, base)
+    res = _limits(client, base, run=2)
 
     assert res.status_code == 200, res.get_data(as_text=True)
     payload = res.get_json()
     assert payload["min"] == pytest.approx(7.0)
     assert payload["files_checked"] == 1
+
+
+def _stereo_dir(base, pair, type_name):
+    return (
+        base
+        / "stereo_calibrated"
+        / str(NUM_FRAME_PAIRS)
+        / f"Cam{pair[0]}_Cam{pair[1]}"
+        / type_name
+    )
+
+
+def _all_vars_stereo(client, base, ensemble_pair="1,3"):
+    query = f"base_path={base}&camera=1&is_stereo=1&camera_pair=1,2&frame=1"
+    if ensemble_pair is not None:
+        query += f"&ensemble_camera_pair={ensemble_pair}"
+    return client.get(f"/plot/check_all_vars?{query}")
+
+
+def test_all_vars_reads_stereo_ensemble_variables_on_the_ensemble_pair(env):
+    """Stereo instantaneous on Cam1_Cam2, stereo ensemble on Cam1_Cam3."""
+    client, base = env
+    _write_frames(_stereo_dir(base, (1, 2), "instantaneous"), [1])
+    ens = _stereo_dir(base, (1, 3), "ensemble")
+    ens.mkdir(parents=True)
+    scipy.io.savemat(
+        str(ens / "ensemble_result.mat"),
+        {"ensemble_result": _piv_result(extra_var="ensemble_marker")},
+    )
+
+    res = _all_vars_stereo(client, base)
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    payload = res.get_json()
+    assert "ensemble_marker" in payload["ensemble"]
+    assert "ux" in payload["instantaneous"]
+
+
+def test_all_vars_on_stereo_data_needs_the_ensemble_pair(env):
+    client, base = env
+    _write_frames(_stereo_dir(base, (1, 2), "instantaneous"), [1])
+
+    res = _all_vars_stereo(client, base, ensemble_pair=None)
+
+    assert res.status_code == 400
+    assert "ensemble_camera_pair" in res.get_json()["error"]
