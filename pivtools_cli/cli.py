@@ -965,22 +965,17 @@ def main():
         "--force",
         "-f",
         action="store_true",
-        help="Overwrite existing config.yaml (with --from-run, also replace a "
-        "different rig.dt in the calibration settings)",
+        help="Overwrite existing config.yaml",
     )
+    # The .pivraw run import is unlisted in --help (the acquisition app is not
+    # advertised) but parses as normal. --from-run RUN_FOLDER writes the config
+    # for a run folder (Camera<k>.pivraw files and run.yaml), and with --force
+    # also replaces a different rig.dt in the calibration settings. --base-path
+    # is where its PIV results go (default <project>/results/<run name>).
     init_parser.add_argument(
-        "--from-run",
-        default=None,
-        metavar="RUN_FOLDER",
-        help="Write the config for a .pivraw run folder recorded by the "
-        "acquisition app (its Camera<k>.pivraw files and run.yaml)",
+        "--from-run", default=None, metavar="RUN_FOLDER", help=argparse.SUPPRESS
     )
-    init_parser.add_argument(
-        "--base-path",
-        default=None,
-        help="With --from-run: where PIV results go (default "
-        "<project>/results/<run name>)",
-    )
+    init_parser.add_argument("--base-path", default=None, help=argparse.SUPPRESS)
     init_parser.set_defaults(func=init_command)
 
     # instantaneous command

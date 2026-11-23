@@ -1400,6 +1400,21 @@ def import_run_endpoint():
     return jsonify({"success": True, "summary": result.summary()})
 
 
+# Set to "1" where the GUI should offer .pivraw acquisition runs (Image Type
+# dropdown, "Import acquisition run"). The reader works either way; this only
+# keeps the type out of the GUI for everyone else. "1" means on, as PIVTOOLS_DEBUG.
+ACQUISITION_ENV_VAR = "PIVTOOLS_ACQUISITION"
+
+
+@api_bp.route("/features", methods=["GET"])
+def features_endpoint():
+    """Optional image types the GUI offers, read from the backend's environment.
+
+    ``acquisition_runs`` is true only when ``PIVTOOLS_ACQUISITION`` is ``"1"``.
+    """
+    return jsonify({"acquisition_runs": os.environ.get(ACQUISITION_ENV_VAR) == "1"})
+
+
 @api_bp.route("/fft_sizes", methods=["GET"])
 def fft_sizes_endpoint():
     """Window axis lengths the codelet FFT engine was built for.
