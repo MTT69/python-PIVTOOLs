@@ -32,7 +32,7 @@ def client():
 
 
 def test_acquisition_runs_offered_when_env_var_is_1(client, monkeypatch):
-    monkeypatch.setenv("PIVTOOLS_ACQUISITION", "1")
+    monkeypatch.setenv(gui_app.ACQUISITION_ENV_VAR, "1")
     response = client.get("/backend/features")
     assert response.status_code == 200
     assert response.get_json() == {"acquisition_runs": True}
@@ -41,9 +41,9 @@ def test_acquisition_runs_offered_when_env_var_is_1(client, monkeypatch):
 @pytest.mark.parametrize("value", [None, "", "0", "true", "yes"])
 def test_acquisition_runs_hidden_otherwise(client, monkeypatch, value):
     if value is None:
-        monkeypatch.delenv("PIVTOOLS_ACQUISITION", raising=False)
+        monkeypatch.delenv(gui_app.ACQUISITION_ENV_VAR, raising=False)
     else:
-        monkeypatch.setenv("PIVTOOLS_ACQUISITION", value)
+        monkeypatch.setenv(gui_app.ACQUISITION_ENV_VAR, value)
     response = client.get("/backend/features")
     assert response.status_code == 200
     assert response.get_json() == {"acquisition_runs": False}
