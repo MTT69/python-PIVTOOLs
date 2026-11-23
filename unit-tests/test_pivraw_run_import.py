@@ -276,6 +276,18 @@ def test_cli_writes_the_config_in_the_working_directory(tmp_path, monkeypatch):
     assert Config(path=str(work / "config.yaml")).source_paths == [run]
 
 
+def test_cli_init_help_does_not_list_the_run_import(tmp_path, monkeypatch, capsys):
+    """The run import is kept out of ``init --help`` (the acquisition app is not
+    advertised); the test above shows ``--from-run`` still works."""
+    with pytest.raises(SystemExit) as excinfo:
+        _cli(monkeypatch, tmp_path, "init", "--help")
+    assert excinfo.value.code == 0
+    out = capsys.readouterr().out
+    assert "--force" in out
+    assert "--from-run" not in out and "--base-path" not in out
+    assert "pivraw" not in out and "acquisition" not in out
+
+
 def test_cli_base_path_without_from_run_is_refused(tmp_path, monkeypatch, capsys):
     """--base-path only means something for an imported run; argparse refuses
     it alone (exit 2) before any config is written."""
