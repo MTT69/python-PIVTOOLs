@@ -125,3 +125,38 @@ def test_degenerate_pair_counts(tmp_path, num_pairs):
     found = list_vector_files(tmp_path, PADDED_FMT, num_pairs)
 
     assert len(found) == num_pairs
+
+
+@pytest.mark.parametrize(
+    "scan",
+    [
+        lambda d: list_vector_files(d, PADDED_FMT, NUM_PAIRS),
+        lambda d: count_vector_files_by_name(d, {PADDED_FMT % 1}),
+    ],
+    ids=["list", "count"],
+)
+def test_a_folder_that_cannot_be_scanned_raises(tmp_path, monkeypatch, scan):
+    """An unreadable results folder is an error, not a folder with no results."""
+    import pivtools_core.paths as paths
+
+    _write(tmp_path, [PADDED_FMT % 1])
+
+    def denied(path):
+        raise PermissionError(13, "Permission denied", str(path))
+
+    monkeypatch.setattr(paths.os, "scandir", denied)
+    with pytest.raises(PermissionError):
+        scan(tmp_path)
+
+
+def test_the_calibration_apply_glob_takes_no_hidden_or_non_vector_files(tmp_path):
+    """A "%05d.mat" glob also matches coordinates.mat and the hidden temp file a
+    hard-killed atomic write leaves; neither is a frame."""
+    from pivtools_core.paths import vector_glob_from_format
+    from pivtools_gui.calibration.runio import _vector_files
+
+    _write(tmp_path, ["00001.mat", "00002.mat", ".a1b2c3d4.mat", "coordinates.mat"])
+
+    found = _vector_files(tmp_path, vector_glob_from_format(PADDED_FMT))
+
+    assert [p.name for p in found] == ["00001.mat", "00002.mat"]

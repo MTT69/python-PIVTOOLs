@@ -12,7 +12,7 @@ import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from pivtools_cli.piv.piv_backend.base import CrossCorrelator
+from pivtools_cli.piv.piv_backend.base import CrossCorrelator, pass_vector_mask
 from pivtools_cli.piv.piv_backend.c_error_codes import describe_c_error
 from pivtools_cli.piv.piv_backend.infilling import (
     apply_infilling,
@@ -32,15 +32,11 @@ from pivtools_cli.piv.piv_backend.nan_reason_codes import (
     NAN_VALID,
     summarise_reasons,
 )
-from pivtools_cli.piv.piv_backend.no_data import (
-    MAX_MISSING_FRACTION,
-    require_finite_frames,
-    write_no_data,
-)
+from pivtools_cli.piv.piv_backend.no_data import require_finite_frames, write_no_data
 from pivtools_cli.piv.piv_backend.outlier_detection import apply_outlier_detection
 from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
 from pivtools_cli.piv.piv_result import PIVPassResult, PIVResult
-from pivtools_core.config import Config, warp_kernel_mode
+from pivtools_core.config import MAX_MISSING_FRACTION, Config, warp_kernel_mode
 from pivtools_core.run_errors import EmptyVectorFieldError
 from pivtools_core.window_utils import compute_window_centers
 
@@ -92,7 +88,7 @@ def bind_bulkxcorr2d(lib: ctypes.CDLL) -> None:
         _F32_ARRAY,  # fPkRatio (output; per window, no n_peaks dim)
         ctypes.c_void_p,  # fCorrelPlane_Out (nullable)
         ctypes.c_float,  # fMaxMissingFraction
-        _U8_ARRAY,  # nNoDataDropped (output; per window, 1 = dropped)
+        _U8_ARRAY,  # bDroppedNoData (output flags; per window, 1 = dropped)
     ]
 
 
@@ -1294,12 +1290,8 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
 
         # Use precomputed vector mask for this pass if available
         # Mask shape: (n_win_y, n_win_x) in C-contiguous format
-        if (
-            hasattr(self, "vector_masks")
-            and self.vector_masks
-            and pass_idx < len(self.vector_masks)
-        ):
-            cached_mask = self.vector_masks[pass_idx]
+        cached_mask = pass_vector_mask(self.vector_masks, pass_idx)
+        if cached_mask is not None:
             b_mask = np.ascontiguousarray(cached_mask.astype(np.float32))
         else:
             b_mask = np.ascontiguousarray(

@@ -6,34 +6,29 @@ pass's window centres, the values added back to the corrector. Both use Keys cub
 convolution with the same parameter, ``PREDICTOR_KEYS_A`` here and the C constant
 ``PREDICTOR_KEYS_A`` in ``fused_warp.c``, and both must change together.
 
-Why a = -0.5: of the Keys family it is the one exact on a linear field (approximation
-order three, Thevenaz, Blu & Unser 2000, "Interpolation revisited", IEEE TMI 19(7)). The
-predictor is a smooth displacement field on a coarse grid, and a = -0.75 (OpenCV's
-INTER_CUBIC) misses a linear field by up to 0.047 node spacings, a displacement error
-proportional to the velocity gradient. Images keep their own kernel (Lanczos-4, or Keys
-a = -0.75 for the ``cubic`` warp option).
+Why a = -0.5: of the Keys family it is the one exact on polynomials up to degree two
+(approximation order three, Keys 1981; Thevenaz, Blu & Unser 2000, "Interpolation
+revisited", IEEE TMI 19(7)). The predictor is a smooth displacement field on a coarse
+grid, and a = -0.75 misses a linear field by up to 0.047 node spacings, a displacement
+error proportional to the velocity gradient. Images keep their own kernel (Lanczos-4, or
+Keys a = -0.75 for the ``cubic`` warp option).
 
-The arithmetic is OpenCV 4.x ``remap`` (imgproc/src/imgwarp.cpp) for a CV_32FC1 source
-and float32 maps with ``INTER_CUBIC`` and ``BORDER_REPLICATE``, with the Keys parameter as
-an argument; at a = -0.75 the output equals ``cv2.remap`` bit for bit (pinned by
-``unit-tests/test_predictor_interp.py``):
+Each sample is taken at its exact position: integer part floor(t), fraction t - floor(t),
+no rounding of the position to a sub-node table. A rounded position (OpenCV's ``remap``
+rounds to 1/32 node) errs by up to half a table step times the field's slope per node,
+which on a schedule whose window centres fall off the table (48 -> 32 px windows, at node
+fractions of 2/3) is a displacement error proportional to the velocity gradient. The
+position, weights and 16-term sum are float32, the precision of the predictor field and of
+the correlation arithmetic; the fraction t - floor(t) of a float32 position is exact in
+float32.
 
-  * map coordinates are quantised to 1/``INTER_TAB_SIZE`` = 1/32 node: X = round(32 x),
-    integer part X >> 5, fraction (X & 31) / 32 (the same for y);
-  * 1-D weights in float32, w3 = 1 - w0 - w1 - w2; 2-D weight ky[i] * kx[j];
-  * where the whole 4 x 4 stencil is on the grid, each row is summed left to right and
-    the four row sums top to bottom; elsewhere the 16 terms are summed one by one, rows
-    outer, with the node indices clamped to the grid (replicate border).
-
-The correlator's maps place every window centre at least one node inside the padded grid
-(``base._uniform_pad_nodes``), so the replicate border only acts on taps whose weight is
-zero or on the replicated pad nodes themselves.
+Border: node indices are clamped to the grid (replicate). The correlator's maps place
+every window centre at least one node inside the padded grid
+(``base._uniform_pad_nodes``), so the clamp only acts on taps whose weight is zero or on
+the replicated pad nodes themselves.
 
 The kernel is compiled by numba on first use (``cache=True``, as the DaVis token decoder)
-and releases the GIL, so the correlators' thread pools run it in parallel. numba keeps
-strict IEEE float32 order without ``fastmath`` (no multiply-add contraction), which the
-bit-for-bit test against OpenCV relies on; every constant in the kernel is float32 so no
-expression is promoted to float64.
+and releases the GIL, so the correlators' thread pools run it in parallel.
 """
 
 from __future__ import annotations
@@ -43,77 +38,75 @@ from numba import njit
 
 # Keys parameter of the predictor interpolation (see the module docstring for why).
 PREDICTOR_KEYS_A = -0.5
-# OpenCV's sub-pixel table resolution for remap: positions are rounded to 1/32 node.
-INTER_BITS = 5
-INTER_TAB_SIZE = 1 << INTER_BITS
 KEYS_TAPS = 4  # Keys reads nodes floor(t) - 1 .. floor(t) + 2
+# float32 copies for the kernel: numba types a Python float literal as float64, which
+# would promote every product to float64.
+_A32 = np.float32(PREDICTOR_KEYS_A)
+_ZERO32 = np.float32(0.0)
+_ONE32 = np.float32(1.0)
+_TWO32 = np.float32(2.0)
+_THREE32 = np.float32(3.0)
+_FOUR32 = np.float32(4.0)
+_FIVE32 = np.float32(5.0)
+_EIGHT32 = np.float32(8.0)
+# A position more than one node outside the grid has all four taps clamped to the edge
+# node, so it samples the edge value whatever its distance. Clamping the position to one
+# node outside first gives the same value (the weights there are exactly 1, 0, 0, 0) and
+# keeps floor(t) inside the int64 range for any finite float32 position.
+OUTSIDE_CLAMP_NODES = np.float32(1.0)
 
 
 @njit(cache=True, nogil=True, inline="always")
-def _keys_coeffs(x, a, w):
+def _keys_weights(frac, w):
     """Keys weights at taps floor - 1 .. floor + 2 into ``w``, float32.
 
-    OpenCV's ``interpolateCubic`` with its constant A replaced by ``a``, evaluated in
-    float32 in the same order.
+    ``frac`` is the fraction t - floor(t) in [0, 1); the taps sit at distances
+    1 + frac, frac, 1 - frac and 2 - frac.
     """
-    one = np.float32(1.0)
-    two = np.float32(2.0)
-    three = np.float32(3.0)
-    four = np.float32(4.0)
-    five = np.float32(5.0)
-    eight = np.float32(8.0)
-    xp1 = x + one
-    w[0] = ((a * xp1 - five * a) * xp1 + eight * a) * xp1 - four * a
-    w[1] = ((a + two) * x - (a + three)) * x * x + one
-    omx = one - x
-    w[2] = ((a + two) * omx - (a + three)) * omx * omx + one
-    w[3] = one - w[0] - w[1] - w[2]
+    a = _A32
+    s0 = _ONE32 + frac
+    s2 = _ONE32 - frac
+    s3 = _TWO32 - frac
+    # Inner lobe |t| <= 1: ((a + 2)|t| - (a + 3))|t|^2 + 1.
+    w[1] = ((a + _TWO32) * frac - (a + _THREE32)) * frac * frac + _ONE32
+    w[2] = ((a + _TWO32) * s2 - (a + _THREE32)) * s2 * s2 + _ONE32
+    # Outer lobe 1 < |t| < 2: ((a|t| - 5a)|t| + 8a)|t| - 4a.
+    w[0] = ((a * s0 - _FIVE32 * a) * s0 + _EIGHT32 * a) * s0 - _FOUR32 * a
+    w[3] = ((a * s3 - _FIVE32 * a) * s3 + _EIGHT32 * a) * s3 - _FOUR32 * a
 
 
 @njit(cache=True, nogil=True)
-def _keys_remap_2d(src, map_x, map_y, a, out):
+def _keys_remap_2d(src, map_x, map_y, out):
     """One field: ``out[r, c]`` = Keys sample of ``src`` at (map_y, map_x)[r, c]."""
     n_y, n_x = src.shape
     o_y, o_x = map_x.shape
-    tab = np.float32(INTER_TAB_SIZE)
-    step = np.float32(1.0 / INTER_TAB_SIZE)
-    mask = INTER_TAB_SIZE - 1
     kx = np.empty(KEYS_TAPS, np.float32)
     ky = np.empty(KEYS_TAPS, np.float32)
-    p = np.empty((KEYS_TAPS, KEYS_TAPS), np.float32)
+    x_hi = np.float32(n_x - 1) + OUTSIDE_CLAMP_NODES
+    y_hi = np.float32(n_y - 1) + OUTSIDE_CLAMP_NODES
     for r in range(o_y):
         for c in range(o_x):
-            X = np.int64(np.rint(map_x[r, c] * tab))
-            Y = np.int64(np.rint(map_y[r, c] * tab))
-            sx = (X >> INTER_BITS) - 1
-            sy = (Y >> INTER_BITS) - 1
-            _keys_coeffs(np.float32(X & mask) * step, a, kx)
-            _keys_coeffs(np.float32(Y & mask) * step, a, ky)
+            x = min(max(map_x[r, c], -OUTSIDE_CLAMP_NODES), x_hi)
+            y = min(max(map_y[r, c], -OUTSIDE_CLAMP_NODES), y_hi)
+            fx = np.floor(x)
+            fy = np.floor(y)
+            _keys_weights(x - fx, kx)
+            _keys_weights(y - fy, ky)
+            sx = np.int64(fx) - 1
+            sy = np.int64(fy) - 1
+            total = _ZERO32
             for i in range(KEYS_TAPS):
                 row = min(max(sy + i, 0), n_y - 1)
+                row_sum = _ZERO32
                 for j in range(KEYS_TAPS):
                     col = min(max(sx + j, 0), n_x - 1)
-                    p[i, j] = src[row, col] * (ky[i] * kx[j])
-            if sx >= 0 and sx < n_x - 3 and sy >= 0 and sy < n_y - 3:
-                total = np.float32(0.0)
-                for i in range(KEYS_TAPS):
-                    row_sum = ((p[i, 0] + p[i, 1]) + p[i, 2]) + p[i, 3]
-                    total = row_sum if i == 0 else total + row_sum
-            else:
-                total = np.float32(0.0)
-                for i in range(KEYS_TAPS):
-                    for j in range(KEYS_TAPS):
-                        total = total + p[i, j]
+                    row_sum += kx[j] * src[row, col]
+                total += ky[i] * row_sum
             out[r, c] = total
 
 
-def keys_remap(
-    src: np.ndarray,
-    map_x: np.ndarray,
-    map_y: np.ndarray,
-    a: float = PREDICTOR_KEYS_A,
-) -> np.ndarray:
-    """Sample ``src`` at fractional node positions with Keys cubic convolution.
+def keys_remap(src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray) -> np.ndarray:
+    """Sample ``src`` at fractional node positions with Keys cubic convolution, a = -0.5.
 
     Parameters
     ----------
@@ -122,10 +115,7 @@ def keys_remap(
         leading axes are independent fields sampled at the same positions.
     map_x, map_y : np.ndarray
         float32 arrays of equal shape ``(oY, oX)``: column and row node index of each
-        output sample (``cv2.remap`` convention, map_x is the column).
-    a : float
-        Keys parameter. The predictor uses ``PREDICTOR_KEYS_A``; -0.75 reproduces
-        ``cv2.remap(INTER_CUBIC)``.
+        output sample (map_x is the column).
 
     Returns
     -------
@@ -136,7 +126,8 @@ def keys_remap(
     ------
     ValueError
         If the maps are not 2-D of one shape, ``src`` has fewer than 2 dimensions,
-        ``src`` or the maps are not float32, or a map holds a non-finite position.
+        ``src`` or the maps are not float32, ``src`` holds a non-finite value, or a
+        map holds a non-finite position.
     """
     if map_x.shape != map_y.shape or map_x.ndim != 2:
         raise ValueError(
@@ -148,13 +139,19 @@ def keys_remap(
             raise ValueError(f"{name} must be float32, got {arr.dtype}")
     if src.ndim < 2:
         raise ValueError(f"src must have at least 2 dimensions, got {src.shape}")
-    # A NaN or infinite position would be rounded to an arbitrary integer index and
-    # clamped to the grid edge: a plausible value with no meaning.
-    for name, arr in (("map_x", map_x), ("map_y", map_y)):
+    # A NaN or infinite position has no node to sample: its integer part is undefined,
+    # and clamped to the grid edge it would return a plausible value with no meaning.
+    # The source is a predictor whose invalid and masked vectors were filled before it
+    # got here, so a non-finite value in it is an upstream failure wherever it sits.
+    for name, arr, what in (
+        ("src", src, "value"),
+        ("map_x", map_x, "position"),
+        ("map_y", map_y, "position"),
+    ):
         bad = ~np.isfinite(arr)
         if bad.any():
             raise ValueError(
-                f"{name} has {int(bad.sum())} non-finite position(s), first at index "
+                f"{name} has {int(bad.sum())} non-finite {what}(s), first at index "
                 f"{tuple(int(i) for i in np.argwhere(bad)[0])}"
             )
 
@@ -162,7 +159,6 @@ def keys_remap(
     map_y = np.ascontiguousarray(map_y)
     fields = np.ascontiguousarray(src).reshape((-1,) + src.shape[-2:])
     out = np.empty((fields.shape[0],) + map_x.shape, np.float32)
-    a32 = np.float32(a)
     for k in range(fields.shape[0]):
-        _keys_remap_2d(fields[k], map_x, map_y, a32, out[k])
+        _keys_remap_2d(fields[k], map_x, map_y, out[k])
     return out.reshape(src.shape[:-2] + map_x.shape)

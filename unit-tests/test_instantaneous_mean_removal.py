@@ -45,8 +45,7 @@ from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
     bulkxcorr2d_library_path,
 )
 from pivtools_cli.piv.piv_backend.nan_reason_codes import NAN_FIT_FAIL
-from pivtools_cli.piv.piv_backend.no_data import MAX_MISSING_FRACTION
-from pivtools_core.config import Config
+from pivtools_core.config import MAX_MISSING_FRACTION, Config
 
 # Frame (rows, cols) and a non-square window (rows, cols) with a 2 x 2 grid of
 # non-overlapping windows, every window fully inside the frame (0-based pixel centres).

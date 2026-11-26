@@ -289,6 +289,7 @@ def test_an_ensemble_resume_on_another_version_needs_the_allow_flag(tmp_path):
 
     refused = _run(root, "ensemble")
     assert refused.returncode != 0
+    assert "Code changed since this run started: 0.0.1" in refused.stderr
     assert "--allow-code-change" in refused.stderr
     assert _manifest(out)["status"] == "running"
 

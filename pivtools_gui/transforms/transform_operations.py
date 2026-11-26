@@ -20,8 +20,6 @@ Parametric transformations (require :factor suffix, e.g., "scale_velocity:1000")
 """
 
 import copy
-import os
-import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +29,7 @@ import numpy as np
 from loguru import logger
 from scipy.io import loadmat, savemat
 
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.vector_loading import is_run_valid
 
@@ -95,24 +94,13 @@ def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
         mat_file: Path to save the .mat file
         mat_dict: Dictionary to save
     """
-    mat_file = Path(mat_file)
 
-    # Create temp file in same directory to ensure same filesystem (for atomic rename)
-    fd, tmp_path = tempfile.mkstemp(suffix=".mat.tmp", dir=mat_file.parent)
-    try:
-        os.close(fd)  # Close the file descriptor, we'll use savemat
-
+    def dump(path: Path) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            savemat(tmp_path, mat_dict, oned_as="row", do_compression=True)
+            savemat(path, mat_dict, oned_as="row", do_compression=True)
 
-        # Atomic rename (on POSIX systems)
-        os.replace(tmp_path, mat_file)
-    except Exception:
-        # Clean up temp file on failure
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+    write_atomically(Path(mat_file), dump)
 
 
 def coords_to_structured_array(coords: np.ndarray) -> np.ndarray:

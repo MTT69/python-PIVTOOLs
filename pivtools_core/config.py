@@ -2,14 +2,13 @@ import logging
 import os
 import re
 import shutil
-import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import yaml
 
+from .atomic_write import write_atomically
 from .image_handling.path_utils import CONTAINER_IMAGE_TYPES
 
 if TYPE_CHECKING:
@@ -98,6 +97,20 @@ OUTLIER_METHODS = ("peak_mag", "median_2d", "sigma", "div_vort")
 
 # Environment variable the GUI's PIV runner sets to choose a job's datasets.
 ACTIVE_PATHS_ENV = "PIV_ACTIVE_PATHS"
+
+MAX_MISSING_FRACTION = 0.25
+"""Largest fraction of a window's pixels that may have no data in either frame.
+
+A window with more missing pixels is not correlated: its vector is dropped with
+its own reason code. Below the limit the vector is reported at the window
+centre, although its valid pixels' centroid sits off the centre; in a velocity
+gradient that leaves a position bias of the gradient times the centroid shift,
+and fewer particles add noise. A quarter of the window bounds both. Fixed, not
+a setting.
+"""
+
+MAX_MISSING_PERCENT = f"{MAX_MISSING_FRACTION * 100:g} %"
+"""``MAX_MISSING_FRACTION`` as the percentage the messages and labels quote."""
 
 # Enumerated options PIVTOOLs defines, accepted in any capitalisation. Each value is
 # lower-cased once, when the config file is read (:func:`_fold_option_case`), so the
@@ -336,9 +349,9 @@ _OWN_READER_IMAGE_TYPES = frozenset({"lavision_set", "lavision_im7", "pivraw", "
 _CONFIG = None  # singleton cache
 _LOGGING_INITIALIZED = False  # Track if logging has been set up
 
-# Serialises the os.replace step of Config.save() across threads in this process.
-# Windows fails a replace with ERROR_ACCESS_DENIED when another thread is already
-# replacing the same destination, so threaded Flask requests collide without it.
+# Serialises Config.save() across threads in this process. Windows fails a replace
+# with ERROR_ACCESS_DENIED when another thread is already replacing the same
+# destination, so threaded Flask requests collide without it.
 _SAVE_REPLACE_LOCK = threading.Lock()
 
 
@@ -397,8 +410,8 @@ class Config:
     def save(self):
         """Save current config state to YAML file.
 
-        Uses atomic write (write to temp file, then os.replace) to prevent
-        corruption from interrupted writes or cloud sync (e.g. OneDrive).
+        Written atomically (:func:`pivtools_core.atomic_write.write_atomically`)
+        to prevent corruption from interrupted writes or cloud sync (e.g. OneDrive).
 
         The Flask backend runs threaded, so several /backend/update_config
         requests can be inside this method at once. That produces two distinct
@@ -406,43 +419,28 @@ class Config:
 
         1. On the temp file. With one shared name derived from the config path,
            the first os.replace moves the file away and the second fails with
-           FileNotFoundError. Fixed by a unique name per writer (mkstemp); a lock
+           FileNotFoundError. Fixed by a unique name per writer (mkstemp in the
+           atomic writer); a lock
            would not help, because a concurrent CLI process collides the same way.
         2. On the destination. os.replace is atomic against interruption but not
            against a second concurrent replace of the same target -- Windows
            returns ERROR_ACCESS_DENIED (errno 13) for roughly 13% of replaces
-           under 8-way contention. Fixed by _SAVE_REPLACE_LOCK; the retry below
-           cannot carry this alone, because its budget is finite while the
-           collision rate is not small.
+           under 8-way contention. Fixed by _SAVE_REPLACE_LOCK; the writer's
+           replace retry cannot carry this alone, because its budget is finite
+           while the collision rate is not small.
 
         The retry is therefore left to do only what it was written for: absorb
         genuine external locks (OneDrive sync, another process), which no
         in-process lock can serialise.
         """
         self._normalize_calibration_block()
-        config_path = Path(self._config_path)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=config_path.name + ".", suffix=".tmp", dir=config_path.parent
-        )
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
+
+        def dump(path: Path) -> None:
+            with open(path, "w", encoding="utf-8") as f:
                 yaml.dump(self.data, f, default_flow_style=False, sort_keys=False)
-            # Retry os.replace to handle transient locks from OneDrive/cloud sync
-            with _SAVE_REPLACE_LOCK:
-                for attempt in range(5):
-                    try:
-                        os.replace(tmp_path, config_path)
-                        return
-                    except PermissionError:
-                        if attempt < 4:
-                            time.sleep(0.1 * (attempt + 1))
-                        else:
-                            raise
-        except Exception:
-            # Never leave a staged temp file behind next to the real config
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-            raise
+
+        with _SAVE_REPLACE_LOCK:
+            write_atomically(Path(self._config_path), dump)
 
     def save_timestamped_copy(
         self, destination_dir: Path, timestamp: str = None
@@ -3230,7 +3228,8 @@ class Config:
 
         A vector is masked only when its window centre lies under the mask; every
         other window is correlated with its masked pixels as no data, and one with
-        more than a quarter of its pixels missing is dropped. No threshold is read.
+        more than ``MAX_MISSING_FRACTION`` of its pixels missing is dropped. No
+        threshold is read.
 
         Raises
         ------
@@ -3241,8 +3240,8 @@ class Config:
             raise ValueError(
                 "masking.mask_threshold was removed: a vector is masked only when "
                 "its window centre lies under the mask, and a window with more than "
-                "a quarter of its pixels masked or outside the frame is dropped "
-                "(NaN reason 7). Delete the key from the config."
+                f"{MAX_MISSING_PERCENT} of its pixels masked or outside the frame is "
+                "dropped (NaN reason 7). Delete the key from the config."
             )
 
     def get_mask_path(self, camera_num: int, source_path_idx: int = 0):

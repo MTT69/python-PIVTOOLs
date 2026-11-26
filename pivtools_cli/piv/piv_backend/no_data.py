@@ -19,17 +19,6 @@ from typing import Optional
 
 import numpy as np
 
-MAX_MISSING_FRACTION = 0.25
-"""Largest fraction of a window's pixels that may have no data in either frame.
-
-A window with more missing pixels is not correlated: its vector is dropped with
-its own reason code. Below the limit the vector is reported at the window
-centre, although its valid pixels' centroid sits off the centre; in a velocity
-gradient that leaves a position bias of the gradient times the centroid shift,
-and fewer particles add noise. A quarter of the window bounds both. Fixed, not
-a setting.
-"""
-
 
 def pixel_validity_map(pixel_mask: Optional[np.ndarray]) -> Optional[np.ndarray]:
     """The (H, W) bool map of pixels with data, True = data, from the pixel mask.

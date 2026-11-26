@@ -8,6 +8,11 @@ recovers a template from the model records on disk.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import pytest
 import yaml
 
@@ -140,8 +145,47 @@ def test_no_tmp_file_left_behind(tmp_path):
     cs.save_settings(
         src, {"image": {"image_format": "a%03d.png", "image_type": "standard"}}
     )
-    leftovers = list(cs.root_for_source(src).glob("*.tmp"))
-    assert leftovers == []
+    assert sorted(os.listdir(cs.root_for_source(src))) == [cs.SETTINGS_FILENAME]
+
+
+# Two processes saving the same sidecar at once, as the GUI and a CLI apply can.
+# Each save is a few milliseconds, so this many overlap many times over.
+SAVES_PER_PROCESS = 60
+
+_SAVE_LOOP = """
+import sys
+from pivtools_core import calibration_settings as cs
+for i in range(int(sys.argv[2])):
+    cs.save_settings(sys.argv[1], {"rig": {"dt": float(i)}})
+"""
+
+
+def test_two_processes_saving_one_sidecar_do_not_collide(tmp_path):
+    """Each writer stages its own temp file, so neither consumes the other's."""
+    src = _source(tmp_path)
+    cs.save_settings(
+        src, {"image": {"image_format": "a%03d.png", "image_type": "standard"}}
+    )
+    repo_root = Path(__file__).resolve().parents[1]
+    writers = [
+        subprocess.Popen(
+            [sys.executable, "-c", _SAVE_LOOP, str(src), str(SAVES_PER_PROCESS)],
+            cwd=repo_root,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(2)
+    ]
+    outcomes = [(w.wait(timeout=120), w.stderr.read()) for w in writers]
+    for writer in writers:
+        writer.stdout.close()
+        writer.stderr.close()
+
+    assert [code for code, _ in outcomes] == [0, 0], [err for _, err in outcomes]
+    assert sorted(os.listdir(cs.root_for_source(src))) == [cs.SETTINGS_FILENAME]
+    stored = yaml.safe_load(cs.settings_path(src).read_text(encoding="utf-8"))
+    assert stored["rig"]["dt"] == float(SAVES_PER_PROCESS - 1)
 
 
 # ---------------------------------------------------------------------------

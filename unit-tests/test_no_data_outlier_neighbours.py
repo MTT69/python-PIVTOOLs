@@ -23,13 +23,13 @@ from accuracy_fields import (
     write_uniform_pairs,
 )
 
+from pivtools_cli.piv.piv_backend.nan_reason_codes import NAN_NO_DATA
+
 pytestmark = pytest.mark.slow
 
 IMAGE_SHAPE = (256, 256)
 SHIFT_DX_DY = (3.0, 1.0)
 MASK_MARGIN_PX = 16
-NAN_NO_DATA = 7
-NAN_OUTLIER = 10
 # A 3 x 3 median: the smallest neighbourhood, where five dropped neighbours outvote
 # three valid ones if they count.
 MEDIAN_3X3 = [{"type": "median_2d", "threshold": 2, "epsilon": 0.1, "size": 3}]

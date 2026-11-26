@@ -10,7 +10,7 @@ everywhere, whatever the edge treatment). The truth is the mean shift over the p
 
 Recipe: the ``pivtools-cli init`` ensemble default (std 128/64/32 px, 50 % overlap) on
 20 pairs, background methods 'correlation' (the default) with the envelope divide off
-(the default) and on (edge windows divided by the envelope of their own support), both
+(the default) and on (every window divided by the full-window envelope), both
 scored; 'image' and 'window_mean' only checked for NaN reaching the saved vectors.
 """
 

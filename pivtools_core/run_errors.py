@@ -165,13 +165,24 @@ class RunRefused(ValueError):
 
 
 class CodeVersionChanged(RunRefused):
-    """An ensemble resume would join passes saved by another PIVTOOLs version.
+    """An ensemble resume would join passes computed by other code.
 
-    Raised by the preflight only when every refused folder is refused for this
-    reason alone, so allowing the change (``--allow-code-change``, or the GUI's
-    "Continue?") lets the run start. The message names the folders, not the
-    versions.
+    Other code is another PIVTOOLs version, or another git commit of the checkout
+    the package runs from. Raised by the preflight only when every refused folder
+    is refused for this reason alone, so allowing the change
+    (``--allow-code-change``, or the GUI's "Continue?") lets the run start.
+    ``old`` and ``new`` show the code that saved the passes and the code running
+    now, as ``0.7.0 (a1b2c3d)`` (version and short commit) or ``0.7.0`` (no
+    checkout); the message names both and the folders.
     """
+
+    def __init__(self, message: str, old: str, new: str) -> None:
+        self.old = old
+        self.new = new
+        super().__init__(message)
+
+    def __reduce__(self):
+        return (type(self), (str(self), self.old, self.new))
 
 
 class RunFailed(RuntimeError):

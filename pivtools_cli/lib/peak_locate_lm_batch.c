@@ -54,9 +54,9 @@ int peakfit_batch_lanes(void)     { return 0; }
 void lsqpeaklocate_lm_batch(const float *planes, int L_real,
                             const int *N, int iFitType,
                             float *peak_loc, float *std_dev,
-                            const float *const *fPlaneWeights)
+                            const float *fPlaneWeight)
 {
-	(void)planes; (void)N; (void)iFitType; (void)fPlaneWeights;
+	(void)planes; (void)N; (void)iFitType; (void)fPlaneWeight;
 	fprintf(stderr, "lsqpeaklocate_lm_batch: batch fitter not compiled in "
 	                "(plain MSVC cl build) - this call is a selector bug\n");
 	for (int l = 0; l < L_real; ++l) {
@@ -593,7 +593,7 @@ static pk_vi lm_gauss6_fit_batch(const pk_vf *sub, pk_vi active,
 void lsqpeaklocate_lm_batch(const float *planes, int L_real,
                             const int *N, int iFitType,
                             float *peak_loc, float *std_dev,
-                            const float *const *fPlaneWeights)
+                            const float *fPlaneWeight)
 {
 	const int numel = N[0] * N[1];
 	const int Nsub[2] = { PKSIZE_X, PKSIZE_Y };
@@ -649,7 +649,6 @@ void lsqpeaklocate_lm_batch(const float *planes, int L_real,
 		/* extract subwindow into SoA lane l, applying the patch-local
 		 * loss-of-correlation compensation (verbatim scalar logic) */
 		float tmp[NSUB];
-		const float *fPlaneWeight = fPlaneWeights ? fPlaneWeights[l] : NULL;
 		for (i = 0; i < PKSIZE_X; ++i)
 			for (j = 0; j < PKSIZE_Y; ++j) {
 				int idx = SUB2IND_2D(i0 + i - (PKSIZE_X-1)/2, j0 + j - (PKSIZE_Y-1)/2, N[1]);

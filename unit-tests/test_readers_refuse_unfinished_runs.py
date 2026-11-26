@@ -23,7 +23,7 @@ from test_run_piv_mask_preflight import _two_dataset_rig
 from pivtools_core.config import ACTIVE_PATHS_ENV
 from pivtools_core.run_manifest import (
     UnfinishedRunError,
-    code_version,
+    code_identity,
     fail_unit,
     finish_unit,
     plan_run_units,
@@ -58,7 +58,7 @@ def _unit_folder(cfg, status: str, mode: str = "instantaneous") -> Path:
         config_snapshot="config_t.yaml",
         run_id="t",
         resume_from_pass=0,
-        version=code_version(),
+        code=code_identity(),
     )
     if status == "failed":
         fail_unit(unit.output_path, ValueError("frame 3 unreadable"))

@@ -14,7 +14,10 @@ What a pass proves, per pipeline and warp kernel:
     estimator that says so recovers a slip injected into the truth;
   * a vertical flip, a uy sign error and a pair-index shift each give > 5x the target,
     so the test would fail (asserted on the measured field, not assumed);
-  * instantaneous results are bit-identical for two batch sizes.
+  * instantaneous results are bit-identical for two batch sizes;
+  * on a 48 -> 32 px schedule, whose window centres fall at thirds of the previous
+    pass's node spacing, the RMS target holds and the profile errors ux(y) and uy(x)
+    stay under their pins, which a rounded predictor add-back position would break.
 
 Image is 384 x 512 (H != W) so a transposed field cannot even be compared.
 """
@@ -311,6 +314,219 @@ class TestInstantaneousAsymmetric:
             assert np.array_equal(a[1], b[1], equal_nan=True), (
                 f"uy differs, pair {pair}"
             )
+
+
+# ======================================================================================
+# instantaneous, non-halving schedule
+# ======================================================================================
+# Every schedule above halves the window, so each pass's window centres fall on whole or
+# half nodes of the previous pass's grid. 48 -> 32 px windows at 50 % overlap change the
+# spacing from 24 to 16 px, so the add-back samples the 24 px predictor at node fractions
+# 0, 1/3 and 2/3, where a sampler that rounds positions to a sub-node table (OpenCV's
+# remap rounds to 1/32 node) is off by 1/96 node times the field's slope per node. The
+# schedule ends on that pass: a further pass at the same size would measure and remove
+# the error.
+NON_HALVING_WINDOWS = (48, 32)
+NON_HALVING_OVERLAP = 50
+# Lanczos-4 (the template default, checked by test_p95_pins_belong_to_the_default_kernel)
+# reads image pixels floor(x) - 3 .. floor(x) + 4, so 4 px past the warped position.
+WARP_KERNEL_REACH_PX = 4
+# The predictor smoothing kernel for the 32 px pass spans round(48 / 24) + 1 = 3 nodes of
+# the 48 px grid, so a node next to the grid edge is smoothed with a replicated pad node.
+PREDICTOR_SMOOTHING_REACH_NODES = 1
+# Keys cubic reads predictor nodes floor(t) - 1 .. floor(t) + 2.
+KEYS_REACH_BEFORE, KEYS_REACH_AFTER = 1, 2
+
+# Pins, PIN_FACTOR x the value measured on 26 Nov 2026 (committed seed, template default
+# kernel, edge-free windows) [px]. "p95" is the worst pair and component of the
+# per-vector p95 error. "profile_ux" and "profile_uy" are the pair-averaged profile
+# errors (see test_profile_error_is_pinned); with the sampler rounding positions to
+# 1/32 node, profile_ux measured 0.00173 px (2.9 x), while the per-vector RMS rose by
+# at most 1.23 x and p95 by 1.13 x, inside any 1.25 x pin. Over seed offsets 1-3,
+# profile_ux measured 0.00058-0.00075 px. profile_uy is larger, the bias a 32 px window
+# puts on the curved part of uy(x), and does not see the rounding (0.00195 -> 0.00222).
+NON_HALVING_MEASURED_PX = {
+    "p95": 0.00828,
+    "profile_ux": 0.00059,
+    "profile_uy": 0.00195,
+}
+NON_HALVING_PIN_PX = {k: PIN_FACTOR * v for k, v in NON_HALVING_MEASURED_PX.items()}
+
+
+def _edge_free_windows(field: AsymmetricField) -> np.ndarray:
+    """Final-pass windows whose result does not depend on any edge handling.
+
+    A window is kept when (1) its pixels, moved by the largest half-displacement of any
+    pair and widened by the warp kernel's reach, stay inside the frame, so no warped
+    pixel is missing, and (2) the Keys stencil of its add-back reads only nodes of the
+    previous pass whose smoothing used no pad node.
+    """
+    from pivtools_core.window_utils import compute_window_centers
+
+    prev_w, cur_w = NON_HALVING_WINDOWS
+    prev = compute_window_centers(
+        IMAGE_SHAPE, (prev_w, prev_w), overlap=NON_HALVING_OVERLAP
+    )
+    cur = compute_window_centers(
+        IMAGE_SHAPE, (cur_w, cur_w), overlap=NON_HALVING_OVERLAP
+    )
+    y_all = np.arange(IMAGE_SHAPE[0], dtype=float)
+    x_all = np.arange(IMAGE_SHAPE[1], dtype=float)
+    s_max = max(INST_SCALES)
+    half_shift_y = 0.5 * np.abs(field.uy(x_all, s_max)).max()
+    half_shift_x = 0.5 * np.abs(field.ux(y_all, s_max)).max()
+    keep = []
+    for prev_c, cur_c, extent, half_shift in (
+        (prev.win_ctrs_y, cur.win_ctrs_y, IMAGE_SHAPE[0], half_shift_y),
+        (prev.win_ctrs_x, cur.win_ctrs_x, IMAGE_SHAPE[1], half_shift_x),
+    ):
+        prev_c = np.asarray(prev_c, float)
+        cur_c = np.asarray(cur_c, float)
+        node = np.floor((cur_c - prev_c[0]) / (prev_c[1] - prev_c[0]))
+        stencil_ok = (node - KEYS_REACH_BEFORE >= PREDICTOR_SMOOTHING_REACH_NODES) & (
+            node + KEYS_REACH_AFTER <= len(prev_c) - 1 - PREDICTOR_SMOOTHING_REACH_NODES
+        )
+        reach = cur_w / 2 + half_shift + WARP_KERNEL_REACH_PX
+        pixels_ok = (cur_c - reach >= 0) & (cur_c + reach <= extent - 1)
+        keep.append(stencil_ok & pixels_ok)
+    return np.outer(keep[0], keep[1])
+
+
+@pytest.fixture(scope="module")
+def non_halving_run(tmp_path_factory):
+    work = tmp_path_factory.mktemp("asym_inst_48_32")
+    field = write_asymmetric_pairs(
+        work / "src", IMAGE_SHAPE, INST_SCALES, seed=seed_for(FIELD_SEED)
+    )
+    template_config(
+        work,
+        work / "src",
+        len(INST_SCALES),
+        {
+            "instantaneous_piv": {
+                "window_size": [[w, w] for w in NON_HALVING_WINDOWS],
+                "overlap": [NON_HALVING_OVERLAP] * len(NON_HALVING_WINDOWS),
+                "runs": [len(NON_HALVING_WINDOWS)],
+            },
+        },
+    )
+    run = run_cli("instantaneous", work)
+    assert run.returncode == 0, cli_log_tail(run)
+    return {
+        "out": find_output_dir(work, "instantaneous"),
+        "field": field,
+        "t": run.seconds,
+    }
+
+
+@pytest.mark.slow
+class TestInstantaneousNonHalving:
+    def _errors(self, run, pair, scale):
+        """Signed ux, uy errors of one pair's final pass on the edge-free windows."""
+        x0, y0 = load_centres(run["out"], -1)
+        ux, uy, invalid = load_instantaneous(run["out"], pair, -1)
+        assert ux.shape == x0.shape, f"field {ux.shape} vs centres {x0.shape}"
+        edge_free = _edge_free_windows(run["field"])
+        assert edge_free.shape == ux.shape, f"mask {edge_free.shape} vs {ux.shape}"
+        ok = ~invalid & edge_free
+        ex, ey = _field_errors(run["field"], x0, y0, ux, uy, scale, ok)
+        return x0, y0, ex, ey, float(ok.sum() / edge_free.sum())
+
+    def test_accuracy_meets_target(self, non_halving_run):
+        run = non_halving_run
+        worst_rms, worst_p95 = {}, {}
+        for pair, scale in enumerate(INST_SCALES, start=1):
+            _, _, ex, ey, valid = self._errors(run, pair, scale)
+            sx, sy = error_stats(ex), error_stats(ey)
+            record(
+                f"asym_inst_48_32 pair {pair}",
+                ux=sx,
+                uy=sy,
+                valid_fraction=valid,
+                cli_seconds=run["t"],
+            )
+            worst_rms[pair] = max(sx["rms"], sy["rms"])
+            worst_p95[pair] = max(sx["p95_abs"], sy["p95_abs"])
+            assert valid > MIN_VALID_FRACTION, f"pair {pair}: {valid:.1%} valid"
+        assert max(worst_rms.values()) <= ACCURACY_TARGET_PX, (
+            f"RMS error per pair {worst_rms} px, target {ACCURACY_TARGET_PX}"
+        )
+        pin = NON_HALVING_PIN_PX["p95"]
+        assert max(worst_p95.values()) <= pin, (
+            f"p95 error per pair {worst_p95} px, pin {pin:.5f}"
+        )
+
+    def test_profile_error_is_pinned(self, non_halving_run, make_figures):
+        """The measured profiles ux(y) and uy(x) stay within their pins.
+
+        ux depends on y only and uy on x only, so the ux error averaged along each row
+        and the uy error averaged down each column keep the systematic error and shed
+        most of the random error; dividing by the pair's scale and averaging over the
+        pairs sheds more. A position error of the predictor add-back is systematic and
+        proportional to the field's slope, so it shows here when it is hidden in the
+        per-vector error (see NON_HALVING_MEASURED_PX).
+        """
+        run = non_halving_run
+        edge_free = _edge_free_windows(run["field"])
+        kept_rows = edge_free.any(axis=1)
+        kept_cols = edge_free.any(axis=0)
+        rows, cols = [], []
+        for pair, scale in enumerate(INST_SCALES, start=1):
+            x0, y0, ex, ey, _ = self._errors(run, pair, scale)
+            rows.append(np.nanmean(ex[kept_rows], axis=1) / scale)
+            cols.append(np.nanmean(ey[:, kept_cols], axis=0) / scale)
+        profile_ux = np.mean(rows, axis=0)
+        profile_uy = np.mean(cols, axis=0)
+        rms_ux = float(np.sqrt(np.mean(profile_ux**2)))
+        rms_uy = float(np.sqrt(np.mean(profile_uy**2)))
+        record(
+            "asym_inst_48_32 profile error",
+            profile_ux_rms=rms_ux,
+            profile_uy_rms=rms_uy,
+            rows=int(kept_rows.sum()),
+            cols=int(kept_cols.sum()),
+        )
+        if make_figures:
+            self._profile_error_figure(
+                y0[kept_rows, 0], profile_ux, x0[0, kept_cols], profile_uy
+            )
+        for name, value in (("profile_ux", rms_ux), ("profile_uy", rms_uy)):
+            pin = NON_HALVING_PIN_PX[name]
+            assert value <= pin, f"{name} RMS {value:.5f} px, pin {pin:.5f}"
+
+    @staticmethod
+    def _profile_error_figure(y, profile_ux, x, profile_uy):
+        """Pair-averaged profile errors against position, with the pinned RMS band."""
+        import matplotlib
+
+        matplotlib.use("Agg")
+        import matplotlib.pyplot as plt
+
+        fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+        for ax, pos, prof, name, xlabel in (
+            (axes[0], y, profile_ux, "ux", "window-centre row y [px, 0-based, down]"),
+            (axes[1], x, profile_uy, "uy", "window-centre column x [px, 0-based]"),
+        ):
+            pin = NON_HALVING_PIN_PX[f"profile_{name}"]
+            rms = float(np.sqrt(np.mean(prof**2)))
+            ax.plot(pos, prof, "o-", ms=4)
+            ax.axhspan(-pin, pin, color="0.88", zorder=0, label=f"±pin {pin:.5f}")
+            ax.axhline(0, color="k", lw=0.6)
+            ax.set_xlabel(xlabel)
+            ax.set_ylabel(f"{name} profile error / pair scale [px]")
+            ax.set_title(f"{name}: RMS {rms:.5f} px (pin {pin:.5f})", fontsize=9)
+            ax.legend(fontsize=8)
+        fig.suptitle(
+            "Instantaneous 48 -> 32 px, asymmetric field, warp lanczos4: final-pass "
+            "error averaged along the flow-invariant axis and over 3 pairs, edge-free "
+            f"windows, {IMAGE_SHAPE[0]}x{IMAGE_SHAPE[1]} px",
+            fontsize=9,
+        )
+        fig.tight_layout()
+        path = figure_path("asymmetric-instantaneous-48-32-profile-error")
+        fig.savefig(path, dpi=120)
+        plt.close(fig)
+        print(f"  figure: {path}")
 
 
 # ======================================================================================

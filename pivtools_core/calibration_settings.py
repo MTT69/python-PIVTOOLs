@@ -27,8 +27,9 @@ Contract
   (CLI template / Config property / frontend fallback) default system.
 - Writes are partial deep-merges: callers send only the block they own and
   the rest of the file is preserved. Lists replace wholesale.
-- Atomic write (tmp + ``os.replace``) with a PermissionError retry loop —
-  sources routinely live on OneDrive/network shares.
+- Atomic write (``pivtools_core.atomic_write``: a temp file unique per writer,
+  then ``os.replace`` retried on a transient lock) — sources routinely live on
+  OneDrive/network shares.
 
 Seeding a missing file from the model records on disk is a GUI-layer concern
 (records are read by ``pivtools_gui.calibration``); see
@@ -38,13 +39,13 @@ Seeding a missing file from the model records on disk is a GUI-layer concern
 from __future__ import annotations
 
 import copy
-import os
 import threading
-import time
 from pathlib import Path
 from typing import Any, Dict, Optional, Union
 
 import yaml
+
+from pivtools_core.atomic_write import retry_transient, write_atomically
 
 SCHEMA_VERSION = 1
 SETTINGS_FILENAME = "settings.yaml"
@@ -301,15 +302,21 @@ def _validate_loaded(data: Dict[str, Any], path: Path) -> None:
 def _read_mapping(path: Path) -> Dict[str, Any]:
     """The YAML mapping stored in the settings file ``path``.
 
-    An empty file is an empty mapping.
+    An empty file is an empty mapping. On Windows an open fails while another
+    process is replacing the file, so a ``PermissionError`` is retried for up to
+    one second (:func:`pivtools_core.atomic_write.retry_transient`).
 
     Raises:
         OSError: The file cannot be read.
         CalibrationSettingsError: It is not YAML, or not a mapping.
     """
-    try:
+
+    def load() -> Any:
         with open(path, "r", encoding="utf-8") as f:
-            stored = yaml.safe_load(f)
+            return yaml.safe_load(f)
+
+    try:
+        stored = retry_transient(load, (PermissionError,))
     except yaml.YAMLError as exc:
         raise CalibrationSettingsError(
             f"Calibration settings {path} is not valid YAML ({exc}). Fix or "
@@ -409,19 +416,12 @@ def save_settings(source: PathLike, partial: Dict[str, Any]) -> Dict[str, Any]:
         merged = _deep_merge(current, copy.deepcopy(partial))
         merged["schema_version"] = SCHEMA_VERSION
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = str(path) + ".tmp"
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            yaml.dump(merged, f, default_flow_style=False, sort_keys=False)
-        # Retry os.replace to ride out transient OneDrive/cloud-sync locks.
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, path)
-                break
-            except PermissionError:
-                if attempt < 4:
-                    time.sleep(0.1 * (attempt + 1))
-                else:
-                    raise
+
+        def dump(temp: Path) -> None:
+            with open(temp, "w", encoding="utf-8") as f:
+                yaml.dump(merged, f, default_flow_style=False, sort_keys=False)
+
+        write_atomically(path, dump)
         # Invalidate rather than prime: the merge above is file-contents only
         # (no knob defaults layered), and the loader's cache-hit path returns
         # cached dicts as-is — priming here would serve un-defaulted structures

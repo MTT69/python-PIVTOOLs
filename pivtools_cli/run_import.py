@@ -17,8 +17,8 @@ a PIVTOOLs config: the recorder writes no config of its own into the run folder
 
 from __future__ import annotations
 
+import logging
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
@@ -27,6 +27,7 @@ import yaml
 
 from pivtools_cli.cli import DEFAULT_CONFIG_YAML
 from pivtools_core import calibration_settings as cs
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import Config
 from pivtools_core.image_handling.readers.pivraw_reader import (
     DOUBLE_FRAME,
@@ -39,6 +40,8 @@ from pivtools_core.image_handling.readers.pivraw_reader import (
     run_cameras,
 )
 from pivtools_core.validation import validate_config
+
+logger = logging.getLogger(__name__)
 
 # Pairing preset per recorded mode, as (preset, frame_stride, pair_stride) in
 # recorded frames. A double-frame run pairs A with B of each trigger (the only
@@ -235,27 +238,31 @@ def _write_validated(
     created = [
         d for base in data["paths"]["base_paths"] for d in _missing_folders(Path(base))
     ]
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=config_path.name + ".", suffix=".tmp", dir=config_path.parent
-    )
-    committed = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+
+    def stage(path: Path) -> Tuple[int, Tuple[str, ...]]:
+        with open(path, "w", encoding="utf-8") as f:
             yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
-        staged = Config(path=tmp_path)
+        staged = Config(path=path)
         ok, error, warnings = validate_config(staged)
         if not ok:
             raise ValueError(f"The imported config does not validate:\n{error}")
         n_pairs = staged.num_frame_pairs
         before_commit()
-        os.replace(tmp_path, config_path)
-        committed = True
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        if not committed:
+        return n_pairs, tuple(warnings)
+
+    try:
+        return write_atomically(config_path, stage)
+    except BaseException:
+        try:
             _remove_empty_folders(created)
-    return n_pairs, tuple(warnings)
+        except OSError as cleanup:
+            # The import's own error is the one to raise; the leftover is named.
+            logger.warning(
+                "could not remove the empty folder %s the refused import created: %s",
+                cleanup.filename,
+                cleanup,
+            )
+        raise
 
 
 def _missing_folders(path: Path) -> List[Path]:

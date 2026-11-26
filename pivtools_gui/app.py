@@ -1802,14 +1802,17 @@ def run_piv():
         "base_path_idx": 0,      // Index of base path (legacy, use active_paths)
         "active_paths": [0, 1],  // List of path indices to process (optional)
         "mode": "instantaneous", // PIV mode: "instantaneous" or "ensemble"
-        "allow_code_change": false  // ensemble resume: join passes saved by
-                                    // another PIVTOOLs version (optional)
+        "allow_code_change": false  // ensemble resume: join passes computed
+                                    // by other code (optional)
     }
 
-    An ensemble resume whose saved passes came from another PIVTOOLs version,
-    without ``allow_code_change``, starts nothing and answers 409 with
-    ``{"status": "code_version_changed", "error": <message>}``: the GUI asks
-    whether to continue and re-sends the request with ``allow_code_change: true``.
+    An ensemble resume whose saved passes came from other code (another
+    PIVTOOLs version, or another git commit of the checkout), without
+    ``allow_code_change``, starts nothing and answers 409 with
+    ``{"status": "code_version_changed", "error": <message>, "old": <code>,
+    "new": <code>}``, each code shown as ``0.7.0 (a1b2c3d)`` (version and short
+    commit) or ``0.7.0`` (no checkout): the GUI asks whether to continue and
+    re-sends the request with ``allow_code_change: true``.
     """
     data = request.get_json() or {}
 
@@ -1838,12 +1841,22 @@ def run_piv():
     # MaskingConfigError), processing options (ProcessingOptionError) and an
     # ensemble resume's output folders (RunRefused) are checked before any job
     # starts; each is a 400 with its message (errors.py), so the null pair count
-    # /config reports can never launch one. A resume refused only for a version
+    # /config reports can never launch one. A resume refused only for a code
     # change is the 409 the GUI asks "Continue?" about.
     try:
         require_piv_job_inputs(get_config(), active_paths, mode, allow_code_change)
     except CodeVersionChanged as exc:
-        return jsonify({"status": "code_version_changed", "error": str(exc)}), 409
+        return (
+            jsonify(
+                {
+                    "status": "code_version_changed",
+                    "error": str(exc),
+                    "old": exc.old,
+                    "new": exc.new,
+                }
+            ),
+            409,
+        )
 
     # Get the runner and start the job
     runner = get_runner()

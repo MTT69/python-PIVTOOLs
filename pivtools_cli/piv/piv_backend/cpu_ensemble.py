@@ -21,8 +21,11 @@ import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from pivtools_cli.piv.piv_backend.base import CrossCorrelator
-from pivtools_cli.piv.piv_backend.c_error_codes import describe_c_error
+from pivtools_cli.piv.piv_backend.base import CrossCorrelator, pass_vector_mask
+from pivtools_cli.piv.piv_backend.c_error_codes import (
+    describe_c_error,
+    require_c_success,
+)
 from pivtools_cli.piv.piv_backend.lib_guard import require_cpu_supported
 from pivtools_cli.piv.piv_backend.no_data import require_finite_frames, write_no_data
 from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
@@ -32,19 +35,6 @@ from pivtools_core.window_utils import (
     compute_window_centers,
     compute_window_centers_single_mode,
 )
-
-
-def _require_c_success(error_code: int, pass_idx: int) -> None:
-    """Raise when the fused triple correlation returned a C error code.
-
-    A non-zero code means the C call stopped before filling the planes, so the
-    batch must not be counted as correlated.
-    """
-    if error_code != 0:
-        raise EnsembleCorrelationError(
-            f"Pass {pass_idx + 1}: fused triple correlation returned C error "
-            f"code {error_code}: {describe_c_error(error_code)}"
-        )
 
 
 def _require_predictor(pass_idx: int, predictor_field: Optional[np.ndarray]) -> None:
@@ -827,11 +817,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         # Store smoothed predictor (will be set during warping if pass > 0)
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Process each image batch
         try:
@@ -923,7 +909,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 f"Pass {pass_idx + 1}: ensemble correlation failed: "
                 f"{type(exc).__name__}: {exc}"
             ) from exc
-        _require_c_success(error_code, pass_idx)
+        require_c_success(error_code, pass_idx, "fused triple correlation")
 
         # Reshape to (windows, corr_h, corr_w) for downstream processing
         correl_AA_sum = correl_AA_sum.reshape(total_windows, corr_size[0], corr_size[1])
@@ -1048,11 +1034,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         N, _, H, W = images.shape
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Extract A and B frames
         image_a_stack, image_b_stack = self._frames(images)
@@ -1169,11 +1151,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         N, _, H, W = images.shape
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Extract and convert images
         image_a_stack, image_b_stack = self._frames(images)
@@ -1270,7 +1248,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         correl_AB_sum = correl_AB_sum.reshape(total_windows, corr_size[0], corr_size[1])
         correl_BB_sum = correl_BB_sum.reshape(total_windows, corr_size[0], corr_size[1])
 
-        _require_c_success(error_code, pass_idx)
+        require_c_success(error_code, pass_idx, "fused triple correlation")
 
         # Return correlation sums only (no warp sums needed - mean already subtracted)
         return {

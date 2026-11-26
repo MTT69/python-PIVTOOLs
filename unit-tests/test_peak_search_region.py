@@ -31,8 +31,7 @@ from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
     bind_bulkxcorr2d,
     bulkxcorr2d_library_path,
 )
-from pivtools_cli.piv.piv_backend.no_data import MAX_MISSING_FRACTION
-from pivtools_core.config import Config
+from pivtools_core.config import MAX_MISSING_FRACTION, Config
 
 # Width of the hand-built correlation peaks [samples]: sigma 1 keeps the shoulders one
 # sample away strictly lower than the centre, so only the centre is a 3x3 local maximum.

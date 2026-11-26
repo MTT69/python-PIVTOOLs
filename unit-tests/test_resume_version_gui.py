@@ -1,11 +1,12 @@
-"""An ensemble resume on another PIVTOOLs version, through the GUI's Run PIV route.
+"""An ensemble resume on changed code, through the GUI's Run PIV route.
 
-The GUI asks "Code version changed since this run started. Continue?" and re-sends
-the run with ``allow_code_change``. The backend therefore answers a resume whose
-saved passes came from another version with a distinct, machine-readable refusal
-(409, ``status: "code_version_changed"``) before any job starts, and starts the job
-with the allow flag when the request carries it. The job runner hands the flag to
-the ensemble script as ``--allow-code-change``.
+The GUI asks "Code changed since this run started: <old> -> <new>. Continue?" and
+re-sends the run with ``allow_code_change``. The backend therefore answers a resume
+whose saved passes came from other code (another package version, or another git
+commit of a checkout) with a distinct, machine-readable refusal (409,
+``status: "code_version_changed"`` with the ``old`` and ``new`` code shown) before
+any job starts, and starts the job with the allow flag when the request carries it.
+The job runner hands the flag to the ensemble script as ``--allow-code-change``.
 """
 
 from __future__ import annotations
@@ -23,18 +24,19 @@ from test_run_piv_mask_preflight import RecordingRunner
 
 from pivtools_core.config import ACTIVE_PATHS_ENV
 from pivtools_core.run_manifest import (
-    code_version,
+    CodeIdentity,
+    code_identity,
     plan_run_units,
     start_unit,
     update_manifest,
 )
 
-OLDER_VERSION = "0.0.1"
+OLDER = CodeIdentity("0.0.1", None)
 RESUME_FROM = 2
 
 
-def _interrupted_ensemble(cfg, version: str) -> None:
-    """Leave every unit as an ensemble run on ``version`` that saved pass 1, then failed."""
+def _interrupted_ensemble(cfg, code: CodeIdentity) -> None:
+    """Leave every unit as an ensemble run on ``code`` that saved pass 1, then failed."""
     for unit in plan_run_units(cfg, "ensemble"):
         unit.output_path.mkdir(parents=True)
         (unit.output_path / "ensemble_result.mat").write_bytes(b"pass 1")
@@ -46,7 +48,7 @@ def _interrupted_ensemble(cfg, version: str) -> None:
             config_snapshot="config.yaml",
             run_id="r",
             resume_from_pass=0,
-            version=version,
+            code=code,
         )
         update_manifest(
             unit.output_path, status="failed", error="killed", passes_completed=1
@@ -84,18 +86,21 @@ def _run(client, **extra) -> Any:
 
 def test_a_resume_on_another_version_is_a_distinct_refusal(routes):
     client, cfg, runner = routes
-    _interrupted_ensemble(cfg, OLDER_VERSION)
+    _interrupted_ensemble(cfg, OLDER)
     response = _run(client)
     assert response.status_code == 409
     body = response.get_json()
     assert body["status"] == "code_version_changed"
+    new = code_identity().display
+    assert (body["old"], body["new"]) == ("0.0.1", new)
+    assert f"Code changed since this run started: 0.0.1 -> {new}." in body["error"]
     assert "--allow-code-change" in body["error"]
     assert runner.started == []
 
 
 def test_the_allow_flag_starts_the_resume(routes):
     client, cfg, runner = routes
-    _interrupted_ensemble(cfg, OLDER_VERSION)
+    _interrupted_ensemble(cfg, OLDER)
     response = _run(client, allow_code_change=True)
     assert response.status_code == 200, response.get_json()
     assert runner.started[0]["allow_code_change"] is True
@@ -103,7 +108,7 @@ def test_the_allow_flag_starts_the_resume(routes):
 
 def test_a_resume_on_the_same_version_starts_without_asking(routes):
     client, cfg, runner = routes
-    _interrupted_ensemble(cfg, code_version())
+    _interrupted_ensemble(cfg, code_identity())
     response = _run(client)
     assert response.status_code == 200, response.get_json()
     assert runner.started[0]["allow_code_change"] is False
@@ -112,7 +117,7 @@ def test_a_resume_on_the_same_version_starts_without_asking(routes):
 def test_another_resume_refusal_is_a_plain_bad_request(routes):
     """A changed setting is not answered with the version question."""
     client, cfg, runner = routes
-    _interrupted_ensemble(cfg, OLDER_VERSION)
+    _interrupted_ensemble(cfg, OLDER)
     cfg.data["ensemble_piv"]["overlap"] = [50, 75]
     response = _run(client, allow_code_change=True)
     assert response.status_code == 400

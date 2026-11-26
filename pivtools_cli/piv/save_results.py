@@ -4,7 +4,6 @@ Module for saving PIV results to .mat files compatible with post-processing code
 
 import json
 import logging
-import uuid
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
@@ -17,10 +16,10 @@ from pivtools_cli.piv.piv_result import (
     PIVEnsembleResult,
     PIVResult,
 )
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import Config
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_errors import EmptyResultError
-from pivtools_core.run_manifest import replace_retrying
 
 
 def save_piv_result_distributed(
@@ -305,18 +304,14 @@ def save_ensemble_result_distributed(
         ensemble_result, runs_to_save, gradient_correction, image_height
     )
 
-    # Written beside the target and then swapped in, so a process killed mid-save
-    # leaves the previous file whole: it holds the saved passes a resume loads.
-    # The temp name ends in .mat so savemat writes it as given.
-    partial = output_path / f".{filepath.stem}.{uuid.uuid4().hex}.partial.mat"
-    try:
-        scipy.io.savemat(
-            partial, {"ensemble_result": mat_data}, oned_as="row", do_compression=True
-        )
-        replace_retrying(partial, filepath)
-    except BaseException:
-        partial.unlink(missing_ok=True)
-        raise
+    # Atomic, so a process killed mid-save leaves the previous file whole: it
+    # holds the saved passes a resume loads.
+    write_atomically(
+        filepath,
+        lambda path: scipy.io.savemat(
+            path, {"ensemble_result": mat_data}, oned_as="row", do_compression=True
+        ),
+    )
     logging.info(f"Saved ensemble result to {filepath}")
 
     return str(filepath)

@@ -1,7 +1,7 @@
 import logging
 import math
 from abc import ABC, abstractmethod
-from typing import Callable, List
+from typing import Callable, List, Optional
 
 import numpy as np
 
@@ -54,6 +54,27 @@ def _uniform_pad_nodes(
     pre = first - spacing * np.arange(n_pre, 0, -1, dtype=np.float64)
     post = last + spacing * np.arange(1, n_post + 1, dtype=np.float64)
     return pre, post
+
+
+def pass_vector_mask(
+    vector_masks: Optional[List[np.ndarray]], pass_idx: int
+) -> Optional[np.ndarray]:
+    """The vector mask of one pass, or None when the run has no vector masks.
+
+    Raises
+    ------
+    ValueError
+        When vector masks were given but none for ``pass_idx``: a pass must never
+        run unmasked because the list is short.
+    """
+    if not vector_masks:
+        return None
+    if pass_idx >= len(vector_masks):
+        raise ValueError(
+            f"vector masks were given for {len(vector_masks)} pass(es) but pass "
+            f"{pass_idx + 1} has none"
+        )
+    return vector_masks[pass_idx]
 
 
 class CrossCorrelator(ABC):

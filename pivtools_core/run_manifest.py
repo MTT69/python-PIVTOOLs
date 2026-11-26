@@ -27,20 +27,24 @@ manifest with a different config hash     refuse, name the differing keys
 manifest complete, same hash              refuse, name ``--overwrite``
 manifest running/failed, same hash        ensemble with resume_from_pass: resume when
                                           the passes before it were saved, the
-                                          package version is the same (or the change
+                                          code is the same (or the change
                                           is allowed) and no live process owns it;
                                           otherwise refuse, name ``--overwrite``
 ========================================  ============================================
 
 The hash covers the processing sections of the config as written, the unit's camera
 and source, and each mask file's bytes. A default the code fills in for an absent key
-changes only with the code, so a resume also compares the PIVTOOLs package
-version string (:func:`code_version`, the installed package's metadata version).
-That string changes only at a release: code changed between releases, a rebuilt C
-library or uncommitted edits leave it the same and are not detected. A resume on
-another version, or where either side is the unidentified ``UNKNOWN_VERSION`` of a
-source tree that is not installed, is refused with ``CodeVersionChanged`` unless
-the caller allows it (``--allow-code-change``, or the GUI's "Continue?").
+changes only with the code, so a resume also compares the code identity
+(:func:`code_identity`): the package version, and the git commit when the package
+is imported from a git checkout (an editable install or a worktree). An installed
+package has no checkout and is compared by version alone, which changes only at a
+release. Uncommitted edits and a rebuilt C library leave both the same and are not
+detected. A resume is refused with ``CodeVersionChanged``, naming the old and the
+new code, when the versions or the commits differ, when only one side has a commit,
+or when either version is the unidentified ``UNKNOWN_VERSION`` of a source tree that
+is not installed, unless the caller allows it (``--allow-code-change``, or the GUI's
+"Continue?"). An allowed change is logged as a warning naming both, and the
+manifest then records the new code.
 
 Readers of PIV output folders call :func:`require_finished_run`: a folder whose
 manifest says ``running`` or ``failed`` is refused. A folder with no manifest (every
@@ -56,7 +60,7 @@ import os
 import re
 import shutil
 import socket
-import time
+import subprocess
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
@@ -65,21 +69,28 @@ from typing import Any, Callable, Dict, List, Optional
 
 import psutil
 
-from pivtools_core import UNKNOWN_VERSION
+from pivtools_core import UNKNOWN_VERSION, windows_paths
+from pivtools_core.atomic_write import (
+    atomic_temp_name_pattern,
+    retry_transient,
+    write_atomically,
+)
 from pivtools_core.run_errors import CodeVersionChanged, RunFailed, RunRefused
+from pivtools_core.windows_paths import WINDOWS_MAX_PATH_CHARS
 
 logger = logging.getLogger(__name__)
 
 MANIFEST_NAME = "run_manifest.json"
-MANIFEST_SCHEMA = 3
+MANIFEST_SCHEMA = 4
 STATUS_RUNNING = "running"
 STATUS_COMPLETE = "complete"
 STATUS_FAILED = "failed"
 STATUSES = (STATUS_RUNNING, STATUS_COMPLETE, STATUS_FAILED)
 MODES = ("instantaneous", "ensemble")
 
-# Every field a schema-3 manifest carries. ``passes_completed`` and
-# ``resumed_from_pass`` are null for instantaneous units. ``pid``, ``hostname`` and
+# Every field a current-schema manifest carries. ``passes_completed`` and
+# ``resumed_from_pass`` are null for instantaneous units, ``pivtools_commit`` for a
+# run of an installed package (no git checkout). ``pid``, ``hostname`` and
 # ``process_started`` name the process that last set the manifest running.
 MANIFEST_FIELDS = (
     "schema",
@@ -98,6 +109,7 @@ MANIFEST_FIELDS = (
     "passes_completed",
     "resumed_from_pass",
     "pivtools_version",
+    "pivtools_commit",
     "pid",
     "hostname",
     "process_started",
@@ -149,12 +161,6 @@ UNHASHED_KEYS = {
     ),
 }
 
-# Retry window for a manifest another process holds open (Windows refuses to replace
-# an open file) or is still writing (an exclusive create is written after it
-# appears): 50 attempts 20 ms apart, one second in all.
-_RETRY_ATTEMPTS = 50
-_RETRY_WAIT_S = 0.02
-
 # psutil create times of one process agree to the clock tick; a different process
 # with the same pid started later differs by far more.
 _CREATE_TIME_TOLERANCE_S = 0.01
@@ -166,15 +172,25 @@ _OVERWRITE_HINT = "--overwrite (the GUI's overwrite dialog does the same)"
 # Help text of --allow-code-change, on the CLI ensemble command and the GUI's
 # script entry (pivtools_core/ensemble.py).
 ALLOW_CODE_CHANGE_HELP = (
-    "let an ensemble_piv.resume_from_pass resume join passes saved by another "
-    "PIVTOOLs version; without it that resume is refused"
+    "let an ensemble_piv.resume_from_pass resume join passes saved by other code "
+    "(another PIVTOOLs version, or another git commit of a checkout); without it "
+    "that resume is refused"
 )
+# Git, run to read the commit of the checkout the package is imported from.
+GIT_EXECUTABLE = "git"
+# A ``git rev-parse`` reads two refs; one that takes this long is a broken checkout
+# or a stalled drive, and must fail rather than hold the run.
+_GIT_TIMEOUT_S = 30
+# A full commit id: SHA-1 (40 hex digits) or SHA-256 (64) object format.
+_COMMIT_PATTERN = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+# Hex digits of a commit a message shows, as ``git log --oneline`` does.
+_SHORT_COMMIT = 7
 # A unit folder is base/uncalibrated_piv/<pairs>/Cam<k>/<mode>.
 _CAMERA_FOLDER = re.compile(r"Cam\d+")
 
 
 class ManifestError(ValueError):
-    """A ``run_manifest.json`` that cannot be read or lacks schema-3 fields."""
+    """A ``run_manifest.json`` that cannot be read or lacks current-schema fields."""
 
 
 class UnfinishedRunError(ValueError):
@@ -205,17 +221,146 @@ class RunUnit:
         return f"camera {self.camera} of path {self.path_idx} ({self.source_path})"
 
 
-# ------------------------------------------------------------------ code version
+# ------------------------------------------------------------------ code identity
 
 
-def code_version() -> str:
-    """The PIVTOOLs package version this process runs, compared before a resume.
+class CodeIdentityError(RuntimeError):
+    """The package runs from a git checkout whose commit cannot be read."""
 
-    ``UNKNOWN_VERSION`` when the package is not installed.
+
+@dataclass(frozen=True)
+class CodeIdentity:
+    """Which code a run ran, compared before a resume.
+
+    ``version`` is the package version (``UNKNOWN_VERSION`` when the package is
+    not installed). ``commit`` is the HEAD commit of the git checkout the package
+    was imported from (an editable install or a worktree), and None for an
+    installed package, which has no checkout.
+    """
+
+    version: str
+    commit: Optional[str]
+
+    @property
+    def display(self) -> str:
+        """``0.7.0 (a1b2c3d)``, or ``0.7.0`` when there is no commit."""
+        if self.commit is None:
+            return self.version
+        return f"{self.version} ({self.commit[:_SHORT_COMMIT]})"
+
+    def differs_from(self, other: CodeIdentity) -> bool:
+        """Whether passes computed by ``other`` cannot be shown to be this code's.
+
+        True when the versions differ, the commits differ, only one side has a
+        commit, or either version is ``UNKNOWN_VERSION`` (which names no release).
+        """
+        return UNKNOWN_VERSION in (self.version, other.version) or self != other
+
+
+def _package_root() -> Path:
+    """The folder holding the imported ``pivtools_core`` package.
+
+    The checkout's root for an editable install or a worktree, ``site-packages``
+    for an installed package.
+    """
+    import pivtools_core
+
+    return Path(pivtools_core.__file__).resolve().parent.parent
+
+
+def checkout_commit(package_root: Path) -> Optional[str]:
+    """The HEAD commit of the git checkout whose root is ``package_root``, or None.
+
+    ``package_root`` is the folder holding the package. It is a checkout when it
+    holds ``.git`` (a folder, or the file a linked worktree has instead). Without
+    one the package is an installed copy (in ``site-packages``, even one inside
+    some other checkout), which has no commit, and git is not run.
+
+    Raises:
+        CodeIdentityError: ``package_root`` holds ``.git`` but git is not
+            installed, fails, times out, or reports another work tree (as
+            ``GIT_DIR`` or ``GIT_WORK_TREE`` in the environment would make it).
+    """
+    root = Path(package_root)
+    if not (root / ".git").exists():
+        return None
+    command = [GIT_EXECUTABLE, "rev-parse", "--show-toplevel", "HEAD"]
+    shown = " ".join(command)
+    try:
+        done = subprocess.run(
+            command,
+            cwd=root,
+            capture_output=True,
+            encoding="utf-8",
+            timeout=_GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as exc:
+        raise CodeIdentityError(
+            f"{root} is a git checkout, but `{shown}` could not read its commit "
+            f"({type(exc).__name__}: {exc}). The commit names the code a run "
+            "records for its resume check: install git or put it on PATH."
+        ) from exc
+    if done.returncode != 0:
+        raise CodeIdentityError(
+            f"{root} is a git checkout, but `{shown}` failed with exit code "
+            f"{done.returncode}: {done.stderr.strip()}"
+        )
+    lines = done.stdout.splitlines()
+    if len(lines) != 2 or not _COMMIT_PATTERN.fullmatch(lines[1]):
+        raise CodeIdentityError(
+            f"`{shown}` in {root} printed {done.stdout!r}, not a work tree and a commit"
+        )
+    toplevel, commit = lines
+    try:
+        same = os.path.samefile(toplevel, root)
+    except OSError as exc:
+        # An MSYS git prints /c/... paths, which Windows cannot open.
+        raise CodeIdentityError(
+            f"git reports the work tree {toplevel} for the checkout at {root}, and "
+            f"it cannot be compared with that folder ({type(exc).__name__}: {exc}). "
+            "Use a git that prints native paths (Git for Windows' git.exe on PATH)."
+        ) from exc
+    if not same:
+        raise CodeIdentityError(
+            f"git reports the work tree {toplevel} for the checkout at {root} "
+            "(GIT_DIR or GIT_WORK_TREE set?), so its commit is not the running "
+            "code's"
+        )
+    return commit
+
+
+def code_identity() -> CodeIdentity:
+    """The code this process runs: the package version and its checkout's commit.
+
+    Read afresh at each call (git runs once, when the package is a checkout): a
+    long-lived GUI process checks a resume against the checkout as it is when the
+    job starts, which is the code the job imports.
+
+    Raises:
+        CodeIdentityError: the package is a checkout whose commit cannot be read
+            (:func:`checkout_commit`).
     """
     from pivtools_core import __version__
 
-    return __version__
+    return CodeIdentity(__version__, checkout_commit(_package_root()))
+
+
+def _saved_code(manifest: Dict[str, Any]) -> CodeIdentity:
+    """The code a manifest says computed its unit's saved passes."""
+    return CodeIdentity(manifest["pivtools_version"], manifest["pivtools_commit"])
+
+
+def _code_changed(old: str, new: str, folders: List[str]) -> CodeVersionChanged:
+    """The refusal of a resume across a code change, naming both codes."""
+    return CodeVersionChanged(
+        f"Code changed since this run started: {old} -> {new}. Resuming would join "
+        "passes computed by two versions of the code in one result. Resume anyway "
+        "with --allow-code-change (the GUI asks whether to continue), or re-run "
+        f"with {_OVERWRITE_HINT} to start again. Folder(s): {'; '.join(folders)}.",
+        old=old,
+        new=new,
+    )
 
 
 # ------------------------------------------------------------------ config hash
@@ -295,45 +440,25 @@ def differing_keys(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
 # ------------------------------------------------------------------ read and write
 
 
-def _retrying(action: Callable[[], Any], retry_on: tuple) -> Any:
-    """Run ``action``, retrying a transient ``retry_on`` error for up to one second."""
-    for _ in range(_RETRY_ATTEMPTS - 1):
-        try:
-            return action()
-        except retry_on:
-            time.sleep(_RETRY_WAIT_S)
-    return action()
-
-
-def replace_retrying(src: Path, dst: Path) -> None:
-    """``os.replace``, retried while another process holds ``dst`` open.
-
-    On Windows a file opened by Python cannot be replaced until it is closed (the
-    open does not grant delete sharing), and the GUI reads every manifest of a job
-    about once a second. A reader holds the file for microseconds, so the clash is
-    transient; it is retried for up to one second, then the error is raised.
-    """
-    _retrying(lambda: os.replace(src, dst), (PermissionError,))
-
-
 def _load_json(path: Path) -> Any:
     with open(path, "r", encoding="utf-8") as fh:
         return json.load(fh)
 
 
 def read_manifest(path: Path) -> Dict[str, Any]:
-    """Load a manifest and require every schema-3 field and a known status.
+    """Load a manifest and require the current schema, its fields and a known status.
 
     A file held open by a writer, or caught between its exclusive creation and its
-    content, is retried for up to one second.
+    content, is retried for up to one second (``atomic_write.retry_transient``).
 
     Raises:
-        ManifestError: the file cannot be read or parsed, or is not a schema-3
-            manifest. The message names the file.
+        ManifestError: the file cannot be read or parsed, or is not of the
+            current schema (an older one is refused, not migrated). The message
+            names the file.
     """
     path = Path(path)
     try:
-        data = _retrying(
+        data = retry_transient(
             lambda: _load_json(path), (PermissionError, json.JSONDecodeError)
         )
     except (OSError, json.JSONDecodeError) as exc:
@@ -362,14 +487,12 @@ def write_manifest(output_dir: Path, fields: Dict[str, Any]) -> Path:
     """
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    tmp = output_dir / f".{MANIFEST_NAME}.{uuid.uuid4().hex}.tmp"
-    try:
-        with open(tmp, "w", encoding="utf-8") as fh:
+
+    def dump(path: Path) -> None:
+        with open(path, "w", encoding="utf-8") as fh:
             json.dump(fields, fh, indent=1, sort_keys=True)
-        replace_retrying(tmp, output_dir / MANIFEST_NAME)
-    except BaseException:
-        tmp.unlink(missing_ok=True)
-        raise
+
+    write_atomically(output_dir / MANIFEST_NAME, dump)
     return output_dir / MANIFEST_NAME
 
 
@@ -426,21 +549,29 @@ def start_unit(
     config_snapshot: str,
     run_id: str,
     resume_from_pass: int,
-    version: str,
+    code: CodeIdentity,
 ) -> Dict[str, Any]:
     """Mark a unit ``running``; call before it writes its first result.
 
     ``decision`` is the unit's :func:`preflight` result. A fresh unit's manifest is
     created exclusively. A ``resume`` keeps the folder's manifest and sets
     ``passes_completed`` to the passes the resume loads (``resume_from_pass - 1``),
-    which is what the resumed run's first save holds. ``version`` is this
-    process's :func:`code_version`; a resume records it too, so a version change
-    allowed once is not asked about again.
+    which is what the resumed run's first save holds. ``code`` is this process's
+    :func:`code_identity`; a resume records it too, so a code change allowed once
+    is not asked about again, and logs one warning naming the old and new code
+    when they differ (the preflight allowed the change).
 
     Raises:
         RunRefused: a fresh unit's manifest was created by another run meanwhile.
     """
     if decision == "resume":
+        saved = _saved_code(read_manifest(Path(unit.output_path) / MANIFEST_NAME))
+        if code.differs_from(saved):
+            logger.warning(
+                f"{unit.output_path}: resuming passes computed by other code, as "
+                f"allowed: {saved.display} -> {code.display}. The run manifest now "
+                f"records {code.display}."
+            )
         return update_manifest(
             unit.output_path,
             status=STATUS_RUNNING,
@@ -451,7 +582,8 @@ def start_unit(
             error=None,
             passes_completed=resume_from_pass - 1,
             resumed_from_pass=resume_from_pass,
-            pivtools_version=version,
+            pivtools_version=code.version,
+            pivtools_commit=code.commit,
             **_this_process(),
         )
     if decision != "run":
@@ -472,7 +604,8 @@ def start_unit(
         "error": None,
         "passes_completed": 0 if mode == "ensemble" else None,
         "resumed_from_pass": None,
-        "pivtools_version": version,
+        "pivtools_version": code.version,
+        "pivtools_commit": code.commit,
         **_this_process(),
     }
     _create_manifest(unit.output_path, fields)
@@ -537,7 +670,7 @@ def run_units(
     n_pairs: int,
     run_id: str,
     resume_from_pass: int,
-    version: str,
+    code: CodeIdentity,
     save_snapshot: Callable[[RunUnit], Path],
     process_unit: Callable[[RunUnit], None],
     stop_requested: Callable[[], bool],
@@ -577,7 +710,7 @@ def run_units(
                 config_snapshot=snapshots[unit.path_idx].name,
                 run_id=run_id,
                 resume_from_pass=resume_from_pass,
-                version=version,
+                code=code,
             )
         except Exception as exc:
             if not failures:
@@ -674,6 +807,82 @@ def plan_run_units(
     return units
 
 
+def _planned_output_names(config, mode: str) -> List[str]:
+    """Names, relative to a unit's output folder, of the files a run writes there.
+
+    For a numbered series only the last (longest) name is listed: the vector file
+    of the last frame pair, the diagnostics of the last pass. Files rewritten in
+    place also list their atomic temp name. Names follow the writers in
+    ``save_results``, ``ensemble``, ``single_pass_accumulator``,
+    ``preprocessing.diagnostics`` and ``preprocessing.gain_normalisation``.
+    """
+    names = [MANIFEST_NAME, atomic_temp_name_pattern(MANIFEST_NAME), "coordinates.mat"]
+    if mode == "instantaneous":
+        last_vectors = config.vector_format % config.num_frame_pairs
+        names.append(last_vectors)
+        if config.dump_correlation_planes:
+            names.append(f"debug_corr_planes/{Path(last_vectors).stem}_corrplanes.npz")
+    else:
+        last_pass = config.ensemble_num_passes
+        names += [
+            "ensemble_result.mat",
+            atomic_temp_name_pattern("ensemble_result.mat"),
+        ]
+        if config.ensemble_resume_from_pass > 0:
+            names.append(
+                f"ensemble_result_before_pass{config.ensemble_resume_from_pass}.mat.bak"
+            )
+        if config.ensemble_save_diagnostics:
+            names += [
+                f"fit_diagnostics_pass_{last_pass}.mat",
+                f"filters/pass{last_pass}_intensity_stats.json",
+                f"filters/pass{last_pass}_A_warped.tif",
+            ]
+        if config.ensemble_store_planes:
+            names += [f"planes_pass_{last_pass}.mat", f"warped_pass_{last_pass}.mat"]
+    if config.gain_normalisation:
+        names.append("gain_normalisation.npz")
+    return names
+
+
+def refuse_overlong_output_paths(config, mode: str, units: List[RunUnit]) -> None:
+    """Refuse a run that would write a path Windows cannot create.
+
+    Applies on Windows with long paths off (:func:`windows_paths.path_limit_applies`),
+    where a path over :data:`WINDOWS_MAX_PATH_CHARS` fails to open with a
+    ``FileNotFoundError`` that names no limit. Each unit's longest planned path
+    (:func:`_planned_output_names`) is measured before anything is written.
+
+    Raises:
+        RunRefused: a unit's longest path is over the limit. The message names
+            each such path, its length, the limit and the two remedies.
+        OSError: the long-paths registry setting cannot be read.
+    """
+    if not windows_paths.path_limit_applies():
+        return
+    names = _planned_output_names(config, mode)
+    overlong = []
+    for unit in units:
+        longest = max(
+            (Path(unit.output_path) / name for name in names),
+            key=windows_paths.windows_path_length,
+        )
+        length = windows_paths.windows_path_length(longest)
+        if length > WINDOWS_MAX_PATH_CHARS:
+            overlong.append(f"{os.path.abspath(longest)} ({length} characters)")
+    if overlong:
+        raise RunRefused(
+            f"Refusing to start: {len(overlong)} of {len(units)} output folder(s) "
+            f"would hold a path longer than {WINDOWS_MAX_PATH_CHARS} characters, "
+            "the most Windows allows while long paths are off. Nothing was "
+            "written.\n  - "
+            + "\n  - ".join(overlong)
+            + "\nUse a shorter output folder (base_paths), or enable Windows long "
+            f"paths (set {windows_paths.LONG_PATHS_SETTING} to 1, as an "
+            "administrator) and start PIVTOOLs again."
+        )
+
+
 def _require_unit_folder(data_dir: Path) -> None:
     """Refuse a path that is not ``.../uncalibrated_piv/<pairs>/Cam<k>/<mode>``."""
     parts = Path(data_dir).parts
@@ -696,7 +905,10 @@ def clear_run_output(data_dir: Path) -> bool:
 
     The folder is first renamed to a hidden sibling (one ``os.replace``), so a
     failure before that changes nothing, and a reader never sees a part-deleted
-    folder under a manifest that still says ``complete``. An empty folder is made
+    folder under a manifest that still says ``complete``. The sibling's name (a
+    dot and random hex) is exactly as long as the folder's, so no path inside it
+    is longer than it was: a file the run could write can still be deleted under
+    Windows' path limit. An empty folder is made
     in its place, then the renamed one is deleted. An absent folder is left absent.
     The one implementation behind the CLI ``--overwrite`` flag and the GUI's
     overwrite dialog (``/backend/clear_output``).
@@ -713,7 +925,7 @@ def clear_run_output(data_dir: Path) -> bool:
     if not data_dir.exists():
         return False
     _refuse_live_owner(data_dir, "cleared")
-    tombstone = data_dir.with_name(f".{data_dir.name}.cleared-{uuid.uuid4().hex}")
+    tombstone = data_dir.with_name("." + uuid.uuid4().hex[: len(data_dir.name) - 1])
     os.replace(data_dir, tombstone)
     data_dir.mkdir()
     try:
@@ -756,7 +968,7 @@ def preflight(
     resume_from_pass: int,
     overwrite: bool,
     num_passes: Optional[int],
-    version: str,
+    code: CodeIdentity,
     allow_code_change: bool = False,
 ) -> Dict[Path, str]:
     """Decide every unit before anything is written; report all refusals together.
@@ -765,15 +977,17 @@ def preflight(
     and run from scratch, so it cannot be combined with a resume (the clear would
     delete the result the resume loads), and a folder a live run is writing is
     refused rather than cleared. ``num_passes`` is the ensemble pass count (None for
-    instantaneous). ``version`` is this process's :func:`code_version`;
-    ``allow_code_change`` lets a resume join passes saved by another version.
+    instantaneous). ``code`` is this process's :func:`code_identity`;
+    ``allow_code_change`` lets a resume join passes computed by other code.
 
     Returns:
         ``{output_path: "run" | "resume"}``.
 
     Raises:
         CodeVersionChanged: every refused folder is refused only because its saved
-            passes came from another package version. Nothing was written.
+            passes came from other code; the refusal names the old code (each
+            distinct one, when the folders differ), the new code and every
+            folder. Nothing was written.
         RunRefused: one or more folders hold results the run must not be mixed
             with, or a live run owns them. Nothing was written or cleared.
     """
@@ -786,6 +1000,7 @@ def preflight(
         )
     decisions: Dict[Path, str] = {}
     refusals: List[Exception] = []
+    refused_units: List[RunUnit] = []
     for unit in units:
         try:
             if overwrite:
@@ -798,18 +1013,20 @@ def preflight(
                     payload=unit.payload,
                     resume_from_pass=resume_from_pass,
                     num_passes=num_passes,
-                    version=version,
+                    code=code,
                     allow_code_change=allow_code_change,
                 )
         except (RunRefused, ManifestError) as exc:
             refusals.append(exc)
-    if refusals:
-        refusal = (
-            CodeVersionChanged
-            if all(isinstance(exc, CodeVersionChanged) for exc in refusals)
-            else RunRefused
+            refused_units.append(unit)
+    if refusals and all(isinstance(exc, CodeVersionChanged) for exc in refusals):
+        raise _code_changed(
+            ", ".join(dict.fromkeys(exc.old for exc in refusals)),
+            code.display,
+            [str(unit.output_path) for unit in refused_units],
         )
-        raise refusal(
+    if refusals:
+        raise RunRefused(
             f"Refusing to start: {len(refusals)} of {len(units)} output folder(s) "
             "hold results this run must not be mixed with. Nothing was written.\n  - "
             + "\n  - ".join(str(exc) for exc in refusals)
@@ -840,18 +1057,19 @@ def check_output_dir(
     payload: Dict[str, Any],
     resume_from_pass: int,
     num_passes: Optional[int],
-    version: str,
+    code: CodeIdentity,
     allow_code_change: bool = False,
 ) -> str:
     """Apply the refusal table to one unit folder. Returns ``"run"`` or ``"resume"``.
 
-    ``version`` is this process's :func:`code_version`. A resume of passes saved by
-    another version runs only with ``allow_code_change``.
+    ``code`` is this process's :func:`code_identity`. A resume of passes computed by
+    other code (:meth:`CodeIdentity.differs_from`) runs only with
+    ``allow_code_change``.
 
     Raises:
         CodeVersionChanged: the folder could be resumed, but its saved passes came
-            from another package version, or either version is
-            ``UNKNOWN_VERSION``, and ``allow_code_change`` is False.
+            from other code and ``allow_code_change`` is False. The refusal names
+            the old and the new code.
         RunRefused: the folder holds results a new run must not be mixed with. The
             message names the folder, the reason and what resolves it.
         ManifestError: the folder's manifest is damaged or of another schema.
@@ -908,15 +1126,9 @@ def check_output_dir(
                 f"{done}. Set resume_from_pass to at most {min(done + 1, num_passes)}, "
                 f"or re-run with {_OVERWRITE_HINT}."
             )
-        unidentified = UNKNOWN_VERSION in (old["pivtools_version"], version)
-        changed = unidentified or old["pivtools_version"] != version
-        if changed and not allow_code_change:
-            raise CodeVersionChanged(
-                f"{output_dir}: the PIVTOOLs version changed since the run that "
-                "saved its passes, so the resume would join passes computed by two "
-                "versions in one result. Resume anyway with --allow-code-change "
-                f"(the GUI asks first), or re-run with {_OVERWRITE_HINT}."
-            )
+        saved = _saved_code(old)
+        if code.differs_from(saved) and not allow_code_change:
+            raise _code_changed(saved.display, code.display, [str(output_dir)])
         return "resume"
     hint = (
         f", or set ensemble_piv.resume_from_pass to "

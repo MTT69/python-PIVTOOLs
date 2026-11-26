@@ -1,20 +1,24 @@
 """The predictor-to-window sampler (``predictor_interp.keys_remap``).
 
 The multi-pass predictor is moved from the previous pass's (padded) window grid to the
-current pass's window centres with Keys cubic convolution, replicate border. Two
-properties are pinned here:
+current pass's window centres with Keys cubic convolution (a = -0.5), replicate border,
+at the exact sample position. Pinned here:
 
-  * at a = -0.75 the sampler is OpenCV's ``cv2.remap(INTER_CUBIC, BORDER_REPLICATE)`` bit
-    for bit, so the only difference from the old add-back is the Keys parameter;
-  * at the production a = -0.5 a predictor that is linear in pixel position is reproduced
-    at the window centres to float32 round-off, on the maps the correlator builds. At
-    a = -0.75 it is not (Keys a = -0.75 misses a linear field by up to 0.047 node
-    spacings), which is why the predictor uses a = -0.5.
+  * Keys a = -0.5 reproduces every polynomial of degree two exactly (Keys 1981,
+    approximation order three), so linear and quadratic fields come back to float32
+    round-off at arbitrary positions, including positions that are not on a coarse
+    sub-node table;
+  * the output agrees with an independent float64 Keys reference at random positions,
+    inside and outside the grid;
+  * on and beyond the grid edge the sample is the replicated edge value;
+  * on the maps the correlator builds, a linear predictor is reproduced at the window
+    centres for halving and non-halving window schedules.
 """
 
 from __future__ import annotations
 
-import cv2
+import re
+
 import numpy as np
 import pytest
 
@@ -25,48 +29,156 @@ from pivtools_cli.piv.piv_backend.predictor_interp import (
 )
 from pivtools_core.window_utils import compute_window_centers
 
-OPENCV_KEYS_A = -0.75  # the coefficient cv2 INTER_CUBIC hard-codes
-N_OPENCV_CASES = 200
-# A linear field of up to ~30 px summed over 16 float32 taps: a few ulp at 32 (3.8e-6).
-LINEAR_FIELD_TOL_PX = 2e-5
-# Keys a = -0.75 on a linear field misses by up to 0.047 node spacings (0.035 at a quarter
-# node); with the node slopes below that is >= 0.01 px, far above the float32 tolerance.
-OPENCV_KEYS_LINEAR_MISS_MIN_PX = 1e-3
-# Map fractions at which every symmetric interpolating kernel is exact on a line: on a
-# node, and half-way between two nodes.
-KERNEL_INDEPENDENT_FRACTIONS = (0.0, 0.5)
+# A field of up to ~30 px summed over 16 taps and rounded to float32 once, with the
+# node values themselves float32: a few ulp at 32 (3.8e-6).
+POLY_FIELD_TOL_PX = 2e-5
+N_RANDOM_CASES = 200
+# A sub-node table of 1/32 node (the resolution OpenCV's remap rounds positions to). The
+# polynomial tests use positions off this table so that any such rounding shows.
+COARSE_TABLE_STEPS = 32
+# The node slopes below move the field by >= 0.2 px per node, so rounding a position by
+# up to half a table step (1/64 node) errs by up to ~3e-3 px, far above the tolerance.
+POLY_SLOPE_X = 0.31
+POLY_SLOPE_Y = -0.22
 
 
 def test_production_keys_parameter_is_minus_one_half():
+    """The C upsampling in ``fused_warp.c`` hard-codes a = -0.5 (its accuracy is pinned
+    by ``test_acc_fused_warp_exact``); the Python sampler must use the same kernel."""
     assert PREDICTOR_KEYS_A == -0.5
 
 
-def test_matches_opencv_remap_bit_for_bit_at_opencv_keys_parameter():
-    rng = np.random.default_rng(0)
-    for t in range(N_OPENCV_CASES):
-        h, w = rng.integers(3, 80, 2)
+def _keys_weights_reference(frac: np.ndarray) -> np.ndarray:
+    """Keys (1981) a = -0.5 weights for taps floor - 1 .. floor + 2, float64.
+
+    Written from the kernel's piecewise definition in |t|, independent of the sampler.
+    """
+    a = -0.5
+    t = np.abs(np.stack([frac + 1, frac, 1 - frac, 2 - frac], axis=-1))
+    inner = ((a + 2) * t - (a + 3)) * t * t + 1
+    outer = ((a * t - 5 * a) * t + 8 * a) * t - 4 * a
+    return np.where(t <= 1, inner, np.where(t < 2, outer, 0.0))
+
+
+def _keys_remap_reference(
+    src: np.ndarray, map_x: np.ndarray, map_y: np.ndarray
+) -> np.ndarray:
+    """float64 Keys a = -0.5 sample of ``src`` at (map_y, map_x), replicate border."""
+    s = src.astype(np.float64)
+    x = map_x.astype(np.float64)
+    y = map_y.astype(np.float64)
+    fx, fy = np.floor(x), np.floor(y)
+    wx = _keys_weights_reference(x - fx)
+    wy = _keys_weights_reference(y - fy)
+    taps = np.arange(-1, 3)
+    cols = np.clip(fx.astype(np.int64)[..., None] + taps, 0, s.shape[1] - 1)
+    rows = np.clip(fy.astype(np.int64)[..., None] + taps, 0, s.shape[0] - 1)
+    out = np.zeros(x.shape)
+    for i in range(4):
+        for j in range(4):
+            out += wy[..., i] * wx[..., j] * s[rows[..., i], cols[..., j]]
+    return out
+
+
+def _off_table_positions(rng, lo: float, hi: float, shape) -> np.ndarray:
+    """float32 positions in [lo, hi) none of which lies on the 1/32-node table."""
+    pos = rng.uniform(lo, hi, shape).astype(np.float32)
+    on_table = (pos.astype(np.float64) * COARSE_TABLE_STEPS) % 1 == 0
+    pos[on_table] += np.float32(1.0 / (3 * COARSE_TABLE_STEPS))
+    assert not np.any((pos.astype(np.float64) * COARSE_TABLE_STEPS) % 1 == 0)
+    return pos
+
+
+POLY_FIELDS = {
+    "linear": lambda y, x: 1.7 + POLY_SLOPE_X * x + POLY_SLOPE_Y * y,
+    "quadratic": lambda y, x: (
+        1.7
+        + POLY_SLOPE_X * x
+        + POLY_SLOPE_Y * y
+        + 0.013 * x * x
+        - 0.009 * y * y
+        + 0.006 * x * y
+    ),
+}
+
+
+@pytest.mark.parametrize("field", list(POLY_FIELDS))
+def test_polynomial_fields_are_reproduced_at_arbitrary_positions(field):
+    """Keys a = -0.5 is exact on polynomials of degree two, so the only error is float32
+    round-off, wherever the sample sits between nodes. Positions are kept where the
+    whole 4 x 4 stencil is on the grid (1 <= t <= n - 2), away from the border."""
+    f = POLY_FIELDS[field]
+    rng = np.random.default_rng(2)
+    n_y, n_x = 13, 17
+    ny, nx = np.meshgrid(np.arange(n_y), np.arange(n_x), indexing="ij")
+    src = f(ny, nx).astype(np.float32)
+    mx = _off_table_positions(rng, 1.0, n_x - 2.0, (40, 50))
+    my = _off_table_positions(rng, 1.0, n_y - 2.0, (40, 50))
+    truth = f(my.astype(np.float64), mx.astype(np.float64))
+    err = np.abs(keys_remap(src, mx, my).astype(np.float64) - truth)
+    assert err.max() < POLY_FIELD_TOL_PX, (
+        f"{field}: max |error| {err.max():.2e} px at "
+        f"(y, x) = ({my.flat[err.argmax()]}, {mx.flat[err.argmax()]})"
+    )
+
+
+# Round-off bound of the float32 sampler against a float64 reference, in float32 epsilons
+# of the largest field value: four weights per axis, each a few roundings, and a 4 x 4
+# weighted sum whose absolute weights sum to about 1.15 (Keys a = -0.5) give about ten;
+# sixteen leaves margin while staying far below the 1/32-node rounding error (~1e-2).
+FLOAT32_SUM_ULPS = 16
+
+
+def test_agrees_with_float64_keys_reference_at_random_positions():
+    """Random grids and positions, inside and up to two nodes outside the grid. The
+    sampler computes in float32, so it agrees with the float64 reference to float32
+    round-off of a 16-term weighted sum: FLOAT32_SUM_ULPS float32 epsilons of the largest
+    field value. The removed 1/32-node position rounding erred by about 1e-2 here."""
+    rng = np.random.default_rng(3)
+    for t in range(N_RANDOM_CASES):
+        h, w = rng.integers(3, 60, 2)
         src = (rng.normal(0, 3, (h, w)) + 2).astype(np.float32)
-        oh, ow = rng.integers(2, 120, 2)
-        if t % 2:
-            # Production-like maps: a monotone fractional node index on each axis.
-            mx = np.broadcast_to(
-                np.linspace(0, w - 1, ow, dtype=np.float32)[None], (oh, ow)
-            ).copy()
-            my = np.broadcast_to(
-                np.linspace(0, h - 1, oh, dtype=np.float32)[:, None], (oh, ow)
-            ).copy()
-        else:
-            # Arbitrary maps, including out-of-grid positions (replicate border).
-            mx = rng.uniform(-2, w + 1, (oh, ow)).astype(np.float32)
-            my = rng.uniform(-2, h + 1, (oh, ow)).astype(np.float32)
-        ref = cv2.remap(src, mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE)
-        got = keys_remap(src, mx, my, a=OPENCV_KEYS_A)
+        oh, ow = rng.integers(2, 50, 2)
+        mx = rng.uniform(-2, w + 1, (oh, ow)).astype(np.float32)
+        my = rng.uniform(-2, h + 1, (oh, ow)).astype(np.float32)
+        ref = _keys_remap_reference(src, mx, my)
+        got = keys_remap(src, mx, my)
         assert got.dtype == np.float32 and got.shape == ref.shape
-        assert np.array_equal(got, ref), (
-            f"case {t}: src {src.shape}, map {mx.shape}, "
-            f"{int((got != ref).sum())} values differ, "
-            f"max {np.abs(got.astype(np.float64) - ref).max():.3e}"
+        tol = (
+            FLOAT32_SUM_ULPS
+            * float(np.finfo(np.float32).eps)
+            * float(np.abs(src).max())
         )
+        err = np.abs(got.astype(np.float64) - ref)
+        assert np.all(err <= tol), (
+            f"case {t}: src {src.shape}, map {mx.shape}, "
+            f"{int((err > tol).sum())} values beyond {tol:.2e}, max {err.max():.3e}"
+        )
+
+
+def test_replicate_border_on_and_beyond_the_grid_edge():
+    """On an edge node the sample is that node. A position one node or more outside the
+    grid has all four taps clamped to the edge, so it returns the edge value as well:
+    along x at fixed row, along y at fixed column, and at a corner."""
+    rng = np.random.default_rng(4)
+    n_y, n_x = 7, 9
+    src = rng.normal(0, 5, (n_y, n_x)).astype(np.float32)
+    row = 3
+    col = 4
+    xs = np.array([0.0, -1.0, -2.5, -40.0, n_x - 1, n_x, n_x + 3.7], np.float32)
+    edge_col = np.array([0, 0, 0, 0, n_x - 1, n_x - 1, n_x - 1])
+    got_x = keys_remap(src, xs[None], np.full((1, xs.size), row, np.float32))[0]
+    np.testing.assert_array_equal(got_x, src[row, edge_col])
+    ys = np.array([0.0, -1.0, -6.2, n_y - 1, n_y, n_y + 11.0], np.float32)
+    edge_row = np.array([0, 0, 0, n_y - 1, n_y - 1, n_y - 1])
+    got_y = keys_remap(src, np.full((1, ys.size), col, np.float32), ys[None])[0]
+    np.testing.assert_array_equal(got_y, src[edge_row, col])
+    corner = keys_remap(
+        src,
+        np.array([[-3.0, n_x + 2.0]], np.float32),
+        np.array([[-1.5, n_y]], np.float32),
+    )[0]
+    np.testing.assert_array_equal(corner, [src[0, 0], src[n_y - 1, n_x - 1]])
 
 
 def test_leading_axes_are_independent_fields():
@@ -95,8 +207,8 @@ def test_refuses_mismatched_maps_and_non_float32():
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
 @pytest.mark.parametrize("which", ["map_x", "map_y"])
 def test_refuses_non_finite_map_positions(which, bad):
-    """A NaN or infinite position has no node to sample. Rounding it to an integer index
-    would clamp it to the grid edge and return a plausible, wrong value."""
+    """A NaN or infinite position has no node to sample. Taking its integer part would
+    clamp it to the grid edge and return a plausible, wrong value."""
     src = np.arange(20, dtype=np.float32).reshape(4, 5)
     maps = {
         "map_x": np.full((2, 3), 1.5, np.float32),
@@ -107,6 +219,21 @@ def test_refuses_non_finite_map_positions(which, bad):
         keys_remap(src, maps["map_x"], maps["map_y"])
 
 
+def test_refuses_a_non_finite_source_value():
+    """The predictor reaching the sampler has been infilled and its masked windows
+    filled, so a NaN in it is an upstream failure. It is refused wherever it sits, here
+    on a node no sample reads (the samples read columns 0-3, the NaN is in column 5),
+    which a Keys sum would otherwise pass through as finite values."""
+    src = np.zeros((2, 4, 6), np.float32)
+    src[1, 2, 5] = np.nan
+    m = np.full((2, 3), 1.25, np.float32)
+    with pytest.raises(
+        ValueError,
+        match=re.escape("src has 1 non-finite value(s), first at index (1, 2, 5)"),
+    ):
+        keys_remap(src, m, m)
+
+
 class _Grid(CrossCorrelator):
     """Bare correlator: only the pad and interpolation cache builders are used."""
 
@@ -114,7 +241,7 @@ class _Grid(CrossCorrelator):
         raise NotImplementedError
 
 
-def _two_pass_grid(shape, windows, overlaps) -> _Grid:
+def _multi_pass_grid(shape, windows, overlaps) -> _Grid:
     """Pad and predictor-map caches for a multi-pass schedule on frame ``shape``."""
     res = [
         compute_window_centers(shape, (w, w), ov, validate=True)
@@ -144,20 +271,22 @@ def _linear(y, x):
     return 1.7 + 0.031 * x - 0.022 * y
 
 
+# The 48 -> 32 schedule changes the spacing by 2/3, so its window centres fall at node
+# fractions off any power-of-two sub-node table; the halving schedules do not.
 SCHEDULES = {
     "512px_64-32-16_50pct": ((512, 512), (64, 32, 16), (50, 50, 50)),
     "512px_64-32-16_75pct_final": ((512, 512), (64, 32, 16), (50, 50, 75)),
     "500x437px_64-32-16_50pct": ((500, 437), (64, 32, 16), (50, 50, 50)),
+    "512px_48-32_50pct": ((512, 512), (48, 32), (50, 50)),
 }
 
 
 @pytest.mark.parametrize("schedule", list(SCHEDULES))
 def test_linear_predictor_is_reproduced_at_the_window_centres(schedule):
-    """Production a = -0.5 reproduces the line on every pass. At 50 % overlap the
-    halving schedule puts every window centre on a node or half-way between two, where
-    a = -0.75 is exact too; at 75 % overlap the quarter positions show its miss."""
+    """On the maps the correlator builds, every pass's window centres receive the linear
+    field's own values to float32 round-off."""
     shape, windows, overlaps = SCHEDULES[schedule]
-    g = _two_pass_grid(shape, windows, overlaps)
+    g = _multi_pass_grid(shape, windows, overlaps)
     for p in range(1, len(windows)):
         # The previous pass's padded node grid carries the linear field at its nodes ...
         ny, nx = np.meshgrid(
@@ -175,24 +304,6 @@ def test_linear_predictor_is_reproduced_at_the_window_centres(schedule):
         truth = _linear(cy, cx)
         map_x, map_y = g.cached_predictor_maps[p]
         err = np.abs(keys_remap(field, map_x, map_y).astype(np.float64) - truth)
-        assert err.max() < LINEAR_FIELD_TOL_PX, (
+        assert err.max() < POLY_FIELD_TOL_PX, (
             f"{schedule} pass {p + 1}: max |error| {err.max():.2e} px"
         )
-        miss = np.abs(
-            keys_remap(field, map_x, map_y, a=OPENCV_KEYS_A).astype(np.float64) - truth
-        )
-        fracs = np.concatenate([(map_x % 1).ravel(), (map_y % 1).ravel()])
-        off_half = ~np.isin(fracs, KERNEL_INDEPENDENT_FRACTIONS)
-        expect_miss = overlaps[p] == 75
-        assert bool(off_half.any()) == expect_miss, (
-            f"{schedule} pass {p + 1}: map fractions {np.unique(fracs)}"
-        )
-        if expect_miss:
-            assert miss.max() > OPENCV_KEYS_LINEAR_MISS_MIN_PX, (
-                f"{schedule} pass {p + 1}: a = -0.75 should miss the linear field, "
-                f"max |error| {miss.max():.2e} px"
-            )
-        else:
-            assert miss.max() < LINEAR_FIELD_TOL_PX, (
-                f"{schedule} pass {p + 1}: max |error| at a = -0.75 {miss.max():.2e} px"
-            )

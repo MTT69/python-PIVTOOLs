@@ -19,6 +19,8 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from pivtools_core.config import MAX_MISSING_PERCENT
+
 NAN_MASKED = -1
 NAN_VALID = 0
 NAN_FIT_FAIL = 1
@@ -35,8 +37,8 @@ NAN_REASON_LABELS: dict[int, str] = {
     NAN_FIT_FAIL: "peak-fit failure (no peak / LM did not converge)",
     NAN_LARGE_DISP: "large displacement (after the first pass, a fitted residual "
     "beyond a quarter window)",
-    NAN_NO_DATA: "too little data (over a quarter of the window outside the frame "
-    "or under the mask)",
+    NAN_NO_DATA: f"too little data: over {MAX_MISSING_PERCENT} of the window outside "
+    "the frame or under the mask",
     NAN_UNCLASSIFIED: "unclassified (in nan_mask, no stage claimed it)",
     NAN_OUTLIER: "outlier detection (primary peak)",
     NAN_SECONDARY_OUTLIER: "outlier detection (substituted secondary peak)",

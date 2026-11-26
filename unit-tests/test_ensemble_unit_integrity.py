@@ -66,7 +66,7 @@ def ensemble_unit(tmp_path, monkeypatch):
 
     from test_failed_runs_fail import _make_config
 
-    from pivtools_core.run_manifest import code_version, plan_run_units, start_unit
+    from pivtools_core.run_manifest import code_identity, plan_run_units, start_unit
 
     cfg = _make_config(tmp_path)
     monkeypatch.chdir(tmp_path)
@@ -81,7 +81,7 @@ def ensemble_unit(tmp_path, monkeypatch):
         config_snapshot="c.yaml",
         run_id="t",
         resume_from_pass=0,
-        version=code_version(),
+        code=code_identity(),
     )
     return module, unit.output_path, cfg.ensemble_num_passes
 

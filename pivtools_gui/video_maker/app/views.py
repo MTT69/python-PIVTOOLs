@@ -129,6 +129,8 @@ def check_video_data_availability(
                 available["calibrated"]["exists"] = True
                 available["calibrated"]["frame_count"] = frame_count
                 available["calibrated"]["path"] = str(cal_data_dir)
+    except OSError:
+        raise
     except Exception as e:
         logger.debug(f"Error checking calibrated data: {e}")
 
@@ -156,7 +158,7 @@ def check_video_data_availability(
                 available["uncalibrated"]["exists"] = True
                 available["uncalibrated"]["frame_count"] = frame_count
                 available["uncalibrated"]["path"] = str(uncal_data_dir)
-    except ManifestError:
+    except (ManifestError, OSError):
         raise
     except Exception as e:
         logger.debug(f"Error checking uncalibrated data: {e}")
@@ -181,6 +183,8 @@ def check_video_data_availability(
                     available["merged"]["exists"] = True
                     available["merged"]["frame_count"] = frame_count
                     available["merged"]["path"] = str(merged_data_dir)
+        except OSError:
+            raise
         except Exception as e:
             logger.debug(f"Error checking merged data: {e}")
 
@@ -218,6 +222,8 @@ def check_video_data_availability(
                                 break  # Use first valid stereo folder found
                     except ValueError:
                         continue
+    except OSError:
+        raise
     except Exception as e:
         logger.debug(f"Error checking stereo data: {e}")
 
@@ -237,6 +243,8 @@ def check_video_data_availability(
                 available["inst_stats"]["exists"] = True
                 available["inst_stats"]["frame_count"] = frame_count
                 available["inst_stats"]["path"] = str(stats_dir)
+    except OSError:
+        raise
     except Exception as e:
         logger.debug(f"Error checking inst_stats data: {e}")
 
@@ -263,6 +271,8 @@ def check_video_data_availability(
                     available["inst_stats"]["path"] = str(stereo_stats_dir)
                     available["inst_stats"]["is_stereo"] = True
                     logger.debug(f"Found stereo inst_stats: {stereo_stats_dir}")
+        except OSError:
+            raise
         except Exception as e:
             logger.debug(f"Error checking stereo inst_stats: {e}")
 

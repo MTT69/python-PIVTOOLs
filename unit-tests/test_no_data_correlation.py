@@ -1,12 +1,12 @@
 """The instantaneous correlator on windows with no-data (NaN) pixels.
 
 A NaN pixel has no data (outside the frame after the warp, or under the mask). The C
-correlator ``bulkxcorr2d`` leaves it out of both windows of the pair, takes the
-taper-weighted mean and the energy over the pixels valid in both frames, and
-compensates each correlation lag by its own count of valid pixel pairs. A window with
-more than ``MAX_MISSING_FRACTION`` of its pixels missing, or with a lag inside the peak
-fit's reach that has no valid pair, is dropped and flagged. Windows with no missing
-pixel take the full-window path unchanged, and no NaN reaches the FFT or the outputs.
+correlator ``bulkxcorr2d`` leaves it out of both windows of the pair (0 in the
+transformed windows), takes the taper-weighted mean and the energy over the pixels
+valid in both frames, and gives the plane the same compensation as a full window. A
+window with more than ``MAX_MISSING_FRACTION`` of its pixels missing is dropped and
+flagged. Windows with no missing pixel take the full-window path unchanged, and no NaN
+reaches the FFT or the outputs.
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
     bind_bulkxcorr2d,
     bulkxcorr2d_library_path,
 )
-from pivtools_cli.piv.piv_backend.no_data import MAX_MISSING_FRACTION
+from pivtools_core.config import MAX_MISSING_FRACTION
 
 FRAME = (128, 128)
 WINDOW = (32, 32)
@@ -46,9 +46,12 @@ N_PEAKS = 1
 HOLED_WINDOW = (1, 2)
 MISSING_COLS = 6
 # Fitted position of the C correlator against the same fit on its own dumped plane
-# with the lag compensation computed here by a direct float64 sum [px]. The C count
-# comes from a float32 FFT (relative round-off about 1e-6).
+# with the compensation computed here by a direct float64 sum [px]. The C weight
+# comes from a float32 convolution (relative round-off about 1e-6).
 COMPENSATION_MATCH_PX = 1e-4
+# The dumped holed-window plane against the float64 circular correlation of the
+# common-support windows, relative to the plane's peak [-]: float32 FFT round-off.
+PLANE_MATCH_RTOL = 1e-4
 # Adding a uniform pedestal to the valid pixels must not move the vector [px]; the
 # taper-weighted mean over the support removes it before the taper.
 PEDESTAL_COUNTS = 300.0
@@ -163,23 +166,20 @@ def _holed(pair: np.ndarray, frame: int = 1) -> np.ndarray:
     return out
 
 
-def _per_lag_weight(
-    valid: np.ndarray, taper_a: np.ndarray, taper_b: np.ndarray, flip: bool = False
-) -> np.ndarray:
-    """nPx / sum_x sB(x + tau) sA(x), s = taper * valid, by direct float64 sum.
+def _lag_weight(valid: np.ndarray, taper: np.ndarray) -> np.ndarray:
+    """nPx / sum_x s(x + tau) s(x), s = taper * valid, by direct float64 sum.
 
-    Plane index (i, j) is lag (i - N0/2, j - N1/2). ``flip`` uses -tau, the wrong
-    orientation (it matters only when the two tapers differ).
+    With ``valid`` all True this is the full-window compensation nPx / (w conv w);
+    with the window's own support it is a per-lag pair-count compensation, which
+    the correlator does not apply. Plane index (i, j) is lag (i - N0/2, j - N1/2).
     """
     n0, n1 = valid.shape
-    s_a = taper_a.astype(np.float64) * valid
-    s_b = taper_b.astype(np.float64) * valid
+    s_a = taper.astype(np.float64) * valid
+    s_b = s_a
     weight = np.zeros((n0, n1))
     for i in range(n0):
         for j in range(n1):
             ty, tx = i - n0 // 2, j - n1 // 2
-            if flip:
-                ty, tx = -ty, -tx
             ys = slice(max(0, -ty), min(n0, n0 - ty))
             xs = slice(max(0, -tx), min(n1, n1 - tx))
             yb = slice(ys.start + ty, ys.stop + ty)
@@ -238,36 +238,42 @@ def test_no_nan_reaches_the_fft_or_python(lib):
         assert np.isfinite(out[key]).all(), key
 
 
-@pytest.mark.parametrize(
-    ("taper_a", "taper_b", "wrong"),
-    [
-        ("gaussian", "gaussian", "full_window"),
-        ("gaussian", "square", "flipped_lags"),
-    ],
-)
-def test_holed_window_lags_are_compensated_by_their_own_pair_count(
-    lib, taper_a, taper_b, wrong
-):
-    """The C fit of the holed window equals the scalar fit of its dumped plane with the
-    per-lag compensation nPx / (sB conv sA) summed directly here. The full-window
-    compensation (as if no pixel were missing) gives a different answer, and with
-    unequal tapers so does the opposite lag orientation: the check tells them apart."""
-    rc, out = _correlate(lib, _holed(_pair()), taper=taper_a, taper_b=taper_b)
+def test_holed_window_is_correlated_on_its_support_with_the_full_window_weight(lib):
+    """The holed window's dumped plane is the circular correlation of the two windows
+    with the missing pixels set to 0, the taper-weighted mean removed over the
+    support. Its C fit equals the scalar fit of that plane with the full-window
+    compensation nPx / (w conv w); a per-lag pair-count compensation would give a
+    different answer, so the check tells the two apart."""
+    pair = _holed(_pair())
+    rc, out = _correlate(lib, pair)
     assert rc == 0
-    plane = out["planes"][HOLED_WINDOW]
-    valid = np.ones(WINDOW)
-    valid[:, :MISSING_COLS] = 0.0
-    w_a, w_b = _taper(name=taper_a), _taper(name=taper_b)
+    rows, cols = _window_slices(*HOLED_WINDOW)
+    w = _taper().astype(np.float64)
+    a = pair[0, rows, cols].astype(np.float64)
+    b = pair[1, rows, cols].astype(np.float64)
+    valid = np.isfinite(a) & np.isfinite(b)
+    sw = w * valid
+    pa = np.where(
+        valid, (np.nan_to_num(a) - (sw * np.nan_to_num(a)).sum() / sw.sum()) * w, 0
+    )
+    pb = np.where(
+        valid, (np.nan_to_num(b) - (sw * np.nan_to_num(b)).sum() / sw.sum()) * w, 0
+    )
+    ref = np.fft.fftshift(np.fft.ifft2(np.fft.fft2(pb) * np.conj(np.fft.fft2(pa))).real)
+    plane = out["planes"][HOLED_WINDOW].astype(np.float64)
+    scale = plane.max() / ref.max()
+    np.testing.assert_allclose(
+        plane, scale * ref, rtol=0, atol=PLANE_MATCH_RTOL * plane.max()
+    )
     got = (float(out["x"][0, 0][HOLED_WINDOW]), float(out["y"][0, 0][HOLED_WINDOW]))
-    want = _fit(lib, plane, _per_lag_weight(valid, w_a, w_b))
-    if wrong == "full_window":
-        other = _fit(lib, plane, _per_lag_weight(np.ones(WINDOW), w_a, w_b))
-    else:
-        other = _fit(lib, plane, _per_lag_weight(valid, w_a, w_b, flip=True))
+    want = _fit(
+        lib, out["planes"][HOLED_WINDOW], _lag_weight(np.ones(WINDOW), _taper())
+    )
+    per_lag = _fit(lib, out["planes"][HOLED_WINDOW], _lag_weight(valid, _taper()))
     assert np.allclose(got, want, atol=COMPENSATION_MATCH_PX), (got, want)
-    assert max(abs(a - b) for a, b in zip(other, want, strict=True)) > (
+    assert max(abs(p - q) for p, q in zip(per_lag, want, strict=True)) > (
         10 * COMPENSATION_MATCH_PX
-    ), (other, want)
+    ), (per_lag, want)
 
 
 def test_a_pedestal_on_the_valid_pixels_does_not_move_the_vector(lib):
@@ -306,23 +312,6 @@ def test_more_than_a_quarter_missing_is_dropped(lib, extra_missing, dropped):
         assert np.isfinite(x)
 
 
-def test_a_lag_in_reach_without_a_valid_pair_drops_the_window(lib):
-    """8 x 8 window with its top-left 4 x 4 block missing (a quarter, so the fraction
-    rule keeps it): the lag (-4, -4) inside the fit's reach pairs only missing pixels,
-    so the window is dropped. A 3 x 3 block leaves every lag a pair and is kept."""
-    window = (8, 8)
-    centres = np.array([20.5], np.float32)
-    for block, dropped in ((4, True), (3, False)):
-        pair = _pair(shape=(40, 40), shift=(0.4, 0.7))
-        r0 = c0 = int(np.floor(centres[0] - (window[0] - 1) / 2 + 0.5))
-        pair[0, r0 : r0 + block, c0 : c0 + block] = np.nan
-        rc, out = _correlate(
-            lib, pair, centres_x=centres, centres_y=centres, window=window
-        )
-        assert rc == 0
-        assert bool(out["dropped"][0, 0, 0]) is dropped, f"{block} x {block} block"
-
-
 def test_a_constant_support_is_no_signal_not_dropped(lib):
     """A window that is constant over its valid pixels carries no displacement: a
     failed peak, not a missing-data drop."""
@@ -340,26 +329,3 @@ def test_a_constant_support_is_no_signal_not_dropped(lib):
 def test_a_missing_fraction_outside_zero_to_one_is_refused(lib, bad):
     rc, _ = _correlate(lib, _pair(), max_missing=bad)
     assert C_ERROR_NAMES.get(rc, "").startswith("ERROR_BAD_NO_DATA_ARGS"), f"code {rc}"
-
-
-def test_large_windows_use_the_same_compensation(lib):
-    """128 px windows take the scalar transform (no batched codelet that size): the C
-    fit of a holed window still equals the fit with the directly summed compensation."""
-    window = (128, 128)
-    centres = np.array([63.5, 191.5], np.float32)
-    pair = _pair(shape=(256, 256))
-    r0, c0 = (
-        int(np.floor(centres[0] - (window[0] - 1) / 2 + 0.5)),
-        int(np.floor(centres[1] - (window[1] - 1) / 2 + 0.5)),
-    )
-    missing_cols = 20
-    pair[1, r0 : r0 + window[0], c0 : c0 + missing_cols] = np.nan
-    rc, out = _correlate(lib, pair, centres_x=centres, centres_y=centres, window=window)
-    assert rc == 0
-    assert not out["dropped"].any()
-    valid = np.ones(window)
-    valid[:, :missing_cols] = 0.0
-    w = _taper(window)
-    got = (float(out["x"][0, 0, 0, 1]), float(out["y"][0, 0, 0, 1]))
-    want = _fit(lib, out["planes"][0, 1], _per_lag_weight(valid, w, w))
-    assert np.allclose(got, want, atol=COMPENSATION_MATCH_PX), (got, want)

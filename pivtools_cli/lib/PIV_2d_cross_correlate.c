@@ -55,195 +55,23 @@ int bulkxcorr2d_peakfit_batch_available(void) { return peakfit_batch_available()
  * frame, or its stencil (or, on the first pass, the pixel itself) is under the
  * mask. Such a pixel is left out of BOTH windows, so the pair is correlated on
  * the support common to both frames: weight 0 in the taper, the mean and the
- * energy. Each correlation lag tau is then compensated by its own count of
- * valid pixel pairs, the taper-weighted sum over x of sB(x + tau) sA(x) with
- * s = w * valid, in the same nPx / count form as the full-window compensation
- * nPx / (w conv w); with no missing pixel the two are equal. */
-
-/* Largest FFT size the SIMD-batched engine has codelets for; the 192 and 256
- * point transforms exist only as scalar plans. */
-#define PAIR_COUNT_MAX_BATCHED_SIZE 128
-
-/* Transform size M for the pair counts of an N-point window axis: the smallest
- * built size with M >= 3N/2. The supports are zero outside N points, so their
- * circular correlation at size M equals the linear one at every lag |tau| <=
- * M - N; M >= 3N/2 covers the plane's lags, -N/2 .. N/2 - 1. Returns 0 when no
- * built size fits. */
-static int pair_count_size(int n)
-{
-    static const int sizes[] = { 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 256 };
-    for (size_t k = 0; k < sizeof(sizes) / sizeof(sizes[0]); ++k)
-        if (2 * sizes[k] >= 3 * n && codelet_size_ok(sizes[k])) return sizes[k];
-    return 0;
-}
-
-/* Per-thread workspace for the per-lag pair counts: an M0 x M1 FFT plan and its
- * zero-padded inputs, built at the thread's first window with no-data pixels
- * and reused for the rest of the call. The counts of a batch's no-data lanes
- * run in one SIMD-batched transform when the engine has M-point codelets, one
- * lane at a time on a scalar plan otherwise. Only each lane's N0 x N1 block of
- * the pads is ever written, and always in full, so the rest stays zero. */
-typedef struct {
-    codelet_plan_b *pb;          /* batched plan, or NULL */
-    codelet_plan *ps;            /* scalar plan, or NULL */
-    float *padA, *padB, *out;    /* [LANES][M0 M1] (batched) or [M0 M1] */
-    int M0, M1;
-} pair_count_ws;
-
-static void pair_count_ws_free(pair_count_ws *ws)
-{
-    if (ws->pb) codelet_plan_destroy_batched(ws->pb);
-    if (ws->ps) codelet_plan_destroy(ws->ps);
-    free(ws->padA); free(ws->padB); free(ws->out);
-    ws->pb = NULL; ws->ps = NULL; ws->padA = ws->padB = ws->out = NULL;
-}
-
-static unsigned pair_count_ws_init(pair_count_ws *ws, const int *nWindowSize, int lanes)
-{
-    if (ws->pb || ws->ps) return ERROR_NONE;
-    ws->M0 = pair_count_size(nWindowSize[0]);
-    ws->M1 = pair_count_size(nWindowSize[1]);
-    if (!ws->M0 || !ws->M1) return ERROR_NOPLAN;
-    const int bBatched =
-        ws->M0 <= PAIR_COUNT_MAX_BATCHED_SIZE && ws->M1 <= PAIR_COUNT_MAX_BATCHED_SIZE;
-    const size_t n = (size_t)(bBatched ? lanes : 1) * ws->M0 * ws->M1;
-    if (bBatched) ws->pb = codelet_plan_create_batched(ws->M0, ws->M1);
-    else          ws->ps = codelet_plan_create(ws->M0, ws->M1);
-    ws->padA = (float*)calloc(n, sizeof(float));
-    ws->padB = (float*)calloc(n, sizeof(float));
-    ws->out  = (float*)malloc(n * sizeof(float));
-    if (!(ws->pb || ws->ps) || !ws->padA || !ws->padB || !ws->out) {
-        pair_count_ws_free(ws);   /* a later batch retries; never a half-built one */
-        return ERROR_NOMEM;
-    }
-    return ERROR_NONE;
-}
-
-/* Copy support s (N0 x N1) into the top-left block of an M0 x M1 pad. */
-static void pair_count_place(const pair_count_ws *ws, float *pad, const float *s,
-                             const int *nWindowSize)
-{
-    for (int i = 0; i < nWindowSize[0]; ++i)
-        memcpy(&pad[(size_t)i * ws->M1], &s[(size_t)i * nWindowSize[1]],
-               nWindowSize[1] * sizeof(float));
-}
-
-/* The plane's lags from an fftshifted M0 x M1 correlation (zero lag at M/2;
- * plane index i is lag i - N/2). */
-static void pair_count_extract(const pair_count_ws *ws, const float *full, float *fC,
-                               const int *nWindowSize)
-{
-    const int N0 = nWindowSize[0], N1 = nWindowSize[1];
-    const int r0 = ws->M0 / 2 - N0 / 2, c0 = ws->M1 / 2 - N1 / 2;
-    for (int i = 0; i < N0; ++i)
-        memcpy(&fC[(size_t)i * N1], &full[(size_t)(i + r0) * ws->M1 + c0], N1 * sizeof(float));
-}
-
-/* Per-lag compensation of a batch's no-data lanes. For each lane with
- * lane_missing[l], the count C[tau] = sum_x sB(x + tau) sA(x) of its supports
- * (packSA/packSB, s = taper * valid; the linear correlation of the zero-padded
- * supports, oriented like the correlation: slot 0 = B; see pair_count_size)
- * becomes the plane
- * packW[l] = nPx / C, and lane_weight[l] points at it. bSameTaper: one taper for
- * both frames, so C is an autocorrelation and one forward transform serves both
- * slots (bit-identical to the cross form).
- *
- * A lag holds at least one valid pair when its count reaches the smallest
- * single-pair weight of the tapers; half of it (fNoPairCount) sits far above
- * the float FFT round-off of an empty lag. A lane with an empty lag the peak fit
- * can read (the search region widened by the fit patch's half-width) has an
- * undefined correlation there: lane_dropped[l] = 1, and its lane_weight is the
- * shared plane so the fit stays finite (its outputs are overwritten after). An
- * empty lag outside that reach is never read and is NaN, so any future reader
- * fails visibly. */
-static unsigned instant_lane_pair_counts(
-    pair_count_ws *ws, int L_real, int lanes, const int *nWindowSize, int bSameTaper,
-    const float *packSA, const float *packSB, float fNoPairCount,
-    const int *lane_missing, float *packW, const float **lane_weight,
-    const float *fCorrelWeight, int *lane_dropped)
-{
-    const int numel = nWindowSize[0] * nWindowSize[1];
-    int l, any = 0;
-    for (l = 0; l < L_real; ++l) { lane_dropped[l] = 0; any |= lane_missing[l]; }
-    if (!any) return ERROR_NONE;
-    unsigned u = pair_count_ws_init(ws, nWindowSize, lanes);
-    if (u != ERROR_NONE) return u;
-    const size_t numel2 = (size_t)ws->M0 * ws->M1;
-
-    /* Lanes past L_real keep an earlier batch's supports; their counts are
-     * computed and never read. */
-    if (ws->pb) {
-        for (l = 0; l < L_real; ++l) {
-            if (!lane_missing[l]) continue;
-            pair_count_place(ws, &ws->padA[l * numel2], &packSA[(size_t)l * numel], nWindowSize);
-            if (!bSameTaper)
-                pair_count_place(ws, &ws->padB[l * numel2], &packSB[(size_t)l * numel],
-                                 nWindowSize);
-        }
-        if (bSameTaper) {
-            codelet_forward_batch(ws->pb, ws->padA, 0);
-            codelet_emit_power_batch(ws->pb, 0, ws->out);
-        } else {
-            codelet_forward_batch(ws->pb, ws->padB, 0);
-            codelet_forward_batch(ws->pb, ws->padA, 1);
-            codelet_emit_xcorr_batch(ws->pb, ws->out);
-        }
-        for (l = 0; l < L_real; ++l)
-            if (lane_missing[l])
-                pair_count_extract(ws, &ws->out[l * numel2], &packW[(size_t)l * numel],
-                                   nWindowSize);
-    } else {
-        for (l = 0; l < L_real; ++l) {
-            if (!lane_missing[l]) continue;
-            pair_count_place(ws, ws->padA, &packSA[(size_t)l * numel], nWindowSize);
-            if (bSameTaper) {
-                codelet_forward(ws->ps, ws->padA, 0);
-                codelet_emit_power(ws->ps, 0, ws->out);
-            } else {
-                pair_count_place(ws, ws->padB, &packSB[(size_t)l * numel], nWindowSize);
-                codelet_forward(ws->ps, ws->padB, 0);
-                codelet_forward(ws->ps, ws->padA, 1);
-                codelet_emit_xcorr(ws->ps, ws->out);
-            }
-            pair_count_extract(ws, ws->out, &packW[(size_t)l * numel], nWindowSize);
-        }
-    }
-
-    const int nPatchHalf = (PKSIZE_X - 1) / 2;
-    const int r0 = MAX(0, PEAK_SEARCH_LO(nWindowSize[0]) - nPatchHalf);
-    const int r1 = MIN(nWindowSize[0] - 1, PEAK_SEARCH_HI(nWindowSize[0]) + nPatchHalf);
-    const int c0 = MAX(0, PEAK_SEARCH_LO(nWindowSize[1]) - nPatchHalf);
-    const int c1 = MIN(nWindowSize[1] - 1, PEAK_SEARCH_HI(nWindowSize[1]) + nPatchHalf);
-    for (l = 0; l < L_real; ++l) {
-        if (!lane_missing[l]) continue;
-        float *fW = &packW[(size_t)l * numel];
-        for (int r = r0; r <= r1 && !lane_dropped[l]; ++r)
-            for (int c = c0; c <= c1; ++c)
-                if (!(fW[r * nWindowSize[1] + c] >= fNoPairCount)) { lane_dropped[l] = 1; break; }
-        if (lane_dropped[l]) { lane_weight[l] = fCorrelWeight; continue; }
-        int i;  /* MSVC OpenMP: counter declared outside the for-init */
-        #pragma omp simd
-        for (i = 0; i < numel; ++i)
-            fW[i] = fW[i] >= fNoPairCount ? (float)numel / fW[i] : NAN;
-        lane_weight[l] = fW;
-    }
-    return ERROR_NONE;
-}
+ * energy, and 0 in the transformed window. The plane takes the same
+ * compensation nPx / (w conv w) as a full window. A window with more than the
+ * caller's fraction of its pixels missing is not correlated. */
 
 enum missing_prep_result {
-    MISSING_PREP_OK = 0,      /* prepared: windows, energy norm, supports */
+    MISSING_PREP_OK = 0,      /* prepared: windows and energy norm */
     MISSING_PREP_NO_SIGNAL    /* constant or zero-energy over the support */
 };
 
 /* Prepare a window pair with at least one no-data pixel. On MISSING_PREP_OK,
  * pA and pB hold the mean-removed, tapered windows (0 at no-data pixels),
- * *fEnergyNorm is 1/sqrt(E_A E_B) over the support, and sA and sB hold the
- * supports (taper at valid pixels, 0 elsewhere) for the batch's per-lag
- * counts. The loops are branch-free selects so they vectorise; an invalid
- * pixel enters each sum as a zero weight on a finite stand-in value. */
+ * *fEnergyNorm is 1/sqrt(E_A E_B) over the support. The loops
+ * are branch-free selects so they vectorise; an invalid pixel enters each sum
+ * as a zero weight on a finite stand-in value. */
 static enum missing_prep_result instant_prepare_with_missing(
     float *pA, float *pB, const float *fWindowWeightA, const float *fWindowWeightB,
-    int nPxPerWindow, float *sA, float *sB, float *fEnergyNorm)
+    int nPxPerWindow, float *fEnergyNorm)
 {
     int i;
     int iFirst = 0;
@@ -280,8 +108,6 @@ static enum missing_prep_result instant_prepare_with_missing(
         const float a = bValid ? pA[i] : fMeanA, b = bValid ? pB[i] : fMeanB;
         pA[i] = (a - fMeanA) * wa;
         pB[i] = (b - fMeanB) * wb;
-        sA[i] = wa;
-        sB[i] = wb;
     }
 
     float fEnergyA = 0.0f, fEnergyB = 0.0f;
@@ -322,22 +148,6 @@ static void instant_write_no_signal(
     }
 }
 
-/* Overwrite the outputs of the batch's lanes dropped for missing data (see
- * instant_lane_pair_counts) with the failed-peak sentinel, and flag them. */
-static void instant_write_dropped_lanes(
-    int L_real, const int *lane_dropped, const int *lane_idx, const int *lane_n,
-    const int *lane_win, int nPeaks, int nWindowsTotal, int nPxPerWindow,
-    float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
-    float *fPkRatio, float *fCorrelPlane_Out, unsigned char *nNoDataDropped)
-{
-    for (int l = 0; l < L_real; ++l) {
-        if (!lane_dropped[l]) continue;
-        instant_write_no_signal(lane_n[l], lane_win[l], nPeaks, nWindowsTotal, nPxPerWindow,
-            fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out);
-        nNoDataDropped[lane_idx[l]] = 1;
-    }
-}
-
 /* Post-process one finished correlation lane (instantaneous path): optional
  * raw-plane copy-out, and peak fit + output writes (the fitter applies the
  * correlation-plane weighting to its 5x5 patch internally).
@@ -346,7 +156,7 @@ static void instant_write_dropped_lanes(
  * `plane` is one window's correlation surface (length nPxPerWindow). */
 static void instant_postprocess_lane(
     float *plane, int idx, int n, int iWindowIdx, float fEnergyNorm,
-    const float *fLaneWeight, const int *nWindowSize,
+    const float *fCorrelWeight, const int *nWindowSize,
     int nPeaks, int iPeakFinder, int nWindowsTotal, int nPxPerWindow,
     float *fPeakLoc, float *fStd,
     float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
@@ -369,10 +179,10 @@ static void instant_postprocess_lane(
     /* Peak finder */
     if (g_kernel_timing) {
         double t_mark = omp_get_wtime();
-        lsqpeaklocate_lm(plane, nWindowSize, fPeakLoc, nPeaks, iPeakFinder, fStd, fLaneWeight);
+        lsqpeaklocate_lm(plane, nWindowSize, fPeakLoc, nPeaks, iPeakFinder, fStd, fCorrelWeight);
         *t_fit += omp_get_wtime() - t_mark;
     } else {
-        lsqpeaklocate_lm(plane, nWindowSize, fPeakLoc, nPeaks, iPeakFinder, fStd, fLaneWeight);
+        lsqpeaklocate_lm(plane, nWindowSize, fPeakLoc, nPeaks, iPeakFinder, fStd, fCorrelWeight);
     }
 
     /* Peak detectability (PIVware SNR type 2) on the raw plane — one
@@ -406,7 +216,7 @@ static void instant_flush_batch(
     codelet_plan_b *pb, int L_real, int numel,
     const float *packB, const float *packA, float *packC,
     const int *lane_idx, const int *lane_n, const int *lane_win, const float *lane_enorm,
-    const float *const *lane_weight, const int *nWindowSize,
+    const float *fCorrelWeight, const int *nWindowSize,
     int nPeaks, int iPeakFinder, int nWindowsTotal, int nPxPerWindow,
     float *fPeakLoc, float *fStd,
     float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
@@ -448,10 +258,10 @@ static void instant_flush_batch(
 
         if (g_kernel_timing) {
             double t_mark = omp_get_wtime();
-            lsqpeaklocate_lm_batch(packC, L_real, nWindowSize, iPeakFinder, ploc, pstd, lane_weight);
+            lsqpeaklocate_lm_batch(packC, L_real, nWindowSize, iPeakFinder, ploc, pstd, fCorrelWeight);
             *t_fit += omp_get_wtime() - t_mark;
         } else {
-            lsqpeaklocate_lm_batch(packC, L_real, nWindowSize, iPeakFinder, ploc, pstd, lane_weight);
+            lsqpeaklocate_lm_batch(packC, L_real, nWindowSize, iPeakFinder, ploc, pstd, fCorrelWeight);
         }
 
         for (int l = 0; l < L_real; ++l) {
@@ -480,107 +290,10 @@ static void instant_flush_batch(
     for (int l = 0; l < L_real; ++l) {
         instant_postprocess_lane(
             &packC[(size_t)l * numel], lane_idx[l], lane_n[l], lane_win[l], lane_enorm[l],
-            lane_weight[l], nWindowSize, nPeaks, iPeakFinder,
+            fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
             nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
             fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out, t_fit);
     }
-}
-
-/* One stream of SIMD lanes of the instantaneous correlator: prepared windows
- * queue here until LANES are ready, then run through one batched FFT and fit.
- * Windows with no-data pixels have their own stream, so a batch's per-lag
- * counts (one batched 2N transform) serve LANES such windows; the full-window
- * stream never computes counts. Each lane is computed independently of the
- * others in the batched FFT and fitter, so which lanes share a batch does not
- * change any window's result. */
-typedef struct {
-    float *packA, *packB, *packC;
-    int *lane_idx, *lane_n, *lane_win;
-    float *lane_enorm;
-    const float **lane_weight;
-    int *lane_missing, *lane_dropped;   /* lane_missing is 1 in the no-data stream */
-    float *packSA, *packSB, *packW;     /* no-data stream only */
-    int count;
-} lane_stream;
-
-static int lane_stream_alloc(lane_stream *st, int lanes, int numel, int bNoData)
-{
-    memset(st, 0, sizeof(*st));
-    const size_t pack = (size_t)lanes * numel * sizeof(float);
-    st->packA = (float*)malloc(pack);
-    st->packB = (float*)malloc(pack);
-    st->packC = (float*)malloc(pack);
-    st->lane_idx = (int*)malloc(lanes * sizeof(int));
-    st->lane_n = (int*)malloc(lanes * sizeof(int));
-    st->lane_win = (int*)malloc(lanes * sizeof(int));
-    st->lane_enorm = (float*)malloc(lanes * sizeof(float));
-    st->lane_weight = (const float**)malloc(lanes * sizeof(const float*));
-    st->lane_missing = (int*)malloc(lanes * sizeof(int));
-    st->lane_dropped = (int*)calloc(lanes, sizeof(int));
-    int ok = st->packA && st->packB && st->packC && st->lane_idx && st->lane_n &&
-             st->lane_win && st->lane_enorm && st->lane_weight && st->lane_missing &&
-             st->lane_dropped;
-    if (bNoData) {
-        st->packSA = (float*)malloc(pack);
-        st->packSB = (float*)malloc(pack);
-        st->packW = (float*)malloc(pack);
-        ok = ok && st->packSA && st->packSB && st->packW;
-    }
-    if (ok) for (int l = 0; l < lanes; ++l) st->lane_missing[l] = bNoData;
-    return ok;
-}
-
-static void lane_stream_free(lane_stream *st)
-{
-    free(st->packA); free(st->packB); free(st->packC);
-    free(st->lane_idx); free(st->lane_n); free(st->lane_win); free(st->lane_enorm);
-    free((void*)st->lane_weight); free(st->lane_missing); free(st->lane_dropped);
-    free(st->packSA); free(st->packSB); free(st->packW);
-}
-
-/* The constant arguments of one bulkxcorr2d call that every flush needs. */
-typedef struct {
-    const float *fCorrelWeight;
-    const int *nWindowSize;
-    int nPeaks, iPeakFinder, nWindowsTotal, nPxPerWindow, peakfit_impl, bSameTaper;
-    float fNoPairCount;
-    float *fPkLocX, *fPkLocY, *fPkHeight, *fSx, *fSy, *fSxy, *fPkRatio, *fCorrelPlane_Out;
-    unsigned char *nNoDataDropped;
-} instant_call;
-
-/* Correlate and fit the stream's queued lanes (zero-padding the unused lanes of
- * a partial batch), computing the no-data stream's per-lag counts first and
- * writing its dropped lanes after. Returns a C error code. */
-static unsigned instant_flush_stream(
-    const instant_call *c, lane_stream *st, int lanes, codelet_plan_b *pb,
-    pair_count_ws *count_ws, float *fPeakLoc, float *fStd, double *t_fft, double *t_fit)
-{
-    const int L = st->count, numel = c->nPxPerWindow;
-    unsigned u = ERROR_NONE;
-    if (L == 0) return ERROR_NONE;
-    if (L < lanes) {
-        memset(&st->packA[(size_t)L * numel], 0, (size_t)(lanes - L) * numel * sizeof(float));
-        memset(&st->packB[(size_t)L * numel], 0, (size_t)(lanes - L) * numel * sizeof(float));
-    }
-    if (st->packW) {
-        u = instant_lane_pair_counts(count_ws, L, lanes, c->nWindowSize, c->bSameTaper,
-            st->packSA, st->packSB, c->fNoPairCount, st->lane_missing, st->packW,
-            st->lane_weight, c->fCorrelWeight, st->lane_dropped);
-        if (u != ERROR_NONE) { st->count = 0; return u; }
-    }
-    instant_flush_batch(pb, L, numel, st->packB, st->packA, st->packC,
-        st->lane_idx, st->lane_n, st->lane_win, st->lane_enorm,
-        st->lane_weight, c->nWindowSize, c->nPeaks, c->iPeakFinder,
-        c->nWindowsTotal, c->nPxPerWindow, fPeakLoc, fStd,
-        c->fPkLocX, c->fPkLocY, c->fPkHeight, c->fSx, c->fSy, c->fSxy, c->fPkRatio,
-        c->fCorrelPlane_Out, c->peakfit_impl, t_fft, t_fit);
-    if (st->packW)
-        instant_write_dropped_lanes(L, st->lane_dropped, st->lane_idx, st->lane_n,
-            st->lane_win, c->nPeaks, c->nWindowsTotal, c->nPxPerWindow, c->fPkLocX,
-            c->fPkLocY, c->fPkHeight, c->fSx, c->fSy, c->fSxy, c->fPkRatio,
-            c->fCorrelPlane_Out, c->nNoDataDropped);
-    st->count = 0;
-    return ERROR_NONE;
 }
 
 unsigned char bulkxcorr2d(
@@ -590,27 +303,17 @@ const float *fWinCtrsX, const float *fWinCtrsY, const int *nWindows,
 const float *fWindowWeightA,
 const float *fWindowWeightB, const int *nWindowSize, int nPeaks, int iPeakFinder,
 float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
-float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned char *nNoDataDropped)
+float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned char *bDroppedNoData)
 {
     int nWindowsTotal = nWindows[0] * nWindows[1];
     int nPxPerWindow = nWindowSize[0] * nWindowSize[1];
     unsigned uError = ERROR_NONE;
 
     /* Windows with no-data pixels: more than this many are dropped and flagged
-     * in nNoDataDropped. */
-    if (!(fMaxMissingFraction >= 0.0f && fMaxMissingFraction < 1.0f) || !nNoDataDropped)
+     * in bDroppedNoData. */
+    if (!(fMaxMissingFraction >= 0.0f && fMaxMissingFraction < 1.0f) || !bDroppedNoData)
         return ERROR_BAD_NO_DATA_ARGS;
     const int nMaxMissing = (int)floorf(fMaxMissingFraction * (float)nPxPerWindow);
-    const int bSameTaper =
-        memcmp(fWindowWeightA, fWindowWeightB, (size_t)nPxPerWindow * sizeof(float)) == 0;
-    /* Half the smallest single-pair weight of the two tapers: a per-lag count
-     * below it has no valid pixel pair (instant_lane_pair_counts). */
-    float fMinWeightA = fWindowWeightA[0], fMinWeightB = fWindowWeightB[0];
-    for (int i = 1; i < nPxPerWindow; ++i) {
-        fMinWeightA = MIN(fMinWeightA, fWindowWeightA[i]);
-        fMinWeightB = MIN(fMinWeightB, fWindowWeightB[i]);
-    }
-    const float fNoPairCount = 0.5f * fMinWeightA * fMinWeightB;
 
     /* sum(w) of each taper, the denominator of the instantaneous windows'
      * taper-weighted mean. It depends only on the taper, so it is summed once
@@ -662,38 +365,41 @@ float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned ch
     /* Flattened parallel loop over all windows in all images. Stage B: each
      * thread accumulates valid windows into a SIMD batch (one window per lane);
      * a full batch of LANES is cross-correlated in one call, then each lane is
-     * post-processed. Windows with no-data pixels queue in a second stream (see
-     * lane_stream). The final partial batches are zero-padded so every window
-     * goes through the identical batched path (no scalar-tail numerical seam). */
+     * post-processed. Each lane is computed independently of the others in the
+     * batched FFT and fitter, so which windows share a batch does not change
+     * any window's result. The final partial batch is zero-padded so every
+     * window goes through the identical batched path (no scalar-tail numerical
+     * seam). */
     #pragma omp parallel \
         default(none) \
         shared(fImageA_stack, fImageB_stack, fMask, nImageSize, N_images, \
                fWinCtrsX, fWinCtrsY, nWindows, fCorrelWeight, fWindowWeightA, fWindowWeightB, nWindowSize, \
                nPeaks, iPeakFinder, fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out, nPxPerWindow, nWindowsTotal, total_windows, peakfit_impl, \
-               fSumWeightA, fSumWeightB, nMaxMissing, nNoDataDropped, bSameTaper, fNoPairCount) \
+               fSumWeightA, fSumWeightB, nMaxMissing, bDroppedNoData) \
         reduction(|:uError) reduction(+:t_fft_red,t_fit_red)
     {
         const int LANES = codelet_lanes();
         const int numel = nPxPerWindow;
-        const instant_call call = {
-            fCorrelWeight, nWindowSize, nPeaks, iPeakFinder, nWindowsTotal,
-            nPxPerWindow, peakfit_impl, bSameTaper, fNoPairCount, fPkLocX, fPkLocY, fPkHeight, fSx, fSy,
-            fSxy, fPkRatio, fCorrelPlane_Out, nNoDataDropped };
 
         codelet_plan_b *pb = codelet_plan_create_batched(nWindowSize[0], nWindowSize[1]);
+        float *packA = (float*)malloc((size_t)LANES * numel * sizeof(float));
+        float *packB = (float*)malloc((size_t)LANES * numel * sizeof(float));
+        float *packC = (float*)malloc((size_t)LANES * numel * sizeof(float));
         float *fStd     = (float*)malloc(3 * nPeaks * sizeof(float));
         float *fPeakLoc = (float*)malloc(3 * nPeaks * sizeof(float));
-        lane_stream full, nodata;
-        const int bFull = lane_stream_alloc(&full, LANES, numel, 0);
-        const int bNoData = lane_stream_alloc(&nodata, LANES, numel, 1);
-        pair_count_ws count_ws = { NULL, NULL, NULL, NULL, NULL, 0, 0 };
+        int   *lane_idx = (int*)malloc(LANES * sizeof(int));
+        int   *lane_n   = (int*)malloc(LANES * sizeof(int));
+        int   *lane_win = (int*)malloc(LANES * sizeof(int));
+        float *lane_enorm = (float*)malloc(LANES * sizeof(float));
 
         /* Every thread enters the worksharing loop even when its scratch could
          * not be allocated (it then skips its windows): a thread that left the
          * region early would leave the others waiting at the loop's barrier. */
-        const int bReady = pb && fStd && fPeakLoc && bFull && bNoData;
+        const int bReady = pb && packA && packB && packC && fStd && fPeakLoc &&
+                           lane_idx && lane_n && lane_win && lane_enorm;
         if (!bReady) uError = ERROR_NOMEM;
 
+        int batch = 0;
         int idx;  /* MSVC OpenMP needs the counter declared outside the for-init */
 
         #pragma omp for schedule(static)
@@ -716,11 +422,9 @@ float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned ch
             int col_min = (int)floor(fWinCtrsX[ii] - ((float)nWindowSize[1]-1.0)/2.0 + 0.5);
             if(row_min < 0 || col_min < 0 || row_min + nWindowSize[0] > nImageSize[0] || col_min + nWindowSize[1] > nImageSize[1]) continue;
 
-            /* Extract this valid window into the full-window stream's next lane;
-             * a window with no-data pixels moves to the no-data stream. */
-            lane_stream *st = &full;
-            float *pA = &full.packA[(size_t)full.count * numel];
-            float *pB = &full.packB[(size_t)full.count * numel];
+            /* Extract this valid window into the batch's next lane. */
+            float *pA = &packA[(size_t)batch * numel];
+            float *pB = &packB[(size_t)batch * numel];
             for(int i = 0; i < nWindowSize[0]; ++i)
                 for(int j = 0; j < nWindowSize[1]; ++j)
                 {
@@ -743,18 +447,11 @@ float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned ch
                 if (nMissing > nMaxMissing) {
                     instant_write_no_signal(n, iWindowIdx, nPeaks, nWindowsTotal, nPxPerWindow,
                         fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out);
-                    nNoDataDropped[idx] = 1;
+                    bDroppedNoData[idx] = 1;
                     continue;
                 }
-                st = &nodata;
-                float *qA = &nodata.packA[(size_t)nodata.count * numel];
-                float *qB = &nodata.packB[(size_t)nodata.count * numel];
-                memcpy(qA, pA, (size_t)numel * sizeof(float));
-                memcpy(qB, pB, (size_t)numel * sizeof(float));
                 if (instant_prepare_with_missing(
-                        qA, qB, fWindowWeightA, fWindowWeightB, nPxPerWindow,
-                        &nodata.packSA[(size_t)nodata.count * numel],
-                        &nodata.packSB[(size_t)nodata.count * numel],
+                        pA, pB, fWindowWeightA, fWindowWeightB, nPxPerWindow,
                         &fEnergyNorm) != MISSING_PREP_OK) {
                     instant_write_no_signal(n, iWindowIdx, nPeaks, nWindowsTotal, nPxPerWindow,
                         fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out);
@@ -830,29 +527,39 @@ float *fPkRatio, float *fCorrelPlane_Out, float fMaxMissingFraction, unsigned ch
                 fEnergyNorm = 1.0f / (sqrtf(fEnergyA) * sqrtf(fEnergyB));
             }
 
-            st->lane_idx[st->count]    = idx;
-            st->lane_n[st->count]      = n;
-            st->lane_win[st->count]    = iWindowIdx;
-            st->lane_enorm[st->count]  = fEnergyNorm;
-            st->lane_weight[st->count] = fCorrelWeight;
-            st->count++;
+            lane_idx[batch]   = idx;
+            lane_n[batch]     = n;
+            lane_win[batch]   = iWindowIdx;
+            lane_enorm[batch] = fEnergyNorm;
+            batch++;
 
-            if (st->count == LANES)
-                uError |= instant_flush_stream(&call, st, LANES, pb, &count_ws,
-                    fPeakLoc, fStd, &t_fft_red, &t_fit_red);
+            if (batch == LANES) {
+                instant_flush_batch(pb, LANES, numel, packB, packA, packC,
+                    lane_idx, lane_n, lane_win, lane_enorm,
+                    fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
+                    nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
+                    fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out,
+                    peakfit_impl, &t_fft_red, &t_fit_red);
+                batch = 0;
+            }
         }
 
-        /* Tails: the partial batches of both streams. */
-        if (bReady && !uError) uError |= instant_flush_stream(&call, &full, LANES, pb,
-            &count_ws, fPeakLoc, fStd, &t_fft_red, &t_fit_red);
-        if (bReady && !uError) uError |= instant_flush_stream(&call, &nodata, LANES, pb,
-            &count_ws, fPeakLoc, fStd, &t_fft_red, &t_fit_red);
+        /* Tail: zero-pad the partial batch's unused lanes, process real lanes. */
+        if (bReady && batch > 0 && !uError) {
+            memset(&packA[(size_t)batch * numel], 0, (size_t)(LANES - batch) * numel * sizeof(float));
+            memset(&packB[(size_t)batch * numel], 0, (size_t)(LANES - batch) * numel * sizeof(float));
+            instant_flush_batch(pb, batch, numel, packB, packA, packC,
+                lane_idx, lane_n, lane_win, lane_enorm,
+                fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
+                nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
+                fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out,
+                peakfit_impl, &t_fft_red, &t_fit_red);
+        }
 
         if (pb) codelet_plan_destroy_batched(pb);
+        free(packA); free(packB); free(packC);
         free(fStd); free(fPeakLoc);
-        lane_stream_free(&full);
-        lane_stream_free(&nodata);
-        pair_count_ws_free(&count_ws);
+        free(lane_idx); free(lane_n); free(lane_win); free(lane_enorm);
     }
 
     free(fCorrelWeight);
@@ -1257,6 +964,14 @@ unsigned char bulkxcorr2d_accumulate_triple(
                 int nMissing = 0;
                 for (int i = 0; i < numel; ++i)
                     nMissing += (fRawA[i] != fRawA[i]) | (fRawB[i] != fRawB[i]);
+                /* No pixel of the window valid in both frames: the pair has no
+                 * valid pixel pair at any lag. It adds nothing to the window's
+                 * sums and takes no lane (its buffers would be all zero), and
+                 * the window, all of it missing, is dropped as too little data
+                 * by the caller. Every mean weight is positive (square or
+                 * gaussian taper, all-ones single-mode sum window), so a pair
+                 * with a valid pixel has positive weight sums below. */
+                if (nMissing == numel) continue;
 
                 float mAB_B = 0.0f, mAuto_A = 0.0f, mAuto_B = 0.0f;
                 if (bMeanSubtract && nMissing == 0) {
@@ -1281,11 +996,9 @@ unsigned char bulkxcorr2d_accumulate_triple(
                         wAuto_A += fAutoWeightA[i];
                         wAuto_B += fAutoWeightB[i];
                     }
-                    /* With no weighted valid pixel every buffer entry below is
-                     * 0 whatever the mean, so an empty support's mean is 0. */
-                    mAB_B  = wAB_B  > 0.0f ? sAB_B  / wAB_B  : 0.0f;
-                    mAuto_A = wAuto_A > 0.0f ? sAuto_A / wAuto_A : 0.0f;
-                    mAuto_B = wAuto_B > 0.0f ? sAuto_B / wAuto_B : 0.0f;
+                    mAB_B  = sAB_B  / wAB_B;
+                    mAuto_A = sAuto_A / wAuto_A;
+                    mAuto_B = sAuto_B / wAuto_B;
                 }
 
                 /* Fill the four pre-weighted lane buffers (slot/weight layout

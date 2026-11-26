@@ -19,7 +19,12 @@ from loguru import logger
 from pivtools_core.config import ACTIVE_PATHS_ENV, Config
 from pivtools_core.image_handling.load_images import load_mask_for_camera
 from pivtools_core.run_errors import FAILURE_LINE_PREFIX
-from pivtools_core.run_manifest import code_version, plan_run_units, preflight
+from pivtools_core.run_manifest import (
+    code_identity,
+    plan_run_units,
+    preflight,
+    refuse_overlong_output_paths,
+)
 from pivtools_core.validation import require_processing_options
 
 # How refusals name the dataset checkboxes of the GUI's Run PIV tab.
@@ -116,11 +121,14 @@ def require_piv_job_inputs(
        (``require_processing_options``): a removed or misspelt taper, warp
        kernel or infill method, or an unknown filter type
        (``ProcessingOptionError``), or an unknown mode.
-    4. For an ensemble resume (``ensemble_piv.resume_from_pass`` above 0), the
+    4. On Windows with long paths off, the longest path the job would write in
+       each output folder (``run_manifest.refuse_overlong_output_paths``):
+       ``RunRefused`` naming every path over 259 characters.
+    5. For an ensemble resume (``ensemble_piv.resume_from_pass`` above 0), the
        job's own output-folder preflight (``run_manifest.preflight``), which only
-       reads: ``CodeVersionChanged`` when the saved passes came from another
-       PIVTOOLs version and ``allow_code_change`` is False, ``RunRefused`` for
-       any other refusal.
+       reads: ``CodeVersionChanged`` when the saved passes came from other code
+       (another PIVTOOLs version, or another git commit of the checkout) and
+       ``allow_code_change`` is False, ``RunRefused`` for any other refusal.
 
     The checks cover the same datasets, the ones the job will process. All these
     errors are bad input, answered 400 with their message
@@ -132,14 +140,16 @@ def require_piv_job_inputs(
     cfg.require_frame_pairs(paths)
     for path_idx, camera in job_units(cfg, active_paths):
         load_mask_for_camera(camera, cfg, source_path_idx=path_idx)
+    units = plan_run_units(cfg, mode, paths=paths)
+    refuse_overlong_output_paths(cfg, mode, units)
     if mode == "ensemble" and cfg.ensemble_resume_from_pass > 0:
         preflight(
-            plan_run_units(cfg, "ensemble", paths=paths),
+            units,
             mode="ensemble",
             resume_from_pass=cfg.ensemble_resume_from_pass,
             overwrite=False,
             num_passes=cfg.ensemble_num_passes,
-            version=code_version(),
+            code=code_identity(),
             allow_code_change=allow_code_change,
         )
 

@@ -4,8 +4,9 @@ Every PIV output folder (one dataset, one camera, one mode) carries
 ``run_manifest.json``. These tests pin, without running PIV:
 
 - the refusal table a new run applies to its output folders before writing,
-  including the package version a resume must share (unless allowed) and the
-  live run it must not disturb;
+  including the code identity (package version, and git commit when run from a
+  checkout) a resume must share unless allowed, and the live run it must not
+  disturb;
 - which config keys (and mask files) decide a refusal, and that the differing
   key is named;
 - the one clear function behind the CLI ``--overwrite`` and the GUI dialog;
@@ -18,7 +19,9 @@ Every PIV output folder (one dataset, one camera, one mode) carries
 from __future__ import annotations
 
 import json
+import logging
 import os
+import pickle
 import socket
 import subprocess
 import sys
@@ -35,12 +38,15 @@ from pivtools_core import UNKNOWN_VERSION
 from pivtools_core.run_errors import CodeVersionChanged, RunFailed, RunRefused
 from pivtools_core.run_manifest import (
     MANIFEST_NAME,
+    CodeIdentity,
+    CodeIdentityError,
     ManifestError,
     RunUnit,
     UnfinishedRunError,
     check_output_dir,
+    checkout_commit,
     clear_run_output,
-    code_version,
+    code_identity,
     config_hash,
     fail_current_unit,
     hashed_config,
@@ -54,7 +60,9 @@ from pivtools_core.run_manifest import (
 )
 
 NUM_PASSES = 4
-VERSION = "1.0"
+COMMIT_A = "a" * 40
+COMMIT_B = "b" * 40
+CODE = CodeIdentity("1.0", COMMIT_A)
 
 
 def _payload(**over) -> dict:
@@ -85,7 +93,7 @@ def _manifest(
     status: str,
     payload: dict,
     passes: int | None = 0,
-    version: str = VERSION,
+    code: CodeIdentity = CODE,
     live: bool = False,
 ) -> None:
     """A schema-valid manifest plus one result file, as a run leaves them.
@@ -99,7 +107,7 @@ def _manifest(
     write_manifest(
         out,
         {
-            "schema": 3,
+            "schema": 4,
             "status": status,
             "mode": "ensemble",
             "camera": 1,
@@ -114,7 +122,8 @@ def _manifest(
             "error": "ValueError: boom" if status == "failed" else None,
             "passes_completed": passes,
             "resumed_from_pass": None,
-            "pivtools_version": version,
+            "pivtools_version": code.version,
+            "pivtools_commit": code.commit,
             "pid": pid,
             "hostname": socket.gethostname(),
             "process_started": started,
@@ -127,7 +136,7 @@ def _check(
     out: Path,
     mode: str,
     resume: int,
-    version: str = VERSION,
+    code: CodeIdentity = CODE,
     allow_code_change: bool = False,
 ) -> str:
     return check_output_dir(
@@ -136,7 +145,7 @@ def _check(
         payload=_payload(),
         resume_from_pass=resume,
         num_passes=NUM_PASSES,
-        version=version,
+        code=code,
         allow_code_change=allow_code_change,
     )
 
@@ -210,25 +219,194 @@ def test_the_resume_hint_never_names_a_pass_past_the_last(tmp_path):
         _check(out, "ensemble", 0)
 
 
-# ---------------------------------------------------------------- code version
+# ---------------------------------------------------------------- code identity
 
 
-def test_a_resume_on_another_version_is_refused_without_the_allow_flag(tmp_path):
-    """The refusal says how to allow it; it names neither version."""
+def _git(cwd: Path, *args: str) -> str:
+    """Run git in ``cwd``: the tests' own ground truth for a checkout's commit."""
+    done = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+def _checkout(root: Path) -> str:
+    """A git checkout at ``root`` holding a package folder; returns its HEAD."""
+    (root / "pivtools_core").mkdir(parents=True)
+    (root / "pivtools_core" / "__init__.py").write_text("", encoding="utf-8")
+    _git(root, "init", "-q")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "c")
+    return _git(root, "rev-parse", "HEAD")
+
+
+def test_a_checkout_reports_its_head_commit(tmp_path):
+    head = _checkout(tmp_path / "repo")
+    assert checkout_commit(tmp_path / "repo") == head
+
+
+def test_a_linked_worktree_reports_its_own_head(tmp_path):
+    """A worktree's ``.git`` is a file naming the main repository, not a folder."""
+    _checkout(tmp_path / "repo")
+    worktree = tmp_path / "wt"
+    _git(tmp_path / "repo", "worktree", "add", "-q", "-b", "side", str(worktree))
+    (worktree / "x.txt").write_text("x", encoding="utf-8")
+    _git(worktree, "add", "x.txt")
+    _git(worktree, "commit", "-q", "-m", "side")
+    assert (worktree / ".git").is_file()
+    assert checkout_commit(worktree) == _git(worktree, "rev-parse", "HEAD")
+    assert checkout_commit(worktree) != checkout_commit(tmp_path / "repo")
+
+
+def test_a_package_outside_any_checkout_has_no_commit(tmp_path):
+    """A pip-installed package: its site-packages folder is no git checkout."""
+    site = tmp_path / "site-packages"
+    (site / "pivtools_core").mkdir(parents=True)
+    assert checkout_commit(site) is None
+
+
+def test_a_package_installed_inside_another_checkout_has_no_commit(tmp_path):
+    """A virtual environment inside a checkout holds an installed copy, not its code."""
+    _checkout(tmp_path / "repo")
+    site = tmp_path / "repo" / "env" / "Lib" / "site-packages"
+    (site / "pivtools_core").mkdir(parents=True)
+    assert checkout_commit(site) is None
+
+
+def test_a_checkout_git_cannot_read_is_an_error(tmp_path):
+    root = tmp_path / "broken"
+    root.mkdir()
+    (root / ".git").write_text("gitdir: nowhere\n", encoding="utf-8")
+    with pytest.raises(CodeIdentityError, match="broken"):
+        checkout_commit(root)
+
+
+def test_a_checkout_on_a_machine_without_git_is_an_error(tmp_path, monkeypatch):
+    _checkout(tmp_path / "repo")
+    monkeypatch.setattr(run_manifest, "GIT_EXECUTABLE", "git-not-installed-here")
+    with pytest.raises(CodeIdentityError, match="git-not-installed-here"):
+        checkout_commit(tmp_path / "repo")
+
+
+def test_git_pointed_at_another_repository_is_an_error(tmp_path, monkeypatch):
+    """GIT_DIR and GIT_WORK_TREE in the environment would report another tree's commit."""
+    _checkout(tmp_path / "repo")
+    _checkout(tmp_path / "other")
+    monkeypatch.setenv("GIT_DIR", str(tmp_path / "other" / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(tmp_path / "other"))
+    with pytest.raises(CodeIdentityError, match="other"):
+        checkout_commit(tmp_path / "repo")
+
+
+def test_a_work_tree_path_that_cannot_be_resolved_is_an_error(tmp_path, monkeypatch):
+    """An MSYS git on Windows can print ``/c/...`` paths that Windows cannot open."""
+    _checkout(tmp_path / "repo")
+    msys_path = "/c/no/such/msys/work/tree"
+
+    def msys_git(command, **kwargs):
+        return subprocess.CompletedProcess(
+            command, 0, stdout=f"{msys_path}\n{'a' * 40}\n", stderr=""
+        )
+
+    monkeypatch.setattr(run_manifest.subprocess, "run", msys_git)
+    with pytest.raises(CodeIdentityError) as refusal:
+        checkout_commit(tmp_path / "repo")
+    assert msys_path in str(refusal.value)
+    assert str(tmp_path / "repo") in str(refusal.value)
+
+
+def test_the_running_code_is_its_version_and_its_checkout_commit():
+    import pivtools_core
+    from pivtools_core import __version__
+
+    root = Path(pivtools_core.__file__).resolve().parent.parent
+    code = code_identity()
+    assert code.version == __version__
+    if (root / ".git").exists():
+        assert code.commit == _git(root, "rev-parse", "HEAD")
+    else:
+        assert code.commit is None
+
+
+@pytest.mark.parametrize(
+    ("code", "shown"),
+    [
+        (CodeIdentity("0.7.0", "a1b2c3d" + "0" * 33), "0.7.0 (a1b2c3d)"),
+        (CodeIdentity("0.7.0", None), "0.7.0"),
+    ],
+)
+def test_code_identity_is_shown_as_version_and_short_commit(code, shown):
+    assert code.display == shown
+
+
+PIP_1_0 = CodeIdentity("1.0", None)
+UNKNOWN_A = CodeIdentity(UNKNOWN_VERSION, COMMIT_A)
+
+
+@pytest.mark.parametrize(
+    ("saved", "running", "changed"),
+    [
+        (CODE, CODE, False),
+        (CODE, CodeIdentity("1.0", COMMIT_B), True),
+        (PIP_1_0, CODE, True),
+        (CODE, PIP_1_0, True),
+        (PIP_1_0, PIP_1_0, False),
+        (PIP_1_0, CodeIdentity("1.1", None), True),
+        (CODE, CodeIdentity("1.1", COMMIT_A), True),
+        (UNKNOWN_A, UNKNOWN_A, True),
+        (CodeIdentity(UNKNOWN_VERSION, None), PIP_1_0, True),
+        (PIP_1_0, CodeIdentity(UNKNOWN_VERSION, None), True),
+    ],
+    ids=[
+        "same-commit",
+        "commits-differ",
+        "commit-only-now",
+        "commit-only-before",
+        "pip-same-version",
+        "pip-versions-differ",
+        "versions-differ-same-commit",
+        "unknown-version-both",
+        "unknown-version-before",
+        "unknown-version-now",
+    ],
+)
+def test_a_resume_is_refused_exactly_when_the_code_changed(
+    tmp_path, saved, running, changed
+):
+    """Changed: versions differ, commits differ, only one side has a commit, or a
+    version is the unidentified one of a source tree that is not installed."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _payload(), passes=2, code=saved)
+    if changed:
+        with pytest.raises(CodeVersionChanged):
+            _check(out, "ensemble", 2, code=running)
+        assert _check(out, "ensemble", 2, code=running, allow_code_change=True) == (
+            "resume"
+        )
+    else:
+        assert _check(out, "ensemble", 2, code=running) == "resume"
+
+
+def test_the_refusal_names_the_old_and_new_code_and_how_to_allow_it(tmp_path):
     out = _unit_dir(tmp_path)
     out.mkdir(parents=True)
     _manifest(out, "failed", _payload(), passes=2)
-    with pytest.raises(CodeVersionChanged, match="--allow-code-change") as info:
-        _check(out, "ensemble", 2, version="1.1")
-    assert "1.0" not in str(info.value) and "1.1" not in str(info.value)
-
-
-def test_a_resume_on_another_version_runs_with_the_allow_flag(tmp_path):
-    out = _unit_dir(tmp_path)
-    out.mkdir(parents=True)
-    _manifest(out, "failed", _payload(), passes=2)
-    decision = _check(out, "ensemble", 2, version="1.1", allow_code_change=True)
-    assert decision == "resume"
+    with pytest.raises(CodeVersionChanged) as info:
+        _check(out, "ensemble", 2, code=CodeIdentity("1.0", COMMIT_B))
+    exc = info.value
+    assert (exc.old, exc.new) == ("1.0 (aaaaaaa)", "1.0 (bbbbbbb)")
+    message = str(exc)
+    assert message.startswith(
+        "Code changed since this run started: 1.0 (aaaaaaa) -> 1.0 (bbbbbbb)."
+    )
+    assert "--allow-code-change" in message and str(out) in message
+    copy = pickle.loads(pickle.dumps(exc))
+    assert (copy.old, copy.new, str(copy)) == (exc.old, exc.new, message)
 
 
 def test_the_allow_flag_does_not_excuse_changed_settings(tmp_path):
@@ -236,55 +414,73 @@ def test_the_allow_flag_does_not_excuse_changed_settings(tmp_path):
     out.mkdir(parents=True)
     _manifest(out, "failed", _payload(**{"unit.camera": 2}), passes=2)
     with pytest.raises(RunRefused, match="different processing settings"):
-        _check(out, "ensemble", 2, version="1.1", allow_code_change=True)
+        _check(out, "ensemble", 2, code=PIP_1_0, allow_code_change=True)
 
 
-def _resume_preflight(units: list, version: str) -> dict:
+def _resume(out: Path, code: CodeIdentity) -> dict:
+    return start_unit(
+        _unit(out),
+        "resume",
+        mode="ensemble",
+        n_pairs=4,
+        config_snapshot="c.yaml",
+        run_id="r2",
+        resume_from_pass=2,
+        code=code,
+    )
+
+
+def test_an_allowed_change_is_logged_once_and_the_manifest_takes_the_new_code(
+    tmp_path, caplog
+):
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _payload(), passes=2)
+    new = CodeIdentity("1.0", COMMIT_B)
+    assert _check(out, "ensemble", 2, code=new, allow_code_change=True) == "resume"
+    with caplog.at_level(logging.WARNING, logger=run_manifest.__name__):
+        _resume(out, new)
+    warnings = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(warnings) == 1
+    assert "1.0 (aaaaaaa) -> 1.0 (bbbbbbb)" in warnings[0].getMessage()
+    saved = read_manifest(out / MANIFEST_NAME)
+    assert (saved["pivtools_version"], saved["pivtools_commit"]) == ("1.0", COMMIT_B)
+
+
+def test_a_resume_on_the_same_code_logs_no_warning(tmp_path, caplog):
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _payload(), passes=2)
+    with caplog.at_level(logging.WARNING, logger=run_manifest.__name__):
+        _resume(out, CODE)
+    assert [r for r in caplog.records if r.levelno >= logging.WARNING] == []
+
+
+def _resume_preflight(units: list, code: CodeIdentity) -> dict:
     return preflight(
         units,
         mode="ensemble",
         resume_from_pass=2,
         overwrite=False,
         num_passes=NUM_PASSES,
-        version=version,
+        code=code,
     )
 
 
-@pytest.mark.parametrize(
-    ("saved", "running"),
-    [
-        (UNKNOWN_VERSION, UNKNOWN_VERSION),
-        (UNKNOWN_VERSION, "1.0"),
-        ("1.0", UNKNOWN_VERSION),
-    ],
-)
-def test_an_unidentified_version_on_either_side_counts_as_changed(
-    tmp_path, saved, running
-):
-    """A source tree that is not installed cannot say which code it is."""
-    out = _unit_dir(tmp_path)
-    out.mkdir(parents=True)
-    _manifest(out, "failed", _payload(), passes=2, version=saved)
-    with pytest.raises(CodeVersionChanged):
-        _check(out, "ensemble", 2, version=running)
-    assert _check(out, "ensemble", 2, version=running, allow_code_change=True) == (
-        "resume"
-    )
-
-
-def test_preflight_names_a_version_change_when_it_is_the_only_refusal(tmp_path):
-    """The GUI asks "Continue?" only when allowing the change lets the run go."""
+def test_preflight_names_a_code_change_when_it_is_the_only_refusal(tmp_path):
+    """The GUI asks to continue only when allowing the change lets the run go."""
     outs = [_unit_dir(tmp_path, camera=i + 1) for i in range(2)]
     for out in outs:
         out.mkdir(parents=True)
         _manifest(out, "failed", _payload(), passes=2)
     units = [_unit(out, camera=i + 1) for i, out in enumerate(outs)]
     with pytest.raises(CodeVersionChanged) as info:
-        _resume_preflight(units, "1.1")
-    assert "2 of 2" in str(info.value)
+        _resume_preflight(units, PIP_1_0)
+    assert (info.value.old, info.value.new) == ("1.0 (aaaaaaa)", "1.0")
+    assert all(str(out) in str(info.value) for out in outs)
 
 
-def test_preflight_with_any_other_refusal_is_not_a_version_change(tmp_path):
+def test_preflight_with_any_other_refusal_is_not_a_code_change(tmp_path):
     changed = _unit_dir(tmp_path, camera=1)
     complete = _unit_dir(tmp_path, camera=2)
     for out in (changed, complete):
@@ -292,16 +488,14 @@ def test_preflight_with_any_other_refusal_is_not_a_version_change(tmp_path):
     _manifest(changed, "failed", _payload(), passes=2)
     _manifest(complete, "complete", _payload(), passes=NUM_PASSES)
     with pytest.raises(RunRefused) as info:
-        _resume_preflight([_unit(changed), _unit(complete, camera=2)], "1.1")
+        _resume_preflight([_unit(changed), _unit(complete, camera=2)], PIP_1_0)
     assert not isinstance(info.value, CodeVersionChanged)
     assert "--allow-code-change" in str(info.value)
 
 
-def test_a_new_manifest_records_only_the_package_version(tmp_path):
-    from pivtools_core import __version__
-
+def test_a_new_manifest_records_the_version_and_commit_and_nothing_else(tmp_path):
     out = _unit_dir(tmp_path)
-    fields = start_unit(
+    start_unit(
         _unit(out),
         "run",
         mode="ensemble",
@@ -309,12 +503,40 @@ def test_a_new_manifest_records_only_the_package_version(tmp_path):
         config_snapshot="c.yaml",
         run_id="r",
         resume_from_pass=0,
-        version=code_version(),
+        code=CODE,
     )
-    assert code_version() == __version__
-    assert fields["pivtools_version"] == __version__
-    assert read_manifest(out / MANIFEST_NAME)["pivtools_version"] == __version__
-    assert not {"code_identity", "git_commit"} & set(fields)
+    saved = read_manifest(out / MANIFEST_NAME)
+    assert saved["schema"] == 4
+    assert {k: v for k, v in saved.items() if k.startswith("pivtools_")} == {
+        "pivtools_version": "1.0",
+        "pivtools_commit": COMMIT_A,
+    }
+    assert set(saved) == set(run_manifest.MANIFEST_FIELDS)
+
+
+@pytest.mark.parametrize(
+    ("schema", "has_commit"),
+    [(3, False), (3, True), (4, False)],
+    ids=["previous-schema", "previous-schema-number", "commit-field-missing"],
+)
+def test_a_manifest_without_the_code_commit_is_refused_as_stale(
+    tmp_path, schema, has_commit
+):
+    """Forward-only: a manifest written before the commit was recorded is re-run."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _payload(), passes=2)
+    data = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+    data["schema"] = schema
+    if not has_commit:
+        del data["pivtools_commit"]
+    write_manifest(out, data)
+    with pytest.raises(
+        ManifestError, match=r"not a schema-4 run manifest.*--overwrite"
+    ):
+        read_manifest(out / MANIFEST_NAME)
+    with pytest.raises(ManifestError):
+        _check(out, "ensemble", 2)
 
 
 # ---------------------------------------------------------------- live runs
@@ -341,7 +563,7 @@ def test_a_live_runs_folder_is_not_overwritten_and_nothing_is_cleared(tmp_path):
             resume_from_pass=0,
             overwrite=True,
             num_passes=NUM_PASSES,
-            version=VERSION,
+            code=CODE,
         )
     assert (idle / MANIFEST_NAME).exists()
     with pytest.raises(RunRefused, match="cannot be cleared"):
@@ -362,7 +584,7 @@ def test_a_fresh_manifest_is_created_exclusively(tmp_path):
             config_snapshot="c.yaml",
             run_id="r2",
             resume_from_pass=0,
-            version=VERSION,
+            code=CODE,
         )
     assert read_manifest(out / MANIFEST_NAME)["run_id"] == "r"
 
@@ -384,7 +606,7 @@ def test_preflight_reports_every_refused_folder_and_writes_nothing(tmp_path):
             resume_from_pass=0,
             overwrite=False,
             num_passes=None,
-            version=VERSION,
+            code=CODE,
         )
     message = str(excinfo.value)
     assert "2 of 3" in message
@@ -403,7 +625,7 @@ def test_preflight_with_overwrite_clears_every_folder(tmp_path):
         resume_from_pass=0,
         overwrite=True,
         num_passes=None,
-        version=VERSION,
+        code=CODE,
     )
     assert decisions == {out: "run"}
     assert list(out.iterdir()) == []
@@ -421,7 +643,7 @@ def test_overwrite_and_resume_together_are_refused_before_clearing(tmp_path):
             resume_from_pass=2,
             overwrite=True,
             num_passes=NUM_PASSES,
-            version=VERSION,
+            code=CODE,
         )
     assert (out / MANIFEST_NAME).exists()
 
@@ -604,7 +826,7 @@ def _loop(units, process_unit, stop=lambda: False):
         n_pairs=4,
         run_id="r",
         resume_from_pass=0,
-        version=VERSION,
+        code=CODE,
         save_snapshot=lambda unit: Path("config_r.yaml"),
         process_unit=process_unit,
         stop_requested=stop,

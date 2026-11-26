@@ -4,7 +4,7 @@ The C accumulators leave a pixel that is NaN in either frame out of every weight
 buffer and of the window means (the support common to both frames); windows with no
 missing pixel are unchanged bit for bit. Python carries per-pixel counts with the warp
 sums, takes the mean images over the pairs with data, and at finalize drops windows with
-too little data and gives the others the envelope of their own support.
+too little data; the others keep the full-window envelopes.
 """
 
 from __future__ import annotations
@@ -20,8 +20,6 @@ from pivtools_cli.piv.piv_backend.cpu_instantaneous import bulkxcorr2d_library_p
 from pivtools_cli.piv.piv_backend.no_data import mean_over_frames_with_data
 from pivtools_cli.piv.piv_backend.single_pass_accumulator import (
     _common_validity,
-    _linear_pair_envelope,
-    _support_envelope,
     _window_missing_counts,
 )
 
@@ -259,22 +257,6 @@ def test_window_missing_counts_place_windows_like_the_c_correlator():
     assert counts[0, 0] == 0
 
 
-def test_support_envelope_generalises_the_full_window_envelope():
-    """With every pixel valid it is the full-window envelope; with a missing band it
-    falls off faster on the band's axis; a lag that pairs no valid pixel gives None."""
-    w = CrossCorrelator._window_weight_fun(WINDOW, "gaussian")
-    full = _support_envelope(w, w, np.ones(WINDOW, bool), WINDOW)
-    np.testing.assert_allclose(full, _linear_pair_envelope(w, w, WINDOW), rtol=1e-12)
-    band = np.ones(WINDOW, bool)
-    band[:, :6] = False
-    env = _support_envelope(w, w, band, WINDOW)
-    c = WINDOW[0] // 2
-    assert env[c, c] == 1.0 and env[c, 0] < full[c, 0]
-    sparse = np.zeros(WINDOW, bool)
-    sparse[:4, :4] = True
-    assert _support_envelope(w, w, sparse, WINDOW) is None
-
-
 SINGLE_FRAME = (128, 128)
 SINGLE_A, SINGLE_SUM = (8, 8), (32, 32)
 WALL_ROWS = 12  # rows 0-11 of the frame have no data
@@ -322,7 +304,7 @@ def test_single_mode_counts_missing_pixels_over_the_frame_a_window(tmp_path):
     acc = _single_mode_accumulator(tmp_path)
     valid = np.ones(SINGLE_FRAME, bool)
     valid[:WALL_ROWS, :] = False
-    _, drop = acc._no_data_windows(0, valid, SINGLE_A, SINGLE_SUM, envelopes=False)
+    drop = acc._no_data_windows(0, valid, SINGLE_A)
     grid = compute_window_centers_single_mode(
         image_shape=SINGLE_FRAME,
         window_size=SINGLE_A,
@@ -343,22 +325,29 @@ def test_single_mode_counts_missing_pixels_over_the_frame_a_window(tmp_path):
     assert reaches_wall.any(), "no kept vector has its sum window in the band"
 
 
-def test_single_mode_envelopes_follow_the_frame_b_and_a_supports(tmp_path):
-    """With the envelope divide on, a kept vector whose sum window reaches the band
-    gets auto and AB envelopes of its own support, 1 at zero lag; one whose sum
-    window is clear gets none (the full-window envelopes apply). A 16 x 16 stored
-    plane keeps the lags within 8 px, so vectors whose frame-A window sits 8 px or
-    more from the band have every stored lag paired."""
-    stored = (16, 16)
-    acc = _single_mode_accumulator(tmp_path)
-    valid = np.ones(SINGLE_FRAME, bool)
-    valid[:WALL_ROWS, :] = False
-    env, drop = acc._no_data_windows(0, valid, SINGLE_A, stored, envelopes=True)
-    assert env, "no window got its own envelopes"
-    c = stored[0] // 2
-    for k, (env_auto, env_ab) in env.items():
-        assert not drop[k]
-        assert env_auto[c, c] == 1.0 and env_ab[c, c] == 1.0
-    n_x = int(np.sqrt(drop.size))
-    clear = np.arange(drop.size).reshape(-1, n_x)[-1]  # bottom row, far from the band
-    assert not set(clear.tolist()) & set(env)
+def test_reason_7_labels_name_the_missing_fraction_limit():
+    from pivtools_cli.piv.piv_backend.nan_reason_codes import (
+        NAN_NO_DATA,
+        NAN_REASON_LABELS,
+    )
+    from pivtools_cli.piv.piv_backend.single_pass_accumulator import (
+        ENSEMBLE_NAN_REASON_LABELS,
+    )
+    from pivtools_core.config import MAX_MISSING_FRACTION, MAX_MISSING_PERCENT
+
+    assert MAX_MISSING_PERCENT == f"{MAX_MISSING_FRACTION * 100:g} %"
+    for labels in (NAN_REASON_LABELS, ENSEMBLE_NAN_REASON_LABELS):
+        label = labels[NAN_NO_DATA]
+        assert f"over {MAX_MISSING_PERCENT} of the window" in label, label
+        assert label.endswith("outside the frame or under the mask"), label
+
+
+def test_a_pass_without_its_vector_mask_is_refused():
+    from pivtools_cli.piv.piv_backend.base import pass_vector_mask
+
+    masks = [np.zeros((2, 2), bool)]
+    assert pass_vector_mask(masks, 0) is masks[0]
+    assert pass_vector_mask([], 3) is None
+    assert pass_vector_mask(None, 3) is None
+    with pytest.raises(ValueError, match="pass 2 has none"):
+        pass_vector_mask(masks, 1)

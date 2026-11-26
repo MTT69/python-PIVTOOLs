@@ -68,12 +68,13 @@ from pivtools_core.run_manifest import (
     ALLOW_CODE_CHANGE_HELP,
     MANIFEST_NAME,
     RunUnit,
-    code_version,
+    code_identity,
     fail_current_unit,
     plan_run_units,
     preflight,
     read_manifest,
     record_pass_saved,
+    refuse_overlong_output_paths,
     run_units,
 )
 from pivtools_core.validation import (
@@ -877,8 +878,9 @@ def main(overwrite: bool = False, allow_code_change: bool = False):
     refused (``RunRefused``), unless ``overwrite`` clears them all first. With
     ``ensemble_piv.resume_from_pass`` a unit resumes only from an unfinished run
     made with the same processing settings that saved the passes before it, and
-    by the same PIVTOOLs version unless ``allow_code_change`` (otherwise
-    ``CodeVersionChanged``, a ``RunRefused``). A unit that fails is marked ``failed`` and the other units still run; the run
+    by the same code (PIVTOOLs version, and git commit when run from a checkout)
+    unless ``allow_code_change`` (otherwise ``CodeVersionChanged``, a
+    ``RunRefused`` naming the old and new code). A unit that fails is marked ``failed`` and the other units still run; the run
     then raises ``RunFailed`` naming every failed unit, so the process exits
     non-zero.
     """
@@ -894,15 +896,16 @@ def main(overwrite: bool = False, allow_code_change: bool = False):
         sys.exit(1)
 
     units = plan_run_units(config, "ensemble")
+    refuse_overlong_output_paths(config, "ensemble", units)
     resume_from_pass = config.ensemble_resume_from_pass
-    version = code_version()
+    code = code_identity()
     decisions = preflight(
         units,
         mode="ensemble",
         resume_from_pass=resume_from_pass,
         overwrite=overwrite,
         num_passes=config.ensemble_num_passes,
-        version=version,
+        code=code,
         allow_code_change=allow_code_change,
     )
 
@@ -1044,7 +1047,7 @@ def main(overwrite: bool = False, allow_code_change: bool = False):
             n_pairs=config.num_frame_pairs,
             run_id=run_timestamp,
             resume_from_pass=resume_from_pass,
-            version=version,
+            code=code,
             save_snapshot=save_snapshot,
             process_unit=process_unit,
             stop_requested=lambda: _shutdown_requested,

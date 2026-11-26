@@ -14,7 +14,6 @@ Pattern matches: planar_calibration_production.py
 import concurrent.futures
 import logging
 import pickle
-import re
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -35,8 +34,12 @@ from pivtools_gui.utils.worker_pool import (
 matplotlib.use("Agg")
 
 from pivtools_core.config import get_config, reload_config
-from pivtools_core.paths import get_data_paths
-from pivtools_core.run_manifest import require_finished_run
+from pivtools_core.paths import get_data_paths, list_vector_files
+from pivtools_core.run_manifest import (
+    MANIFEST_NAME,
+    read_manifest,
+    require_finished_run,
+)
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
     load_coords_from_directory,
@@ -608,6 +611,8 @@ class VectorStatisticsProcessor:
                     "error": f"Data directory not found: {self.data_dir}",
                 }
 
+            frame_files = self._require_every_vector_file()
+
             # Find valid runs using centralized utility
             first_file = self.data_dir / (self.vector_format % 1)
             if not first_file.exists():
@@ -710,6 +715,7 @@ class VectorStatisticsProcessor:
             # Phase 2: Compute instantaneous statistics (if requested)
             if should_save_inst:
                 self._compute_instantaneous_statistics(
+                    frame_files,
                     valid_runs,
                     mean_results,
                     coords_x_list,
@@ -988,8 +994,53 @@ class VectorStatisticsProcessor:
 
         return result
 
+    def _require_every_vector_file(self) -> list[Path]:
+        """The run's vector files, in frame order; refuse a folder missing any.
+
+        Statistics over the frames present would quietly average a subset. The
+        count is ``num_frame_pairs``, which must equal the pair count the run
+        recorded in its manifest when the folder has one (an uncalibrated PIV
+        folder; calibrated and merged folders carry none).
+
+        Raises:
+            ValueError: ``num_frame_pairs`` differs from the run's recorded pair
+                count, or a vector file is missing. The message names the folder
+                and both numbers.
+        """
+        manifest_path = self.data_dir / MANIFEST_NAME
+        if manifest_path.exists():
+            written = read_manifest(manifest_path)["n_pairs"]
+            if written != self.num_frame_pairs:
+                raise ValueError(
+                    f"{self.data_dir} holds a run of {written} frame pairs (its "
+                    f"{MANIFEST_NAME}), but num_frame_pairs is {self.num_frame_pairs}, "
+                    "so statistics would average a different set of frames. Set "
+                    f"num_frame_pairs to {written}."
+                )
+        found = list_vector_files(
+            self.data_dir, self.vector_format, self.num_frame_pairs
+        )
+        if len(found) != self.num_frame_pairs:
+            present = {p.name for p in found}
+            missing = [
+                name
+                for name in (
+                    self.vector_format % i for i in range(1, self.num_frame_pairs + 1)
+                )
+                if name not in present
+            ]
+            raise ValueError(
+                f"{self.data_dir} holds {len(found)} of the {self.num_frame_pairs} "
+                f"vector files of its run (missing {missing[:5]}"
+                f"{' and more' if len(missing) > 5 else ''}), so statistics would "
+                "average a subset of the frames. Restore the missing files or re-run "
+                "PIV into the folder."
+            )
+        return found
+
     def _compute_instantaneous_statistics(
         self,
+        frame_files: list[Path],
         valid_runs: list,
         mean_results: dict,
         coords_x_list: list,
@@ -1024,16 +1075,6 @@ class VectorStatisticsProcessor:
         for idx, run_num in enumerate(valid_runs):
             if idx < len(coords_x_list) and idx < len(coords_y_list):
                 coords_dict[run_num] = (coords_x_list[idx], coords_y_list[idx])
-
-        # Find all frame files
-        glob_pattern = re.sub(r"%[0-9]*[diuoxXfFeEgG]", "*", self.vector_format)
-        frame_files = sorted(list(self.data_dir.glob(glob_pattern)))
-
-        if not frame_files:
-            logger.warning(
-                "[Statistics] No frame files found for instantaneous processing"
-            )
-            return
 
         n_frames = len(frame_files)
         logger.info(f"[Statistics] Processing {n_frames} frames with parallelism...")

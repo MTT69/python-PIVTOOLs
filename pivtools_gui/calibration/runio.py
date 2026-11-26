@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import pickle
 import threading
-import time
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -25,6 +23,7 @@ import numpy as np
 import scipy.io
 import yaml
 
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import CALIBRATION_ACTIVE_METHODS, Config
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
@@ -478,20 +477,13 @@ def stamp_applied_calibration(base: Path, pointer: Dict[str, object]) -> Optiona
         data = yaml.safe_load(f) or {}
     data["calibration"] = dict(pointer)
 
-    # Atomic write with the retry from Config.save(): base paths sit on OneDrive and
-    # external drives, where os.replace can transiently hit a lock held by a sync client.
-    tmp_path = str(snapshot) + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        yaml.dump(data, f, **_YAML_DUMP_KWARGS)
-    for attempt in range(5):
-        try:
-            os.replace(tmp_path, snapshot)
-            break
-        except PermissionError:
-            if attempt < 4:
-                time.sleep(0.1 * (attempt + 1))
-            else:
-                raise
+    # Atomic: base paths sit on OneDrive and external drives, where the replace can
+    # transiently hit a lock held by a sync client (the writer retries it).
+    def dump(path: Path) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            yaml.dump(data, f, **_YAML_DUMP_KWARGS)
+
+    write_atomically(snapshot, dump)
 
     logger.info(
         "stamped applied calibration into %s (source=%s, active=%s)",

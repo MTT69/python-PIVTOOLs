@@ -5,6 +5,8 @@ success. Both correlators name a failed call's code with :func:`describe_c_error
 and a unit test keeps this table equal to the header.
 """
 
+from pivtools_core.run_errors import EnsembleCorrelationError
+
 # Returned by the fused image warp for an interp_mode not in WARP_KERNEL_MODES.
 ERROR_BAD_INTERP_MODE = 32
 
@@ -25,3 +27,30 @@ C_ERROR_NAMES: dict[int, str] = {
 def describe_c_error(code: int) -> str:
     """The name and meaning of a non-zero C error code, or "unknown C error code N"."""
     return C_ERROR_NAMES.get(code, f"unknown C error code {code}")
+
+
+def require_c_success(error_code: int, pass_idx: int, call: str) -> None:
+    """Raise when an ensemble C call returned an error code.
+
+    A non-zero code means the C call stopped before filling its planes, so the
+    batch (or the pass's background term) must not be used.
+
+    Parameters
+    ----------
+    error_code : int
+        The C call's return value.
+    pass_idx : int
+        0-based pass index, named 1-based in the message.
+    call : str
+        What the C call computes, for the message.
+
+    Raises
+    ------
+    EnsembleCorrelationError
+        Naming the pass, the call and the code.
+    """
+    if error_code != 0:
+        raise EnsembleCorrelationError(
+            f"Pass {pass_idx + 1}: {call} returned C error code {error_code}: "
+            f"{describe_c_error(error_code)}"
+        )
