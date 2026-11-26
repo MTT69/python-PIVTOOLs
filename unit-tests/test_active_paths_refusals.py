@@ -229,7 +229,7 @@ def test_the_cli_piv_commands_name_the_flag_before_starting(
     (work / "config.yaml").write_text(yaml.dump(two.data))
     monkeypatch.chdir(work)
 
-    def no_job() -> None:
+    def no_job(overwrite: bool = False) -> None:
         raise AssertionError("the job started")
 
     monkeypatch.setattr(instantaneous, "main", no_job)

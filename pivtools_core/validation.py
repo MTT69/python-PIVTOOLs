@@ -9,19 +9,28 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import List, Tuple
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from pivtools_core.config import ActivePathsError, Config
+from pivtools_core.config import (
+    ActivePathsError,
+    Config,
+    MaskingConfigError,
+    PairingStrideError,
+)
 from pivtools_core.fft_sizes import (
     BUILT_FFT_SIZES,
     SINGLE_MODE_A_SIZES,
     SINGLE_MODE_WINDOW_SIZES,
 )
 from pivtools_core.image_handling.load_images import (
+    MaskError,
     create_piv_frame_reader,
+    create_rectangular_mask,
+    pair_file_names,
     read_pair,
 )
 from pivtools_core.image_handling.path_utils import (
+    CONTAINER_IMAGE_TYPES,
     camera_path_for,
     format_to_glob,
     validate_images_generic,
@@ -135,7 +144,312 @@ def _unselected_camera_notes(config: Config, alignment) -> List[str]:
     return notes
 
 
-def validate_config(config: Config) -> Tuple[bool, str, List[str]]:
+def _unit_label(config: Config, path_idx: int, camera: int) -> str:
+    """How a finding names its dataset and camera.
+
+    ``Camera N`` when the config has one dataset, ``Source path P, camera N``
+    (P from 1, as the source-path checks number them) when it has several.
+    """
+    if len(config.source_paths) == 1:
+        return f"Camera {camera}"
+    return f"Source path {path_idx + 1}, camera {camera}"
+
+
+def _check_source_images(
+    config: Config, path_idx: int, errors: List[str], warnings: List[str]
+) -> None:
+    """Validate every selected camera's images of one dataset, appending findings.
+
+    The canonical validator (``validate_images_generic``: .set, .cine, .pivraw,
+    .im7, standard) counts the files or container entries and reads the first
+    pair; looped recordings get their later loops read too
+    (:func:`later_loop_findings`). The exact frame names are checked by
+    :func:`validate_pair_files`.
+    """
+    source_path = config.source_paths[path_idx]
+    image_type = config.image_type
+    format_str = config.image_format[0]
+    diagnosis = piv_diagnosis_context(config, path_idx)
+
+    for camera_num in config.camera_numbers:
+        label = _unit_label(config, path_idx, camera_num)
+        camera_path = camera_path_for(config, source_path, camera_num)
+        read_frame = create_piv_frame_reader(camera_path, camera_num, config)
+
+        result = validate_images_generic(
+            camera_path,
+            camera_num,
+            format_str,
+            image_type,
+            config.num_images,
+            config.start_index == 0,
+            read_frame_fn=read_frame,
+            diagnosis=diagnosis,
+            pair_strides=(config.frame_stride, config.pair_stride),
+        )
+
+        warnings.extend(f"{label}: {note}" for note in result["notes"])
+        # The diagnosis warnings are about the recording (DaVis's SetIsSuspicious
+        # flag), the same for every camera of it: reported once.
+        warnings.extend(w for w in result["warnings"] if w not in warnings)
+        if result["error"]:
+            errors.append(f"{label}: {result['error']}")
+        elif result["valid"] and image_type != "pivraw":
+            # Check for processing subset (found > expected). A .pivraw run is
+            # paired by trigger, so its subset is counted in pairs, below.
+            found = result["found_count"]
+            if isinstance(found, int) and found > config.num_images:
+                warnings.append(
+                    f"{label}: Processing subset - using {config.num_images} of {found} available files"
+                )
+
+        errors.extend(
+            f"{label}: {finding}"
+            for finding in later_loop_findings(config, source_path, camera_num)
+        )
+
+        # Supplementary: indexing mismatch check (standard types only)
+        if image_type == "standard" and result["valid"] and camera_path.exists():
+            pattern = format_to_glob(format_str)
+            matching_files = list(camera_path.glob(pattern))
+            if matching_files:
+                indices = []
+                for f in matching_files:
+                    m = re.search(r"(\d+)", f.name)
+                    if m:
+                        indices.append(int(m.group(1)))
+                if indices:
+                    min_idx = min(indices)
+                    expected_min = config.start_index
+                    if min_idx != expected_min:
+                        warnings.append(
+                            f"{label}: File indexing mismatch - found files starting at {min_idx}, "
+                            f"but start_index is {expected_min}"
+                        )
+
+
+# Missing frame files named in one finding; the finding gives the full count.
+_MISSING_FILES_NAMED = 5
+
+
+def validate_pair_files(config: Config) -> List[str]:
+    """Every frame file the run opens exists, by the name the reader opens.
+
+    For every active dataset, every loop of it and every selected camera, each
+    pair's file names come from the reader's own rule
+    (``Config.get_frame_pair_indices``, then ``load_images.pair_file_names``).
+    A missing B frame, a missing frame on another dataset, camera or loop, and
+    a gap that an extra file hides from the file count all fail here, before
+    processing starts.
+
+    Each name is looked up in one listing of the camera folder, and a name the
+    listing lacks is confirmed with ``Path.is_file``. The listing is exact,
+    while opening a file follows the filesystem's own rule (case-insensitive on
+    Windows and macOS, and macOS also normalises Unicode), so only the second
+    lookup says what the reader will find.
+
+    A config with no pair to process (too few images for the strides) is a
+    finding for every image type except ``.pivraw``, whose pairs come from the
+    trigger alignment (``_pivraw_pairing_findings``). Beyond that, per-frame
+    image types are named per pair (standard rasters and ``.im7``). A
+    container (.set, .cine, .pivraw) is one file whose entry count
+    ``validate_images_generic`` checks, so it gives no other finding here. A
+    file that exists but cannot be decoded is not caught here; the run fails
+    on it by name.
+
+    Args:
+        config: Configuration object.
+
+    Returns:
+        One finding per dataset, loop and camera with missing files, naming the
+        folder, the count missing and the first pairs and file names; a folder
+        that cannot be listed is a finding too. Strides the image type cannot
+        be read with, no pair to process, and an ``images.image_format``
+        pattern that cannot be filled with a frame number each give one
+        finding. Empty when every file exists.
+    """
+    if config.image_type == "pivraw":
+        return []
+    try:
+        pairs_per_loop = config.per_loop_frame_pairs
+    except PairingStrideError as e:
+        return [str(e)]
+    if pairs_per_loop < 1:
+        return [
+            f"No frame pair to process: images.num_images ({config.num_images}) "
+            f"with images.frame_stride {config.frame_stride} and "
+            f"images.pair_stride {config.pair_stride} gives 0 pairs. A pair needs "
+            "frame_stride + 1 images; raise num_images or lower frame_stride."
+        ]
+    if config.image_type in CONTAINER_IMAGE_TYPES:
+        return []
+    try:
+        pair_names = [
+            (pair, pair_file_names(config, *config.get_frame_pair_indices(pair)))
+            for pair in range(1, pairs_per_loop + 1)
+        ]
+    except PairingStrideError as e:
+        return [str(e)]
+    except (TypeError, ValueError) as e:
+        # A pattern with no frame-number field, or more than one, cannot be
+        # filled with the pair's frame index (Python %-formatting refuses it).
+        return [
+            f"images.image_format {list(config.image_format)} cannot name the "
+            "frame files: each pattern must hold exactly one frame-number field "
+            f"such as %05d ({e})."
+        ]
+    expected = sum(len(names) for _, names in pair_names)
+
+    findings: List[str] = []
+    for path_idx in config.active_paths:
+        source = config.source_paths[path_idx]
+        for loop_idx in range(config.num_loops):
+            loop_source = config.get_loop_source_path(source, loop_idx)
+            # Worded as later_loop_findings words a loop.
+            loop_part = (
+                f": Loop {loop_idx} ({loop_source.name})"
+                if config.num_loops > 1
+                else ""
+            )
+            for camera in config.camera_numbers:
+                where = f"{_unit_label(config, path_idx, camera)}{loop_part}"
+                camera_path = camera_path_for(config, loop_source, camera)
+                try:
+                    present = set(os.listdir(camera_path))
+                except OSError as e:
+                    findings.append(f"{where}: cannot list {camera_path}: {e}")
+                    continue
+                missing = [
+                    f"pair {pair}: {name}"
+                    for pair, names in pair_names
+                    for name in names
+                    if name not in present and not (camera_path / name).is_file()
+                ]
+                if missing:
+                    findings.append(
+                        f"{where}: {len(missing)} of {expected} frame files "
+                        f"missing in {camera_path} (first: "
+                        f"{'; '.join(missing[:_MISSING_FILES_NAMED])})"
+                    )
+    return findings
+
+
+def _rectangular_mask_findings(config: Config, images_readable: bool) -> List[str]:
+    """The rectangular mask's margins, checked as the run will build the mask.
+
+    Only with masking on in ``rectangular`` mode, the only reader of
+    ``masking.rectangular``. The margins' values are checked always
+    (``Config.mask_rectangular_settings``); whether they leave a pixel of each
+    selected camera's images unmasked needs the image size, so it is checked
+    only when ``images_readable`` (no image finding so far). An image size
+    that still cannot be read is a finding naming the camera.
+    """
+    if not (config.masking_enabled and config.mask_mode == "rectangular"):
+        return []
+    try:
+        config.mask_rectangular_settings  # noqa: B018 evaluated for its MaskingConfigError
+    except MaskingConfigError as e:
+        return [str(e)]
+    if not images_readable:
+        return []
+    findings = []
+    for camera in config.camera_numbers:
+        try:
+            create_rectangular_mask(config, camera)
+        except MaskError as e:
+            findings.append(str(e))
+        except (ValueError, OSError) as e:
+            findings.append(
+                f"Camera {camera}: its image size could not be read to check "
+                f"masking.rectangular: {e}"
+            )
+    return findings
+
+
+PIPELINE_MODES = ("instantaneous", "ensemble")
+
+
+class ProcessingOptionError(ValueError):
+    """A processing option a run cannot use: a removed or misspelt value.
+
+    Raised before a run, or a clear for a run, can touch an output folder. The
+    message names each key and its allowed values.
+    """
+
+
+# The option reads each pipeline's correlator makes when it is built. Each raises
+# ValueError naming the key and the allowed values (a removed taper, warp kernel
+# or infill method included). Validation makes the same reads first, so a run is
+# refused before its output folders are checked, cleared or written.
+_OPTION_READS: Dict[str, Tuple[Callable[[Config], object], ...]] = {
+    "instantaneous": (
+        lambda c: c.window_type,
+        lambda c: c.instantaneous_image_warp_interpolation,
+        lambda c: c.validate_infilling(ensemble=False),
+    ),
+    "ensemble": (
+        lambda c: c.ensemble_window_type,
+        lambda c: c.ensemble_image_warp_interpolation,
+        lambda c: c.validate_infilling(ensemble=True),
+    ),
+}
+
+
+def enabled_modes(config: Config) -> Tuple[str, ...]:
+    """The pipelines the config turns on (``processing.instantaneous``/``ensemble``).
+
+    The default for a validation that is not told which pipeline will run; each
+    entry point passes its own mode instead.
+    """
+    processing = config.data.get("processing", {})
+    flags = {
+        "instantaneous": processing.get("instantaneous", True),
+        "ensemble": processing.get("ensemble", False),
+    }
+    return tuple(mode for mode in PIPELINE_MODES if flags[mode])
+
+
+def _checked_modes(config: Config, modes: Optional[Sequence[str]]) -> Tuple[str, ...]:
+    if modes is None:
+        return enabled_modes(config)
+    unknown = [m for m in modes if m not in PIPELINE_MODES]
+    if unknown:
+        raise ProcessingOptionError(
+            f"PIV mode {unknown[0]!r} is not one of {PIPELINE_MODES}"
+        )
+    return tuple(modes)
+
+
+def processing_option_findings(config: Config, modes: Sequence[str]) -> List[str]:
+    """Every option of ``modes`` the correlators would refuse, as findings.
+
+    Each finding is the property's own message: the key and its allowed values.
+    """
+    findings = []
+    for mode in modes:
+        for read in _OPTION_READS[mode]:
+            try:
+                read(config)
+            except ValueError as exc:
+                findings.append(str(exc))
+    return findings
+
+
+def require_processing_options(config: Config, modes: Sequence[str]) -> None:
+    """Refuse the options of ``modes`` the correlators would refuse.
+
+    Raises:
+        ProcessingOptionError: naming every offending key and its allowed values,
+            or an unknown mode.
+    """
+    findings = processing_option_findings(config, _checked_modes(config, modes))
+    if findings:
+        raise ProcessingOptionError("; ".join(findings))
+
+
+def validate_config(
+    config: Config, modes: Optional[Sequence[str]] = None
+) -> Tuple[bool, str, List[str]]:
     """
     Validate configuration before starting PIV processing.
 
@@ -144,10 +458,16 @@ def validate_config(config: Config) -> Tuple[bool, str, List[str]]:
     - Active paths configuration
     - Source paths exist
     - Base paths exist (creates if missing)
-    - Image files for each camera
+    - Image files for each camera of every active dataset
+    - Every frame file each pair reads, by name (:func:`validate_pair_files`)
+    - Rectangular mask margins (:func:`_rectangular_mask_findings`)
+    - Window sizes, and the processing options of ``modes`` the correlators would
+      refuse (removed or misspelt tapers, warp kernels, infill methods)
 
     Args:
         config: Configuration object
+        modes: The pipelines about to run (each entry point passes its own). None
+            checks the pipelines the config turns on (:func:`enabled_modes`).
 
     Returns:
         Tuple of (is_valid, error_message, warnings)
@@ -188,76 +508,26 @@ def validate_config(config: Config) -> Tuple[bool, str, List[str]]:
     if errors:
         return False, "\n".join(errors), warnings
 
-    # Check image files for each camera
-    camera_numbers = config.camera_numbers
-    source_path = config.source_paths[0]
     image_type = config.image_type  # Already case-normalized via _detect_image_type()
-    diagnosis = piv_diagnosis_context(config, 0)
+    for path_idx in config.active_paths:
+        _check_source_images(config, path_idx, errors, warnings)
 
-    for camera_num in camera_numbers:
-        format_str = config.image_format[0]
-        camera_path = camera_path_for(config, source_path, camera_num)
-
-        # Use the canonical validator (handles .set, .cine, .pivraw, .im7, standard)
-        read_frame = create_piv_frame_reader(camera_path, camera_num, config)
-
-        result = validate_images_generic(
-            camera_path,
-            camera_num,
-            format_str,
-            image_type,
-            config.num_images,
-            config.start_index == 0,
-            read_frame_fn=read_frame,
-            diagnosis=diagnosis,
-            pair_strides=(config.frame_stride, config.pair_stride),
-        )
-
-        warnings.extend(f"Camera {camera_num}: {note}" for note in result["notes"])
-        # The diagnosis warnings are about the recording (DaVis's SetIsSuspicious
-        # flag), the same for every camera of it: reported once.
-        warnings.extend(w for w in result["warnings"] if w not in warnings)
-        if result["error"]:
-            errors.append(f"Camera {camera_num}: {result['error']}")
-        elif result["valid"] and image_type != "pivraw":
-            # Check for processing subset (found > expected). A .pivraw run is
-            # paired by trigger, so its subset is counted in pairs, below.
-            found = result["found_count"]
-            if isinstance(found, int) and found > config.num_images:
-                warnings.append(
-                    f"Camera {camera_num}: Processing subset - using {config.num_images} of {found} available files"
-                )
-
-        errors.extend(
-            f"Camera {camera_num}: {finding}"
-            for finding in later_loop_findings(config, source_path, camera_num)
-        )
-
-        # Supplementary: indexing mismatch check (standard types only)
-        if image_type == "standard" and result["valid"] and camera_path.exists():
-            pattern = format_to_glob(format_str)
-            matching_files = list(camera_path.glob(pattern))
-            if matching_files:
-                indices = []
-                for f in matching_files:
-                    m = re.search(r"(\d+)", f.name)
-                    if m:
-                        indices.append(int(m.group(1)))
-                if indices:
-                    min_idx = min(indices)
-                    expected_min = config.start_index
-                    if min_idx != expected_min:
-                        warnings.append(
-                            f"Camera {camera_num}: File indexing mismatch - found files starting at {min_idx}, "
-                            f"but start_index is {expected_min}"
-                        )
+    errors.extend(validate_pair_files(config))
 
     if image_type == "pivraw" and not errors:
         errors.extend(_pivraw_pairing_findings(config, warnings))
 
+    errors.extend(_rectangular_mask_findings(config, images_readable=not errors))
+
     # Window sizes must be sizes the codelet FFT engine was built for.
     # Fail loud here, at config load, rather than deep in the C hot path.
-    errors.extend(validate_window_sizes(config))
+    try:
+        run_modes = _checked_modes(config, modes)
+    except ProcessingOptionError as exc:
+        errors.append(str(exc))
+        return False, "\n".join(errors), warnings
+    errors.extend(validate_window_sizes(config, run_modes))
+    errors.extend(processing_option_findings(config, run_modes))
 
     if errors:
         return False, "\n".join(errors), warnings
@@ -378,11 +648,15 @@ def _check_built_sizes(
     return errors
 
 
-def validate_window_sizes(config: Config) -> List[str]:
+def validate_window_sizes(
+    config: Config, modes: Optional[Sequence[str]] = None
+) -> List[str]:
     """Window axis lengths must be sizes the codelet FFT engine was built for.
 
     Checks the instantaneous schedule always (it also drives the predictor
-    passes) and the ensemble schedule when ensemble processing is enabled.
+    passes) and the ensemble schedule when ensemble is in ``modes`` (None: the
+    pipelines the config turns on). A missing ``ensemble_piv.window_size`` is a
+    finding, not an exception.
 
     In ``single`` ensemble mode the correlation is computed on the full
     ``sum_window`` (see ``cpu_ensemble.py`` -> ``window_sizes_for_computation``),
@@ -396,7 +670,12 @@ def validate_window_sizes(config: Config) -> List[str]:
     ``SINGLE_MODE_A_SIZES``. A ``std`` pass stays restricted to built sizes.
     """
     errors = _check_built_sizes(config.window_sizes, "instantaneous_piv.window_size")
-    if not config.data.get("processing", {}).get("ensemble", False):
+    if "ensemble" not in (enabled_modes(config) if modes is None else modes):
+        return errors
+    try:
+        ensemble_sizes = config.ensemble_window_sizes
+    except ValueError as e:
+        errors.append(str(e))
         return errors
 
     # Use the property so the all-'std' default, the 'standard' alias and the
@@ -409,7 +688,7 @@ def validate_window_sizes(config: Config) -> List[str]:
         return errors
 
     for pass_idx, (wh, pass_type) in enumerate(
-        zip(config.ensemble_window_sizes, ensemble_types, strict=True)
+        zip(ensemble_sizes, ensemble_types, strict=True)
     ):
         if pass_type == "single":
             errors.extend(

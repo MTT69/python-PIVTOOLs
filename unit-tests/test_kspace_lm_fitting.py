@@ -654,7 +654,7 @@ class TestColouredFloor:
         )
         w_B = np.ones(shape)
         env = _linear_pair_envelope(w_B, w_B, shape)
-        P = analytic_floor_single(0.3, 0.0, env, w_B, "lanczos", True)
+        P = analytic_floor_single(0.3, 0.0, env, w_B, "lanczos3", True)
         P = P / P.mean()
 
         # inject in centred k-space: autos gain the additive floor c*P

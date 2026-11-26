@@ -29,11 +29,13 @@ from flask_compress import Compress
 from flask_cors import CORS
 from loguru import logger
 
+from pivtools_cli.piv.save_results import get_output_path
 from pivtools_cli.preprocessing.preprocess import apply_filters_to_batch
 from pivtools_cli.run_import import RunImportConflict, import_run
 from pivtools_core.config import (
     ActivePathsError,
     Config,
+    MaskingConfigError,
     PairingStrideError,
     get_config,
     reload_config,
@@ -53,7 +55,18 @@ from pivtools_core.image_handling.path_utils import (
 )
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import count_vector_files_by_name, get_data_paths
-from pivtools_core.validation import later_loop_findings, validate_memory_for_images
+from pivtools_core.run_manifest import (
+    MANIFEST_NAME,
+    STATUS_COMPLETE,
+    STATUS_FAILED,
+    clear_run_output,
+    read_manifest,
+)
+from pivtools_core.validation import (
+    later_loop_findings,
+    require_processing_options,
+    validate_memory_for_images,
+)
 
 # Calibration is calibration (the legacy v1 `calibration` package was retired — its
 # shared leaves relocated to pivtools_gui/services, calibration/detection, and
@@ -869,8 +882,9 @@ def filter_single_frame():
 
         return jsonify(response)
 
-    except (*PAIR_COUNT_ERRORS, MaskError) as e:
-        # No pair count, or a refused mask: the message names the cause and the fix.
+    except (*PAIR_COUNT_ERRORS, MaskError, MaskingConfigError) as e:
+        # No pair count, or a refused mask or margin: the message names the
+        # cause and the fix.
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         logger.error(f"Error processing single frame: {e}")
@@ -1777,10 +1791,11 @@ def run_piv():
     active_paths = data.get("active_paths")  # List of path indices to process
     mode = data.get("mode", "instantaneous")  # PIV mode: instantaneous or ensemble
 
-    # The selection and pairing (PAIR_COUNT_ERRORS) and masks (MaskError) are
-    # checked before any job starts; each is a 400 with its message
-    # (errors.py), so the null pair count /config reports can never launch one.
-    require_piv_job_inputs(get_config(), active_paths)
+    # The selection and pairing (PAIR_COUNT_ERRORS), masks (MaskError,
+    # MaskingConfigError) and processing options (ProcessingOptionError) are
+    # checked before any job starts; each is a 400 with its message (errors.py),
+    # so the null pair count /config reports can never launch one.
+    require_piv_job_inputs(get_config(), active_paths, mode)
 
     # Get the runner and start the job
     runner = get_runner()
@@ -1792,7 +1807,9 @@ def run_piv():
         mode=mode,
     )
 
-    return jsonify(result), 200 if result.get("status") == "started" else 500
+    # "busy": another PIV job is still running, so this one was not started.
+    status_code = {"started": 200, "busy": 409}.get(result.get("status"), 500)
+    return jsonify(result), status_code
 
 
 @api_bp.route("/piv_status", methods=["GET"])
@@ -1948,69 +1965,87 @@ def get_piv_logs():
         return jsonify({"error": f"Failed to read log file: {str(e)}"}), 500
 
 
-def get_ensemble_progress_from_logs(job_id: str, cfg) -> dict:
-    """Parse logs to determine ensemble progress."""
-    import re
+def _unit_states(cfg, active_paths: list, type_name: str) -> list:
+    """The run-manifest state of every (dataset, camera) unit of a job.
 
-    runner = get_runner()
-    status = runner.get_job_status(job_id)
+    In processing order: datasets in ``active_paths`` order and cameras within
+    each, as ``instantaneous.main`` and ``ensemble.main`` run them. ``status`` is
+    None for a unit whose folder holds no manifest (not started yet), otherwise
+    ``running``, ``complete`` or ``failed``; ``error`` is the failed unit's error
+    line; ``passes_completed`` is the saved ensemble passes (None for
+    instantaneous).
 
-    if not status:
-        return {"percent": 0, "error": "Job not found", "running": False}
+    Raises:
+        ManifestError: a unit's manifest is damaged (a 400 with its message).
+    """
+    states = []
+    for path_idx in active_paths:
+        for camera in cfg.camera_numbers:
+            # The writer's own folder derivation (the run plans its units with it).
+            data_dir = get_output_path(
+                cfg,
+                camera,
+                create=False,
+                use_uncalibrated=True,
+                piv_type=type_name,
+                base_path_idx=path_idx,
+            )
+            manifest_path = data_dir / MANIFEST_NAME
+            manifest = read_manifest(manifest_path) if manifest_path.exists() else None
+            states.append(
+                {
+                    "path_idx": path_idx,
+                    "camera": camera,
+                    "status": manifest["status"] if manifest else None,
+                    "error": manifest["error"] if manifest else None,
+                    "passes_completed": (
+                        manifest["passes_completed"] if manifest else None
+                    ),
+                }
+            )
+    return states
 
-    # Read the full log file for parsing
-    log_file = Path(status.get("log_file", ""))
-    log_text = ""
-    if log_file.exists():
-        # Realistic cause: the log was removed between exists() and open(). Python
-        # opens with read sharing on Windows, so a running job's log stays readable.
-        # Progress then reads as not started, the same as before the log exists.
-        try:
-            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                log_text = f.read()
-        except OSError:
-            pass
 
-    # Parse pass progress: "======== PASS 2/4 ========"
-    pass_matches = re.findall(r"PASS (\d+)/(\d+)", log_text)
-    current_pass = 1
-    total_passes = cfg.ensemble_num_passes or 1
+def _ensemble_progress(cfg, active_paths: list) -> dict:
+    """Ensemble run progress from the units' run manifests, counted in passes.
 
-    if pass_matches:
-        # Get the last match (most recent pass)
-        current_pass = int(pass_matches[-1][0])
-        total_passes = int(pass_matches[-1][1])
-
-    # Parse batch progress within pass: "[Pass 2, Batch 5/10]" or similar patterns
-    batch_matches = re.findall(r"\[Pass \d+,?\s*Batch (\d+)/(\d+)\]", log_text)
-    current_batch = 0
-    total_batches = 1
-
-    if batch_matches:
-        # Get the last batch match
-        current_batch = int(batch_matches[-1][0])
-        total_batches = int(batch_matches[-1][1])
-
-    # Calculate overall progress
-    # Each completed pass counts 100, the current pass adds its batch fraction,
-    # and the sum is divided by the total number of passes.
-    pass_progress = (current_batch / total_batches) * 100 if total_batches > 0 else 0
-    overall_progress = ((current_pass - 1) * 100 + pass_progress) / total_passes
-
-    # Check if complete
-    is_running = status.get("running", True)
-    return_code = status.get("return_code")
-    if not is_running and return_code == 0:
-        overall_progress = 100
-
+    A complete unit counts all its passes, any other unit the passes its manifest
+    says are saved. The unit in flight is the first one neither complete nor
+    failed, so a failed dataset does not pin the position.
+    """
+    units = _unit_states(cfg, active_paths, "ensemble")
+    total_passes = cfg.ensemble_num_passes
+    done = sum(
+        total_passes if u["status"] == STATUS_COMPLETE else (u["passes_completed"] or 0)
+        for u in units
+    )
+    capacity = total_passes * len(units)
+    current = next(
+        (u for u in units if u["status"] not in (STATUS_COMPLETE, STATUS_FAILED)), None
+    )
+    datasets_complete = sum(
+        all(u["status"] == STATUS_COMPLETE for u in units if u["path_idx"] == p)
+        for p in active_paths
+    )
+    current_idx = current["path_idx"] if current else None
     return {
-        "percent": int(overall_progress),
+        "percent": int(100 * done / capacity) if capacity else 0,
         "mode": "ensemble",
-        "current_pass": current_pass,
+        "current_pass": (
+            min((current["passes_completed"] or 0) + 1, total_passes)
+            if current
+            else None
+        ),
         "total_passes": total_passes,
-        "current_batch": current_batch,
-        "total_batches": total_batches,
-        "running": is_running,
+        # Dataset units -- not frames, not cameras.
+        "processed": datasets_complete,
+        "total": len(active_paths),
+        "current_dataset_idx": current_idx,
+        "current_dataset_label": (
+            Path(cfg.base_paths[current_idx]).name if current else None
+        ),
+        "dataset_number": (active_paths.index(current_idx) + 1 if current else None),
+        "units": units,
     }
 
 
@@ -2077,12 +2112,15 @@ def _scan_dataset_progress(
     type_name,
     expected_names,
     per_dataset_expected,
+    ended_paths,
 ):
     """Count results across every selected dataset and find the one in flight.
 
     Datasets are processed sequentially in the order given -- ``instantaneous.py``
-    iterates ``config.active_paths`` -- so the first dataset that is not yet complete
-    is the one currently being written.
+    iterates ``config.active_paths`` -- so the first dataset that is neither complete
+    nor ended is the one currently being written. A dataset whose units all ended
+    (complete or failed, by their run manifests) is passed over: a failed dataset
+    keeps its partial file count, and the run has moved on to the next one.
 
     Parameters
     ----------
@@ -2100,6 +2138,8 @@ def _scan_dataset_progress(
         Result file names the run is expected to produce.
     per_dataset_expected : int
         ``num_pairs * len(camera_numbers)`` -- files expected for one whole dataset.
+    ended_paths : set of int
+        Base-path indices whose every unit's manifest says complete or failed.
 
     Returns
     -------
@@ -2129,7 +2169,7 @@ def _scan_dataset_progress(
         total_found += found_here
         if found_here >= per_dataset_expected:
             datasets_complete += 1
-        elif current_idx is None:
+        elif current_idx is None and path_idx not in ended_paths:
             current_idx = path_idx
             current_position = position
 
@@ -2149,14 +2189,6 @@ def get_uncalibrated_count():
     type_name = request.args.get("type", default="instantaneous")
     job_id = request.args.get("job_id")
 
-    # Ensemble reports progress by scraping the job log rather than counting files.
-    is_ensemble = cfg.data.get("processing", {}).get("ensemble", False)
-    if is_ensemble and job_id:
-        progress_data = get_ensemble_progress_from_logs(job_id, cfg)
-        return jsonify(progress_data)
-
-    base_paths = cfg.base_paths
-
     # active_paths is required: defaulting to dataset 0 is what pinned the progress
     # bar at 100% for the rest of a multi-dataset run. It is resolved as the job
     # resolves it, so an empty, non-integer or out-of-range selection is an
@@ -2164,6 +2196,14 @@ def get_uncalibrated_count():
     active_paths = job_paths(
         cfg, _query_selection(request.args.get("active_paths", ""))
     )
+
+    # Ensemble writes one result per unit, so its progress is the passes the units'
+    # run manifests say are saved, not a file count.
+    is_ensemble = cfg.data.get("processing", {}).get("ensemble", False)
+    if is_ensemble and job_id:
+        return jsonify(_ensemble_progress(cfg, active_paths))
+
+    base_paths = cfg.base_paths
 
     # Camera is part of the key because `files` is camera-specific.
     cache_key = (tuple(active_paths), type_name, cam)
@@ -2182,6 +2222,16 @@ def get_uncalibrated_count():
     vector_fmt = cfg.vector_format
     expected_names = {vector_fmt % i for i in range(1, num_pairs + 1)}
 
+    units = _unit_states(cfg, active_paths, type_name)
+    ended_paths = {
+        p
+        for p in active_paths
+        if all(
+            u["status"] in (STATUS_COMPLETE, STATUS_FAILED)
+            for u in units
+            if u["path_idx"] == p
+        )
+    }
     total_found_files, datasets_complete, current_idx, current_position = (
         _scan_dataset_progress(
             base_paths,
@@ -2191,6 +2241,7 @@ def get_uncalibrated_count():
             type_name,
             expected_names,
             per_dataset_expected,
+            ended_paths,
         )
     )
 
@@ -2227,6 +2278,7 @@ def get_uncalibrated_count():
         "dataset_number": current_position,
         "cameras": camera_numbers,
         "files": files,
+        "units": units,
     }
 
     # Cache the result
@@ -2303,9 +2355,15 @@ def check_output_exists():
 
 @api_bp.route("/clear_output", methods=["POST"])
 def clear_output():
-    """Clear output data for given paths/cameras."""
-    import shutil
+    """Clear output data for given paths/cameras.
 
+    Clears through ``run_manifest.clear_run_output``, the function behind the CLI
+    ``--overwrite``, so both empty a folder the same way (and both refuse a folder
+    a live run is writing). Every requested camera must be one of the config's
+    cameras (400 otherwise, before anything is deleted). Answers 200 when every
+    folder was cleared and 500 with ``status: "failed"`` and the errors when any
+    clear failed.
+    """
     data = request.get_json() or {}
     active_paths = data.get("active_paths", [])
     camera_numbers = data.get("camera_numbers", [])
@@ -2320,16 +2378,44 @@ def clear_output():
     cleared = []
     errors = []
 
+    # The Run PIV tab clears only to start a run, so a run its options would
+    # refuse (a removed or misspelt taper, warp kernel or infill method) clears
+    # nothing: ProcessingOptionError, a 400, before any folder is touched.
+    require_processing_options(cfg, types_to_clear)
+
     # Resolved as the PIV job resolves them, before anything is deleted: a
     # negative index used to clear another dataset's output (Python indexing),
     # and an out-of-range one was skipped. Both are ActivePathsError, a 400.
     if active_paths:
         active_paths = job_paths(cfg, active_paths)
 
+    # A camera is part of the folder path, so a value that is not one of the
+    # config's cameras (or not a camera number at all) is refused up front.
+    cameras = []
+    for raw in camera_numbers:
+        try:
+            cam = camera_number(raw)
+        except (TypeError, ValueError):
+            cam = None
+        if cam is None or cam not in cfg.camera_numbers:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": (
+                            f"camera {raw!r} is not one of this config's cameras "
+                            f"{cfg.camera_numbers}; nothing was cleared"
+                        ),
+                    }
+                ),
+                400,
+            )
+        cameras.append(cam)
+
     for path_idx in active_paths:
         base = cfg.base_paths[path_idx]
 
-        for cam_num in camera_numbers:
+        for cam_num in cameras:
             for type_name in types_to_clear:
                 try:
                     # Clear the uncalibrated tree that the PIV run writes to,
@@ -2342,9 +2428,7 @@ def clear_output():
                         use_uncalibrated=True,
                     )
                     data_dir = paths["data_dir"]
-                    if data_dir.exists():
-                        shutil.rmtree(data_dir)
-                        data_dir.mkdir(parents=True, exist_ok=True)
+                    if clear_run_output(data_dir):
                         cleared.append(str(data_dir))
                         logger.info(f"Cleared output directory: {data_dir}")
                 except Exception as e:
@@ -2353,13 +2437,20 @@ def clear_output():
                     )
                     logger.error(f"Error clearing output: {e}")
 
-    return jsonify(
-        {
-            "status": "cleared" if not errors else "partial",
-            "directories": cleared,
-            "errors": errors,
-        }
-    )
+    if errors:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "status": "failed",
+                    "error": "; ".join(errors),
+                    "directories": cleared,
+                    "errors": errors,
+                }
+            ),
+            500,
+        )
+    return jsonify({"status": "cleared", "directories": cleared, "errors": []})
 
 
 @api_bp.route("/memory_check", methods=["GET"])

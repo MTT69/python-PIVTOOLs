@@ -17,7 +17,7 @@ images:
   - B%05d.mat
 infilling:
   final_pass:
-    method: biharmonic
+    method: harmonic
     parameters: {}
   mid_pass:
     method: nearest

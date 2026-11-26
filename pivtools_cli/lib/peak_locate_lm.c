@@ -714,8 +714,8 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
 /******************************************************************************
  * Peak detectability (PIVware pwInterrogateDisplacement.m SNR type 2):
  * tallest / second-tallest 3x3 local maximum, over the SAME candidate set as
- * the detection search below (quarter region N/4..3N/4, positive, non-strict
- * local max). Peak 2 excludes only peak 1's own pixel — the local-maxima map
+ * the detection search below (the search region PEAK_SEARCH_LO..PEAK_SEARCH_HI,
+ * positive, non-strict local max). Peak 2 excludes only peak 1's own pixel — the local-maxima map
  * cannot contain peak 1's shoulders by construction, exactly like PIVware's
  * `Peaks(jpeak,ipeak) = 0; Pmax2 = max(Peaks)`. Conventions (PIVware-
  * faithful): no candidate -> 0, no second positive candidate -> 0
@@ -723,24 +723,84 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
  * Diagnostic only: stored per window alongside pk_height, NEVER used as a
  * gate in C — thresholding (if any) belongs to the downstream validation
  * stack.
+ *
+ * Its peak 1 is the tallest candidate in the region, which is also the height
+ * the fitter's search picks: the large-displacement flag reuses it.
  *****************************************************************************/
-PEAK_EXPORT float peak_detectability(const float *xcorr, const int *N)
+static void region_top_two(const float *xcorr, const int *N, float *p1_out, float *p2_out)
 {
 	float p1 = 0.0f, p2 = 0.0f;
-	for(int i = N[0]/4; i < N[0]*3/4; ++i) {
-		for(int j = N[1]/4; j < N[1]*3/4; ++j) {
+	for(int i = PEAK_SEARCH_LO(N[0]); i <= PEAK_SEARCH_HI(N[0]); ++i) {
+		for(int j = PEAK_SEARCH_LO(N[1]); j <= PEAK_SEARCH_HI(N[1]); ++j) {
 			float v = xcorr[SUB2IND_2D(i, j, N[1])];
 			if(v <= p2 || v <= 0.0f) continue;   /* cannot enter the top two */
-			int is_max = 1;
-			for(int di = -1; di <= 1 && is_max; ++di)
-				for(int dj = -1; dj <= 1; ++dj)
-					if(xcorr[SUB2IND_2D(i + di, j + dj, N[1])] > v) { is_max = 0; break; }
-			if(!is_max) continue;
+			if(!peak_is_local_max_3x3(xcorr, i, j, N[1], v)) continue;
 			if(v > p1) { p2 = p1; p1 = v; }
 			else       { p2 = v; }               /* v > p2 guaranteed above */
 		}
 	}
+	*p1_out = p1;
+	*p2_out = p2;
+}
+
+static float detectability_ratio(float p1, float p2)
+{
 	return (p2 > 0.0f) ? p1 / p2 : 0.0f;
+}
+
+PEAK_EXPORT float peak_detectability(const float *xcorr, const int *N)
+{
+	float p1, p2;
+	region_top_two(xcorr, N, &p1, &p2);
+	return detectability_ratio(p1, p2);
+}
+
+/******************************************************************************
+ * Large-displacement flag (see peak_locate_lm.h). h_in is the tallest positive
+ * non-strict 3x3 local maximum inside the search region: exactly the candidate
+ * set of the fitter's search, so h_in is the height the search picks. The rest
+ * of the plane less the fit border (so a peak no fit patch could reach never
+ * flags a window) is scanned for a local maximum strictly taller than h_in; the
+ * first one found flags the window. Equal heights keep the in-region pick.
+ * Samples not above h_in skip the 3x3 test, so a window whose tallest peak is
+ * inside the region costs one compare per sample.
+ *****************************************************************************/
+static int beyond_region_height(const float *xcorr, const int *N, float h_in)
+{
+	const int lo0 = PEAK_SEARCH_LO(N[0]), hi0 = PEAK_SEARCH_HI(N[0]);
+	const int lo1 = PEAK_SEARCH_LO(N[1]), hi1 = PEAK_SEARCH_HI(N[1]);
+	const int b0 = (PKSIZE_X - 1) / 2, b1 = (PKSIZE_Y - 1) / 2;
+	for(int i = b0; i < N[0] - b0; ++i) {
+		const int row_in = (i >= lo0 && i <= hi0);
+		for(int j = b1; j < N[1] - b1; ++j) {
+			if(row_in && j >= lo1 && j <= hi1) continue;
+			const float v = xcorr[SUB2IND_2D(i, j, N[1])];
+			if(v > h_in && peak_is_local_max_3x3(xcorr, i, j, N[1], v)) return 1;
+		}
+	}
+	return 0;
+}
+
+PEAK_EXPORT int peak_beyond_search_region(const float *xcorr, const int *N)
+{
+	float p1, p2;
+	region_top_two(xcorr, N, &p1, &p2);
+	return beyond_region_height(xcorr, N, p1);
+}
+
+PEAK_EXPORT float peak_detectability_and_reach(const float *xcorr, const int *N, unsigned char *beyond)
+{
+	float p1, p2;
+	region_top_two(xcorr, N, &p1, &p2);
+	*beyond = (unsigned char)beyond_region_height(xcorr, N, p1);
+	return detectability_ratio(p1, p2);
+}
+
+PEAK_EXPORT int peak_search_fits_plane(const int *N)
+{
+	for(int a = 0; a < 2; ++a)
+		if(PEAK_SEARCH_LO(N[a]) < 1 || PEAK_SEARCH_HI(N[a]) > N[a] - 2) return 0;
+	return 1;
 }
 
 /******************************************************************************
@@ -788,19 +848,16 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 		 * (non-strict); the LARGEST candidate wins, first-found on ties.
 		 * Plateaus/ridges cannot hijack the selection or kill the window —
 		 * the brightest well-formed peak is fitted instead. The region is
-		 * the quarter rule |disp| <= N/4: anything outside it would fail
-		 * the caller's displacement gate anyway. */
+		 * the quarter rule |disp| <= N/4, symmetric about the zero lag
+		 * (PEAK_SEARCH_LO/HI); a taller peak beyond it is reported by
+		 * peak_beyond_search_region. */
 		i0 = j0 = 0;
 		fPeakHeight = 0;
-		for(i = N[0]/4; i < N[0]*3/4; ++i) {
-			for(j = N[1]/4; j < N[1]*3/4; ++j) {
+		for(i = PEAK_SEARCH_LO(N[0]); i <= PEAK_SEARCH_HI(N[0]); ++i) {
+			for(j = PEAK_SEARCH_LO(N[1]); j <= PEAK_SEARCH_HI(N[1]); ++j) {
 				float v = src[SUB2IND_2D(i, j, N[1])];
 				if(v <= fPeakHeight) continue;
-				int is_max = 1;
-				for(int di = -1; di <= 1 && is_max; ++di)
-					for(int dj = -1; dj <= 1; ++dj)
-						if(src[SUB2IND_2D(i + di, j + dj, N[1])] > v) { is_max = 0; break; }
-				if(is_max) { fPeakHeight = v; i0 = i; j0 = j; }
+				if(peak_is_local_max_3x3(src, i, j, N[1], v)) { fPeakHeight = v; i0 = i; j0 = j; }
 			}
 		}
 

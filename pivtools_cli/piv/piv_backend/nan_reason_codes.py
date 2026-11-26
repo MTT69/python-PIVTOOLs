@@ -15,6 +15,10 @@ inheriting the Agg backend forced by ``cpu_instantaneous``.
 Invariant maintained by the correlator: ``(nan_reason != 0) == nan_mask``.
 """
 
+from collections.abc import Mapping
+
+import numpy as np
+
 NAN_MASKED = -1
 NAN_VALID = 0
 NAN_FIT_FAIL = 1
@@ -28,9 +32,31 @@ NAN_REASON_LABELS: dict[int, str] = {
     NAN_MASKED: "masked window",
     NAN_VALID: "valid",
     NAN_FIT_FAIL: "peak-fit failure (no peak / LM did not converge)",
-    NAN_LARGE_DISP: "large-displacement rejection",
+    NAN_LARGE_DISP: "large displacement (taller correlation peak beyond the "
+    "quarter-window search reach, or after the first pass a fitted residual "
+    "beyond a quarter window)",
     NAN_UNCLASSIFIED: "unclassified (in nan_mask, no stage claimed it)",
     NAN_OUTLIER: "outlier detection (primary peak)",
     NAN_SECONDARY_OUTLIER: "outlier detection (substituted secondary peak)",
     NAN_PEAK_MAG_NAN: "chosen peak magnitude NaN (peaks exhausted)",
 }
+
+
+def summarise_reasons(codes: np.ndarray, labels: Mapping[int, str]) -> str:
+    """Count ``codes`` by reason, most frequent first: "7 outlier ..., 2 ...".
+
+    Parameters
+    ----------
+    codes : ndarray of int
+        NaN reason codes of the windows to describe.
+    labels : mapping of int to str
+        Reason labels of the pipeline's taxonomy (``NAN_REASON_LABELS`` for
+        instantaneous, ``ENSEMBLE_NAN_REASON_LABELS`` for ensemble); a code
+        without a label is shown as "code N".
+    """
+    values, counts = np.unique(np.asarray(codes), return_counts=True)
+    order = sorted(
+        zip(values.tolist(), counts.tolist(), strict=True),
+        key=lambda vc: (-vc[1], vc[0]),
+    )
+    return ", ".join(f"{n} {labels.get(c, f'code {c}')}" for c, n in order)

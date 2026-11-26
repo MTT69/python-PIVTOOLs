@@ -1951,9 +1951,15 @@ def _count_scans(monkeypatch) -> list:
 
 
 def test_validate_files_passing_multi_camera_does_not_scan(tmp_path, monkeypatch):
+    """Readable frames: an unreadable first frame fails validation, which scans."""
+    import numpy as np
+    import tifffile
+
     src = tmp_path / "src"
     for c in (1, 2, 3):
-        touch(src / f"Cam{c}", frame_names("B%05d.tif", 1, 3))
+        (src / f"Cam{c}").mkdir(parents=True)
+        for name in frame_names("B%05d.tif", 1, 3):
+            tifffile.imwrite(src / f"Cam{c}" / name, np.zeros((8, 12), np.uint16))
     calls = _count_scans(monkeypatch)
     body = piv_route_response(
         tmp_path,
@@ -1968,7 +1974,7 @@ def test_validate_files_passing_multi_camera_does_not_scan(tmp_path, monkeypatch
     assert calls == []
     for c in (1, 2, 3):
         cam = body["details"][f"camera_{c}"]
-        assert cam["found"] == "3 cameras × 3 .tif, image size could not be read."
+        assert cam["found"] == "3 cameras × 3 .tif, 12×8."
         assert cam["suggestions"] == []
 
 

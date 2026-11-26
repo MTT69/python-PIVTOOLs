@@ -33,6 +33,13 @@ if TYPE_CHECKING:
     from .source_diagnosis import DiagnosisContext, SourceScan
 
 
+# Image types read from one container per camera or per source: no camera
+# subfolder, an entry count instead of a file listing. Every other type
+# (standard rasters, .im7) is one file per frame or per instant, named per pair
+# by load_images.pair_file_names.
+CONTAINER_IMAGE_TYPES = ("lavision_set", "cine", "pivraw")
+
+
 def format_to_glob(fmt: str) -> str:
     """Convert printf-style format string to glob pattern.
 
@@ -131,7 +138,7 @@ def camera_subfolder_name(
     :func:`calibration_camera_folder` (calibration images, the sidecar's
     ``image`` block) both call this, so the two can never disagree.
     """
-    if image_type in ("lavision_set", "cine", "pivraw"):
+    if image_type in CONTAINER_IMAGE_TYPES:
         return ""
     if image_type == "lavision_im7" and not use_camera_subfolders:
         return ""
@@ -635,6 +642,12 @@ def _validate_file_listing(
 
     Returns the files' first index when the start index explains the failure,
     else None.
+
+    A count, not a name check, on purpose. Before a PIV run,
+    ``validation.validate_pair_files`` names every missing frame. This listing
+    check also serves the GUI Setup page and calibration-image validation,
+    which do not run that, and the start-index hint it gives explains a 0/1
+    offset better than a list of every name off by one.
     """
     names = [f.name for f in matching_files]
     result["detected_start_index"] = detect_start_index(names, image_format)
@@ -898,7 +911,7 @@ def _validate_core(
             "pair_strides is required to validate a .pivraw source for PIV: the "
             "run is paired by trigger with the config's frame and pair strides"
         )
-    if expected_count is None and image_type not in ("lavision_set", "cine", "pivraw"):
+    if expected_count is None and image_type not in CONTAINER_IMAGE_TYPES:
         raise ValueError(
             f"expected_count is required for {image_type} images (only containers "
             "can be validated without one)"
@@ -1223,17 +1236,47 @@ def _validate_core(
         result["sample_files"] = [f.name for f in matching_files[:5]]
         result["format_detected"] = matching_files[0].suffix.lstrip(".")
 
-        _validate_file_listing(
-            result, camera_path, image_format, matching_files, start_idx, expected_count
+        start_hint = (
+            _validate_file_listing(
+                result,
+                camera_path,
+                image_format,
+                matching_files,
+                start_idx,
+                expected_count,
+            )
+            is not None
         )
 
-        # Try to read first for preview (non-fatal if it fails)
+        # Read the first pair, as the .im7 branch does: a file that will not
+        # read (corrupt, truncated, a pattern the reader cannot fill) fails
+        # validation by name. Only rendering the preview is cosmetic.
         try:
             img = read_frame_fn(1)
-            result["image_size"] = (img.shape[1], img.shape[0])
-            result["first_image_preview"] = _image_to_base64(img)
         except Exception as e:
-            logging.warning(f"Could not read preview for camera: {e}")
+            result["valid"] = False
+            # A start-index hint already explains a missing first file; keep it.
+            if not start_hint:
+                # The raster decoders do not always name the file, so the
+                # folder is named here.
+                result["error"] = (
+                    f"The first pair in {camera_path} could not be read: "
+                    f"{str(e) or type(e).__name__}"
+                )
+            return result
+        # The frame read, so a preview that will not render is cosmetic: the
+        # user reads why there is none, and no size is reported for it (as
+        # the .pivraw branch does).
+        try:
+            preview = _image_to_base64(img)
+        except Exception as e:
+            result["notes"].append(
+                f"No preview of the first pair: it read, but could not be "
+                f"rendered ({type(e).__name__}: {e})."
+            )
+        else:
+            result["image_size"] = (img.shape[1], img.shape[0])
+            result["first_image_preview"] = preview
 
         return result
 
@@ -1456,7 +1499,7 @@ def validate_single_pattern(
         return result
 
     # Container formats don't use per-pattern validation
-    if image_type in ("lavision_set", "cine", "pivraw"):
+    if image_type in CONTAINER_IMAGE_TYPES:
         result["valid"] = True
         result["found_count"] = "container"
         return result

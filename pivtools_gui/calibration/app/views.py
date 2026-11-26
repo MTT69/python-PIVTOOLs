@@ -55,6 +55,7 @@ from pivtools_core.image_handling.calibration_loader import (
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
+from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
@@ -2651,6 +2652,8 @@ def calibration_set_datum():
             num_frame_pairs=full_cfg.num_frame_pairs,
             **location,
         )
+        # An unfinished PIV run's coordinates are not rewritten (a ValueError, 400).
+        require_finished_run(paths["data_dir"])
         coords_path = Path(paths["data_dir"]) / "coordinates.mat"
         if not coords_path.exists():
             return (

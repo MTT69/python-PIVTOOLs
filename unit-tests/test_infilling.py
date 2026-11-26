@@ -15,14 +15,11 @@ import scipy.sparse.linalg as spla
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 from pivtools_cli.piv.piv_backend.infilling import (
-    BIHARMONIC_ORDER,
-    HARMONIC_ORDER,
     INFILL_METHODS,
     _fill_least_squares,
     _fill_nearest_stack,
     apply_infilling,
     fill_masked_predictor,
-    infill_biharmonic,
     infill_harmonic,
     infill_knn,
     infill_nearest,
@@ -34,6 +31,8 @@ RECT_PITCH = (8.0, 48.0)
 UNIT_PITCH = (1.0, 1.0)
 PROTOTYPE_TOL = 1e-12  # production must reproduce the prototype to round-off
 EXACT_TOL = 1e-9  # bilinear fields are reproduced exactly up to solver round-off
+# The frozen prototype's first-difference order, which production's harmonic fill equals.
+FIRST_DIFFERENCE_ORDER = 1
 
 
 # --------------------------------------------------------------------- references
@@ -104,39 +103,34 @@ def _bilinear(shape, spacing):
 
 # ------------------------------------------------------- least-squares core
 @pytest.mark.parametrize("spacing", [RECT_PITCH, UNIT_PITCH])
-@pytest.mark.parametrize("order", [HARMONIC_ORDER, BIHARMONIC_ORDER])
-def test_least_squares_matches_prototype(spacing, order):
-    rng = np.random.default_rng(1234 + order)
+def test_least_squares_matches_prototype(spacing):
+    rng = np.random.default_rng(1235)
     worst = 0.0
     for _ in range(15):
         u, fill = _random_case(rng)
-        ref = _reference_fill_ls(u, fill, spacing, order)
-        got = _fill_least_squares(u[None], fill, spacing, order)[0]
+        ref = _reference_fill_ls(u, fill, spacing, FIRST_DIFFERENCE_ORDER)
+        got = _fill_least_squares(u[None], fill, spacing)[0]
         worst = max(worst, float(np.abs(ref - got).max()))
     assert worst <= PROTOTYPE_TOL
 
 
-def test_harmonic_and_biharmonic_reproduce_bilinear():
+def test_harmonic_reproduces_bilinear():
     shape = (60, 25)
     u = _bilinear(shape, RECT_PITCH)
     holes = np.zeros(shape, bool)
     holes[20:35, 8:15] = True
     holes[45:48, 3:5] = True
-    edge = holes.copy()
-    edge[:4] = True  # strip open to the frame edge
     h, _ = infill_harmonic(u, u, holes, spacing=RECT_PITCH)
-    b, _ = infill_biharmonic(u, u, edge, spacing=RECT_PITCH)
     assert np.abs(h - u).max() < EXACT_TOL
-    assert np.abs(b - u).max() < EXACT_TOL
 
 
 def test_least_squares_known_nodes_unchanged_and_stack_equals_per_field():
     rng = np.random.default_rng(7)
     u, fill = _random_case(rng)
     stack = np.stack([u, 2 * u + 1, -u])
-    out = _fill_least_squares(stack, fill, RECT_PITCH, HARMONIC_ORDER)
+    out = _fill_least_squares(stack, fill, RECT_PITCH)
     for k in range(3):
-        single = _fill_least_squares(stack[k][None], fill, RECT_PITCH, HARMONIC_ORDER)
+        single = _fill_least_squares(stack[k][None], fill, RECT_PITCH)
         assert np.abs(out[k] - single[0]).max() < PROTOTYPE_TOL
     assert np.array_equal(out[:, ~fill], stack[:, ~fill])
 
@@ -144,10 +138,9 @@ def test_least_squares_known_nodes_unchanged_and_stack_equals_per_field():
 def test_uniform_scaling_equals_unit_spacing():
     rng = np.random.default_rng(3)
     u, fill = _random_case(rng)
-    for order in (HARMONIC_ORDER, BIHARMONIC_ORDER):
-        a = _fill_least_squares(u[None], fill, (5.0, 5.0), order)
-        b = _fill_least_squares(u[None], fill, UNIT_PITCH, order)
-        assert np.abs(a - b).max() < 1e-10
+    a = _fill_least_squares(u[None], fill, (5.0, 5.0))
+    b = _fill_least_squares(u[None], fill, UNIT_PITCH)
+    assert np.abs(a - b).max() < 1e-10
 
 
 def test_exclude_nodes_are_not_donors_and_unchanged():
@@ -159,11 +152,10 @@ def test_exclude_nodes_are_not_donors_and_unchanged():
     a = u.copy()
     b = u.copy()
     b[excl] = 1e6
-    for order in (HARMONIC_ORDER, BIHARMONIC_ORDER):
-        ra = _fill_least_squares(a[None], fill, RECT_PITCH, order, excl)[0]
-        rb = _fill_least_squares(b[None], fill, RECT_PITCH, order, excl)[0]
-        assert np.abs(ra[fill] - rb[fill]).max() < 1e-9
-        assert np.array_equal(rb[excl], b[excl])
+    ra = _fill_least_squares(a[None], fill, RECT_PITCH, excl)[0]
+    rb = _fill_least_squares(b[None], fill, RECT_PITCH, excl)[0]
+    assert np.abs(ra[fill] - rb[fill]).max() < 1e-9
+    assert np.array_equal(rb[excl], b[excl])
     na = _fill_nearest_stack(a[None], fill, RECT_PITCH, excl)[0]
     nb = _fill_nearest_stack(b[None], fill, RECT_PITCH, excl)[0]
     assert np.array_equal(na[fill], nb[fill])
@@ -173,7 +165,7 @@ def test_least_squares_raise_paths():
     u = np.ones((10, 10))
     allfill = np.ones((10, 10), bool)
     with pytest.raises(ValueError, match="valid donor"):
-        _fill_least_squares(u[None], allfill, RECT_PITCH, HARMONIC_ORDER)
+        _fill_least_squares(u[None], allfill, RECT_PITCH)
     # an isolated fill region walled off by excluded nodes has no anchor
     fill = np.zeros((10, 10), bool)
     fill[4:6, 4:6] = True
@@ -181,20 +173,13 @@ def test_least_squares_raise_paths():
     excl[3:7, 3:7] = True
     excl &= ~fill
     with pytest.raises(ValueError, match="not linked to any valid"):
-        _fill_least_squares(u[None], fill, RECT_PITCH, HARMONIC_ORDER, excl)
+        _fill_least_squares(u[None], fill, RECT_PITCH, excl)
     bad = u.copy()
     bad[0, 0] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
-        _fill_least_squares(bad[None], fill, RECT_PITCH, HARMONIC_ORDER)
-    with pytest.raises(ValueError, match="too small"):
-        _fill_least_squares(
-            np.ones((1, 1, 2)),
-            np.array([[True, False]]),
-            RECT_PITCH,
-            BIHARMONIC_ORDER,
-        )
+        _fill_least_squares(bad[None], fill, RECT_PITCH)
     with pytest.raises(ValueError, match="spacing"):
-        _fill_least_squares(u[None], fill, (0.0, 1.0), HARMONIC_ORDER)
+        _fill_least_squares(u[None], fill, (0.0, 1.0))
 
 
 # --------------------------------------------------------------- nearest

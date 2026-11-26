@@ -31,11 +31,12 @@ from typing import List, Optional
 from dask.distributed import Client, as_completed
 
 from pivtools_cli.piv.piv_backend.factory import make_correlator_backend
-from pivtools_cli.piv.save_results import (
-    get_output_path,
-    save_coordinates_from_config_distributed,
+from pivtools_cli.piv.save_results import save_coordinates_from_config_distributed
+from pivtools_cli.piv_cluster.cluster import (
+    naming_worker_death,
+    shutdown_cluster,
+    start_cluster,
 )
-from pivtools_cli.piv_cluster.cluster import shutdown_cluster, start_cluster
 from pivtools_cli.processing.dask_pipeline import (
     correlate_and_save_batch,
     create_filter_pipeline,
@@ -47,6 +48,15 @@ from pivtools_core.image_handling.load_images import (
     compute_vector_mask,
     load_images,
     load_mask_for_camera,
+)
+from pivtools_core.run_errors import run_as_script
+from pivtools_core.run_manifest import (
+    RunUnit,
+    code_identity,
+    fail_current_unit,
+    plan_run_units,
+    preflight,
+    run_units,
 )
 from pivtools_core.validation import (
     log_validation_result,
@@ -120,8 +130,19 @@ def process_instantaneous_sliding_window(
     # Process as tasks complete (any order is fine for instantaneous)
     ac = as_completed(list(pending.keys()))
     for completed in ac:
-        pending[completed]
-        saved_paths = completed.result()
+        try:
+            saved_paths = completed.result()
+        except BaseException:
+            # The unit has failed; drop its queued work so the next unit does not
+            # wait behind it. A task already executing on a worker still runs to
+            # its end (Dask cannot interrupt a running task). A failed cancel must
+            # not replace the unit's own error, so it is logged and the original
+            # error re-raised.
+            try:
+                client.cancel(list(pending.keys()), force=True)
+            except Exception:
+                logger.exception("Cancelling the failed unit's queued work failed")
+            raise
         all_saved_paths.extend(saved_paths)
 
         del pending[completed]
@@ -173,6 +194,9 @@ def signal_handler(signum, frame):
     )
     logger.info(f"Received signal {sig_name}, initiating clean shutdown...")
     print(f"\n[CANCELLED] Received signal {sig_name}, shutting down...", flush=True)
+    # Before the teardown below ends the process: the unit in progress did not
+    # finish, so its manifest must not stay 'running'.
+    fail_current_unit(f"cancelled by signal {sig_name}")
 
     # Suppress noisy distributed logs during teardown
     import logging as _logging
@@ -338,16 +362,48 @@ def run_instantaneous_piv(
     return all_saved_paths
 
 
-def main():
-    """Main entry point for instantaneous PIV processing."""
+def _require_all_vector_files(output_path: Path) -> None:
+    """The last check before a unit is marked complete: every pair has its file."""
+    expected = [config.vector_format % i for i in range(1, config.num_frame_pairs + 1)]
+    present = set(os.listdir(output_path))
+    missing = [name for name in expected if name not in present]
+    if missing:
+        raise RuntimeError(
+            f"{len(missing)} of {len(expected)} vector files missing in "
+            f"{output_path} (first: {missing[:5]})"
+        )
+
+
+def main(overwrite: bool = False):
+    """Main entry point for instantaneous PIV processing.
+
+    Every unit (one dataset, one camera) gets a ``run_manifest.json``. Before the
+    cluster starts, every unit's output folder is checked and a populated one is
+    refused (``RunRefused``), unless ``overwrite`` clears them all first. A unit
+    that fails is marked ``failed`` and the other units still run; the run then
+    raises ``RunFailed`` naming every failed unit, so the process exits non-zero.
+    """
     start_time = time.time()
 
     # Validate configuration
-    is_valid, error_msg, warnings = validate_config(config)
+    # Before the output folders are checked or (with overwrite) cleared, so a
+    # removed option name refuses the run with nothing touched.
+    is_valid, error_msg, warnings = validate_config(config, ("instantaneous",))
     log_validation_result(is_valid, error_msg, warnings, config)
 
     if not is_valid:
         sys.exit(1)
+
+    units = plan_run_units(config, "instantaneous")
+    code = code_identity()
+    decisions = preflight(
+        units,
+        mode="instantaneous",
+        resume_from_pass=0,
+        overwrite=overwrite,
+        num_passes=None,
+        code=code,
+    )
 
     # Set up environment
     os.environ["MALLOC_TRIM_THRESHOLD_"] = "0"
@@ -381,101 +437,97 @@ def main():
 
         run_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
-        # Process each path and camera
-        camera_numbers = config.camera_numbers
-        active_path_indices = config.active_paths
-
         logger.info("")
         logger.info("=" * 80)
         logger.info("INSTANTANEOUS PIV PROCESSING (DASK-NATIVE)")
         logger.info(
-            f"Processing {len(active_path_indices)} path(s), {len(camera_numbers)} camera(s)"
+            f"Processing {len(config.active_paths)} path(s), "
+            f"{len(config.camera_numbers)} camera(s)"
         )
         logger.info("=" * 80)
 
-        for path_set_num, path_idx in enumerate(active_path_indices, start=1):
-            if _shutdown_requested:
-                logger.info("Shutdown requested, stopping...")
-                break
-
-            source_path = config.source_paths[path_idx]
-            base_path = config.base_paths[path_idx]
-
-            # Save timestamped config copy for traceability
-            config_copy_path = config.save_timestamped_copy(
-                base_path, timestamp=run_timestamp
+        def save_snapshot(unit: RunUnit) -> Path:
+            """Save the timestamped config copy of the unit's dataset."""
+            snapshot = config.save_timestamped_copy(
+                unit.base_path, timestamp=run_timestamp
             )
-            logger.info(f"Config saved to: {config_copy_path}")
-
+            logger.info(f"Config saved to: {snapshot}")
             logger.info("")
-            logger.info(f"PATH SET {path_set_num} of {len(active_path_indices)}")
-            logger.info(f"  Source: {source_path}")
-            logger.info(f"  Base: {base_path}")
+            position = config.active_paths.index(unit.path_idx) + 1
+            logger.info(f"PATH SET {position} of {len(config.active_paths)}")
+            logger.info(f"  Source: {unit.source_path}")
+            logger.info(f"  Base: {unit.base_path}")
+            return snapshot
 
-            for camera_num in camera_numbers:
-                if _shutdown_requested:
-                    logger.info("Shutdown requested, stopping...")
-                    break
+        def process_unit(unit: RunUnit) -> None:
+            """One camera of one dataset, ending with its completeness check."""
+            camera_num = unit.camera
+            output_path = unit.output_path
+            logger.info("")
+            logger.info(f"Processing camera {camera_num}...")
 
-                logger.info("")
-                logger.info(f"Processing camera {camera_num}...")
+            # Load mask
+            mask = load_mask_for_camera(
+                camera_num, config, source_path_idx=unit.path_idx
+            )
 
-                # Load mask
-                mask = load_mask_for_camera(
-                    camera_num, config, source_path_idx=path_idx
+            # Compute vector masks
+            vector_masks = None
+            if config.masking_enabled and mask is not None:
+                logger.info("Computing vector masks...")
+                vector_masks = compute_vector_mask(
+                    mask, config, camera_num, ensemble=False
                 )
+                logger.info(f"  Vector masks: {len(vector_masks)} passes")
 
-                # Compute vector masks
-                vector_masks = None
-                if config.masking_enabled and mask is not None:
-                    logger.info("Computing vector masks...")
-                    vector_masks = compute_vector_mask(
-                        mask, config, camera_num, ensemble=False
-                    )
-                    logger.info(f"  Vector masks: {len(vector_masks)} passes")
+            # Run PIV
+            logger.info("=" * 60)
+            logger.info(f"INSTANTANEOUS PIV: Camera {camera_num}")
+            logger.info(f"  Image files: {config.num_images}")
+            logger.info(f"  Frame pairs: {config.num_frame_pairs}")
+            logger.info(f"  Batch size: {config.batch_size}")
+            logger.info(f"  Output: {output_path}")
+            logger.info("=" * 60)
 
-                # Get output path
-                output_path = get_output_path(
-                    config,
-                    camera_num,
-                    use_uncalibrated=True,
-                    base_path_idx=path_idx,
-                    piv_type="instantaneous",
-                )
-
-                # Run PIV
-                logger.info("=" * 60)
-                logger.info(f"INSTANTANEOUS PIV: Camera {camera_num}")
-                logger.info(f"  Image files: {config.num_images}")
-                logger.info(f"  Frame pairs: {config.num_frame_pairs}")
-                logger.info(f"  Batch size: {config.batch_size}")
-                logger.info(f"  Output: {output_path}")
-                logger.info("=" * 60)
-
+            with naming_worker_death(unit.label):
                 saved_paths = run_instantaneous_piv(
                     config=config,
                     client=client,
                     camera_num=camera_num,
-                    source_path=source_path,
+                    source_path=unit.source_path,
                     output_path=output_path,
-                    base_path=base_path,
+                    base_path=unit.base_path,
                     vector_masks=vector_masks,
                     pixel_mask=mask,
                 )
+            _require_all_vector_files(output_path)
+            logger.info("")
+            logger.info("=" * 60)
+            logger.info(f"INSTANTANEOUS PIV COMPLETE: {len(saved_paths)} results saved")
+            logger.info("=" * 60)
 
-                logger.info("")
-                logger.info("=" * 60)
-                logger.info(
-                    f"INSTANTANEOUS PIV COMPLETE: {len(saved_paths)} results saved"
-                )
-                logger.info("=" * 60)
+            # Clean up (local only — gc.collect on workers historically caused SIGSEGV (attributed to FFTW plan teardown; FFTW is gone and this is unverified against the codelet engine — guard retained))
+            gc.collect()
 
-                # Clean up (local only — gc.collect on workers historically caused SIGSEGV (attributed to FFTW plan teardown; FFTW is gone and this is unverified against the codelet engine — guard retained))
-                gc.collect()
+        # A unit's failure is recorded and the remaining units still run; the run
+        # then raises RunFailed naming every failure.
+        run_units(
+            units,
+            decisions,
+            mode="instantaneous",
+            n_pairs=config.num_frame_pairs,
+            run_id=run_timestamp,
+            resume_from_pass=0,
+            code=code,
+            save_snapshot=save_snapshot,
+            process_unit=process_unit,
+            stop_requested=lambda: _shutdown_requested,
+        )
 
-    # No except clause: a failure stops the remaining cameras and propagates
-    # after the cluster is shut down, so the process exits non-zero with the
-    # message (the CLI wrapper prints it; a direct script run shows the traceback).
+    # A failure outside a unit (cluster start, a manifest write) stops the run and
+    # propagates after the cluster is shut down, so the process exits non-zero
+    # with the message (the CLI wrapper prints it; a script run prints the
+    # failure line the GUI reads, then the traceback).
     finally:
         shutdown_cluster(_client, _cluster)
 
@@ -489,4 +541,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_as_script(main)

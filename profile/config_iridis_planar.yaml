@@ -74,11 +74,11 @@ ensemble_outlier_detection:
   methods: []
 ensemble_infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 plots:
   save_extension: .png
@@ -115,7 +115,7 @@ instantaneous_piv:
   predictor_smoothing: false
   save_mode: minimal
   save_compression: false
-  image_warp_interpolation: lanczos
+  image_warp_interpolation: lanczos3
 calibration:
   # Pointer only. The bench does not read it, but Config.active_calibration_method requires `active` for the GUI code paths.
   calibration_sources: []

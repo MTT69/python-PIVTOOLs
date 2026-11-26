@@ -50,6 +50,32 @@ int bulkxcorr2d_set_peakfit_impl(int impl)
 int bulkxcorr2d_get_peakfit_impl(void) { return g_peakfit_impl; }
 int bulkxcorr2d_peakfit_batch_available(void) { return peakfit_batch_available(); }
 
+/* Outputs of an instantaneous window that carries no signal (zero energy in A
+ * or B after the mean is removed): exactly what a failed peak search writes
+ * (NaN location, zero height and sigmas) plus zero detectability and a zero
+ * dumped plane, which is what correlating it would give. It is not correlated,
+ * so its large-displacement flag is left as the caller set it. `n` is the
+ * image, `iWindowIdx` the window within the image. */
+static void instant_write_no_signal(
+    int n, int iWindowIdx, int nPeaks, int nWindowsTotal, int nPxPerWindow,
+    float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
+    float *fPkRatio, float *fCorrelPlane_Out)
+{
+    const int idx = n * nWindowsTotal + iWindowIdx;
+    if (fCorrelPlane_Out != NULL)
+        memset(&fCorrelPlane_Out[(size_t)idx * nPxPerWindow], 0, nPxPerWindow * sizeof(float));
+    fPkRatio[idx] = 0.0f;
+    for (int i = 0; i < nPeaks; ++i) {
+        int out_idx = n * nPeaks * nWindowsTotal + i * nWindowsTotal + iWindowIdx;
+        fPkLocX[out_idx] = NAN;
+        fPkLocY[out_idx] = NAN;
+        fPkHeight[out_idx] = 0.0f;
+        fSx[out_idx] = 0.0f;
+        fSy[out_idx] = 0.0f;
+        fSxy[out_idx] = 0.0f;
+    }
+}
+
 /* Post-process one finished correlation lane (instantaneous path): optional
  * raw-plane copy-out, and peak fit + output writes (the fitter applies the
  * correlation-plane weighting to its 5x5 patch internally).
@@ -62,7 +88,7 @@ static void instant_postprocess_lane(
     int nPeaks, int iPeakFinder, int nWindowsTotal, int nPxPerWindow,
     float *fPeakLoc, float *fStd,
     float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
-    float *fPkRatio, float *fCorrelPlane_Out, double *t_fit)
+    float *fPkRatio, unsigned char *uLargeDisp, float *fCorrelPlane_Out, double *t_fit)
 {
     /* Since 2026-07-13 the plane is NOT pre-multiplied by fCorrelWeight:
      * peak detection runs on the RAW plane (Westerweel/PIVware semantics) and
@@ -88,9 +114,12 @@ static void instant_postprocess_lane(
             lsqpeaklocate_lm(plane, nWindowSize, fPeakLoc, nPeaks, iPeakFinder, fStd, fCorrelWeight);
         }
 
-        /* Peak detectability (PIVware SNR type 2) on the raw plane — one
-         * value per window, independent of nPeaks and of fit success. */
-        fPkRatio[n * nWindowsTotal + iWindowIdx] = peak_detectability(plane, nWindowSize);
+        /* Peak detectability (PIVware SNR type 2) and the large-displacement
+         * flag on the raw plane — one value each per window, independent of
+         * nPeaks and of fit success (the search above reads the plane
+         * without changing it). */
+        fPkRatio[n * nWindowsTotal + iWindowIdx] = peak_detectability_and_reach(
+            plane, nWindowSize, &uLargeDisp[n * nWindowsTotal + iWindowIdx]);
 
         for (int i = 0; i < nPeaks; ++i) {
             int out_idx = n * nPeaks * nWindowsTotal + i * nWindowsTotal + iWindowIdx;
@@ -124,7 +153,7 @@ static void instant_flush_batch(
     int nPeaks, int iPeakFinder, int nWindowsTotal, int nPxPerWindow,
     float *fPeakLoc, float *fStd,
     float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
-    float *fPkRatio, float *fCorrelPlane_Out, int peakfit_impl, double *t_fft, double *t_fit)
+    float *fPkRatio, unsigned char *uLargeDisp, float *fCorrelPlane_Out, int peakfit_impl, double *t_fft, double *t_fit)
 {
     if (g_kernel_timing) {
         double t_mark = omp_get_wtime();
@@ -184,9 +213,10 @@ static void instant_flush_batch(
              * needed (PIVware raw-detectability convention). */
             fPkHeight[out_idx] = peak_mag * lane_enorm[l];
 
-            /* Peak detectability (PIVware SNR type 2) on the raw plane —
-             * mirrors instant_postprocess_lane. */
-            fPkRatio[out_idx] = peak_detectability(&packC[(size_t)l * numel], nWindowSize);
+            /* Peak detectability (PIVware SNR type 2) and the large-displacement
+             * flag on the raw plane — mirrors instant_postprocess_lane. */
+            fPkRatio[out_idx] = peak_detectability_and_reach(
+                &packC[(size_t)l * numel], nWindowSize, &uLargeDisp[out_idx]);
         }
         return;
     }
@@ -196,7 +226,7 @@ static void instant_flush_batch(
             &packC[(size_t)l * numel], lane_idx[l], lane_n[l], lane_win[l], lane_enorm[l],
             bEnsemble, fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
             nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
-            fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out, t_fit);
+            fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, uLargeDisp, fCorrelPlane_Out, t_fit);
     }
 }
 
@@ -207,11 +237,26 @@ const float *fWinCtrsX, const float *fWinCtrsY, const int *nWindows,
 float *fWindowWeightA, bool bEnsemble,
 const float *fWindowWeightB, const int *nWindowSize, int nPeaks, int iPeakFinder,
 float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy,
-float *fPkRatio, float *fCorrelPlane_Out)
+float *fPkRatio, unsigned char *uLargeDisp, float *fCorrelPlane_Out)
 {
     int nWindowsTotal = nWindows[0] * nWindows[1];
     int nPxPerWindow = nWindowSize[0] * nWindowSize[1];
     unsigned uError = ERROR_NONE;
+
+    /* sum(w) of each taper, the denominator of the instantaneous windows'
+     * taper-weighted mean. It depends only on the taper, so it is summed once
+     * per call (one pass), in double like the per-window sums. A taper whose
+     * weights do not sum to a positive value has no weighted mean: refuse it. */
+    double dSumWeightA = 0.0, dSumWeightB = 0.0;
+    if (!bEnsemble) {
+        /* The peak search's 3x3 local-maximum test must stay inside the plane. */
+        if (!peak_search_fits_plane(nWindowSize)) return ERROR_WINDOW_TOO_SMALL;
+        for (int i = 0; i < nPxPerWindow; ++i) {
+            dSumWeightA += fWindowWeightA[i];
+            dSumWeightB += fWindowWeightB[i];
+        }
+        if (!(dSumWeightA > 0.0) || !(dSumWeightB > 0.0)) return ERROR_BAD_TAPER;
+    }
 
     float *fCorrelWeight = (float*)malloc(nPxPerWindow * sizeof(float));
     if (!fCorrelWeight) return ERROR_NOMEM;
@@ -257,7 +302,8 @@ float *fPkRatio, float *fCorrelPlane_Out)
         default(none) \
         shared(fImageA_stack, fImageB_stack, fMask, nImageSize, N_images, \
                fWinCtrsX, fWinCtrsY, nWindows, bEnsemble, fCorrelWeight, fWindowWeightA, fWindowWeightB, nWindowSize, \
-               nPeaks, iPeakFinder, fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out, nPxPerWindow, nWindowsTotal, total_windows, peakfit_impl) \
+               nPeaks, iPeakFinder, fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, uLargeDisp, fCorrelPlane_Out, nPxPerWindow, nWindowsTotal, total_windows, peakfit_impl, \
+               dSumWeightA, dSumWeightB) \
         reduction(|:uError) reduction(+:t_fft_red,t_fit_red)
     {
         const int LANES = codelet_lanes();
@@ -312,45 +358,74 @@ float *fPkRatio, float *fCorrelPlane_Out)
                     pB[win_idx] = fImageB[img_idx];
                 }
 
-            float fMeanA = 0.0f, fMeanB = 0.0f;
+            /* 1/sqrt(E_A*E_B) scales the instantaneous peak height; the ensemble
+             * path never reads it. */
+            float fEnergyNorm = 1.0f;
             int i;  /* MSVC OpenMP: counter declared outside the for-init (reused below) */
-            #pragma omp simd reduction(+:fMeanA,fMeanB)
-            for(i = 0; i < nPxPerWindow; ++i)
-            {
-                pA[i] *= fWindowWeightA[i];
-                pB[i] *= fWindowWeightB[i];
-                fMeanA += pA[i];
-                fMeanB += pB[i];
-            }
-            fMeanA /= nPxPerWindow;
-            fMeanB /= nPxPerWindow;
-
-            float fEnergyA = 0.0f, fEnergyB = 0.0f;
             if(!bEnsemble)
             {
+                /* Remove the taper-weighted mean sum(w*I)/sum(w), THEN taper. A
+                 * uniform pedestal raises that mean by exactly the pedestal, so it
+                 * cancels before the taper; tapering first would leave
+                 * pedestal*(w - mean(w)), a copy of the taper that correlates with
+                 * itself at zero lag. Each product w*I is exact in double, so the
+                 * double sums keep the mean free of float32 accumulation error. */
+                double dSumA = 0.0, dSumB = 0.0;
+                #pragma omp simd reduction(+:dSumA,dSumB)
+                for(i = 0; i < nPxPerWindow; ++i)
+                {
+                    dSumA += (double)fWindowWeightA[i] * pA[i];
+                    dSumB += (double)fWindowWeightB[i] * pB[i];
+                }
+                const float fMeanA = (float)(dSumA / dSumWeightA);
+                const float fMeanB = (float)(dSumB / dSumWeightB);
+
+                #pragma omp simd
+                for(i = 0; i < nPxPerWindow; ++i)
+                {
+                    pA[i] = (pA[i] - fMeanA) * fWindowWeightA[i];
+                    pB[i] = (pB[i] - fMeanB) * fWindowWeightB[i];
+                }
+
+                /* Its own loop, not fused into the one above: fusing changes the
+                 * vectoriser's partial-sum order, so the energy (and the peak
+                 * height) would differ in the last float bit between builds of
+                 * the same estimator. */
+                float fEnergyA = 0.0f, fEnergyB = 0.0f;
                 #pragma omp simd reduction(+:fEnergyA,fEnergyB)
                 for(i = 0; i < nPxPerWindow; ++i)
                 {
-                    pA[i] -= fMeanA;
-                    pB[i] -= fMeanB;
                     fEnergyA += pA[i]*pA[i];
                     fEnergyB += pB[i]*pB[i];
                 }
+
+                /* A window with no intensity variation after the mean is removed
+                 * (a uniform or saturated patch) carries no displacement
+                 * information. It is reported as a failed peak without being
+                 * correlated, so no 1/0 enters the peak height. The negated test
+                 * also catches a NaN energy from non-finite pixels. */
+                if (!(fEnergyA > 0.0f) || !(fEnergyB > 0.0f)) {
+                    instant_write_no_signal(n, iWindowIdx, nPeaks, nWindowsTotal, nPxPerWindow,
+                        fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out);
+                    continue;
+                }
+                fEnergyNorm = 1.0f / sqrtf(fEnergyA * fEnergyB);
             }
             else
             {
-                #pragma omp simd reduction(+:fEnergyA,fEnergyB)
+                /* Ensemble windows are tapered with no mean removal. */
+                #pragma omp simd
                 for(i = 0; i < nPxPerWindow; ++i)
                 {
-                    fEnergyA += pA[i]*pA[i];
-                    fEnergyB += pB[i]*pB[i];
+                    pA[i] *= fWindowWeightA[i];
+                    pB[i] *= fWindowWeightB[i];
                 }
             }
 
             lane_idx[batch]   = idx;
             lane_n[batch]     = n;
             lane_win[batch]   = iWindowIdx;
-            lane_enorm[batch] = 1.0f / sqrtf(fEnergyA * fEnergyB);
+            lane_enorm[batch] = fEnergyNorm;
             batch++;
 
             if (batch == LANES) {
@@ -358,7 +433,7 @@ float *fPkRatio, float *fCorrelPlane_Out)
                     lane_idx, lane_n, lane_win, lane_enorm,
                     bEnsemble, fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
                     nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
-                    fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out,
+                    fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, uLargeDisp, fCorrelPlane_Out,
                     peakfit_impl, &t_fft_red, &t_fit_red);
                 batch = 0;
             }
@@ -372,7 +447,7 @@ float *fPkRatio, float *fCorrelPlane_Out)
                 lane_idx, lane_n, lane_win, lane_enorm,
                 bEnsemble, fCorrelWeight, nWindowSize, nPeaks, iPeakFinder,
                 nWindowsTotal, nPxPerWindow, fPeakLoc, fStd,
-                fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, fCorrelPlane_Out,
+                fPkLocX, fPkLocY, fPkHeight, fSx, fSy, fSxy, fPkRatio, uLargeDisp, fCorrelPlane_Out,
                 peakfit_impl, &t_fft_red, &t_fit_red);
         }
 

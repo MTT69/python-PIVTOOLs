@@ -19,6 +19,7 @@ from scipy.io import loadmat
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     find_valid_runs,
     get_highest_valid_run,
@@ -1202,6 +1203,7 @@ class VideoMaker:
 
             # Get appropriate directories
             data_dir = self._get_data_dir(data_source, num_frame_pairs)
+            require_finished_run(data_dir)
             video_dir = self._get_video_dir(data_source, num_frame_pairs)
 
             # Ensure video directory exists

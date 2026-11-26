@@ -1,10 +1,8 @@
-"""Three-layer default agreement for the masked-predictor-fill and
-instantaneous predictor-BC config keys.
+"""Three-layer default agreement for the masked-predictor-fill config key.
 
 CLAUDE.md gotcha #1: the CLI template (``create_default_config``), the
 ``Config`` property, and the frontend fallback must all ship the same default.
-These tests pin ``masking.predictor_fill`` (default ``harmonic``) and
-``instantaneous_piv.predictor_boundary_conditions`` (default ``[]``) across all
+These tests pin ``masking.predictor_fill`` (default ``harmonic``) across all
 three layers.
 """
 
@@ -48,15 +46,8 @@ def test_template_predictor_fill_default(template_path: Path) -> None:
     assert Config(str(template_path)).masking_predictor_fill == "harmonic"
 
 
-def test_template_instantaneous_bc_default(template_path: Path) -> None:
-    raw = yaml.safe_load(template_path.read_text(encoding="utf-8"))
-    assert raw["instantaneous_piv"]["predictor_boundary_conditions"] == []
-    assert Config(str(template_path)).instantaneous_predictor_boundary_conditions == []
-
-
-def test_property_defaults_on_empty_config(empty_config: Config) -> None:
+def test_property_default_on_empty_config(empty_config: Config) -> None:
     assert empty_config.masking_predictor_fill == "harmonic"
-    assert empty_config.instantaneous_predictor_boundary_conditions == []
 
 
 def test_invalid_predictor_fill_raises(empty_config: Config) -> None:

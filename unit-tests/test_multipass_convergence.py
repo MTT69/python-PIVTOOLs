@@ -3,16 +3,21 @@
 test_multipass_convergence.py
 
 End-to-end integration tests for multipass PIV convergence using synthetic
-Poiseuille flow images. Tests both instantaneous (single pair) and ensemble
-(20 pairs, mixed std/single mode) pipelines.
+Poiseuille flow images: the ensemble pipeline (20 pairs, mixed std/single mode),
+and masked-predictor fill in both pipelines.
 
 Ensemble tests run the production fit_method ('kspace', the joint LM fitter —
 the only selectable method) and verify it produces converged results.
 
 Key verification:
   - Predictor field converges to measured velocity (proves warping works)
-  - Recovered velocity matches analytical Poiseuille profile
   - Repeated final pass gives same answer (steady-state convergence)
+  - Masked windows do not bias the columns beside the mask
+
+Accuracy against a known truth is not tested here: Poiseuille is y-symmetric with
+uy = 0, so it cannot see a flip or a sign error. That lives in the accuracy tests
+(``test_acc_asymmetric_e2e.py``). Truth is evaluated at the window centres the
+pipeline saved in ``coordinates.mat``.
 
 Usage:
     cd unit-tests && python generate_poiseuille_ensemble.py   # generate data first
@@ -34,6 +39,8 @@ import yaml
 
 # Ensure production code is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from accuracy_fields import load_centres
 
 from pivtools_cli.piv.save_results import (
     get_ensemble_output_path,
@@ -174,7 +181,7 @@ def _run_ensemble_piv(fit_method):
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
-            "final_pass": {"method": "biharmonic", "parameters": {}},
+            "final_pass": {"method": "harmonic", "parameters": {}},
         },
         "ensemble_outlier_detection": {
             "enabled": True,
@@ -182,7 +189,7 @@ def _run_ensemble_piv(fit_method):
         },
         "ensemble_infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
-            "final_pass": {"method": "biharmonic", "parameters": {}},
+            "final_pass": {"method": "harmonic", "parameters": {}},
         },
         "filters": [],
         "masking": {"enabled": False},
@@ -262,172 +269,6 @@ def _run_ensemble_piv(fit_method):
         "config_dict": config_dict,
         "fit_method": fit_method,
     }
-
-
-# ===================================================================
-# Part A: Instantaneous PIV (single image pair)
-# ===================================================================
-
-
-@pytest.fixture(scope="module")
-def instantaneous_workspace():
-    """
-    Run 3-pass instantaneous PIV on the first Poiseuille ensemble image pair.
-    Returns dict with per-pass results and ground truth.
-    """
-    # params.json is git-tracked but the rendered tifs are NOT — a fresh
-    # worktree has the former without the latter, so check an actual image too
-    # (otherwise setup dies in shutil.copy2 with a bare FileNotFoundError).
-    if not PARAMS_PATH.exists() or not (ENSEMBLE_DATA_DIR / "B00001_A.tif").exists():
-        pytest.skip(
-            f"Synthetic data not found at {ENSEMBLE_DATA_DIR}. "
-            "Run: cd unit-tests && python generate_poiseuille_ensemble.py"
-        )
-
-    params = _load_params()
-    workspace = ENSEMBLE_DATA_DIR / "test_workspace_inst"
-
-    if workspace.exists():
-        _robust_rmtree(workspace)
-    workspace.mkdir(exist_ok=True)
-
-    source_dir = workspace / "source"
-    source_dir.mkdir(exist_ok=True)
-    base_path = workspace / "output"
-    base_path.mkdir(exist_ok=True)
-
-    # Copy first image pair
-    for name in ("B00001_A.tif", "B00001_B.tif"):
-        shutil.copy2(ENSEMBLE_DATA_DIR / name, source_dir / name)
-
-    # Config: 3-pass instantaneous
-    config_dict = {
-        # Required by Config (no default method); these planar runs are uncalibrated.
-        "calibration": {"active": "scale_factor"},
-        "paths": {
-            "source_paths": [str(source_dir)],
-            "base_paths": [str(base_path)],
-            "camera_count": 1,
-            "camera_numbers": [1],
-        },
-        "images": {
-            "num_images": 1,
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "image_type": "standard",
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "pairing_preset": "ab_format",
-            "vector_format": ["B%05d.mat"],
-        },
-        "processing": {
-            "backend": "cpu",
-            "omp_threads": 4,
-            "dask_workers_per_node": 1,
-            "dask_memory_limit": "2GB",
-            "dask_max_in_flight_per_worker": 3,
-        },
-        "batches": {"batch_size": 1},
-        "instantaneous_piv": {
-            "window_size": [[64, 64], [32, 32], [16, 16]],
-            "overlap": [50],
-            "runs": [1, 2, 3],  # save all passes (1-based)
-            "peak_finder": "gauss6",
-        },
-        "outlier_detection": {
-            "enabled": True,
-            "methods": [{"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}],
-        },
-        "infilling": {
-            "mid_pass": {"method": "nearest", "parameters": {}},
-            "final_pass": {"method": "biharmonic", "parameters": {}},
-        },
-        "filters": [],
-        "masking": {"enabled": False},
-    }
-
-    config_path = workspace / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(config_dict, f, default_flow_style=False)
-
-    reload_config()
-    config = Config(path=str(config_path))
-
-    output_path = get_output_path(
-        config, camera=1, use_uncalibrated=True, piv_type="instantaneous"
-    )
-
-    from dask.distributed import Client
-
-    client = Client(
-        processes=False,
-        n_workers=1,
-        threads_per_worker=1,
-        dashboard_address=LOOPBACK_ANY_PORT,
-        worker_dashboard_address=LOOPBACK_ANY_PORT,
-    )
-    try:
-        run_instantaneous_piv(
-            config=config,
-            client=client,
-            camera_num=1,
-            source_path=source_dir,
-            output_path=output_path,
-            base_path=base_path,
-        )
-    finally:
-        client.close()
-
-    # Load per-pass results
-    pass_results = {}
-    for run_idx in range(3):
-        arr = read_mat_contents(str(output_path / "B00001.mat"), run_index=run_idx)
-        ux = arr[0, 0].astype(float)
-        uy = arr[0, 1].astype(float)
-        b_mask = arr[0, 2]
-        valid = (b_mask == 0) & np.isfinite(ux) & np.isfinite(uy)
-        pass_results[run_idx] = {"ux": ux, "uy": uy, "valid": valid}
-
-    return {
-        "pass_results": pass_results,
-        "params": params,
-        "output_path": output_path,
-    }
-
-
-class TestInstantaneousWarping:
-    """Verify instantaneous multipass PIV on Poiseuille flow."""
-
-    def test_ux_matches_poiseuille(self, instantaneous_workspace):
-        """Recovered ux matches analytical Poiseuille profile."""
-        ws = instantaneous_workspace
-        params = ws["params"]
-        # Use final pass (pass 2, 0-indexed)
-        res = ws["pass_results"][2]
-        ux, valid = res["ux"], res["valid"]
-        H = params["image_shape"][0]
-        u_max = params["u_max"]
-
-        nrows, ncols = ux.shape
-        interior = _interior_mask(ux.shape) & valid
-
-        pixel_rows = np.linspace(0, H - 1, nrows)
-        gt_ux = _poiseuille_ux_pixels(pixel_rows, H, u_max)
-        gt_grid = np.broadcast_to(gt_ux[:, np.newaxis], ux.shape)
-
-        err = np.abs(ux[interior] - gt_grid[interior])
-        median_err = np.median(err)
-        assert median_err < 0.3, (
-            f"median |ux - gt| = {median_err:.3f} px, expected < 0.3"
-        )
-
-    def test_uy_near_zero(self, instantaneous_workspace):
-        """Vertical displacement should be near zero for Poiseuille."""
-        res = instantaneous_workspace["pass_results"][2]
-        uy, valid = res["uy"], res["valid"]
-        interior = _interior_mask(uy.shape) & valid
-        median_uy = np.median(np.abs(uy[interior]))
-        assert median_uy < 0.15, f"median |uy| = {median_uy:.3f} px, expected < 0.15"
 
 
 # ===================================================================
@@ -545,8 +386,8 @@ class TestFinalPassConvergence:
         # Tolerance 0.05 -> 0.06 (2026-07-06): the pair-count envelope divide in
         # finalize_pass re-weights the k-space fit (autos-only in single mode), and
         # with only 20 pairs the two passes' different predictors give ~0.053 px
-        # median disagreement. Absolute accuracy vs the analytic profile is checked
-        # separately (TestVelocityAccuracy, 0.2 px) and unaffected.
+        # median disagreement. Absolute accuracy against a known truth is checked
+        # in test_acc_asymmetric_e2e.py.
         assert ux_diff < 0.06, (
             f"[{ws['fit_method']}] median |ux_p3 - ux_p2| = {ux_diff:.4f} px, "
             f"expected < 0.06"
@@ -554,46 +395,6 @@ class TestFinalPassConvergence:
         assert uy_diff < 0.06, (
             f"[{ws['fit_method']}] median |uy_p3 - uy_p2| = {uy_diff:.4f} px, "
             f"expected < 0.06"
-        )
-
-
-class TestVelocityAccuracy:
-    """Verify ensemble velocity matches analytical Poiseuille profile."""
-
-    def test_ux_matches_poiseuille_profile(self, ensemble_workspace):
-        """Final pass ux matches analytical Poiseuille within 0.2 px."""
-        ws = ensemble_workspace
-        params = ws["params"]
-        p = ws["pass_data"][PASS_3_IDX]
-        ux = p["ux"]
-        H = params["image_shape"][0]
-        u_max = params["u_max"]
-
-        valid = np.isfinite(ux)
-        interior = _interior_mask(ux.shape) & valid
-
-        nrows = ux.shape[0]
-        pixel_rows = np.linspace(0, H - 1, nrows)
-        gt_ux = _poiseuille_ux_pixels(pixel_rows, H, u_max)
-        gt_grid = np.broadcast_to(gt_ux[:, np.newaxis], ux.shape)
-
-        err = np.abs(ux[interior] - gt_grid[interior])
-        median_err = np.median(err)
-        assert median_err < 0.2, (
-            f"[{ws['fit_method']}] median |ux - gt| = {median_err:.3f} px, "
-            f"expected < 0.2"
-        )
-
-    def test_uy_near_zero(self, ensemble_workspace):
-        """Vertical displacement should be near zero."""
-        ws = ensemble_workspace
-        p = ws["pass_data"][PASS_3_IDX]
-        uy = p["uy"]
-        valid = np.isfinite(uy)
-        interior = _interior_mask(uy.shape) & valid
-        median_uy = np.median(np.abs(uy[interior]))
-        assert median_uy < 0.1, (
-            f"[{ws['fit_method']}] median |uy| = {median_uy:.3f} px, expected < 0.1"
         )
 
 
@@ -657,9 +458,8 @@ class TestDiagnosticFigures:
             p = ws["pass_data"][pidx]
             ux = p["ux"]
             row_mean = np.nanmean(ux, axis=1)
-            nrows = ux.shape[0]
-            pixel_rows = np.linspace(0, H - 1, nrows)
-            ax.plot(row_mean, pixel_rows, "o-", markersize=3, label=label)
+            _, y0 = load_centres(ws["output_path"], pidx)
+            ax.plot(row_mean, y0[:, 0], "o-", markersize=3, label=label)
 
         # Analytical
         y_fine = np.linspace(0, H - 1, 200)
@@ -733,9 +533,10 @@ EDGE_COL_GAP = 5  # columns skipped after the edge band before the interior band
 # A filled predictor must bring the edge band to interior accuracy: allowed
 # ratio to the interior error, plus an absolute floor for sampling noise [px].
 FILLED_EDGE_RATIO, FILLED_EDGE_FLOOR = 1.25, 0.01
-# With zeros the edge band measured 3.3-3.5x the interior error (instantaneous
-# 0.141 vs 0.043 px, 3 pairs; ensemble 0.209 vs 0.060 px, 10 pairs); require at
-# least 2x so the tests document the bias they guard.
+# With zeros the edge band measured 2.3-3.5x the interior error against the saved
+# window centres (instantaneous 0.090 vs 0.038 px, 3 pairs; ensemble 0.176 vs
+# 0.050 px, 10 pairs; 23 Nov 2026, harmonic final infill); require at least 2x so
+# the tests document the bias they guard.
 UNFILLED_EDGE_RATIO = 2.0
 
 
@@ -774,7 +575,7 @@ def _masked_config(src, out, n_pairs, fill, *, ensemble):
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
-            "final_pass": {"method": "biharmonic", "parameters": {}},
+            "final_pass": {"method": "harmonic", "parameters": {}},
         },
         "filters": [],
         "masking": {
@@ -806,10 +607,12 @@ def _masked_config(src, out, n_pairs, fill, *, ensemble):
     return cfg
 
 
-def _edge_and_interior_error(ux, b_mask, image_height, u_max):
-    """Median |ux - Poiseuille| in the edge band beside the mask and in the interior."""
-    ny, nx = ux.shape
-    rows = np.linspace(0, image_height - 1, ny)
+def _edge_and_interior_error(ux, b_mask, rows, image_height, u_max):
+    """Median |ux - Poiseuille| in the edge band beside the mask and in the interior.
+
+    ``rows`` are the 0-based window-centre rows the pipeline saved for this pass.
+    """
+    nx = ux.shape[1]
     err = np.abs(ux - _poiseuille_ux_pixels(rows, image_height, u_max)[:, None])
     mid = _interior_mask(ux.shape)[:, 0]
     unmasked_cols = np.where(~b_mask.all(axis=0))[0]
@@ -895,6 +698,8 @@ def _run_masked(fill, *, ensemble, n_pairs):
         client.close()
 
     H, u_max = params["image_shape"][0], params["u_max"]
+    _, y0 = load_centres(output_path, -1)
+    rows = y0[:, 0]
     fields = []
     if ensemble:
         result, _ = load_ensemble_result(output_path / "ensemble_result.mat")
@@ -906,7 +711,7 @@ def _run_masked(fill, *, ensemble, n_pairs):
             fields.append((arr[0, 0].astype(float), arr[0, 2].astype(bool)))
     edge, inter, profiles, masked_zero = [], [], [], True
     for ux, bm in fields:
-        e, i, prof = _edge_and_interior_error(ux, bm, H, u_max)
+        e, i, prof = _edge_and_interior_error(ux, bm, rows, H, u_max)
         edge.append(e)
         inter.append(i)
         profiles.append(prof)

@@ -631,16 +631,12 @@ void lsqpeaklocate_lm_batch(const float *planes, int L_real,
 
 		/* Westerweel-style search (verbatim scalar logic — see
 		 * peak_locate_lm.c): largest 3x3 local max in the quarter-rule
-		 * region |disp| <= N/4, first-found wins ties. */
-		for (i = N[0]/4; i < N[0]*3/4; ++i) {
-			for (j = N[1]/4; j < N[1]*3/4; ++j) {
+		 * region |disp| <= N/4 (PEAK_SEARCH_LO/HI), first-found wins ties. */
+		for (i = PEAK_SEARCH_LO(N[0]); i <= PEAK_SEARCH_HI(N[0]); ++i) {
+			for (j = PEAK_SEARCH_LO(N[1]); j <= PEAK_SEARCH_HI(N[1]); ++j) {
 				float v = src[SUB2IND_2D(i, j, N[1])];
 				if (v <= fPeakHeight) continue;
-				int is_max = 1;
-				for (int di = -1; di <= 1 && is_max; ++di)
-					for (int dj = -1; dj <= 1; ++dj)
-						if (src[SUB2IND_2D(i + di, j + dj, N[1])] > v) { is_max = 0; break; }
-				if (is_max) { fPeakHeight = v; i0 = i; j0 = j; }
+				if (peak_is_local_max_3x3(src, i, j, N[1], v)) { fPeakHeight = v; i0 = i; j0 = j; }
 			}
 		}
 

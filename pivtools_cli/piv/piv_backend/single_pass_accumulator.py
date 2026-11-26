@@ -20,6 +20,8 @@ Code  Stage                   Meaning
   6   Displacement check      Displacement > 3/4 window (in accumulator)
  10   Outlier detection       Velocity outlier (median test)
  11   Outlier detection       Stress outlier (median test / realizability violation)
+
+ENSEMBLE_NAN_REASON_LABELS below names these codes in error messages.
 """
 
 import gc
@@ -35,10 +37,12 @@ from dask.distributed import Client
 
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
 from pivtools_cli.piv.piv_backend.infilling import apply_infilling
+from pivtools_cli.piv.piv_backend.nan_reason_codes import summarise_reasons
 from pivtools_cli.piv.piv_backend.outlier_detection import apply_outlier_detection
 from pivtools_cli.piv.piv_result import PIVEnsemblePassResult, PIVEnsembleResult
 from pivtools_cli.processing.unique_scatter import scatter_unique
 from pivtools_core.config import Config
+from pivtools_core.run_errors import EmptyPassError
 
 # Three float32 correlation-plane sums (AA, BB, AB) are held for the whole pass,
 # sized n_windows x corr_size. Window count grows as 1/spacing^2, and in single
@@ -47,6 +51,19 @@ from pivtools_core.config import Config
 # request can be legitimate on a big-memory node, but it must never be silent.
 PLANE_MEMORY_WARN_BYTES = 8 * 1024**3
 """Per-pass correlation-plane footprint above which a warning is emitted."""
+
+
+# Labels of the ensemble NaN reason codes in the module docstring, for messages.
+ENSEMBLE_NAN_REASON_LABELS: dict[int, str] = {
+    -1: "masked window",
+    1: "peak-fit failure (least squares singular)",
+    2: "SNR too low",
+    3: "fitted displacement > 3/4 window",
+    5: "negative variance",
+    6: "displacement > 3/4 window",
+    10: "velocity outlier",
+    11: "stress outlier",
+}
 
 
 def _linear_pair_envelope(
@@ -1147,26 +1164,22 @@ class SinglePassAccumulator:
                 # Use the SMOOTHED predictor that was actually used for image warping
                 # This is stored in passes_data[pass_idx] during accumulate_batch
                 pass_data = self.passes_data[pass_idx]
-                if (
-                    "smoothed_predictor" in pass_data
-                    and pass_data["smoothed_predictor"] is not None
-                ):
-                    smoothed_pred = pass_data["smoothed_predictor"]
-                    logging.info(
-                        f"Pass {pass_idx + 1}: Using smoothed predictor field from image warping"
+                smoothed_pred = pass_data.get("smoothed_predictor")
+                if smoothed_pred is None:
+                    raise ValueError(
+                        f"Pass {pass_idx + 1}: no smoothed predictor reached the "
+                        "accumulator, so the fitted displacements are residuals of "
+                        "the warp and cannot be made absolute"
                     )
+                logging.info(
+                    f"Pass {pass_idx + 1}: Using smoothed predictor field from image warping"
+                )
 
-                    # smoothed_pred is already on the window grid from _get_im_mesh
-                    # Shape: (n_win_y, n_win_x, 2) where [:,:,0]=Y, [:,:,1]=X
-                    ux_mat += smoothed_pred[:, :, 1]  # Add X-displacement
-                    uy_mat += smoothed_pred[:, :, 0]  # Add Y-displacement
-                    # Note: Final displacement range is logged after outlier detection/infilling
-                else:
-                    logging.warning(
-                        f"Pass {pass_idx + 1}: No smoothed predictor found! "
-                        f"This will result in incorrect absolute displacements. "
-                        f"Residual displacements will be returned without predictor correction."
-                    )
+                # smoothed_pred is already on the window grid from _get_im_mesh
+                # Shape: (n_win_y, n_win_x, 2) where [:,:,0]=Y, [:,:,1]=X
+                ux_mat += smoothed_pred[:, :, 1]  # Add X-displacement
+                uy_mat += smoothed_pred[:, :, 0]  # Add Y-displacement
+                # Note: Final displacement range is logged after outlier detection/infilling
 
         # =========================================================
         # Extract Gaussian parameters with overflow protection
@@ -1329,6 +1342,17 @@ class SinglePassAccumulator:
             # Update nan_reason for detected outliers (code 10 = outlier on valid fit)
             nan_reason[outlier_mask & (statuses == 0)] = 10
 
+            correlated = ~vector_mask
+            if correlated.any() and outlier_mask[correlated].all():
+                raise EmptyPassError(
+                    f"camera {self.camera}, pass {pass_idx + 1}: no valid vector "
+                    f"among {int(correlated.sum())} correlated windows ("
+                    f"{summarise_reasons(nan_reason[correlated], ENSEMBLE_NAN_REASON_LABELS)}"
+                    "); infilling has no donor point. Likely causes: an outlier or "
+                    "peak-fit setting that rejects every vector, or images with no "
+                    "particle pattern to correlate"
+                )
+
         with self._profile_section(pass_idx, "infilling"):
             # --- Infilling ---
             infill_mask = outlier_mask.copy()
@@ -1345,7 +1369,7 @@ class SinglePassAccumulator:
             if is_final_pass:
                 # Final pass: use final_pass config (may be disabled)
                 infill_cfg = self.config.ensemble_infilling_final_pass
-                if not infill_cfg.get("enabled", True):
+                if not infill_cfg["enabled"]:
                     logging.info(f"Pass {pass_idx + 1}: Final pass infilling disabled")
                     infill_mask = np.zeros_like(
                         outlier_mask, dtype=bool
@@ -1357,7 +1381,7 @@ class SinglePassAccumulator:
             if infill_mask.any():
                 logging.info(
                     f"Pass {pass_idx + 1}: Infilling {infill_mask.sum()} vectors using "
-                    f"'{infill_cfg.get('method', 'biharmonic')}'"
+                    f"'{infill_cfg['method']}'"
                 )
 
                 # Infill displacement fields
@@ -1460,7 +1484,7 @@ class SinglePassAccumulator:
                     nan_reason[stress_outlier_mask & (nan_reason == 0)] = 11
 
                     # Infill stress fields only (velocity is already good)
-                    if infill_cfg.get("enabled", True):
+                    if infill_cfg["enabled"]:
                         UU_stress, VV_stress = apply_infilling(
                             UU_stress,
                             VV_stress,
@@ -1506,8 +1530,8 @@ class SinglePassAccumulator:
             # as stored in the output. It is the UNFILLED predictor: masked windows
             # are 0 here. Pass k+1 actually receives this field after the
             # masked-window fill (masking.predictor_fill, done on the client in
-            # ensemble.py), then edge-padding, predictor BC row overrides and
-            # Gaussian smoothing (if enabled), none of which are applied here.
+            # ensemble.py), then edge-padding and Gaussian smoothing (if
+            # enabled), neither of which is applied here.
             # Previously this stored self.delta_ab_old from the correlator, which was
             # the padded predictor from the PREVIOUS pass — off by one.
             n_pre = pass_data.get("n_pre")

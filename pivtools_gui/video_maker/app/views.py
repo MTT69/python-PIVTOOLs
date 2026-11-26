@@ -9,6 +9,12 @@ from loguru import logger
 from pivtools_core.config import PairingStrideError, get_config
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import count_vector_files, get_data_paths, list_vector_files
+from pivtools_core.run_manifest import (
+    ManifestError,
+    UnfinishedRunError,
+    require_finished_run,
+    unfinished_run_reason,
+)
 from pivtools_core.vector_loading import ResultFileError, get_plottable_vars
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.video_maker.video_maker import (
@@ -137,7 +143,12 @@ def check_video_data_availability(
             use_merged=False,
         )
         uncal_data_dir = Path(uncal_paths["data_dir"])
-        if uncal_data_dir.exists():
+        # A running or failed PIV run is not offered; the reason rides along so
+        # the source can be shown as unavailable, and why.
+        unfinished = unfinished_run_reason(uncal_data_dir)
+        if unfinished is not None:
+            available["uncalibrated"]["unfinished"] = unfinished
+        elif uncal_data_dir.exists():
             frame_count = count_vector_files(
                 uncal_data_dir, vector_format, num_frame_pairs
             )
@@ -145,6 +156,8 @@ def check_video_data_availability(
                 available["uncalibrated"]["exists"] = True
                 available["uncalibrated"]["frame_count"] = frame_count
                 available["uncalibrated"]["path"] = str(uncal_data_dir)
+    except ManifestError:
+        raise
     except Exception as e:
         logger.debug(f"Error checking uncalibrated data: {e}")
 
@@ -533,6 +546,7 @@ def available_variables():
         )
 
         data_dir = Path(paths["data_dir"])
+        require_finished_run(data_dir)
         has_stereo = use_stereo  # If data_source is stereo, it's stereo data
 
         # Initialize grouped variables (matching VectorViewer structure)
@@ -646,8 +660,9 @@ def available_variables():
             }
         )
 
-    except ResultFileError as e:
-        # A result file exists but cannot be listed; the message names it.
+    except (ResultFileError, UnfinishedRunError, ManifestError) as e:
+        # A result file exists but cannot be listed, or the folder's run is
+        # unfinished; the message names the file or folder.
         logger.warning(f"[VIDEO] available_variables: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
@@ -1735,6 +1750,7 @@ def check_runs():
                 ),
                 404,
             )
+        require_finished_run(data_dir)
 
         # Find first mat file to check runs
         mat_files = list_vector_files(data_dir, cfg.vector_format, cfg.num_frame_pairs)
@@ -1778,6 +1794,9 @@ def check_runs():
             }
         )
 
+    except (UnfinishedRunError, ManifestError) as e:
+        logger.warning(f"[VIDEO] check_runs: {e}")
+        return jsonify({"success": False, "error": str(e)}), 400
     except Exception as e:
         logger.exception(f"[VIDEO] Failed to check runs: {e}")
         return jsonify({"success": False, "error": str(e)}), 500

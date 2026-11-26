@@ -27,8 +27,9 @@ import shutil
 import signal
 import sys
 import time
+from functools import partial
 from pathlib import Path
-from typing import List, Optional
+from typing import Callable, List, Optional
 
 import numpy as np
 from dask.distributed import Client
@@ -38,11 +39,14 @@ from pivtools_cli.piv.piv_backend.infilling import fill_masked_predictor
 from pivtools_cli.piv.piv_backend.single_pass_accumulator import SinglePassAccumulator
 from pivtools_cli.piv.piv_result import PIVEnsembleResult
 from pivtools_cli.piv.save_results import (
-    get_ensemble_output_path,
     save_ensemble_coordinates_from_config_distributed,
     save_ensemble_result_distributed,
 )
-from pivtools_cli.piv_cluster.cluster import shutdown_cluster, start_cluster
+from pivtools_cli.piv_cluster.cluster import (
+    naming_worker_death,
+    shutdown_cluster,
+    start_cluster,
+)
 from pivtools_cli.processing.dask_pipeline import (
     correlate_worker_batches,
     create_filter_pipeline,
@@ -57,12 +61,38 @@ from pivtools_core.image_handling.load_images import (
     load_images,
     load_mask_for_camera,
 )
+from pivtools_core.run_errors import PairCountError, run_as_script
+from pivtools_core.run_manifest import (
+    MANIFEST_NAME,
+    RunUnit,
+    code_identity,
+    fail_current_unit,
+    plan_run_units,
+    preflight,
+    read_manifest,
+    record_pass_saved,
+    run_units,
+)
 from pivtools_core.validation import (
     log_validation_result,
     validate_config,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _require_all_pairs(n_accumulated: int, config: Config, sweep: str) -> None:
+    """Raise unless a sweep accumulated exactly the run's ``num_frame_pairs``.
+
+    ``load_images`` builds the lazy array with ``num_frame_pairs`` pairs, so any
+    other total means a batch was lost or counted twice.
+    """
+    if n_accumulated != config.num_frame_pairs:
+        raise PairCountError(
+            f"{sweep}: accumulated {n_accumulated} image pairs, but the run has "
+            f"{config.num_frame_pairs} pairs; refusing to finalise a result built "
+            "on a different pair count"
+        )
 
 
 def process_pass_worker_accumulate(
@@ -197,6 +227,7 @@ def process_pass_worker_accumulate(
         image_bg_sums = sums_futures[0].result()
         del sums_futures  # release the merged warp sums held on the worker
         n_phase_a = image_bg_sums["n_images"]
+        _require_all_pairs(n_phase_a, config, f"Phase A of pass {pass_idx + 1}")
         A_mean = (image_bg_sums["warp_A_sum"] / n_phase_a).astype(np.float32)
         B_mean = (image_bg_sums["warp_B_sum"] / n_phase_a).astype(np.float32)
         scattered_mean_images = scatter_unique(client, (A_mean, B_mean), broadcast=True)
@@ -256,7 +287,9 @@ def process_pass_worker_accumulate(
                 logger.debug("Progress poll failed", exc_info=True)
             stop_progress.wait(3)
 
-    progress_thread = threading.Thread(target=poll_progress, daemon=True)
+    progress_thread = threading.Thread(
+        target=poll_progress, name=f"ensemble-progress-pass{pass_idx + 1}", daemon=True
+    )
     progress_thread.start()
 
     # Capture pre-pass transfer bytes for locality verification
@@ -276,24 +309,27 @@ def process_pass_worker_accumulate(
     completed_count = 0
     pinned_workers = list(worker_chunks.keys())
     ac = as_completed(worker_futures)
-    for completed in ac:
-        completed_count += 1
-        exc = completed.exception()
-        if exc is not None:
-            for f in worker_futures:
-                f.cancel()
-            raise exc
-        logger.debug(f"  Worker {completed_count}/{len(worker_futures)} complete")
-
-    # Stop progress polling and clean up variables
-    stop_progress.set()
-    progress_thread.join(timeout=5)
-    for v in progress_vars:
-        # Best-effort cleanup: the cluster teardown reclaims a leftover Variable.
-        try:
-            v.delete()
-        except Exception:
-            logger.debug("Progress Variable cleanup failed", exc_info=True)
+    try:
+        for completed in ac:
+            completed_count += 1
+            # Not .exception(): it returns None for a cancelled future (the
+            # scheduler cancels one whose inputs died with a worker), which read
+            # as success.
+            if completed.status != "finished":
+                client.cancel([f for f in worker_futures if f is not completed])
+                # Raises the task's exception, or FutureCancelledError for lost work.
+                completed.result()
+            logger.debug(f"  Worker {completed_count}/{len(worker_futures)} complete")
+    finally:
+        # Stop progress polling and clean up variables, also when a worker failed
+        stop_progress.set()
+        progress_thread.join(timeout=5)
+        for v in progress_vars:
+            # Best-effort cleanup: the cluster teardown reclaims a leftover Variable.
+            try:
+                v.delete()
+            except Exception:
+                logger.debug("Progress Variable cleanup failed", exc_info=True)
 
     # Verify locality: check each result is on the worker we pinned it to
     for fut, pinned_worker in zip(worker_futures, pinned_workers, strict=True):
@@ -339,6 +375,7 @@ def process_pass_worker_accumulate(
 
     final = futures[0].result()
     logger.info(f"  Accumulated: {final['n_images']} images")
+    _require_all_pairs(final["n_images"], config, f"Pass {pass_idx + 1}")
 
     # 'image' method: phase-B results carry zero warp sums (means were consumed
     # in phase A) — inject the phase-A global sums so finalize_pass's mean
@@ -390,6 +427,9 @@ def signal_handler(signum, frame):
     )
     logger.info(f"Received signal {sig_name}, initiating clean shutdown...")
     print(f"\n[CANCELLED] Received signal {sig_name}, shutting down...", flush=True)
+    # Before the teardown below ends the process: the unit in progress did not
+    # finish, so its manifest must not stay 'running'.
+    fail_current_unit(f"cancelled by signal {sig_name}")
 
     # Suppress noisy distributed logs during teardown
     import logging as _logging
@@ -457,6 +497,7 @@ def run_ensemble_piv(
     base_path: Path,
     vector_masks: Optional[List] = None,
     pixel_mask: Optional = None,
+    on_pass_saved: Optional[Callable[[int], None]] = None,
 ) -> str:
     """
     Run Dask-native ensemble PIV processing for one camera.
@@ -483,6 +524,9 @@ def run_ensemble_piv(
         base_path: Base path for intermediate outputs (e.g., filter debug)
         vector_masks: Pre-computed vector masks per pass
         pixel_mask: Pixel mask for preprocessing
+        on_pass_saved: Called after each pass's intermediate save with the
+            number of passes the saved result now holds (``main`` records it in
+            the unit's run manifest, which is what a resume checks).
 
     Returns:
         Path to saved ensemble result
@@ -738,6 +782,8 @@ def run_ensemble_piv(
             image_height=image_height,
         )
         logger.info(f"  Saved intermediate result (pass {pass_idx + 1}/{num_passes})")
+        if on_pass_saved is not None:
+            on_pass_saved(pass_idx + 1)
         del intermediate_result
 
         # Extract predictor for next pass
@@ -794,16 +840,59 @@ def run_ensemble_piv(
     return str(final_path)
 
 
-def main():
-    """Main entry point for ensemble PIV processing."""
+def _require_complete_ensemble(output_path: Path) -> None:
+    """The last check before an ensemble unit is marked complete.
+
+    Every pass must be recorded as saved, and the result and coordinates files
+    must exist.
+    """
+    saved = read_manifest(output_path / MANIFEST_NAME)["passes_completed"]
+    problems = []
+    if saved != config.ensemble_num_passes:
+        problems.append(f"{saved} of {config.ensemble_num_passes} passes saved")
+    for name in ("ensemble_result.mat", "coordinates.mat"):
+        if not (output_path / name).is_file():
+            problems.append(f"{name} missing")
+    if problems:
+        raise RuntimeError(
+            f"ensemble result in {output_path} is incomplete: {'; '.join(problems)}"
+        )
+
+
+def main(overwrite: bool = False):
+    """Main entry point for ensemble PIV processing.
+
+    Every unit (one dataset, one camera) gets a ``run_manifest.json``. Before the
+    cluster starts, every unit's output folder is checked and a populated one is
+    refused (``RunRefused``), unless ``overwrite`` clears them all first. With
+    ``ensemble_piv.resume_from_pass`` a unit resumes only from an unfinished run
+    made with the same processing settings that saved the passes before it. A
+    unit that fails is marked ``failed`` and the other units still run; the run
+    then raises ``RunFailed`` naming every failed unit, so the process exits
+    non-zero.
+    """
     start_time = time.time()
 
     # Validate configuration
-    is_valid, error_msg, warnings = validate_config(config)
+    # Before the output folders are checked or (with overwrite) cleared, so a
+    # removed option name refuses the run with nothing touched.
+    is_valid, error_msg, warnings = validate_config(config, ("ensemble",))
     log_validation_result(is_valid, error_msg, warnings, config)
 
     if not is_valid:
         sys.exit(1)
+
+    units = plan_run_units(config, "ensemble")
+    resume_from_pass = config.ensemble_resume_from_pass
+    code = code_identity()
+    decisions = preflight(
+        units,
+        mode="ensemble",
+        resume_from_pass=resume_from_pass,
+        overwrite=overwrite,
+        num_passes=config.ensemble_num_passes,
+        code=code,
+    )
 
     # Set up environment
     os.environ["MALLOC_TRIM_THRESHOLD_"] = "0"
@@ -843,115 +932,116 @@ def main():
 
         run_timestamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
 
-        # Process each path and camera
-        camera_numbers = config.camera_numbers
-        active_path_indices = config.active_paths
-
         logger.info("")
         logger.info("=" * 80)
         logger.info("ENSEMBLE PIV PROCESSING (DASK-NATIVE)")
         logger.info(
-            f"Processing {len(active_path_indices)} path(s), {len(camera_numbers)} camera(s)"
+            f"Processing {len(config.active_paths)} path(s), "
+            f"{len(config.camera_numbers)} camera(s)"
         )
         logger.info("=" * 80)
 
-        for path_set_num, path_idx in enumerate(active_path_indices, start=1):
-            if _shutdown_requested:
-                logger.info("Shutdown requested, stopping...")
-                break
-
-            source_path = config.source_paths[path_idx]
-            base_path = config.base_paths[path_idx]
-
-            # Save timestamped config copy for traceability
-            config_copy_path = config.save_timestamped_copy(
-                base_path, timestamp=run_timestamp
+        def save_snapshot(unit: RunUnit) -> Path:
+            """Save the timestamped config copy of the unit's dataset."""
+            snapshot = config.save_timestamped_copy(
+                unit.base_path, timestamp=run_timestamp
             )
-            logger.info(f"Config saved to: {config_copy_path}")
-
+            logger.info(f"Config saved to: {snapshot}")
             logger.info("")
-            logger.info(f"PATH SET {path_set_num} of {len(active_path_indices)}")
-            logger.info(f"  Source: {source_path}")
-            logger.info(f"  Base: {base_path}")
+            position = config.active_paths.index(unit.path_idx) + 1
+            logger.info(f"PATH SET {position} of {len(config.active_paths)}")
+            logger.info(f"  Source: {unit.source_path}")
+            logger.info(f"  Base: {unit.base_path}")
+            return snapshot
 
-            for camera_num in camera_numbers:
-                if _shutdown_requested:
-                    logger.info("Shutdown requested, stopping...")
-                    break
+        def process_unit(unit: RunUnit) -> None:
+            """One camera of one dataset, ending with its completeness check."""
+            camera_num = unit.camera
+            output_path = unit.output_path
+            logger.info("")
+            logger.info(f"Processing camera {camera_num}...")
 
-                logger.info("")
-                logger.info(f"Processing camera {camera_num}...")
+            # Load mask
+            mask = load_mask_for_camera(
+                camera_num, config, source_path_idx=unit.path_idx
+            )
+            logger.debug(
+                f"mask loaded = {mask is not None}, masking_enabled = {config.masking_enabled}"
+            )
+            if mask is not None:
+                logger.debug(f"pixel mask shape = {mask.shape}")
 
-                # Load mask
-                mask = load_mask_for_camera(
-                    camera_num, config, source_path_idx=path_idx
-                )
+            # Compute vector masks
+            vector_masks = None
+            if config.masking_enabled and mask is not None:
+                logger.info("Computing vector masks...")
                 logger.debug(
-                    f"mask loaded = {mask is not None}, masking_enabled = {config.masking_enabled}"
+                    f"camera {camera_num} image shape = "
+                    f"{config.image_shape_for(camera_num)}"
                 )
-                if mask is not None:
-                    logger.debug(f"pixel mask shape = {mask.shape}")
-
-                # Compute vector masks
-                vector_masks = None
-                if config.masking_enabled and mask is not None:
-                    logger.info("Computing vector masks...")
-                    logger.debug(
-                        f"camera {camera_num} image shape = "
-                        f"{config.image_shape_for(camera_num)}"
-                    )
-                    vector_masks = compute_vector_mask(
-                        mask, config, camera_num, ensemble=True
-                    )
-                    logger.info(f"  Vector masks: {len(vector_masks)} passes")
-                    for i, vm in enumerate(vector_masks):
-                        logger.info(f"    Pass {i}: mask shape = {vm.shape}")
-                else:
-                    logger.debug(
-                        f"Skipping vector mask computation (enabled={config.masking_enabled}, mask={mask is not None})"
-                    )
-
-                # Get output path
-                output_path = get_ensemble_output_path(
-                    config,
-                    camera_num,
-                    use_uncalibrated=True,
-                    base_path_idx=path_idx,
+                vector_masks = compute_vector_mask(
+                    mask, config, camera_num, ensemble=True
+                )
+                logger.info(f"  Vector masks: {len(vector_masks)} passes")
+                for i, vm in enumerate(vector_masks):
+                    logger.info(f"    Pass {i}: mask shape = {vm.shape}")
+            else:
+                logger.debug(
+                    f"Skipping vector mask computation (enabled={config.masking_enabled}, mask={mask is not None})"
                 )
 
-                # Run PIV
-                logger.info("=" * 60)
-                logger.info(f"ENSEMBLE PIV: Camera {camera_num}")
-                logger.info(f"  Image files: {config.num_images}")
-                logger.info(f"  Frame pairs: {config.num_frame_pairs}")
-                logger.info(f"  Batch size: {config.batch_size}")
-                logger.info(f"  Passes: {config.ensemble_num_passes}")
-                logger.info(f"  Window sizes: {config.ensemble_window_sizes}")
-                logger.info(f"  Output: {output_path}")
-                logger.info("=" * 60)
+            # Run PIV
+            logger.info("=" * 60)
+            logger.info(f"ENSEMBLE PIV: Camera {camera_num}")
+            logger.info(f"  Image files: {config.num_images}")
+            logger.info(f"  Frame pairs: {config.num_frame_pairs}")
+            logger.info(f"  Batch size: {config.batch_size}")
+            logger.info(f"  Passes: {config.ensemble_num_passes}")
+            logger.info(f"  Window sizes: {config.ensemble_window_sizes}")
+            logger.info(f"  Output: {output_path}")
+            logger.info("=" * 60)
 
+            with naming_worker_death(unit.label):
                 result_path = run_ensemble_piv(
                     config=config,
                     client=client,
                     camera_num=camera_num,
-                    source_path=source_path,
+                    source_path=unit.source_path,
                     output_path=output_path,
-                    base_path=base_path,
+                    base_path=unit.base_path,
                     vector_masks=vector_masks,
                     pixel_mask=mask,
+                    # What a later ensemble_piv.resume_from_pass may resume from.
+                    on_pass_saved=partial(record_pass_saved, output_path),
                 )
+            _require_complete_ensemble(output_path)
+            logger.info("")
+            logger.info("=" * 60)
+            logger.info(f"ENSEMBLE PIV COMPLETE: {result_path}")
+            logger.info("=" * 60)
 
-                logger.info("")
-                logger.info("=" * 60)
-                logger.info(f"ENSEMBLE PIV COMPLETE: {result_path}")
-                logger.info("=" * 60)
+            # Clean up (local only — gc.collect on workers historically caused SIGSEGV (attributed to FFTW plan teardown; FFTW is gone and this is unverified against the codelet engine — guard retained))
+            gc.collect()
 
-                # Clean up (local only — gc.collect on workers historically caused SIGSEGV (attributed to FFTW plan teardown; FFTW is gone and this is unverified against the codelet engine — guard retained))
-                gc.collect()
+        # A unit's failure is recorded and the remaining units still run; the run
+        # then raises RunFailed naming every failure.
+        run_units(
+            units,
+            decisions,
+            mode="ensemble",
+            n_pairs=config.num_frame_pairs,
+            run_id=run_timestamp,
+            resume_from_pass=resume_from_pass,
+            code=code,
+            save_snapshot=save_snapshot,
+            process_unit=process_unit,
+            stop_requested=lambda: _shutdown_requested,
+        )
 
-    # No except clause: a failure stops the remaining cameras and propagates
-    # after the cluster is shut down, so the process exits non-zero with the
-    # message (the CLI wrapper prints it; a direct script run shows the traceback).
+    # A failure outside a unit (cluster start, a manifest write) stops the run and
+    # propagates after the cluster is shut down, so the process exits non-zero
+    # with the message (the CLI wrapper prints it; a script run prints the
+    # failure line the GUI reads, then the traceback).
     finally:
         shutdown_cluster(_client, _cluster)
 
@@ -965,4 +1055,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    run_as_script(main)

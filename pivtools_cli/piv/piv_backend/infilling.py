@@ -5,7 +5,6 @@ This module is the single home for filling invalid vectors on a PIV grid:
 
 - Nearest-valid-neighbour infilling (Euclidean distance in physical units)
 - Harmonic least-squares inpainting (min sum |grad u|^2)
-- Biharmonic least-squares inpainting (min sum of squared second differences)
 - K-nearest neighbors (KNN) regression
 - Griddata linear interpolation
 - Radial basis function (RBF) interpolation
@@ -40,7 +39,7 @@ from scipy.interpolate import RBFInterpolator, griddata
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import MatrixRankWarning, splu
 
-from pivtools_core.config import PREDICTOR_FILL_METHODS
+from pivtools_core.config import INFILL_METHODS, PREDICTOR_FILL_METHODS
 
 try:
     from sklearn.neighbors import KNeighborsRegressor
@@ -51,27 +50,14 @@ except ImportError:
 
 Spacing = tuple[float, float]
 
-# Least-squares inpainting orders: the penalised finite-difference order.
-HARMONIC_ORDER = 1  # min sum (du/dx)^2 + (du/dy)^2 ; natural BC du/dn = 0
-BIHARMONIC_ORDER = 2  # min sum (d2u/dx2)^2 + (d2u/dy2)^2 ; natural BC = linear extrap.
-_DIFF_STENCILS: dict[int, tuple[float, ...]] = {
-    HARMONIC_ORDER: (-1.0, 1.0),
-    BIHARMONIC_ORDER: (1.0, -2.0, 1.0),
-}
+# Harmonic inpainting penalises first differences: min sum (du/dx)^2 + (du/dy)^2,
+# natural BC du/dn = 0 at the frame edge and at excluded regions.
+_HARMONIC = "harmonic"
 # Relative residual of the normal equations above which a least-squares solve is
 # treated as numerically singular (well-posed systems solve to ~1e-12).
 _LS_RESIDUAL_TOL = 1e-6
 # Cap on (row, col) nodes listed in an unanchored-group error message.
 _MAX_REPORTED_NODES = 20
-
-INFILL_METHODS = (
-    "nearest",
-    "harmonic",
-    "biharmonic",
-    "knn",
-    "griddata_linear",
-    "rbf_local",
-)
 
 
 def _degenerate_msg(
@@ -142,34 +128,28 @@ def _fill_nearest_stack(
 
 
 def _difference_rows(
-    shape: tuple[int, int], spacing: tuple[float, float], order: int
+    shape: tuple[int, int], spacing: tuple[float, float]
 ) -> sp.csr_matrix:
-    """Finite-difference operator of ``order`` along y and x, in physical units.
+    """First-difference operator along y and x, in physical units.
 
-    One row per stencil position that fits inside the grid; an axis whose length
-    is <= ``order`` contributes no rows. Each difference is divided by
-    pitch**order so the penalised energy is in physical units.
+    One row per adjacent node pair; an axis of length 1 contributes no rows.
+    Each difference is divided by the pitch so the penalised energy is in
+    physical units.
     """
-    stencil = _DIFF_STENCILS[order]
     idx = np.arange(shape[0] * shape[1]).reshape(shape)
     rows, cols, vals = [], [], []
     r = 0
     for axis, h in ((0, spacing[0]), (1, spacing[1])):
         n = shape[axis]
-        if n <= order:
+        if n < 2:
             continue
-        w = 1.0 / h**order
-        sl = [slice(None), slice(None)]
-        cs = []
-        for j in range(order + 1):
-            sl[axis] = slice(j, n - order + j)
-            cs.append(idx[tuple(sl)].ravel())
-        m = cs[0].size
+        lo = idx[:-1, :] if axis == 0 else idx[:, :-1]
+        hi = idx[1:, :] if axis == 0 else idx[:, 1:]
+        m = lo.size
         rr = r + np.arange(m)
-        for c, coef in zip(cs, stencil, strict=True):
-            rows.append(rr)
-            cols.append(c)
-            vals.append(np.full(m, w * coef))
+        rows += [rr, rr]
+        cols += [lo.ravel(), hi.ravel()]
+        vals += [np.full(m, -1.0 / h), np.full(m, 1.0 / h)]
         r += m
     if r == 0:
         return sp.csr_matrix((0, shape[0] * shape[1]))
@@ -183,14 +163,12 @@ def _fill_least_squares(
     fields: np.ndarray,
     fill: np.ndarray,
     spacing: Spacing,
-    order: int,
     exclude: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Least-squares variational fill of a stack ``(K, ny, nx)``, known nodes fixed.
+    """Harmonic least-squares fill of a stack ``(K, ny, nx)``, known nodes fixed.
 
-    Minimises the sum of squared finite differences of ``order`` (1 = harmonic,
-    2 = biharmonic) in physical units over the fill nodes, with every other
-    non-excluded node held at its value. Only difference equations touching at
+    Minimises the sum of squared first differences in physical units over the
+    fill nodes, with every other non-excluded node held at its value. Only difference equations touching at
     least one fill node are kept; equations touching an excluded node are
     dropped, which gives the same natural boundary condition at an excluded
     region as at the frame edge. All K right-hand sides share one sparse LU
@@ -199,12 +177,10 @@ def _fill_least_squares(
     Raises
     ------
     ValueError
-        No known node, a non-finite known node, no difference equations, a group
-        of fill nodes with no equation linking it to a known node, or a
-        numerically singular system (``np.linalg.LinAlgError``).
+        No known node, a non-finite known node, a group of fill nodes with no
+        equation linking it to a known node, or a numerically singular system
+        (``np.linalg.LinAlgError``).
     """
-    if order not in _DIFF_STENCILS:
-        raise ValueError(f"order must be one of {sorted(_DIFF_STENCILS)}, got {order}")
     py, px = _check_spacing(spacing)
     fields = np.asarray(fields, dtype=np.float64)
     fill = np.asarray(fill, dtype=bool)
@@ -212,23 +188,19 @@ def _fill_least_squares(
     out = fields.copy()
     if not fill.any():
         return out
-    method = "harmonic" if order == HARMONIC_ORDER else "biharmonic"
     known = ~fill & ~exclude
     if not known.any():
-        raise ValueError(_degenerate_msg(method, 0, 1, fill, fill.shape))
+        raise ValueError(_degenerate_msg(_HARMONIC, 0, 1, fill, fill.shape))
     if not np.all(np.isfinite(fields[:, known])):
         raise ValueError(
-            f"Infilling method '{method}': non-finite values at known nodes; "
+            f"Infilling method '{_HARMONIC}': non-finite values at known nodes; "
             f"the caller must put invalid nodes in the fill or exclude mask."
         )
 
     K, ny, nx = fields.shape
-    L = _difference_rows((ny, nx), (py, px), order)
-    if L.shape[0] == 0:
-        raise ValueError(
-            f"Infilling method '{method}': grid {fill.shape} is too small for "
-            f"order-{order} differences along either axis."
-        )
+    # A grid with a fill node and a known node has at least two nodes, so at
+    # least one difference row: L is never empty here.
+    L = _difference_rows((ny, nx), (py, px))
     f, k, e = fill.ravel(), known.ravel(), exclude.ravel()
     Lu = L[:, f].tocsr()
     touches_fill = np.diff(Lu.indptr) > 0
@@ -253,9 +225,9 @@ def _fill_least_squares(
             zip(fill_rows[stuck].tolist(), fill_cols[stuck].tolist(), strict=True)
         )
         raise ValueError(
-            f"Infilling method '{method}': {int((~anchored).sum())} group(s) of "
+            f"Infilling method '{_HARMONIC}': {int((~anchored).sum())} group(s) of "
             f"fill nodes (sizes {sizes.tolist()}) are not linked to any valid "
-            f"node: every order-{order} difference stencil through them along x "
+            f"node: every first-difference stencil through them along x "
             f"or y touches an excluded (masked) or off-grid node. "
             f"(row, col) nodes: {nodes[:_MAX_REPORTED_NODES]}"
             f"{' ...' if len(nodes) > _MAX_REPORTED_NODES else ''}. Check the mask "
@@ -270,13 +242,13 @@ def _fill_least_squares(
             X = splu(A).solve(np.asarray(B))
     except (RuntimeError, MatrixRankWarning) as exc:
         raise np.linalg.LinAlgError(
-            f"Infilling method '{method}': singular least-squares system ({exc})"
+            f"Infilling method '{_HARMONIC}': singular least-squares system ({exc})"
         ) from exc
     X = np.asarray(X).reshape(n_unknown, K)
     resid = np.linalg.norm(A @ X - B) / max(np.linalg.norm(B), np.finfo(float).tiny)
     if not np.all(np.isfinite(X)) or resid > _LS_RESIDUAL_TOL:
         raise np.linalg.LinAlgError(
-            f"Infilling method '{method}': numerically singular least-squares "
+            f"Infilling method '{_HARMONIC}': numerically singular least-squares "
             f"system (relative residual {resid:.2e})."
         )
     out[:, fill] = X.T
@@ -372,51 +344,7 @@ def infill_harmonic(
     """
     mask = np.asarray(mask, dtype=bool)
     excl = _effective_exclude(ux, uy, mask, exclude)
-    out = _fill_least_squares(_as_stack(ux, uy), mask, spacing, HARMONIC_ORDER, excl)
-    return out[0], out[1]
-
-
-def infill_biharmonic(
-    ux: np.ndarray,
-    uy: np.ndarray,
-    mask: np.ndarray,
-    *,
-    spacing: Spacing,
-    exclude: np.ndarray | None = None,
-) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Infill by biharmonic least-squares inpainting in physical units.
-
-    Minimises the sum of squared second differences (d2u/dx2)^2 + (d2u/dy2)^2
-    over the masked cells with every other valid cell held fixed. Matches value
-    and slope at hole edges (exact for bilinear fields, including holes open to
-    the frame edge, where it extrapolates linearly). Amplifies donor noise more
-    than :func:`infill_harmonic`.
-
-    Parameters
-    ----------
-    ux, uy : np.ndarray
-        Velocity components (2D).
-    mask : np.ndarray
-        Boolean mask where True indicates cells to fill (outliers only).
-    spacing : tuple[float, float]
-        Grid pitch (pitch_y, pitch_x) in pixels.
-    exclude : np.ndarray, optional
-        Boolean mask of cells that are neither donors nor filled.
-
-    Returns
-    -------
-    tuple[np.ndarray, np.ndarray]
-        Infilled (ux, uy) arrays (float64).
-
-    Raises
-    ------
-    ValueError
-        If the fill is degenerate (see :func:`_fill_least_squares`).
-    """
-    mask = np.asarray(mask, dtype=bool)
-    excl = _effective_exclude(ux, uy, mask, exclude)
-    out = _fill_least_squares(_as_stack(ux, uy), mask, spacing, BIHARMONIC_ORDER, excl)
+    out = _fill_least_squares(_as_stack(ux, uy), mask, spacing, excl)
     return out[0], out[1]
 
 
@@ -723,7 +651,9 @@ def apply_infilling(
     mask : np.ndarray
         Boolean mask where True indicates pixels to fill.
     method_cfg : dict
-        Configuration dictionary with 'method' and 'parameters' keys.
+        Infill pass block with 'method' (exact name, one of ``INFILL_METHODS``)
+        and optional 'parameters'. The method has no default here; the Config
+        infilling properties fill in each pass's default.
     spacing : tuple[float, float]
         Grid pitch (pitch_y, pitch_x) in pixels. Required: every caller must
         state the vector-grid geometry.
@@ -739,10 +669,15 @@ def apply_infilling(
     Raises
     ------
     ValueError
-        If an unknown infilling method is specified, or the input field is
-        degenerate (insufficient valid donor points).
+        If the method is missing or unknown, or the input field is degenerate
+        (insufficient valid donor points).
     """
-    method = method_cfg.get("method", "nearest").lower()
+    if "method" not in method_cfg:
+        raise ValueError(
+            f"Infilling config {method_cfg!r} names no 'method'. Pass the block from "
+            "the Config infilling properties, which fill in the pass default."
+        )
+    method = method_cfg["method"]
     params = method_cfg.get("parameters", {})
     mask = np.asarray(mask, dtype=bool)
     geo = {"spacing": spacing, "exclude": exclude}
@@ -766,9 +701,6 @@ def apply_infilling(
             algorithm=algorithm,
             **geo,
         )
-
-    elif method == "biharmonic":
-        ux_out, uy_out = infill_biharmonic(ux, uy, mask, **geo)
 
     elif method == "griddata_linear":
         interp_method = params.get("method", "linear")
@@ -867,7 +799,7 @@ def fill_masked_predictor(
     if not np.all(np.isfinite(stack[:, ~mask])):
         raise ValueError("predictor field has non-finite values outside the mask")
     if method == "harmonic":
-        filled = _fill_least_squares(stack, mask, spacing, HARMONIC_ORDER)
+        filled = _fill_least_squares(stack, mask, spacing)
     else:
         filled = _fill_nearest_stack(stack, mask, spacing)
     out = np.moveaxis(filled.reshape(field.shape[:-3] + (2, ny, nx)), -3, -1)

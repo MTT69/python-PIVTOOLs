@@ -9,9 +9,10 @@ import dask.array as da
 import numpy as np
 
 from ..config import Config
+from ..run_errors import BlankPairError
 from ..vector_loading import read_mask_from_mat
 from ..window_utils import compute_window_centers, compute_window_centers_single_mode
-from .path_utils import camera_path_for
+from .path_utils import CONTAINER_IMAGE_TYPES, camera_path_for
 
 # Import all readers to register them
 from .readers import get_reader
@@ -234,6 +235,50 @@ def is_colour_pair(pair: np.ndarray) -> bool:
     return pair.ndim == 4 and pair.shape[-1] in (3, 4)
 
 
+def pair_file_names(
+    config: Config, frame_a_idx: int, frame_b_idx: int
+) -> Tuple[str, ...]:
+    """The file names :func:`read_pair` opens for one pair, relative to its camera path.
+
+    The one naming rule for per-frame files: ``read_pair`` builds its paths
+    from it, and ``validation.validate_pair_files`` checks the same names exist
+    before a run starts, so the two cannot disagree.
+
+    - Standard rasters with two patterns (A/B): frame A's name from the A
+      pattern, frame B's from the B pattern.
+    - Standard rasters with one pattern: both frames from it.
+    - ``.im7`` with ``frame_stride`` > 0: one file per frame, both named.
+    - ``.im7`` pre-paired: one file holding A and B, named once.
+
+    Args:
+        config: Configuration object (``image_type``, ``image_format``,
+            ``frame_stride``).
+        frame_a_idx: Frame A's file index (``Config.get_frame_pair_indices``).
+        frame_b_idx: Frame B's file index.
+
+    Returns:
+        The names, frame A's first; one name for a pre-paired ``.im7``.
+
+    Raises:
+        ValueError: For a container image type (``.set``, ``.cine``,
+            ``.pivraw``), which has no per-frame files.
+    """
+    image_type = config.image_type
+    formats = config.image_format
+    if image_type in CONTAINER_IMAGE_TYPES:
+        raise ValueError(
+            f"image type {image_type!r} is read from a container, not from "
+            "per-frame files, so a pair has no file names."
+        )
+    if image_type == "lavision_im7":
+        if config.time_resolved:
+            return (formats[0] % frame_a_idx, formats[0] % frame_b_idx)
+        return (formats[0] % frame_a_idx,)
+    if len(formats) == 2:
+        return (formats[0] % frame_a_idx, formats[1] % frame_b_idx)
+    return (formats[0] % frame_a_idx, formats[0] % frame_b_idx)
+
+
 def read_pair(
     idx: int,
     camera_path: Path,
@@ -367,8 +412,9 @@ def read_pair(
             # camera file is "camera 1 of 1 at one frame per camera"; a multi-
             # camera file's stride is detected (it resolves to 1 for time-
             # resolved buffers). Each frame lands in its own slot of the pair.
-            im7_file_a = camera_path / (format_str % frame_a_idx)
-            im7_file_b = camera_path / (format_str % frame_b_idx)
+            name_a, name_b = pair_file_names(config, frame_a_idx, frame_b_idx)
+            im7_file_a = camera_path / name_a
+            im7_file_b = camera_path / name_b
             if single_camera_im7:
                 cam_no, fpc = 1, 1
             else:
@@ -390,7 +436,8 @@ def read_pair(
             return out
         else:
             # Non-time-resolved: each file contains A+B pair
-            im7_file_path = camera_path / (format_str % frame_a_idx)
+            (name,) = pair_file_names(config, frame_a_idx, frame_b_idx)
+            im7_file_path = camera_path / name
             if single_camera_im7:
                 # Single-camera file: camera 1 of 1, two frames per camera. (A
                 # single-frame file clamps to one frame, which a (2, H, W) out
@@ -435,16 +482,10 @@ def read_pair(
         )
 
     else:
-        # Standard formats: separate files per frame
-        if len(config.image_format) == 2:
-            # Non-time-resolved: separate A and B format patterns
-            image_format_A, image_format_B = config.image_format
-            file_a = camera_path / (image_format_A % frame_a_idx)
-            file_b = camera_path / (image_format_B % frame_b_idx)
-        else:
-            # Time-resolved: single format pattern
-            file_a = camera_path / (format_str % frame_a_idx)
-            file_b = camera_path / (format_str % frame_b_idx)
+        # Standard formats: separate files per frame, A and B patterns or one
+        name_a, name_b = pair_file_names(config, frame_a_idx, frame_b_idx)
+        file_a = camera_path / name_a
+        file_b = camera_path / name_b
 
         # Read A and B concurrently — tifffile releases the GIL during I/O,
         # so two threads can decode different files in parallel.
@@ -473,8 +514,82 @@ def read_pair(
         return out
 
 
+# Stride of the cheap first look in _frame_is_constant. A frame with particles
+# almost always varies within this subsample (1/64 of the pixels), so the exact
+# full-frame test runs only for frames that are constant or nearly so.
+CONSTANT_PROBE_STRIDE = 8
+
+
+def _frame_is_constant(frame: np.ndarray) -> bool:
+    """True when ``frame`` has no finite pixel or one value in all of them (exact)."""
+    probe = frame[::CONSTANT_PROBE_STRIDE, ::CONSTANT_PROBE_STRIDE]
+    low, high = probe.min(), probe.max()
+    if np.isfinite(low) and np.isfinite(high) and low != high:
+        return False
+    finite = frame[np.isfinite(frame)]
+    return finite.size == 0 or finite.min() == finite.max()
+
+
+def _constant_value(frame: np.ndarray) -> float:
+    """The one finite value of a constant frame, NaN when it has none."""
+    finite = frame[np.isfinite(frame)]
+    return float(finite.flat[0]) if finite.size else math.nan
+
+
+def _frame_location(
+    config: Config,
+    camera_path: Path,
+    camera: int,
+    frame_indices: Tuple[int, int],
+    frame: str,
+) -> str:
+    """Where :func:`read_pair` read one frame from, for a message a user can act on.
+
+    Per-frame files give the file's full path (from :func:`pair_file_names`,
+    the names ``read_pair`` opens); a pre-paired ``.im7`` gives its one file and
+    the frame; a container gives the container and the frame index read.
+    """
+    index = frame_indices[0] if frame == "A" else frame_indices[1]
+    image_type = config.image_type
+    if image_type == "lavision_set":
+        return f"{camera_path} entry {index}"
+    if image_type in CONTAINER_IMAGE_TYPES:
+        return f"{camera_path / (config.image_format[0] % camera)} frame {index}"
+    names = pair_file_names(config, *frame_indices)
+    if len(names) == 1:
+        return f"{camera_path / names[0]} frame {frame}"
+    return str(camera_path / (names[0] if frame == "A" else names[1]))
+
+
+def _refuse_constant_frames(
+    pair: np.ndarray,
+    run_pair: int,
+    camera_path: Path,
+    camera: int,
+    config: Config,
+    frame_indices: Tuple[int, int],
+) -> None:
+    """Raise BlankPairError when frame A or B of a just-read pair is constant."""
+    for frame_name, frame in zip(("A", "B"), pair, strict=True):
+        if _frame_is_constant(frame):
+            raise BlankPairError(
+                pair=run_pair,
+                camera=camera,
+                frame=frame_name,
+                value=_constant_value(frame),
+                location=_frame_location(
+                    config, camera_path, camera, frame_indices, frame_name
+                ),
+            )
+
+
 def _read_batch(
-    start_idx: int, count: int, camera_path: Path, camera: int, config: Config
+    start_idx: int,
+    count: int,
+    camera_path: Path,
+    camera: int,
+    config: Config,
+    run_pair_offset: int = 0,
 ) -> np.ndarray:
     """Read a batch of image pairs from disk straight into one pre-allocated array.
 
@@ -498,11 +613,19 @@ def _read_batch(
     buffer from the first camera's frames.
 
     Args:
-        start_idx: 1-based index of the first pair in the batch
+        start_idx: 1-based index of the first pair in the batch, within its
+            source (its loop, for a multi-loop run)
         count: Number of pairs to read in this batch
         camera_path: Path to camera directory or set file
         camera: Camera number (1-based)
         config: Configuration object
+        run_pair_offset: Pairs of the run that come before this source (the
+            earlier loops' pairs); 0 for a single-loop run. ``start_idx`` plus
+            this is the pair's number in the run and in its output file name.
+
+    Raises:
+        BlankPairError: A frame of a pair is constant (no finite pixel, or one
+            value in all of them), naming the run's pair number and the file.
 
     Returns:
         np.ndarray of shape (count, 2, H, W)
@@ -530,6 +653,14 @@ def _read_batch(
                 f"buffer: camera {camera}'s shape {(height, width)} was detected "
                 f"from its first image, and this pair's frames differ. {exc}"
             ) from exc
+        _refuse_constant_frames(
+            batch[i],
+            run_pair_offset + start_idx + i,
+            camera_path,
+            camera,
+            config,
+            indices[i],
+        )
     return batch
 
 
@@ -560,6 +691,10 @@ def load_images(
         batch_size: Number of image pairs per batch/chunk.
             Default 1 for backward compatibility.
 
+    Every chunk refuses a constant frame when it is computed (BlankPairError
+    from ``_read_batch``, naming the run's pair number and the file). Both
+    pipelines, and the ensemble workers' own reload, read pairs through here.
+
     Returns:
         da.Array: A Dask array of shape (num_frame_pairs, 2, H, W).
             Chunks: (batch_size, 2, H, W) — already sized for processing.
@@ -586,7 +721,12 @@ def load_images(
                 actual_size = min(batch_size, per_loop - batch_idx * batch_size)
 
                 delayed_batch = dask.delayed(_read_batch)(
-                    start_idx, actual_size, camera_path, camera, config
+                    start_idx,
+                    actual_size,
+                    camera_path,
+                    camera,
+                    config,
+                    run_pair_offset=loop_idx * per_loop,
                 )
                 dask_batch = da.from_delayed(
                     delayed_batch,
@@ -704,15 +844,37 @@ def create_rectangular_mask(config: Config, camera: int) -> np.ndarray:
     -------
     np.ndarray
         Boolean mask array of shape (H, W) where True = masked region
+
+    Raises
+    ------
+    MaskingConfigError
+        ``masking.rectangular`` is missing, a side is missing, or a margin is
+        not a whole number of pixels, 0 or more
+        (``Config.mask_rectangular_settings``).
+    MaskError
+        The margins leave no pixel of this camera's images unmasked: top +
+        bottom must be at most H - 1 and left + right at most W - 1.
     """
     H, W = config.image_shape_for(camera)
     mask = np.zeros((H, W), dtype=bool)
 
     rect_settings = config.mask_rectangular_settings
-    top = rect_settings.get("top", 0)
-    bottom = rect_settings.get("bottom", 0)
-    left = rect_settings.get("left", 0)
-    right = rect_settings.get("right", 0)
+    top = rect_settings["top"]
+    bottom = rect_settings["bottom"]
+    left = rect_settings["left"]
+    right = rect_settings["right"]
+
+    # Margins that meet would mask every vector of the run.
+    for sides, total, extent, axis in (
+        ("top + bottom", top + bottom, H, "rows"),
+        ("left + right", left + right, W, "columns"),
+    ):
+        if total >= extent:
+            raise MaskError(
+                f"masking.rectangular {sides} is {total} px, but camera {camera}'s "
+                f"images are {H} x {W}, so all {extent} {axis} would be masked. "
+                f"{sides} must be at most {extent - 1} px to leave a pixel unmasked."
+            )
 
     # Apply edge masks
     if top > 0:
@@ -772,8 +934,12 @@ def load_mask_for_camera(
     ------
     MaskError
         With masking on: the camera's mask file is missing or unreadable, its
-        shape is not the camera's image shape, or the masking mode is unknown.
-        A camera is never run unmasked and a mask is never resampled.
+        shape is not the camera's image shape, the masking mode is unknown, or
+        (rectangular mode) the margins leave no pixel of the camera's images
+        unmasked. A camera is never run unmasked and a mask is never resampled.
+    MaskingConfigError
+        Rectangular mode: ``masking.rectangular`` is missing, lacks a side, or
+        holds a margin that is not a whole number of pixels, 0 or more.
     """
     if not config.masking_enabled:
         logging.debug("Masking is disabled in config")

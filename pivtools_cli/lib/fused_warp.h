@@ -27,7 +27,7 @@ EXPORT int  fused_warp_get_impl(void);
  * Combines three operations into a single pass:
  *   1. Upsample coarse predictor field (nPY x nPX) to dense (H x W) via bicubic interpolation
  *   2. Build symmetric coordinate maps: map_A = pixel - delta/2, map_B = pixel + delta/2
- *   3. Warp both input images using bicubic or Lanczos-3 sampling
+ *   3. Warp both input images using bicubic, Lanczos-3 or Lanczos-4 sampling
  *
  * Parameters:
  *   img_a, img_b   - Input images, row-major float32, size H*W each
@@ -39,11 +39,13 @@ EXPORT int  fused_warp_get_impl(void);
  *   ctrs_y          - Window centre y-coordinates in pixel space, size nPY
  *   ctrs_x          - Window centre x-coordinates in pixel space, size nPX
  *   interp_mode     - 0 = bicubic (Keys a=-0.75, 4x4 stencil, matches cv2.INTER_CUBIC)
- *                      1 = Lanczos-3 (windowed sinc, 6x6 stencil)
+ *                      1 = Lanczos-3 (windowed sinc, 6x6 stencil, weights normalised)
+ *                      2 = Lanczos-4 (windowed sinc, 8x8 stencil, weights normalised)
  *
- * Returns:
- *   0 = success
- *   1 = memory allocation failure
+ * Returns (common.h codes):
+ *   ERROR_NONE (0)             = success
+ *   ERROR_NOMEM (1)            = memory allocation failure, bad dimensions or NULL input
+ *   ERROR_BAD_INTERP_MODE (32) = interp_mode not 0, 1 or 2 (nothing is written)
  *
  * Border handling:
  *   - Predictor upsampling: clamp (replicate) at grid boundaries
@@ -73,7 +75,8 @@ EXPORT int fused_symmetric_warp(
  *
  * OpenMP parallelizes over a manually flattened (image, row) index (total_rows =
  * N*H). collapse(2) is avoided because it crashes on MSVC /openmp:experimental at
- * large iteration counts.
+ * large iteration counts. interp_mode and the return codes are as for
+ * fused_symmetric_warp.
  */
 EXPORT int fused_symmetric_warp_batch(
     const float *imgs_a,       /* (N, H, W) stacked */

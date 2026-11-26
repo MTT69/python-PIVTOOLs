@@ -36,6 +36,7 @@ matplotlib.use("Agg")
 
 from pivtools_core.config import get_config, reload_config
 from pivtools_core.paths import get_data_paths
+from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
     load_coords_from_directory,
@@ -469,7 +470,14 @@ class VectorStatisticsProcessor:
             the uncalibrated statistics tree; without it ``stats_dir`` would
             resolve to the calibrated tree and px-unit results would overwrite
             the m/s ones.
+
+        Raises
+        ------
+        UnfinishedRunError
+            ``data_dir`` is a PIV output folder whose run manifest says
+            running or failed (a ValueError).
         """
+        require_finished_run(data_dir)
         self.data_dir = Path(data_dir)
         self.base_dir = Path(base_dir)
         self.num_frame_pairs = num_frame_pairs
@@ -893,8 +901,10 @@ class VectorStatisticsProcessor:
         """Process statistics for a single run."""
         # Load vectors for this run
         arr_run = load_vectors_from_directory(self.data_dir, config, runs=[run_num])
-        # Shape: (N_files, 1, 3_or_4, H, W)
-        arr_run = np.array(arr_run)[:, 0, :, :, :]  # (N_files, 3_or_4, H, W)
+        # Shape: (N_files, 1, 3_or_4, H, W). Accumulate in float64 whatever the file
+        # dtype: the one-pass variance E[u^2] - E[u]^2 below cancels catastrophically
+        # in float32 (39 % rms error at U = 40 px, sigma = 0.1 px, N = 5000).
+        arr_run = np.asarray(arr_run, dtype=np.float64)[:, 0, :, :, :]
 
         stereo = arr_run.shape[1] >= 4
 
@@ -1134,6 +1144,7 @@ class VectorStatisticsProcessor:
                 f"correlation quality requires uncalibrated vector data, "
                 f"but {uncal_dir} does not exist"
             )
+        require_finished_run(uncal_dir)
 
         files = discover_frame_files(uncal_dir)
         logger.info(

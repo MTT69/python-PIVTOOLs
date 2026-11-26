@@ -321,7 +321,9 @@ def build_raw16_set(
         n_entries: entries written per stream.
         fill_with_index: when True, entry ``e`` (0-based) of stream ``k`` is filled
             with ``100*k + e`` (uint16) so a read identifies its source; otherwise
-            zeros.
+            zeros. The last pixel of every frame is that value + 1, so no frame is
+            constant: ``load_images`` refuses a constant frame (BlankPairError).
+            Read the tag at pixel (0, 0).
 
     Returns:
         Path: the .set file.
@@ -332,12 +334,11 @@ def build_raw16_set(
     set_dir.mkdir()
 
     for idx, (h, w) in enumerate(shapes):
-        payloads = [
-            np.full(
-                (h, w), 100 * idx + e if fill_with_index else 0, dtype="<u2"
-            ).tobytes()
-            for e in range(n_entries)
-        ]
+        payloads = []
+        for e in range(n_entries):
+            frame = np.full((h, w), 100 * idx + e if fill_with_index else 0, "<u2")
+            frame[-1, -1] += 1
+            payloads.append(frame.tobytes())
         index = ims_index(w, h, [len(p) for p in payloads])
         (set_dir / f"Frame{idx}-0.ims").write_bytes(index)
         (set_dir / f"Frame{idx}-1.ims").write_bytes(b"".join(payloads))

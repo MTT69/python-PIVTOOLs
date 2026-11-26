@@ -9,9 +9,12 @@ divide — as a closed form, with no Monte-Carlo step. The LM fitter consumes
 it as the per-window attenuation ``1 - N0 * P(k;fx,fy) / F_ref``.
 
 Derivation (validated against the offline ``simulate_floor`` referee at 1024
-pairs across {single, std} x {lanczos, cubic} x {fx, fy, no-window-mean,
+pairs across {single, std} x {Lanczos-3, cubic} x {fx, fy, no-window-mean,
 (fx, fy) grid}, worst per-cell median deviation 0.15-0.18%; scripts
-``TurbulentChannel/scripts/analytic_floor_P_single.py`` + ``white_noise_floor_probe.py``):
+``TurbulentChannel/scripts/analytic_floor_P_single.py`` + ``white_noise_floor_probe.py``.
+Lanczos-4 has the unit-test referees only: the analytic floor against white noise
+warped by the Python taps and by the production C warp, both within 3 % median
+at 48 pairs, ``unit-tests/test_kspace_floor_psd.py``):
 
 Both auto buffers are built as ``g = w_B * (u - m)`` with ``m = (w_B . u) / sum(w_B)``,
 where ``w_B`` is the correlation pixel weight and ``u`` the frac-shifted white
@@ -59,21 +62,23 @@ from __future__ import annotations
 
 import numpy as np
 
-from .interpolation_noise_psd import bicubic_weights, lanczos3_weights
+from .interpolation_noise_psd import bicubic_weights, lanczos3_weights, lanczos4_weights
 from .kspace_common import _fft_planes
 
-# kernel name -> (tap offsets, weights function); keys match the production
-# ensemble_image_warp_interpolation options (fused_warp.c taps: cubic = Keys
-# a=-0.75 4-tap, lanczos = Lanczos-3 6-tap)
+# kernel name -> (tap offsets, weights function); keys are the production
+# ensemble_image_warp_interpolation names (fused_warp.c taps: cubic = Keys
+# a=-0.75 4-tap, lanczos3 = Lanczos-3 6-tap, lanczos4 = Lanczos-4 8-tap; the
+# Lanczos weights normalised, as in the C warp)
 KERNEL_TAPS = {
-    "lanczos": (np.array([-2, -1, 0, 1, 2, 3]), lanczos3_weights),
+    "lanczos3": (np.array([-2, -1, 0, 1, 2, 3]), lanczos3_weights),
+    "lanczos4": (np.arange(-3, 5), lanczos4_weights),
     "cubic": (np.array([-1, 0, 1, 2]), bicubic_weights),
 }
 
 N_FRACS_DEFAULT = 21  # f grid = linspace(0, 0.5, 21): the offline-validated density
 
 
-def tap_autocorr(f: float, kernel: str = "lanczos") -> tuple[np.ndarray, np.ndarray]:
+def tap_autocorr(f: float, kernel: str) -> tuple[np.ndarray, np.ndarray]:
     """Autocorrelation r(tau) of the warp-kernel taps at fractional shift f."""
     if kernel not in KERNEL_TAPS:
         raise ValueError(f"unknown kernel '{kernel}' (valid: {set(KERNEL_TAPS)})")
@@ -117,7 +122,7 @@ def analytic_floor_single(
     fy: float,
     env_auto: np.ndarray,
     w_B: np.ndarray,
-    kernel: str = "lanczos",
+    kernel: str,
     hole: bool = True,
 ) -> np.ndarray:
     """Expected chain F_ref floor (h, w), centred k order, up to one scale.
@@ -159,7 +164,7 @@ def analytic_floor_single(
 
     # T1(k): expected weighted periodogram (no mean removal).
     # A(tau_x, tau_y) = 2-D zero-padded lag autocorrelation of w_B; support
-    # is the tap-autocorr span per axis (<= +-5), so the double sum is tiny.
+    # is the tap-autocorr span per axis (<= +-7, Lanczos-4), so the double sum is tiny.
     my = np.arange(sh)
     mx = np.arange(sw)
     phase_y = np.exp(-2j * np.pi * np.outer(my, taus_y) / sh)  # (sh, n_ty)

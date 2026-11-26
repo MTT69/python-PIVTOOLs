@@ -789,17 +789,11 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
     Returns:
         Combined result with summed arrays
     """
-    # Keep first-pair images from whichever result has them (only one should)
-    first_pair_A = (
-        r1.get("first_pair_A")
-        if r1.get("first_pair_A") is not None
-        else r2.get("first_pair_A")
-    )
-    first_pair_B = (
-        r1.get("first_pair_B")
-        if r1.get("first_pair_B") is not None
-        else r2.get("first_pair_B")
-    )
+
+    # Only the worker that correlated batch 0 carries the predictors, the vector
+    # mask, the padding and the first-pair images; keep them from either side.
+    def either(key: str):
+        return r1.get(key) if r1.get(key) is not None else r2.get(key)
 
     return {
         "corr_AA_sum": r1["corr_AA_sum"] + r2["corr_AA_sum"],
@@ -810,15 +804,15 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
         "n_images": r1["n_images"] + r2["n_images"],
         "n_win_x": r1["n_win_x"],
         "n_win_y": r1["n_win_y"],
-        "smoothed_predictor": r1.get("smoothed_predictor"),
-        "padded_predictor": r1.get("padded_predictor"),
-        "vector_mask": r1.get("vector_mask"),
+        "smoothed_predictor": either("smoothed_predictor"),
+        "padded_predictor": either("padded_predictor"),
+        "vector_mask": either("vector_mask"),
         # Padding values for predictor field storage
-        "n_pre": r1.get("n_pre"),
-        "n_post": r1.get("n_post"),
+        "n_pre": either("n_pre"),
+        "n_post": either("n_post"),
         # First-pair warped images for diagnostic saving
-        "first_pair_A": first_pair_A,
-        "first_pair_B": first_pair_B,
+        "first_pair_A": either("first_pair_A"),
+        "first_pair_B": either("first_pair_B"),
     }
 
 

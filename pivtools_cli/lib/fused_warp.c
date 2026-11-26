@@ -1,8 +1,8 @@
 /*
  * fused_warp.c — Fused symmetric image warp for predictor-corrector PIV.
  *
- * Combines predictor upsampling + symmetric coordinate map + bicubic/Lanczos image
- * warp into a single OpenMP-parallel pass over output pixels.
+ * Combines predictor upsampling + symmetric coordinate map + image warp (bicubic,
+ * Lanczos-3 or Lanczos-4) into a single OpenMP-parallel pass over output pixels.
  *
  * Build (MSVC):
  *   cl /O2 /std:c11 /openmp:experimental /MT /LD fused_warp.c /Fe:libfusedwarp.dll
@@ -105,14 +105,16 @@ static inline float bicubic_sample(const float *img, float fy, float fx, int H, 
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Lanczos-3 windowed sinc kernel (a=3, 6×6 stencil)                          */
+/* Lanczos-a windowed sinc kernels: a = 3 (6x6 stencil) and a = 4 (8x8)        */
 /*                                                                             */
 /* L(x) = sinc(x) * sinc(x/a)  for |x| < a                                   */
 /*       = 0                    for |x| >= a                                   */
 /*       = 1                    for |x| ≈ 0                                    */
 /*                                                                             */
-/* Sharper than bicubic (better frequency preservation for particle images),   */
-/* at the cost of 36 vs 16 samples per pixel plus sinf calls.                  */
+/* The 2a taps sit at offsets -(a-1) .. +a from floor(position). The truncated */
+/* sinc's weights do not sum to 1 (Lanczos-3: 0.9943 at a half-pixel), so each */
+/* set is divided by its sum: a constant image comes back unchanged, and the   */
+/* k-space noise floor, which assumes normalised weights, matches the warp.    */
 /* Predictor upsampling stays bicubic regardless — smooth displacement fields  */
 /* don't benefit from Lanczos's sharper frequency response.                    */
 /* ─────────────────────────────────────────────────────────────────────────── */
@@ -126,78 +128,97 @@ static inline float lanczos_weight(float t, int a) {
     return (sinf(pi_t) / pi_t) * (sinf(pi_t_a) / pi_t_a);
 }
 
-static inline void lanczos3_weights_6(float d, float w[6]) {
-    /* Stencil offsets: -2, -1, 0, +1, +2, +3 from floor */
-    int k;
-    for (k = 0; k < 6; k++) {
-        w[k] = lanczos_weight(d - (float)(k - 2), 3);
-    }
-}
-
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Lanczos-3 weight LUT                                                        */
+/* Lanczos weight LUT                                                          */
 /*                                                                             */
-/* Precompute the 6 Lanczos-3 weights at 4096 uniformly spaced fractional     */
-/* positions d in [0, 1].  At runtime each pixel does a table lookup + lerp   */
-/* instead of 12 sinf calls → ~10x faster weight computation.                 */
+/* Precompute the 2a normalised weights at LANCZOS_LUT_SIZE + 1 uniformly      */
+/* spaced fractional positions d in [0, 1]. At runtime each pixel does a table */
+/* lookup + lerp instead of 4a sinf calls. Each row is normalised in double    */
+/* precision; a lerp between two rows that each sum to 1 also sums to 1, so    */
+/* the runtime weights stay normalised to float rounding.                      */
 /*                                                                             */
-/* Table size: (4096+1) × 6 × 4 bytes ≈ 96 KB — fits comfortably in L2.      */
-/* Built once per fused_symmetric_warp call (sequential, ~0.1 ms).            */
+/* Table size: 4097 × 2a × 4 bytes = 96 KB (a = 3) or 128 KB (a = 4), in L2.   */
+/* Both tables are built once per process, on the first Lanczos warp call.     */
 /* ─────────────────────────────────────────────────────────────────────────── */
 
-#define LANCZOS3_LUT_SIZE 4096
+/* Steps per pixel. The lerp between 1/4096 px rows departs from the exact
+   weights by <= 7.4e-4 grey on 0..255 images (Lanczos-4), far below the float32
+   warp round-off on real images, at a table that still fits in L2. */
+#define LANCZOS_LUT_SIZE 4096
+#define LANCZOS3_RADIUS 3
+#define LANCZOS4_RADIUS 4
 
-static void build_lanczos3_lut(float (*lut)[6], int size) {
+/* lut holds (LANCZOS_LUT_SIZE + 1) rows of 2 * radius floats. */
+static void build_lanczos_lut(float *lut, int radius) {
+    int taps = 2 * radius;
     int i, k;
-    for (i = 0; i <= size; i++) {
-        float d = (float)i / (float)size;
-        for (k = 0; k < 6; k++) {
-            lut[i][k] = lanczos_weight(d - (float)(k - 2), 3);
+    for (i = 0; i <= LANCZOS_LUT_SIZE; i++) {
+        float d = (float)i / (float)LANCZOS_LUT_SIZE;
+        float *row = lut + (size_t)i * taps;
+        double sum = 0.0;
+        for (k = 0; k < taps; k++) {
+            row[k] = lanczos_weight(d - (float)(k - (radius - 1)), radius);
+            sum += (double)row[k];
+        }
+        for (k = 0; k < taps; k++) {
+            row[k] = (float)((double)row[k] / sum);
         }
     }
 }
 
-static inline void lanczos3_weights_6_lut(float d, const float (*lut)[6], float w[6]) {
-    float pos = d * (float)LANCZOS3_LUT_SIZE;
+static inline void lanczos_weights_lut(float d, const float *lut, int taps, float *w) {
+    float pos = d * (float)LANCZOS_LUT_SIZE;
     int idx = (int)pos;
     float frac = pos - (float)idx;
     int k;
-    if (idx >= LANCZOS3_LUT_SIZE) { idx = LANCZOS3_LUT_SIZE - 1; frac = 0.0f; }
-    for (k = 0; k < 6; k++) {
-        w[k] = lut[idx][k] + frac * (lut[idx + 1][k] - lut[idx][k]);
+    /* d = fy - floorf(fy) is exact and < 1 for finite fy, so idx <= LUT_SIZE - 1
+       always; the guard only keeps d = 1 on the table: the last row, frac = 1. */
+    if (idx >= LANCZOS_LUT_SIZE) { idx = LANCZOS_LUT_SIZE - 1; frac = 1.0f; }
+    const float *lo = lut + (size_t)idx * taps;
+    const float *hi = lo + taps;
+    for (k = 0; k < taps; k++) {
+        w[k] = lo[k] + frac * (hi[k] - lo[k]);
     }
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Lanczos-3 sample from image with BORDER_CONSTANT = 0  (LUT-accelerated)    */
+/* Lanczos sample from image with BORDER_CONSTANT = 0  (LUT-accelerated)       */
+/*                                                                             */
+/* radius is a literal 3 or 4 at every call site (warp_row_lanczos_radius), so */
+/* after inlining the tap loops and the interior-sampler choice are fixed.     */
 /* ─────────────────────────────────────────────────────────────────────────── */
 
-static inline float lanczos3_sample(const float *img, float fy, float fx,
-                                    int H, int W, const float (*lut)[6], int use_simd) {
+static inline float lanczos_sample(const float *img, float fy, float fx,
+                                   int H, int W, const float *lut, int radius,
+                                   int use_simd) {
+    int taps = 2 * radius;
     float fy_floor = floorf(fy);
     float fx_floor = floorf(fx);
-    int iy = (int)fy_floor - 2;   /* stencil starts at floor-2 */
-    int ix = (int)fx_floor - 2;
+    int iy = (int)fy_floor - (radius - 1);   /* stencil starts at floor-(a-1) */
+    int ix = (int)fx_floor - (radius - 1);
     float dy = fy - fy_floor;
     float dx = fx - fx_floor;
-    float wy[6], wx[6];
+    float wy[2 * LANCZOS4_RADIUS], wx[2 * LANCZOS4_RADIUS];
     float val = 0.0f;
     int m, n, row, col;
 
-    lanczos3_weights_6_lut(dy, lut, wy);
-    lanczos3_weights_6_lut(dx, lut, wx);
+    lanczos_weights_lut(dy, lut, taps, wy);
+    lanczos_weights_lut(dx, lut, taps, wx);
 
-    /* Interior fast path (impl=1): whole 6x6 stencil in bounds → branchless,
-       bit-identical to the border path (same m-outer/n-inner order). The SIMD path
-       targets this. impl=0 forces the bounds-checked path — the scalar reference. */
-    if (use_simd && iy >= 0 && iy + 5 < H && ix >= 0 && ix + 5 < W) {
+    /* Interior fast path (impl=1): whole stencil in bounds → explicit-SIMD
+       sampler (simd_warp.h). impl=0 forces the bounds-checked path — the scalar
+       reference. */
+    if (use_simd && iy >= 0 && iy + taps - 1 < H && ix >= 0 && ix + taps - 1 < W) {
+        if (radius == LANCZOS4_RADIUS) {
+            return lanczos4_sample_interior(img, wy, wx, iy, ix, W);
+        }
         return lanczos3_sample_interior(img, wy, wx, iy, ix, W);
     }
 
-    for (m = 0; m < 6; m++) {
+    for (m = 0; m < taps; m++) {
         row = iy + m;
         if (row < 0 || row >= H) continue;  /* BORDER_CONSTANT = 0 */
-        for (n = 0; n < 6; n++) {
+        for (n = 0; n < taps; n++) {
             col = ix + n;
             if (col < 0 || col >= W) continue;  /* BORDER_CONSTANT = 0 */
             val += wy[m] * wx[n] * img[row * W + col];
@@ -354,7 +375,7 @@ static inline void warp_row_lanczos(
     const float *pred_dy, const float *pred_dx,
     const float *pred_idx_x, const float *pred_wy, int pred_iy_base,
     int i, int H, int W, int nPY, int nPX,
-    const float (*lut)[6], int use_simd, int round_shifts
+    const float *lut, int radius, int use_simd, int round_shifts
 ) {
     int j;
     for (j = 0; j < W; j++) {
@@ -375,10 +396,68 @@ static inline void warp_row_lanczos(
             half_dx = roundf(half_dx);
         }
 
-        /* Phase C: Lanczos-3 image sample (LUT weights) */
-        out_a[idx] = lanczos3_sample(img_a, (float)i - half_dy, (float)j - half_dx, H, W, lut, use_simd);
-        out_b[idx] = lanczos3_sample(img_b, (float)i + half_dy, (float)j + half_dx, H, W, lut, use_simd);
+        /* Phase C: Lanczos image sample (LUT weights) */
+        out_a[idx] = lanczos_sample(img_a, (float)i - half_dy, (float)j - half_dx, H, W,
+                                    lut, radius, use_simd);
+        out_b[idx] = lanczos_sample(img_b, (float)i + half_dy, (float)j + half_dx, H, W,
+                                    lut, radius, use_simd);
     }
+}
+
+/* One output row of a Lanczos warp. Branches once per row so each
+   warp_row_lanczos call sees a literal radius and inlines to a fixed-tap loop. */
+static inline void warp_row_lanczos_radius(
+    const float *img_a, const float *img_b,
+    float *out_a, float *out_b,
+    const float *pred_dy, const float *pred_dx,
+    const float *pred_idx_x, const float *pred_wy, int pred_iy_base,
+    int i, int H, int W, int nPY, int nPX,
+    const float *lut, int radius, int use_simd, int round_shifts
+) {
+    if (radius == LANCZOS4_RADIUS) {
+        warp_row_lanczos(img_a, img_b, out_a, out_b, pred_dy, pred_dx, pred_idx_x,
+                         pred_wy, pred_iy_base, i, H, W, nPY, nPX, lut,
+                         LANCZOS4_RADIUS, use_simd, round_shifts);
+    } else {
+        warp_row_lanczos(img_a, img_b, out_a, out_b, pred_dy, pred_dx, pred_idx_x,
+                         pred_wy, pred_iy_base, i, H, W, nPY, nPX, lut,
+                         LANCZOS3_RADIUS, use_simd, round_shifts);
+    }
+}
+
+/* interp_mode -> Lanczos radius: 1 -> 3, 2 -> 4, 0 (cubic) -> 0; any other
+   mode -> -1, which both entry points return as ERROR_BAD_INTERP_MODE. */
+static inline int lanczos_radius_for_mode(int interp_mode) {
+    switch (interp_mode) {
+    case 0: return 0;
+    case 1: return LANCZOS3_RADIUS;
+    case 2: return LANCZOS4_RADIUS;
+    default: return -1;
+    }
+}
+
+/* The two weight tables, built once per process. g_lanczos_luts_built is read and
+   written only inside the named critical section, whose entry and exit flush
+   memory, so every caller (OpenMP or not, from any Python thread) sees complete
+   tables once it has passed ensure_lanczos_luts(). */
+static float g_lanczos3_lut[(LANCZOS_LUT_SIZE + 1) * 2 * LANCZOS3_RADIUS];
+static float g_lanczos4_lut[(LANCZOS_LUT_SIZE + 1) * 2 * LANCZOS4_RADIUS];
+static int g_lanczos_luts_built = 0;
+
+static void ensure_lanczos_luts(void) {
+    #pragma omp critical(fused_warp_lanczos_lut_init)
+    {
+        if (!g_lanczos_luts_built) {
+            build_lanczos_lut(g_lanczos3_lut, LANCZOS3_RADIUS);
+            build_lanczos_lut(g_lanczos4_lut, LANCZOS4_RADIUS);
+            g_lanczos_luts_built = 1;
+        }
+    }
+}
+
+/* The (already built) weight table of one radius. */
+static inline const float *lanczos_lut(int radius) {
+    return radius == LANCZOS4_RADIUS ? g_lanczos4_lut : g_lanczos3_lut;
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
@@ -400,6 +479,8 @@ EXPORT int fused_symmetric_warp(
     if (H <= 0 || W <= 0 || nPY <= 0 || nPX <= 0) return ERROR_NOMEM;
     if (!img_a || !img_b || !out_a || !out_b)       return ERROR_NOMEM;
     if (!pred_dy || !pred_dx || !ctrs_y || !ctrs_x)  return ERROR_NOMEM;
+    int radius = lanczos_radius_for_mode(interp_mode);
+    if (radius < 0)                                  return ERROR_BAD_INTERP_MODE;
 
     /* Allocate 1D lookup tables: pixel coord -> fractional predictor index */
     pred_idx_y = (float *)malloc((size_t)H * sizeof(float));
@@ -435,14 +516,9 @@ EXPORT int fused_symmetric_warp(
                              use_simd, round_shifts);
         }
     } else {
-        /* ── Lanczos-3 image warp (6×6 stencil, LUT-accelerated) ──── */
-        float (*lanc_lut)[6] = (float (*)[6])malloc(
-            (size_t)(LANCZOS3_LUT_SIZE + 1) * 6 * sizeof(float));
-        if (!lanc_lut) {
-            free(pred_idx_y); free(pred_idx_x);
-            return ERROR_NOMEM;
-        }
-        build_lanczos3_lut(lanc_lut, LANCZOS3_LUT_SIZE);
+        /* ── Lanczos-3 / Lanczos-4 image warp (LUT-accelerated) ──── */
+        ensure_lanczos_luts();
+        const float *lanc_lut = lanczos_lut(radius);
 
         int i;
         #pragma omp parallel for schedule(static)
@@ -454,12 +530,10 @@ EXPORT int fused_symmetric_warp(
             float pred_wy[4];
             keys_weights_4(pred_frac_dy, pred_wy);
 
-            warp_row_lanczos(img_a, img_b, out_a, out_b, pred_dy, pred_dx,
-                             pred_idx_x, pred_wy, pred_iy_base, i, H, W, nPY, nPX,
-                             lanc_lut, use_simd, round_shifts);
+            warp_row_lanczos_radius(img_a, img_b, out_a, out_b, pred_dy, pred_dx,
+                                    pred_idx_x, pred_wy, pred_iy_base, i, H, W, nPY, nPX,
+                                    lanc_lut, radius, use_simd, round_shifts);
         }
-
-        free(lanc_lut);
     }
 
     free(pred_idx_y);
@@ -491,6 +565,8 @@ EXPORT int fused_symmetric_warp_batch(
     if (N <= 0 || H <= 0 || W <= 0 || nPY <= 0 || nPX <= 0) return ERROR_NOMEM;
     if (!imgs_a || !imgs_b || !outs_a || !outs_b)             return ERROR_NOMEM;
     if (!pred_dy || !pred_dx || !ctrs_y || !ctrs_x)           return ERROR_NOMEM;
+    int radius = lanczos_radius_for_mode(interp_mode);
+    if (radius < 0)                                           return ERROR_BAD_INTERP_MODE;
 
     /* Build shared 1D LUTs once (same ctrs for all images) */
     pred_idx_y = (float *)malloc((size_t)H * sizeof(float));
@@ -538,14 +614,9 @@ EXPORT int fused_symmetric_warp_batch(
                              pred_iy_base, i, H, W, nPY, nPX, use_simd, round_shifts);
         }
     } else {
-        /* ── Lanczos-3 image warp (LUT-accelerated) ──────────────────────── */
-        float (*lanc_lut)[6] = (float (*)[6])malloc(
-            (size_t)(LANCZOS3_LUT_SIZE + 1) * 6 * sizeof(float));
-        if (!lanc_lut) {
-            free(pred_idx_y); free(pred_idx_x);
-            return ERROR_NOMEM;
-        }
-        build_lanczos3_lut(lanc_lut, LANCZOS3_LUT_SIZE);
+        /* ── Lanczos-3 / Lanczos-4 image warp (LUT-accelerated) ─────────── */
+        ensure_lanczos_luts();
+        const float *lanc_lut = lanczos_lut(radius);
 
         int ti;
         #pragma omp parallel for schedule(static)
@@ -567,13 +638,11 @@ EXPORT int fused_symmetric_warp_batch(
             float pred_wy[4];
             keys_weights_4(pred_frac_dy, pred_wy);
 
-            warp_row_lanczos(cur_img_a, cur_img_b, cur_out_a, cur_out_b,
-                             cur_pred_dy, cur_pred_dx, pred_idx_x, pred_wy,
-                             pred_iy_base, i, H, W, nPY, nPX, lanc_lut, use_simd,
-                             round_shifts);
+            warp_row_lanczos_radius(cur_img_a, cur_img_b, cur_out_a, cur_out_b,
+                                    cur_pred_dy, cur_pred_dx, pred_idx_x, pred_wy,
+                                    pred_iy_base, i, H, W, nPY, nPX, lanc_lut, radius,
+                                    use_simd, round_shifts);
         }
-
-        free(lanc_lut);
     }
 
     free(pred_idx_y);

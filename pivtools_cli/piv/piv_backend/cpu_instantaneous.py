@@ -13,6 +13,7 @@ import numpy as np
 from scipy.ndimage import gaussian_filter
 
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
+from pivtools_cli.piv.piv_backend.c_error_codes import describe_c_error
 from pivtools_cli.piv.piv_backend.infilling import (
     apply_infilling,
     fill_masked_predictor,
@@ -24,14 +25,188 @@ from pivtools_cli.piv.piv_backend.nan_reason_codes import (
     NAN_MASKED,
     NAN_OUTLIER,
     NAN_PEAK_MAG_NAN,
+    NAN_REASON_LABELS,
     NAN_SECONDARY_OUTLIER,
     NAN_UNCLASSIFIED,
     NAN_VALID,
+    summarise_reasons,
 )
 from pivtools_cli.piv.piv_backend.outlier_detection import apply_outlier_detection
 from pivtools_cli.piv.piv_result import PIVPassResult, PIVResult
-from pivtools_core.config import Config
+from pivtools_core.config import Config, warp_kernel_mode
+from pivtools_core.run_errors import EmptyVectorFieldError
 from pivtools_core.window_utils import compute_window_centers
+
+_F32_ARRAY = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+_I32_ARRAY = np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS")
+_U8_ARRAY = np.ctypeslib.ndpointer(dtype=np.uint8, flags="C_CONTIGUOUS")
+
+
+def bulkxcorr2d_library_path() -> str:
+    """Absolute path of this platform's ``libbulkxcorr2d`` in ``pivtools_cli/lib``."""
+    lib_extension = ".dll" if os.name == "nt" else ".so"
+    return os.path.abspath(
+        os.path.join(
+            os.path.dirname(__file__), "../..", "lib", f"libbulkxcorr2d{lib_extension}"
+        )
+    )
+
+
+def bind_bulkxcorr2d(lib: ctypes.CDLL) -> None:
+    """Set the instantaneous ctypes signature of ``bulkxcorr2d`` on ``lib``.
+
+    Arrays are C-contiguous (row-major). The last argument, the correlation-plane
+    dump, is a nullable ``c_void_p``: pass None for no dump.
+    """
+    lib.bulkxcorr2d.restype = ctypes.c_ubyte
+    lib.bulkxcorr2d.argtypes = [
+        _F32_ARRAY,  # fImageA (N, H, W)
+        _F32_ARRAY,  # fImageB (N, H, W)
+        _F32_ARRAY,  # fMask (n_win_y, n_win_x), 1 = masked window
+        _I32_ARRAY,  # nImageSize [H, W]
+        ctypes.c_int,  # N_images
+        _F32_ARRAY,  # fWinCtrsX
+        _F32_ARRAY,  # fWinCtrsY
+        _I32_ARRAY,  # nWindows [n_win_y, n_win_x]
+        _F32_ARRAY,  # fWindowWeightA
+        ctypes.c_bool,  # bEnsemble
+        _F32_ARRAY,  # fWindowWeightB
+        _I32_ARRAY,  # nWindowSize [rows, cols]
+        ctypes.c_int,  # nPeaks
+        ctypes.c_int,  # iPeakFinder
+        _F32_ARRAY,  # fPkLocX (output)
+        _F32_ARRAY,  # fPkLocY (output)
+        _F32_ARRAY,  # fPkHeight (output)
+        _F32_ARRAY,  # fSx (output)
+        _F32_ARRAY,  # fSy (output)
+        _F32_ARRAY,  # fSxy (output)
+        _F32_ARRAY,  # fPkRatio (output; per window, no n_peaks dim)
+        _U8_ARRAY,  # uLargeDisp (output; per window, no n_peaks dim)
+        ctypes.c_void_p,  # fCorrelPlane_Out (nullable)
+    ]
+
+
+# Fraction of a pair's correlated first-pass windows flagged as large displacements
+# above which the run warns. Measured with one pass on a real recording whose
+# displacements reach about 7.4 px: first windows of 128, 64 and 48 px flag 0.07, 0.7
+# and 1.6 % of windows, 32 px (at the limit of its reach) 5.8 %, and 24 and 16 px (too
+# small) 36 and 31 %; synthetic flows inside the reach flag none. The run never stops
+# on it: the flagged windows are already invalid vectors.
+LARGE_DISP_WARN_FRACTION = 0.02
+
+# Value the large-displacement output keeps for a window C did not correlate (masked,
+# running off the frame, or with no intensity variation): C writes only 0 or 1.
+LARGE_DISP_NOT_CORRELATED = 255
+
+
+def _pair_label(slot: int, first_pair: int | None) -> str:
+    """A pair by its run-wide number when known, else by its slot in the batch."""
+    return (
+        f"pair {first_pair + slot}" if first_pair is not None else f"batch slot {slot}"
+    )
+
+
+def _log_large_displacements(
+    large_disp: np.ndarray,
+    gated: np.ndarray,
+    pass_idx: int,
+    first_pair: int | None,
+) -> None:
+    """Log one pass's large-displacement count for the batch; warn per pair on pass 1.
+
+    Counts only windows C correlated. One INFO line per batch per pass; on the first
+    pass, each pair whose flagged fraction exceeds ``LARGE_DISP_WARN_FRACTION`` also
+    gets a WARNING.
+
+    Parameters
+    ----------
+    large_disp : ndarray of uint8, shape (N, ny, nx)
+        The C output: 1 flagged, 0 correlated and not flagged,
+        ``LARGE_DISP_NOT_CORRELATED`` not correlated.
+    gated : ndarray of bool, shape (N, ny, nx)
+        Primary-peak fitted residuals beyond a quarter window (passes after the
+        first); counted where the window was correlated and not already flagged.
+    pass_idx : int
+        0-based pass index.
+    first_pair : int or None
+        Run-wide number of the batch's first pair; None names pairs by batch slot.
+    """
+    correlated = large_disp != LARGE_DISP_NOT_CORRELATED
+    flagged = large_disp == 1
+    n_correlated = int(correlated.sum())
+    if n_correlated == 0:
+        return
+    n_pairs = large_disp.shape[0]
+    if n_pairs == 1:
+        where = _pair_label(0, first_pair)
+    elif first_pair is not None:
+        where = f"pairs {first_pair}-{first_pair + n_pairs - 1}"
+    else:
+        where = f"batch slots 0-{n_pairs - 1}"
+    n_flagged = int(flagged.sum())
+    message = (
+        f"Pass {pass_idx + 1}, {where}: {n_flagged} of {n_correlated} correlated "
+        f"windows ({100.0 * n_flagged / n_correlated:.2f} %) hold a taller "
+        "correlation peak beyond the search reach (large displacement)"
+    )
+    if pass_idx > 0:
+        n_gated = int((gated & correlated & ~flagged).sum())
+        message += f"; {n_gated} more fitted residuals beyond a quarter window"
+    logging.info(message + ".")
+    if pass_idx > 0:
+        return
+    for slot in range(n_pairs):
+        n_corr_pair = int(correlated[slot].sum())
+        if n_corr_pair == 0:
+            continue
+        fraction = int(flagged[slot].sum()) / n_corr_pair
+        if fraction > LARGE_DISP_WARN_FRACTION:
+            logging.warning(
+                "Pass 1, %s: %.1f %% of correlated windows are large displacements "
+                "(above %.0f %%). The displacement exceeds a quarter of the first "
+                "window there; those vectors are invalid. Use a first window of at "
+                "least 4 x (largest displacement + 1 px) on each axis.",
+                _pair_label(slot, first_pair),
+                100.0 * fraction,
+                100.0 * LARGE_DISP_WARN_FRACTION,
+            )
+
+
+def _require_a_valid_vector_per_pair(
+    nan_mask: np.ndarray, masked: np.ndarray, nan_reason: np.ndarray, pass_idx: int
+) -> None:
+    """Raise when a pair has no valid vector among its correlated windows.
+
+    Parameters
+    ----------
+    nan_mask : ndarray of bool, shape (N, ny, nx)
+        Invalid vectors of the batch's N pairs in this pass; masked windows
+        are included.
+    masked : ndarray of bool, shape (N, ny, nx)
+        Windows masked out of the correlation.
+    nan_reason : ndarray of int, shape (N, ny, nx)
+        Each window's NaN reason code (``nan_reason_codes``).
+    pass_idx : int
+        0-based pass index.
+
+    Raises
+    ------
+    EmptyVectorFieldError
+        For the first such pair, by its slot in the batch. A pair whose every
+        window is masked correlates nothing and is not this failure.
+    """
+    correlated = ~masked
+    no_valid = correlated.any(axis=(1, 2)) & ~(~nan_mask & correlated).any(axis=(1, 2))
+    if no_valid.any():
+        slot = int(np.flatnonzero(no_valid)[0])
+        raise EmptyVectorFieldError(
+            batch_index=slot,
+            pass_number=pass_idx + 1,
+            n_vectors=int(correlated[slot].sum()),
+            reasons=summarise_reasons(
+                nan_reason[slot][correlated[slot]], NAN_REASON_LABELS
+            ),
+        )
 
 
 class InstantaneousCorrelatorCPU(CrossCorrelator):
@@ -56,17 +231,20 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         """
         super().__init__()
         self._require_one_shape_source(camera, precomputed_cache)
+        config.validate_infilling(ensemble=False)
+        # Image-warp interp_mode; an unknown kernel name raises here, before any pair.
+        self._warp_interp_mode = warp_kernel_mode(
+            config.instantaneous_image_warp_interpolation
+        )
         self.config = config
         # Use platform-appropriate library extension
         lib_extension = ".dll" if os.name == "nt" else ".so"
-        lib_path = os.path.join(
-            os.path.dirname(__file__), "../..", "lib", f"libbulkxcorr2d{lib_extension}"
-        )
-        lib_path = os.path.abspath(lib_path)
+        lib_path = bulkxcorr2d_library_path()
         if not os.path.isfile(lib_path):
             raise FileNotFoundError(f"Required library file not found: {lib_path}")
         self.lib = ctypes.CDLL(lib_path)
         require_cpu_supported(self.lib, lib_path)
+        self._require_windows_fit_the_peak_search(config.window_sizes)
 
         # Load fused warp library (required)
         fw_path = os.path.join(
@@ -115,54 +293,11 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         # lib handle, same reasoning as the timers). Raises if 'batch' is
         # requested on a build without the batch fitter — no silent fallback.
         self._apply_peakfit_impl()
-        self.lib.bulkxcorr2d.restype = ctypes.c_ubyte
+        bind_bulkxcorr2d(self.lib)
         self.delta_ab_pred = None
         self.delta_ab_old = None
         self.prev_win_size = None
         self.prev_win_spacing = None
-        # Updated to use C-contiguous (row-major) arrays
-        self.lib.bulkxcorr2d.argtypes = [
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),  # fImageA
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),  # fImageB
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),  # fMask
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),  # nImageSize
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),  # fWinCtrsX
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),  # fWinCtrsY
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),  # nWindows
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fWindowWeightA
-            ctypes.c_bool,  # bEnsemble
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fWindowWeightB
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),  # nWindowSize
-            ctypes.c_int,  # nPeaks
-            ctypes.c_int,  # iPeakFinder
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkLocX (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkLocY (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkHeight (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fSx (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fSy (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fSxy (output)
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkRatio (output; per window, no n_peaks dim)
-            ctypes.c_void_p,  # fCorrelPlane_Out (nullable - use c_void_p for instantaneous NULL)
-        ]
         # Window weights should be C-contiguous with shape (win_height, win_width)
         self.win_weights = [
             np.ascontiguousarray(self._window_weight_fun(win_size, config.window_type))
@@ -234,6 +369,24 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     # raising would only print a traceback during shutdown.
                     except Exception:  # noqa: S110
                         pass
+
+    def _require_windows_fit_the_peak_search(self, window_sizes) -> None:
+        """Raise when a pass's window is too small for the C peak search region.
+
+        The C library's own rule (``peak_search_fits_plane``) is asked for every
+        pass, so a bad last pass is refused before the first pass runs rather than
+        by ``bulkxcorr2d`` (``ERROR_WINDOW_TOO_SMALL``) after the earlier ones.
+        """
+        self.lib.peak_search_fits_plane.argtypes = [_I32_ARRAY]
+        self.lib.peak_search_fits_plane.restype = ctypes.c_int
+        for pass_idx, size in enumerate(window_sizes):
+            rows_cols = np.ascontiguousarray(np.asarray(size, dtype=np.int32))
+            if not self.lib.peak_search_fits_plane(rows_cols):
+                raise ValueError(
+                    f"instantaneous_piv.window_size pass {pass_idx + 1} "
+                    f"{[int(v) for v in rows_cols]} is too small for the peak "
+                    "search: each axis needs at least 5 px."
+                )
 
     def _bind_kernel_timers(self) -> None:
         """Detect + bind the flag-gated FFT-vs-peak-fit sub-kernel timers on this
@@ -341,7 +494,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         self.ksize_filt = cache["ksize_filt"]
         self.sd = cache["sd"]
         self.G_smooth_predictor = cache["G_smooth_predictor"]
-        self.predictor_bcs = cache["predictor_bcs"]
 
         # Load image dimensions
         self.H = cache["H"]
@@ -370,7 +522,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
             "ksize_filt": self.ksize_filt,
             "sd": self.sd,
             "G_smooth_predictor": self.G_smooth_predictor,
-            "predictor_bcs": self.predictor_bcs,
             "H": self.H,
             "W": self.W,
             "im_mesh": self.im_mesh,
@@ -383,8 +534,14 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         images: np.ndarray,
         config: Config,
         vector_masks: List[np.ndarray] | None = None,
+        first_pair: int | None = None,
     ) -> PIVResult:
-        """Run PIV correlation on a batch of image pairs with MATLAB-style indexing."""
+        """Run PIV correlation on a batch of image pairs with MATLAB-style indexing.
+
+        ``first_pair`` is the run-wide number of the batch's first pair; the log
+        names pairs by it. Without it (a batch outside a run) pairs are named by
+        their slot in the batch.
+        """
 
         # Validate input shape
         if images.ndim != 4:
@@ -479,6 +636,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                         sy,
                         sxy,
                         pk_ratio,
+                        large_disp,
                         correl_plane_out,
                         correl_plane_buf,
                     ) = self._set_lib_arguments(
@@ -524,6 +682,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                             sy,
                             sxy,
                             pk_ratio,
+                            large_disp,
                             correl_plane_out,
                         )
                     except Exception as e:
@@ -537,16 +696,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     n_win_y = len(self.win_ctrs_y[pass_idx])
                     n_win_x = len(self.win_ctrs_x[pass_idx])
                     if error_code != 0:
-                        error_names = {
-                            1: "ERROR_NOMEM (out of memory)",
-                            2: "ERROR_NOPLAN_FWD (FFT forward plan failed)",
-                            4: "ERROR_NOPLAN_BWD (FFT backward plan failed)",
-                            8: "ERROR_NOPLAN (general plan error)",
-                            9: "ERROR_OUT_OF_BOUNDS (array access out of bounds)",
-                        }
-                        error_msg = error_names.get(
-                            error_code, f"Unknown error code {error_code}"
-                        )
+                        error_msg = describe_c_error(error_code)
                         logging.error(
                             f"    bulkxcorr2d returned error code {error_code}: {error_msg}"
                         )
@@ -566,43 +716,47 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                             "pk_loc_y_raw": pk_loc_y.copy(),
                             "pk_height_raw": pk_height.copy(),
                             "pk_ratio_raw": pk_ratio.copy(),
+                            "large_disp_raw": large_disp.copy(),
                             "sx": sx.copy(),
                             "sy": sy.copy(),
                             "sxy": sxy.copy(),
                         }
-
-                    win_height, win_width = win_size_arr
-
-                    # Large displacement threshold: more lenient for first pass (no predictor yet),
-                    # stricter for subsequent passes where predictor-corrector reduces residuals
-                    if pass_idx == 0:
-                        # First pass: use win/2 threshold to allow larger displacements
-                        thresh_x = win_width / 2.0
-                        thresh_y = win_height / 2.0
-                    else:
-                        # Subsequent passes: use win/4 threshold (predictor reduces residuals)
-                        thresh_x = win_width / 4.0
-                        thresh_y = win_height / 4.0
 
                     mask_batch = np.broadcast_to(
                         b_mask[None, :, :], (N, n_win_y, n_win_x)
                     )
                     mask_bool_batch = mask_batch.astype(bool)
                     win_mask = b_mask.astype(bool)  # (ny, nx) masked windows, this pass
-                    large_disp_mask = (np.abs(pk_loc_x) > thresh_x) | (
-                        np.abs(pk_loc_y) > thresh_y
+                    # The C flag: a taller correlation peak beyond the search reach
+                    # than inside it. It condemns the window, so every peak of it,
+                    # and no secondary peak may rescue it.
+                    flagged = large_disp == 1  # (N, ny, nx)
+                    if pass_idx == 0:
+                        beyond_quarter = np.zeros(pk_loc_x.shape, dtype=bool)
+                    else:
+                        # After the first pass the predictor has removed the bulk
+                        # displacement, so a fitted residual beyond a quarter of the
+                        # window is rejected as well. On the first pass a fit up to
+                        # half a lag beyond +-N/4 is the symmetric reach at work.
+                        win_height, win_width = win_size_arr
+                        beyond_quarter = (np.abs(pk_loc_x) > win_width / 4.0) | (
+                            np.abs(pk_loc_y) > win_height / 4.0
+                        )
+                    _log_large_displacements(
+                        large_disp, beyond_quarter[:, 0], pass_idx, first_pair
                     )
-                    # nan_reason stage masks for the primary peak: the C fitter's NaN
-                    # sentinel and the large-displacement gate are merged by the NaN
-                    # assignment below, so record them first. NaN comparisons are
-                    # False, so the two masks are disjoint.
+                    # nan_reason stage masks for the primary peak, recorded before
+                    # the NaN assignment below merges them. A flagged window is a
+                    # large displacement even when its in-reach fit also failed.
                     fit_fail0 = np.isnan(pk_loc_x[:, 0]) | np.isnan(pk_loc_y[:, 0])
-                    large0 = large_disp_mask[:, 0]
+                    large0 = flagged | beyond_quarter[:, 0]
                     # Broadcast mask to match pk_loc_x shape (N, n_peaks, n_win_y, n_win_x)
                     mask_for_peaks = np.broadcast_to(
                         mask_bool_batch[:, None, :, :], pk_loc_x.shape
                     )
-                    invalid_peaks = mask_for_peaks | large_disp_mask
+                    invalid_peaks = (
+                        mask_for_peaks | flagged[:, None, :, :] | beyond_quarter
+                    )
 
                     pk_loc_x[invalid_peaks] = np.nan
                     pk_loc_y[invalid_peaks] = np.nan
@@ -676,7 +830,9 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                 with self._profile_section(pass_idx, "secondary_peaks"):
                     if config.secondary_peak:
                         for _pk in range(1, n_peaks):
-                            active = nan_mask & (peak_choice < n_peaks)
+                            # A flagged window's peaks are all NaN and its reason
+                            # is final, so it never enters the substitution.
+                            active = nan_mask & (peak_choice < n_peaks) & ~flagged
                             if not active.any():
                                 break
 
@@ -759,6 +915,10 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     uy_mat[mask_bool_batch] = 0.0
                     peak_choice[nan_mask] = 0
 
+                _require_a_valid_vector_per_pair(
+                    nan_mask, mask_bool_batch, nan_reason, pass_idx
+                )
+
                 is_final_pass = pass_idx == len(config.window_sizes) - 1
 
                 with self._profile_section(pass_idx, "infilling"):
@@ -774,9 +934,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     # coordinate -> (int)NaN UB in the SIMD warp -> access violation.
                     # apply_infilling guarantees finite-at-mask output or raises. The
                     # final pass feeds no predictor, so it still honours its config.
-                    infill_enabled = (
-                        True if not is_final_pass else cfg.get("enabled", True)
-                    )
+                    infill_enabled = True if not is_final_pass else cfg["enabled"]
 
                     if infill_enabled:
                         infill_spacing = (
@@ -791,11 +949,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                                 infill_mask = np.isnan(ux[im_idx]) | np.isnan(
                                     uy[im_idx]
                                 )
-                                if (infill_mask | mask).all():
-                                    logging.error(
-                                        f"CRITICAL: 100% of vectors invalid for image {im_idx}; "
-                                        f"infilling has no donor points and will abort this batch."
-                                    )
                                 # Masked windows hold 0 (not data): never donors.
                                 return im_idx, apply_infilling(
                                     ux[im_idx],
@@ -841,7 +994,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     stacked = np.stack([uy_mat, ux_mat], axis=-1)  # (N, ny, nx, 2)
                     if not is_final_pass:
                         # Predictor build order: fill masked windows -> edge-pad ->
-                        # boundary conditions -> (next pass) smooth -> remap/warp.
+                        # (next pass) smooth -> remap/warp.
                         with self._profile_section(pass_idx, "predictor_fill"):
                             stacked = fill_masked_predictor(
                                 stacked,
@@ -858,10 +1011,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                         ((0, 0), (pre_y, post_y), (pre_x, post_x), (0, 0)),
                         mode="edge",
                     )
-                    if not is_final_pass and self.predictor_bcs:
-                        self._apply_predictor_boundary_conditions(
-                            self.delta_ab_old, self.win_ctrs_y_all[pass_idx], pass_idx
-                        )
 
                     self.previous_win_spacing = (
                         self.win_spacing_y[pass_idx],
@@ -910,7 +1059,8 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                 del pk_loc_x, pk_loc_y, pk_height, Q_mat
                 del sx, sy, sxy  # These are returned by C lib but not used
                 del stacked, mask_batch, mask_bool_batch, mask_for_peaks
-                del invalid_peaks, large_disp_mask, nan_reason, fit_fail0, large0
+                del invalid_peaks, large_disp, flagged, beyond_quarter
+                del nan_reason, fit_fail0, large0
                 if correl_plane_buf is not None:
                     del planes_view, dump_raw
                 del correl_plane_buf, correl_plane_out
@@ -919,6 +1069,9 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                 # engine — kept removed as a precaution)
                 # The explicit del statements above should be sufficient
 
+        except EmptyVectorFieldError:
+            # Expected failure with its own complete message: the client reports it.
+            raise
         except Exception as exc:
             logging.error("Error in correlate_batch: %s", exc)
             logging.error(traceback.format_exc())
@@ -1077,9 +1230,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                 ctrs_x = np.ascontiguousarray(
                     self.win_ctrs_x_all[pass_idx - 1], dtype=np.float32
                 )
-                interp_mode = (
-                    0 if config.instantaneous_image_warp_interpolation == "cubic" else 1
-                )
                 nPY = self.delta_ab_old.shape[1]
                 nPX = self.delta_ab_old.shape[2]
 
@@ -1123,12 +1273,15 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                     nPX,
                     ctrs_y,
                     ctrs_x,
-                    interp_mode,
+                    self._warp_interp_mode,
                     0,  # shared_predictor=0 -> per-image predictors
                     0,  # round_shifts off (ensemble-only option)
                 )
                 if ret != 0:
-                    raise RuntimeError(f"fused_symmetric_warp_batch failed (ret={ret})")
+                    raise RuntimeError(
+                        f"fused_symmetric_warp_batch failed: code {ret}: "
+                        f"{describe_c_error(ret)}"
+                    )
 
             return image_a_prime_batch, image_b_prime_batch, self.delta_ab_pred
 
@@ -1224,6 +1377,13 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         # one value per window — no n_peaks dimension. Masked/skipped
         # windows keep 0. Diagnostic channel only; never gated on.
         pk_ratio = np.zeros((N, n_win_y, n_win_x), dtype=np.float32)
+        # Large-displacement flag (C peak_beyond_search_region): 1 when the plane
+        # holds a taller peak outside the search region than inside it, 0 when not.
+        # One value per window; windows C does not correlate keep
+        # LARGE_DISP_NOT_CORRELATED, so the log counts only correlated windows.
+        large_disp = np.full(
+            (N, n_win_y, n_win_x), LARGE_DISP_NOT_CORRELATED, dtype=np.uint8
+        )
 
         # Correlation planes are only exported for the debug dump; the default
         # None maps to NULL via the c_void_p argtype and skips the memcpy in C.
@@ -1257,6 +1417,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
                 ("sy", sy),
                 ("sxy", sxy),
                 ("pk_ratio", pk_ratio),
+                ("large_disp", large_disp),
                 ("correl_plane_out", correl_plane_out),
             ]
             self._check_args(*args)
@@ -1275,6 +1436,7 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
             sy,
             sxy,
             pk_ratio,
+            large_disp,
             correl_plane_out,
             correl_plane_buf,
         )
@@ -1290,7 +1452,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
             window_type=config.window_type,
             compute_window_fn=self._compute_window_centres,
             first_pass_ksize=(0, 0),  # Instantaneous uses (0, 0) for first pass
-            predictor_boundary_conditions=config.instantaneous_predictor_boundary_conditions,
         )
 
     def _cache_interpolation_grids(self, config: Config) -> None:

@@ -42,6 +42,9 @@ def _pivraw_workspace(tmp_path: Path, case: str, **processing) -> Path:
     config_path = write_piv_config(work, run, 2, 4)
     data = yaml.safe_load(config_path.read_text())
     data["paths"]["base_paths"] = [str(tmp_path / "out")]
+    # Ensemble reads its own window settings (no instantaneous fallback), so the
+    # ensemble command needs them to reach the processing block under test.
+    data.setdefault("ensemble_piv", {}).update(window_size=[[32, 32]], overlap=[50])
     if processing:
         data["processing"] = processing
     config_path.write_text(yaml.dump(data))

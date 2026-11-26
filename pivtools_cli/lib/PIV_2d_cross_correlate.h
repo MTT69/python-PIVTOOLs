@@ -14,11 +14,25 @@
  * peak detectability = tallest / second-tallest 3x3 local max on the raw
  * plane (PIVware SNR type 2; 0 when no second positive peak). Diagnostic
  * output only — never gated on in C. Written on the instantaneous path
- * (!bEnsemble); ensemble callers receive zeros. */
+ * (!bEnsemble); ensemble callers receive zeros.
+ *
+ * uLargeDisp (same layout as fPkRatio): 1 when the raw plane holds a taller
+ * peak outside the peak search region than inside it (peak_beyond_search_region,
+ * a displacement beyond the quarter-rule reach), else 0. Written on the
+ * instantaneous path for every correlated window, including a failed fit.
+ * Windows C does not correlate (masked, running off the frame, or with no
+ * intensity variation) are not written, so the caller initialises the array
+ * to a value other than 0 and 1 to tell them apart. Not written on the
+ * ensemble path.
+ *
+ * Returns ERROR_WINDOW_TOO_SMALL on the instantaneous path when the window is
+ * too small for the peak search region (peak_search_fits_plane), before any
+ * output is written. */
 EXPORT unsigned char bulkxcorr2d(const float *fImageA, const float *fImageB,const float *fMask, const int *nImageSize, int N_images,
                            const float *fWinCtrsX, const float *fWinCtrsY, const int *nWindows, float * fWindowWeightA, bool bEnsemble,
                            const float *fWindowWeightB, const int *nWindowSize, int nPeaks, int iPeakFinder,
-                           float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy, float *fPkRatio, float *fCorrelPlane_Out);
+                           float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy, float *fPkRatio,
+                           unsigned char *uLargeDisp, float *fCorrelPlane_Out);
 
 /**
  * Ensemble-optimized cross-correlation with internal accumulation.

@@ -30,10 +30,11 @@ def _tif_loops(tmp_path):
         folder.mkdir()
         for pair in range(1, PAIRS_PER_LOOP + 1):
             for role, add in (("A", 0), ("B", 5)):
-                tifffile.imwrite(
-                    folder / f"B{pair:05d}_{role}.tif",
-                    np.full(FRAME_SHAPE, 100 * loop + 10 * pair + add, np.uint16),
-                )
+                frame = np.full(FRAME_SHAPE, 100 * loop + 10 * pair + add, np.uint16)
+                # Not blank: load_images refuses a frame with one value in every
+                # pixel. The tag the tests read stays at pixel (0, 0).
+                frame[-1, -1] += 1
+                tifffile.imwrite(folder / f"B{pair:05d}_{role}.tif", frame)
     paths = {
         "source_paths": [str(tmp_path / "run_0")],
         "base_paths": [str(tmp_path / "out")],

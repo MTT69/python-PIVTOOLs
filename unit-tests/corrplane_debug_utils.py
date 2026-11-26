@@ -68,7 +68,7 @@ def make_config(
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
-            "final_pass": {"method": "biharmonic", "parameters": {}},
+            "final_pass": {"method": "harmonic", "parameters": {}},
         },
         "filters": [],
         "masking": {"enabled": False},

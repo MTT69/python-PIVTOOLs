@@ -3,7 +3,7 @@ from pathlib import Path
 import numpy as np
 from flask import Blueprint, jsonify, request
 
-from pivtools_core.config import get_config
+from pivtools_core.config import MaskingConfigError, get_config
 from pivtools_core.image_handling.load_images import (
     MaskError,
     load_mask_for_camera,
@@ -101,7 +101,8 @@ def mask_status():
 
     Returns 200 with ``{masking_enabled, mode, ok, message}``. ``ok`` is the
     outcome of ``load_mask_for_camera``, the check PIV and Run PIV make, and
-    ``message`` is its MaskError text when refused, else null. With masking
+    ``message`` is its MaskError (or MaskingConfigError, a bad
+    ``masking.rectangular`` margin) text when refused, else null. With masking
     off nothing is needed, so ``ok`` is true. A bad index or camera is a 400.
     """
     cfg = _cfg()
@@ -130,7 +131,7 @@ def mask_status():
     try:
         load_mask_for_camera(camera, cfg, source_path_idx=basepath_idx)
         ok, message = True, None
-    except MaskError as e:
+    except (MaskError, MaskingConfigError) as e:
         ok, message = False, str(e)
     return jsonify(
         {

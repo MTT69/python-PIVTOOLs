@@ -34,5 +34,8 @@
 #define ERROR_NOPLAN_BWD				4
 #define ERROR_NOPLAN						8
 #define ERROR_OUT_OF_BOUNDS             9
+#define ERROR_BAD_TAPER                 16
+#define ERROR_BAD_INTERP_MODE           32
+#define ERROR_WINDOW_TOO_SMALL          64
 
 #endif

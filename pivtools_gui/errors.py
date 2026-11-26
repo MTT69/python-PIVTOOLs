@@ -22,11 +22,14 @@ from werkzeug.exceptions import HTTPException, InternalServerError
 from pivtools_core.config import (
     ActivePathsError,
     CalibrationSourceError,
+    MaskingConfigError,
     PairingStrideError,
 )
 from pivtools_core.image_handling.load_images import MaskError
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.image_handling.readers.set_reader import SetConfigError
+from pivtools_core.run_manifest import ManifestError, UnfinishedRunError
+from pivtools_core.validation import ProcessingOptionError
 
 API_PREFIX = "/backend/"
 # Errors the user fixes in the configuration or the data: answered 400 with
@@ -35,9 +38,13 @@ BAD_INPUT_ERRORS = (
     ActivePathsError,
     CalibrationSourceError,
     MaskError,
+    ManifestError,
+    MaskingConfigError,
     PairingStrideError,
     PivrawError,
+    ProcessingOptionError,
     SetConfigError,
+    UnfinishedRunError,
 )
 
 
@@ -59,9 +66,15 @@ def register_json_error_handlers(app: Flask) -> None:
     (``SetConfigError``, e.g. ``SetPairingError`` for a single-frame camera
     selected for A/B pairs). So is a pixel mask that cannot be used for its
     camera (``MaskError``: wrong size, or masking on with no readable mask
-    file). So is a dataset selection that names no real dataset
-    (``ActivePathsError``). Everything else
-    becomes a 500 whose traceback goes to the loguru log, not to the browser.
+    file, or rectangular margins that leave no pixel unmasked), and a masking
+    setting with a value it cannot take (``MaskingConfigError``: a negative,
+    fractional or missing rectangular margin). So is a dataset selection that
+    names no real dataset (``ActivePathsError``). So is a PIV output folder a
+    reader refuses because its run manifest says running or failed
+    (``UnfinishedRunError``), a damaged run manifest (``ManifestError``), and a
+    removed or misspelt processing option (``ProcessingOptionError``).
+    Everything else becomes a 500 whose traceback goes to the loguru log, not to
+    the browser.
     """
 
     @app.errorhandler(HTTPException)

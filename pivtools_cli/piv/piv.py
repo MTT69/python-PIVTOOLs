@@ -14,6 +14,7 @@ from pivtools_cli.piv.save_results import (
 )
 from pivtools_cli.processing.unique_scatter import scatter_unique
 from pivtools_core.config import Config
+from pivtools_core.run_errors import EmptyVectorFieldError
 
 
 def _batch_policy(config: Config) -> int:
@@ -66,8 +67,14 @@ def _process_and_save_batch(
     str
         Path to the saved file.
     """
-    # Process PIV
-    piv_results = _piv_inst_batch(image_batch, config, scattered_masks, scattered_cache)
+    # Process PIV. The correlator names a pair by its slot in the batch; only
+    # here is the batch's first pair number known.
+    try:
+        piv_results = _piv_inst_batch(
+            image_batch, config, scattered_masks, scattered_cache, start_img_idx
+        )
+    except EmptyVectorFieldError as exc:
+        raise exc.with_pair(start_img_idx) from exc
 
     # Save immediately to avoid accumulating results in memory
     saved_paths = []
@@ -215,7 +222,10 @@ def _piv_inst_batch(
     config: Config,
     vector_masks: Optional[List[np.ndarray]] = None,
     correlator_cache: Optional[dict] = None,
+    first_pair: Optional[int] = None,
 ) -> PIVResult:
+    """Correlate one batch; ``first_pair`` is the run-wide number of its first pair,
+    used by the correlator's log to name pairs."""
     try:
         # Handle both Dask arrays and numpy arrays
         if hasattr(image_block, "compute"):
@@ -226,8 +236,14 @@ def _piv_inst_batch(
         )
         correlator = make_correlator_backend(config, precomputed_cache=correlator_cache)
         piv_results = correlator.correlate_batch(
-            image_block, config=config, vector_masks=vector_masks
+            image_block,
+            config=config,
+            vector_masks=vector_masks,
+            first_pair=first_pair,
         )
+    except EmptyVectorFieldError:
+        # Expected failure: the caller names the pair, the client reports it.
+        raise
     except Exception as e:
         # Fail visibly: a single PIVResult here violates the list contract the
         # caller iterates over (piv.py:_process_and_save_batch), which previously

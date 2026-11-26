@@ -45,12 +45,12 @@ outlier_detection:
     type: median_2d
 infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters:
       ksize: 3
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters:
       ksize: 3
 ensemble_outlier_detection:
@@ -61,12 +61,12 @@ ensemble_outlier_detection:
     type: median_2d
 ensemble_infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters:
       ksize: 3
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters:
       ksize: 3
 plots:

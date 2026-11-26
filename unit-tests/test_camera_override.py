@@ -48,9 +48,15 @@ def _write_config(tmp_path, camera_count=5, camera_numbers=(1, 2, 3, 4, 5)):
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch):
-    """Guarantee PIV_CAMERA never leaks in or out of a test."""
+    """Guarantee PIV_CAMERA never leaks in or out of a test.
+
+    The CLI handlers set PIV_CAMERA directly (not through monkeypatch), so a
+    handler test that fails part-way would otherwise leave it set for every later
+    config-reading test. Remove it after the test as well as before.
+    """
     monkeypatch.delenv("PIV_CAMERA", raising=False)
     yield
+    os.environ.pop("PIV_CAMERA", None)
 
 
 def test_env_override_selects_single_camera(tmp_path, monkeypatch):
@@ -115,9 +121,10 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
 
     seen = {}
 
-    def _fake_main():
+    def _fake_main(overwrite=False):
         # Capture what main() would observe at run time.
         seen["piv_camera"] = os.environ.get("PIV_CAMERA")
+        seen["overwrite"] = overwrite
 
     # Inject a stub so the handler's `from pivtools_core import <command>` binds
     # this instead of importing the real (heavy) pipeline module — we only want
@@ -134,8 +141,9 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
     handler = getattr(cli, f"{command}_command")
 
     # Flag present -> env set, visible to main()
-    handler(Namespace(active_paths=None, camera=5))
+    handler(Namespace(active_paths=None, camera=5, overwrite=False))
     assert seen["piv_camera"] == "5"
+    assert seen["overwrite"] is False
 
     # The handler set PIV_CAMERA=5 DIRECTLY (not via monkeypatch), so pop it
     # before monkeypatch.setenv below snapshots it — otherwise teardown
@@ -145,5 +153,6 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
 
     # Stale value inherited + flag absent -> cleared, main() sees no override
     monkeypatch.setenv("PIV_CAMERA", "3")
-    handler(Namespace(active_paths=None, camera=None))
+    handler(Namespace(active_paths=None, camera=None, overwrite=True))
     assert seen["piv_camera"] is None
+    assert seen["overwrite"] is True

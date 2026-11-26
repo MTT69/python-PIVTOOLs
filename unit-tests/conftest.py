@@ -22,13 +22,6 @@ def pytest_addoption(parser):
     )
 
 
-def pytest_configure(config):
-    """Register custom markers."""
-    config.addinivalue_line(
-        "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
-    )
-
-
 @pytest.fixture
 def make_figures(request):
     """Return True when --make-figures was passed on the CLI."""

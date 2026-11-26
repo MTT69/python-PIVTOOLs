@@ -1,5 +1,4 @@
 import logging
-import math
 import os
 import re
 import shutil
@@ -53,6 +52,26 @@ CALIBRATION_ACTIVE_METHODS = (
 # of truth: pivtools_cli/piv/piv_backend/infilling.py imports it.
 PREDICTOR_FILL_METHODS = ("harmonic", "nearest", "none")
 
+# Infill methods for invalid vectors ({,ensemble_}infilling.{mid,final}_pass.method).
+# 'biharmonic' was removed: it amplifies donor noise, and its unbounded fill produced
+# negative Reynolds stresses in the ensemble final pass. Single source of truth:
+# pivtools_cli/piv/piv_backend/infilling.py imports it for its dispatcher.
+INFILL_METHODS = ("nearest", "harmonic", "knn", "griddata_linear", "rbf_local")
+
+# Correlation window tapers a user may set ({instantaneous,ensemble}_piv.window_type).
+# 'blackman' and 'gaussiantop' were removed: blackman moved vectors by about 0.03 px
+# under an image pedestal, and gaussiantop returned no valid vector on clean images. 'bsingle' and 'singlepix' are the single-mode masks the ensemble
+# correlator builds itself, never a user setting.
+WINDOW_TYPES = ("square", "gaussian")
+
+# Image-warp kernels ({instantaneous,ensemble}_piv.image_warp_interpolation) and the
+# fused_warp.c interp_mode each one runs. Single source of truth for the config
+# check and both correlators. Lanczos-4 is the default: it cuts the final-pass
+# warp bias of 2-5 px particles to <= 0.003 px, against 0.04-0.07 px for Keys cubic.
+# The bare name 'lanczos' was renamed 'lanczos3'.
+WARP_KERNEL_MODES = {"cubic": 0, "lanczos3": 1, "lanczos4": 2}
+WARP_KERNEL_DEFAULT = "lanczos4"
+
 # Environment variable the GUI's PIV runner sets to choose a job's datasets.
 ACTIVE_PATHS_ENV = "PIV_ACTIVE_PATHS"
 
@@ -73,68 +92,73 @@ def _dataset_number(entry: object) -> Optional[int]:
     return None
 
 
-_PREDICTOR_BC_KEYS = frozenset({"y_position", "ux", "uy", "edge"})
-_PREDICTOR_BC_EDGES = ("bottom", "top")
+# Infill method used when a pass block (or its 'method') is absent. These are the only
+# infill defaults: the dispatcher (infilling.apply_infilling) has none of its own.
+MID_PASS_INFILL_DEFAULT = "nearest"
+FINAL_PASS_INFILL_DEFAULT = "harmonic"
 
 
-def _validate_predictor_boundary_conditions(raw, section: str) -> list:
-    """Validate a ``<section>.predictor_boundary_conditions`` list; raise on any bad entry.
+def _checked_infill_pass(raw: dict, where: str, default_method: str) -> dict:
+    """Return an infill pass block with its method filled in and checked.
 
-    Each entry is a dict with ``y_position`` (non-negative integer pixels from the
-    bottom or top edge of the image), optional ``ux``/``uy`` (pixels/frame,
-    default 0.0) and optional ``edge`` ('bottom' default, or 'top'). Unknown keys
-    are rejected so a typo cannot silently disable a wall condition.
+    ``raw`` is the ``{method, parameters, enabled, ...}`` mapping read from
+    ``where`` (e.g. ``infilling.final_pass``). A missing ``method`` becomes
+    ``default_method``. The config data itself is not modified.
+
+    Raises
+    ------
+    ValueError
+        If the method is not one of ``INFILL_METHODS`` (exact, case-sensitive),
+        naming the key and the allowed values.
     """
-    where = f"{section}.predictor_boundary_conditions"
-    if not isinstance(raw, list):
-        raise ValueError(f"{where} must be a list, got {type(raw).__name__}")
-    validated = []
-    for i, bc in enumerate(raw):
-        if not isinstance(bc, dict):
-            raise ValueError(f"{where}[{i}] must be a mapping, got {bc!r}")
-        unknown = set(bc) - _PREDICTOR_BC_KEYS
-        if unknown:
-            raise ValueError(
-                f"{where}[{i}] has unknown key(s) {sorted(unknown)}; "
-                f"allowed: {sorted(_PREDICTOR_BC_KEYS)}"
-            )
-        y_pos = bc.get("y_position")
-        if (
-            isinstance(y_pos, bool)
-            or not isinstance(y_pos, (int, float))
-            or not math.isfinite(y_pos)
-            or float(y_pos) != int(y_pos)
-            or y_pos < 0
-        ):
-            raise ValueError(
-                f"{where}[{i}].y_position must be a non-negative integer, got {y_pos!r}"
-            )
-        comps = {}
-        for key in ("ux", "uy"):
-            val = bc.get(key, 0.0)
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-            ):
-                raise ValueError(
-                    f"{where}[{i}].{key} must be a finite number, got {val!r}"
-                )
-            comps[key] = float(val)
-        edge = bc.get("edge", "bottom")
-        if edge not in _PREDICTOR_BC_EDGES:
-            raise ValueError(
-                f"{where}[{i}].edge must be one of {_PREDICTOR_BC_EDGES}, got {edge!r}"
-            )
-        validated.append(
-            {
-                "y_position": int(y_pos),
-                "ux": comps["ux"],
-                "uy": comps["uy"],
-                "edge": edge,
-            }
+    block = {"method": default_method, "parameters": {}, **raw}
+    method = block["method"]
+    if method not in INFILL_METHODS:
+        raise ValueError(
+            f"Invalid {where}.method '{method}'. Must be one of {INFILL_METHODS}. "
+            f"'biharmonic' was removed; '{FINAL_PASS_INFILL_DEFAULT}' is the "
+            "final-pass default."
         )
-    return validated
+    return block
+
+
+def _checked_window_type(name: str, section: str) -> str:
+    """Return ``name`` if it is an allowed window taper; raise naming the key otherwise."""
+    if name not in WINDOW_TYPES:
+        raise ValueError(
+            f"Invalid {section}.window_type '{name}'. Must be one of {WINDOW_TYPES}. "
+            "'blackman' and 'gaussiantop' were removed."
+        )
+    return name
+
+
+def _checked_warp_kernel(name: str, section: str) -> str:
+    """Return ``name`` if it is a warp kernel in ``WARP_KERNEL_MODES``; raise naming the
+    key and the allowed values otherwise."""
+    if name not in WARP_KERNEL_MODES:
+        raise ValueError(
+            f"Invalid {section}.image_warp_interpolation '{name}'. Must be one of "
+            f"{tuple(WARP_KERNEL_MODES)}. 'lanczos' was renamed 'lanczos3'; "
+            f"'{WARP_KERNEL_DEFAULT}' is the default."
+        )
+    return name
+
+
+def warp_kernel_mode(name: str) -> int:
+    """The fused-warp ``interp_mode`` for warp kernel ``name``.
+
+    Raises
+    ------
+    ValueError
+        If ``name`` is not in ``WARP_KERNEL_MODES``, naming the allowed values, so
+        an unmapped name never runs another kernel.
+    """
+    if name not in WARP_KERNEL_MODES:
+        raise ValueError(
+            f"No image-warp interp_mode for kernel '{name}'. "
+            f"Known kernels: {tuple(WARP_KERNEL_MODES)}."
+        )
+    return WARP_KERNEL_MODES[name]
 
 
 # Appended to the unset/blank calibration-source errors so the user knows what the
@@ -171,6 +195,19 @@ class ActivePathsError(ValueError):
     bad value and how many datasets the config has. The GUI answers it with
     HTTP 400 and its message; the CLI exits non-zero.
     """
+
+
+class MaskingConfigError(ValueError):
+    """A ``masking`` setting holds a value it cannot take: the user fixes the config.
+
+    Raised when the setting is read, naming the key, the value and the values
+    allowed. The GUI answers it with HTTP 400 and its message; ``validate_config``
+    reports it before a CLI run starts.
+    """
+
+
+# The four edges of ``masking.rectangular``, each a margin in whole pixels.
+MASK_RECTANGULAR_SIDES = ("top", "bottom", "left", "right")
 
 
 # Image types read by PIVTOOLs' own readers. Every refusal they make is a
@@ -1876,9 +1913,14 @@ class Config:
         return self.data.get("instantaneous_piv", {}).get("num_peaks", 1)
 
     @property
-    def window_type(self):
-        """Return PIV window type (e.g., 'gaussian', 'A')."""
-        return self.data.get("instantaneous_piv", {}).get("window_type", "gaussian")
+    def window_type(self) -> str:
+        """Instantaneous correlation window taper, one of ``WINDOW_TYPES``.
+
+        Default: 'gaussian'. Raises ValueError on any other name (including the
+        removed 'blackman' and 'gaussiantop').
+        """
+        name = self.data.get("instantaneous_piv", {}).get("window_type", "gaussian")
+        return _checked_window_type(name, "instantaneous_piv")
 
     @property
     def backend(self):
@@ -2082,13 +2124,35 @@ class Config:
     # --- Ensemble PIV properties ---
     @property
     def ensemble_window_sizes(self):
-        """Return ensemble PIV window sizes."""
-        return self.data.get("ensemble_piv", {}).get("window_size", self.window_sizes)
+        """Return ensemble PIV window sizes (``ensemble_piv.window_size``).
+
+        Raises:
+            ValueError: the key is not set. Ensemble PIV does not use
+                ``instantaneous_piv.window_size``.
+        """
+        return self._required_ensemble_key("window_size")
+
+    def _required_ensemble_key(self, key: str):
+        """``ensemble_piv.<key>``, which ensemble PIV needs and has no default for."""
+        section = self.data.get("ensemble_piv") or {}
+        if key not in section:
+            raise ValueError(
+                f"ensemble_piv.{key} is not set. Ensemble PIV reads its own window "
+                f"settings and does not use instantaneous_piv.{key}; add "
+                f"ensemble_piv.{key} to the config."
+            )
+        return section[key]
 
     @property
     def ensemble_overlaps(self):
-        """Return ensemble PIV overlap percentages."""
-        overlaps = self.data.get("ensemble_piv", {}).get("overlap", self.overlap)
+        """Return ensemble PIV overlap percentages (``ensemble_piv.overlap``).
+
+        Raises:
+            ValueError: the key is not set (it does not fall back to
+                ``instantaneous_piv.overlap``), or its length does not match the
+                passes.
+        """
+        overlaps = self._required_ensemble_key("overlap")
         n_passes = len(self.ensemble_window_sizes)
 
         # Broadcast single overlap to all passes
@@ -2126,14 +2190,14 @@ class Config:
         return len(self.ensemble_window_sizes)
 
     @property
-    def ensemble_window_type(self):
-        """Return ensemble PIV window type (e.g., 'square', 'gaussian')."""
-        return self.data.get("ensemble_piv", {}).get("window_type", "square")
+    def ensemble_window_type(self) -> str:
+        """Ensemble correlation window taper, one of ``WINDOW_TYPES``.
 
-    @property
-    def ensemble_num_peaks(self):
-        """Return number of peaks for ensemble PIV."""
-        return self.data.get("ensemble_piv", {}).get("num_peaks", self.num_peaks)
+        Default: 'square'. Raises ValueError on any other name (including the
+        removed 'blackman' and 'gaussiantop').
+        """
+        name = self.data.get("ensemble_piv", {}).get("window_type", "square")
+        return _checked_window_type(name, "ensemble_piv")
 
     @property
     def ensemble_peak_finder(self):
@@ -2453,23 +2517,19 @@ class Config:
         - Measured Reynolds stress (peak width)
         - Processing speed
 
-        Options:
-        - 'cubic': Bicubic (Keys a=-0.75, 4x4 stencil, matches cv2.INTER_CUBIC). Default.
-        - 'lanczos': Lanczos-3 (windowed sinc, 6x6 stencil). Sharper frequency
-          preservation for particle images, ~1.5x slower than cubic.
+        Options (``WARP_KERNEL_MODES``):
+        - 'cubic': Keys a=-0.75 (4x4 stencil, matches cv2.INTER_CUBIC).
+        - 'lanczos3': Lanczos-3 (windowed sinc, 6x6 stencil, normalised weights).
+        - 'lanczos4': Lanczos-4 (windowed sinc, 8x8 stencil, normalised weights).
+          Default.
 
-        Default: 'cubic'
+        The k-space noise floor uses the same kernel's taps. Raises ValueError on
+        any other name, including the removed bare 'lanczos'.
         """
-        method = self.data.get("ensemble_piv", {}).get(
-            "image_warp_interpolation", "cubic"
+        name = self.data.get("ensemble_piv", {}).get(
+            "image_warp_interpolation", WARP_KERNEL_DEFAULT
         )
-        valid_methods = {"cubic", "lanczos"}
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid ensemble_image_warp_interpolation '{method}'. "
-                f"Must be one of {valid_methods}"
-            )
-        return method
+        return _checked_warp_kernel(name, "ensemble_piv")
 
     @property
     def ensemble_skip_background_subtraction(self) -> bool:
@@ -2656,17 +2716,24 @@ class Config:
         return self.data.get("outlier_detection", {}).get("methods", [])
 
     @property
-    def infilling_mid_pass(self):
-        """Return mid-pass infilling configuration."""
-        return self.data.get("infilling", {}).get(
-            "mid_pass", {"method": "nearest", "parameters": {}}
-        )
+    def infilling_mid_pass(self) -> dict:
+        """Mid-pass infilling block; raises on a method not in ``INFILL_METHODS``.
+
+        Default method: 'nearest' (also when the block names no method).
+        """
+        raw = self.data.get("infilling", {}).get("mid_pass", {})
+        return _checked_infill_pass(raw, "infilling.mid_pass", MID_PASS_INFILL_DEFAULT)
 
     @property
-    def infilling_final_pass(self):
-        """Return final-pass infilling configuration."""
-        return self.data.get("infilling", {}).get(
-            "final_pass", {"enabled": True, "method": "biharmonic", "parameters": {}}
+    def infilling_final_pass(self) -> dict:
+        """Final-pass infilling block; raises on a method not in ``INFILL_METHODS``.
+
+        Default method: 'harmonic' (also when the block names no method).
+        Default ``enabled``: True.
+        """
+        raw = {"enabled": True, **self.data.get("infilling", {}).get("final_pass", {})}
+        return _checked_infill_pass(
+            raw, "infilling.final_pass", FINAL_PASS_INFILL_DEFAULT
         )
 
     # --- Ensemble-specific outlier detection and infilling ---
@@ -2682,17 +2749,48 @@ class Config:
 
     @property
     def ensemble_infilling_mid_pass(self) -> dict:
-        """Return ensemble mid-pass infilling configuration."""
-        return self.data.get("ensemble_infilling", {}).get(
-            "mid_pass", {"method": "nearest", "parameters": {}}
+        """Ensemble mid-pass infilling block; raises on a method not in ``INFILL_METHODS``.
+
+        Default method: 'nearest' (also when the block names no method).
+        """
+        raw = self.data.get("ensemble_infilling", {}).get("mid_pass", {})
+        return _checked_infill_pass(
+            raw, "ensemble_infilling.mid_pass", MID_PASS_INFILL_DEFAULT
         )
 
     @property
     def ensemble_infilling_final_pass(self) -> dict:
-        """Return ensemble final-pass infilling configuration."""
-        return self.data.get("ensemble_infilling", {}).get(
-            "final_pass", {"enabled": True, "method": "biharmonic", "parameters": {}}
+        """Ensemble final-pass infilling block; raises on a method not in ``INFILL_METHODS``.
+
+        Default method: 'harmonic' (also when the block names no method).
+        Default ``enabled``: True.
+        """
+        raw = {
+            "enabled": True,
+            **self.data.get("ensemble_infilling", {}).get("final_pass", {}),
+        }
+        return _checked_infill_pass(
+            raw, "ensemble_infilling.final_pass", FINAL_PASS_INFILL_DEFAULT
         )
+
+    def validate_infilling(self, *, ensemble: bool) -> None:
+        """Check both infill pass blocks of one pipeline now, before any correlation.
+
+        The instantaneous pipeline reads its blocks per batch and the ensemble
+        reads its final pass only at finalize, so a removed or misspelt method
+        would otherwise surface after the work it was meant to finish.
+
+        Raises
+        ------
+        ValueError
+            Naming the first offending key and the allowed methods.
+        """
+        if ensemble:
+            self.ensemble_infilling_mid_pass  # noqa: B018 read to validate
+            self.ensemble_infilling_final_pass  # noqa: B018 read to validate
+        else:
+            self.infilling_mid_pass  # noqa: B018 read to validate
+            self.infilling_final_pass  # noqa: B018 read to validate
 
     @property
     def ensemble_gradient_correction(self) -> bool:
@@ -2764,45 +2862,6 @@ class Config:
         return self.data.get("ensemble_piv", {}).get("predictor_rounding", False)
 
     @property
-    def ensemble_predictor_boundary_conditions(self) -> list:
-        """Predictor boundary conditions for ensemble PIV.
-
-        Each BC is a dict:
-          - y_position: int, pixels from bottom (or top) of image
-          - ux: float, x-displacement (pixels/frame), default 0.0
-          - uy: float, y-displacement (pixels/frame), default 0.0
-          - edge: str, "bottom" (default) or "top"
-
-        For all predictor grid points between the image edge and
-        y_position, the predictor uses (ux, uy) instead of measured or
-        edge-replicated values. Positions outside the measured grid add a
-        node in the padding zone; positions inside it override the existing
-        predictor rows beyond y_position.
-
-        Raises ValueError on any malformed entry (no silent skips).
-
-        Default: [] (no BCs)
-        """
-        raw = self.data.get("ensemble_piv", {}).get("predictor_boundary_conditions", [])
-        return _validate_predictor_boundary_conditions(raw, "ensemble_piv")
-
-    @property
-    def instantaneous_predictor_boundary_conditions(self) -> list:
-        """Predictor boundary conditions for instantaneous PIV.
-
-        Same schema and semantics as
-        :attr:`ensemble_predictor_boundary_conditions`, read from
-        ``instantaneous_piv.predictor_boundary_conditions``. Applied to every
-        pair's predictor after edge padding and before smoothing.
-
-        Default: [] (no BCs)
-        """
-        raw = self.data.get("instantaneous_piv", {}).get(
-            "predictor_boundary_conditions", []
-        )
-        return _validate_predictor_boundary_conditions(raw, "instantaneous_piv")
-
-    @property
     def instantaneous_predictor_smoothing(self) -> bool:
         """Enable Gaussian smoothing of the predictor field between passes.
 
@@ -2821,23 +2880,18 @@ class Config:
         This controls the fused warp kernel interpolation when warping images
         based on the predictor field from the previous pass.
 
-        Options:
-        - 'cubic': Bicubic (Keys a=-0.75, 4x4 stencil). Default.
-        - 'lanczos': Lanczos-3 (windowed sinc, 6x6 stencil). Sharper frequency
-          preservation, ~1.5x slower than cubic.
+        Options (``WARP_KERNEL_MODES``):
+        - 'cubic': Keys a=-0.75 (4x4 stencil, matches cv2.INTER_CUBIC).
+        - 'lanczos3': Lanczos-3 (windowed sinc, 6x6 stencil, normalised weights).
+        - 'lanczos4': Lanczos-4 (windowed sinc, 8x8 stencil, normalised weights).
+          Default.
 
-        Default: 'cubic'
+        Raises ValueError on any other name, including the removed bare 'lanczos'.
         """
-        method = self.data.get("instantaneous_piv", {}).get(
-            "image_warp_interpolation", "cubic"
+        name = self.data.get("instantaneous_piv", {}).get(
+            "image_warp_interpolation", WARP_KERNEL_DEFAULT
         )
-        valid_methods = {"cubic", "lanczos"}
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid instantaneous_image_warp_interpolation '{method}'. "
-                f"Must be one of {valid_methods}"
-            )
-        return method
+        return _checked_warp_kernel(name, "instantaneous_piv")
 
     @property
     def instantaneous_save_mode(self) -> str:
@@ -2982,17 +3036,49 @@ class Config:
         return self.data.get("masking", {}).get("mode", "file")
 
     @property
-    def mask_rectangular_settings(self):
-        """
-        Return rectangular masking settings (pixels to mask from each edge).
+    def mask_rectangular_settings(self) -> dict:
+        """The rectangular mask's margins: pixels masked inward from each edge.
+
+        ``masking.rectangular`` must map exactly ``top``, ``bottom``, ``left``
+        and ``right`` to whole numbers of pixels, 0 or more (0 masks nothing at
+        that edge). Only rectangular masking reads it, and there it is
+        required: a config without it is refused, never read as no margins.
+        Whether the margins leave a pixel unmasked depends on each camera's
+        image size, so ``load_images.create_rectangular_mask`` checks that.
 
         Returns
         -------
         dict
-            Dictionary with keys: top, bottom, left, right (all in pixels)
+            ``{"top": int, "bottom": int, "left": int, "right": int}``, a copy.
+
+        Raises
+        ------
+        MaskingConfigError
+            The block is missing, is not a mapping of exactly those four sides,
+            or a margin is negative, fractional, a string or a boolean.
         """
-        default = {"top": 0, "bottom": 0, "left": 0, "right": 0}
-        return self.data.get("masking", {}).get("rectangular", default)
+        masking = self.data.get("masking", {})
+        if "rectangular" not in masking:
+            raise MaskingConfigError(
+                "masking.rectangular is missing; rectangular masking needs it to "
+                "map top, bottom, left and right to the pixels masked from each "
+                "edge (0 or more each)"
+            )
+        raw = masking["rectangular"]
+        if not isinstance(raw, dict) or set(raw) != set(MASK_RECTANGULAR_SIDES):
+            raise MaskingConfigError(
+                "masking.rectangular must map exactly top, bottom, left and right "
+                f"to the pixels masked from that edge, got {raw!r}"
+            )
+        for side in MASK_RECTANGULAR_SIDES:
+            value = raw[side]
+            if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+                raise MaskingConfigError(
+                    f"masking.rectangular.{side} is {value!r}; it is the pixels "
+                    f"masked from the {side} edge, so it must be a whole number, "
+                    "0 or more"
+                )
+        return {side: raw[side] for side in MASK_RECTANGULAR_SIDES}
 
     @property
     def masking_predictor_fill(self) -> str:

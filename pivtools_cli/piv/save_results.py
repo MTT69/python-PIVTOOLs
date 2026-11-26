@@ -4,6 +4,7 @@ Module for saving PIV results to .mat files compatible with post-processing code
 
 import json
 import logging
+import uuid
 from pathlib import Path
 from typing import List, Optional, Tuple, Union
 
@@ -18,6 +19,8 @@ from pivtools_cli.piv.piv_result import (
 )
 from pivtools_core.config import Config
 from pivtools_core.paths import get_data_paths
+from pivtools_core.run_errors import EmptyResultError
+from pivtools_core.run_manifest import replace_retrying
 
 
 def save_piv_result_distributed(
@@ -50,7 +53,7 @@ def save_piv_result_distributed(
     vector_fmt : str
         Format string for the filename, e.g., "B%05d.mat".
     save_mode : str
-        "full" saves all 12 fields; "minimal" saves only ux, uy, b_mask.
+        "full" saves all 13 fields; "minimal" saves only ux, uy, b_mask.
     do_compression : bool
         If True, use zlib compression in savemat. If False, save uncompressed.
 
@@ -59,16 +62,15 @@ def save_piv_result_distributed(
     str
         Path to the saved file (for verification/logging).
     """
+    if len(piv_result.passes) == 0:
+        raise EmptyResultError(
+            f"PIV result for pair {frame_number} has no passes; nothing to save"
+        )
+
     output_path = Path(output_path)
     output_path.mkdir(parents=True, exist_ok=True)
 
     filename = output_path / (vector_fmt % frame_number)
-
-    if len(piv_result.passes) == 0:
-        logging.warning(
-            f"PIVResult has no passes for frame {frame_number}. Skipping save."
-        )
-        return str(filename)
 
     # Create single struct with arrays indexed by pass number
     # All data is already in piv_result, no external lists needed
@@ -138,6 +140,11 @@ def save_corr_plane_dump(
             "patch inside the fitter); all-zero plane = window skipped "
             "(masked/out of bounds)"
         ),
+        "large_disp_note": (
+            "large_disp_raw: 1 = the plane holds a taller peak beyond the "
+            "quarter-window search reach than inside it (reason 6), 0 = not, "
+            "255 = window not correlated (masked, off the frame, or uniform)"
+        ),
     }
     for p_idx, pass_result in enumerate(piv_result.passes):
         dd = pass_result.debug_dump
@@ -150,6 +157,7 @@ def save_corr_plane_dump(
             "pk_loc_y_raw",
             "pk_height_raw",
             "pk_ratio_raw",
+            "large_disp_raw",
             "sx",
             "sy",
             "sxy",
@@ -233,11 +241,9 @@ def save_coordinates_from_config_distributed(
             # Create meshgrid (MATLAB-style 1-based coords)
             x_grid, y_grid = np.meshgrid(x_centers + 1, y_physical + 1, indexing="xy")
 
-            # Keep as float32 — float16 ULP exceeds grid spacing for large
-            # images (e.g. >4096 px: ULP=4, but step may be 2), collapsing
-            # adjacent coordinates to the same value.
-            coords_struct["x"][i] = x_grid
-            coords_struct["y"][i] = y_grid
+            # float32 like every saved float field, whatever the centres' dtype
+            coords_struct["x"][i] = _as_float32(x_grid, "x")
+            coords_struct["y"][i] = _as_float32(y_grid, "y")
         else:
             # Empty arrays for non-selected passes
             coords_struct["x"][i] = np.array([], dtype=np.float32)
@@ -291,23 +297,32 @@ def save_ensemble_result_distributed(
         Path to the saved file (for verification/logging).
     """
     output_path = Path(output_path)
-    output_path.mkdir(parents=True, exist_ok=True)
-
     filepath = output_path / filename
 
     if len(ensemble_result.passes) == 0:
-        logging.warning("PIVEnsembleResult has no passes. Skipping save.")
-        return str(filepath)
+        raise EmptyResultError(
+            f"Ensemble result for {filepath} has no passes; nothing to save"
+        )
+
+    output_path.mkdir(parents=True, exist_ok=True)
 
     # Create single struct with arrays indexed by pass number
     mat_data = _create_ensemble_struct_all_passes(
         ensemble_result, runs_to_save, gradient_correction, image_height
     )
 
-    # Save to .mat file with compression to reduce I/O
-    scipy.io.savemat(
-        filepath, {"ensemble_result": mat_data}, oned_as="row", do_compression=True
-    )
+    # Written beside the target and then swapped in, so a process killed mid-save
+    # leaves the previous file whole: it holds the saved passes a resume loads.
+    # The temp name ends in .mat so savemat writes it as given.
+    partial = output_path / f".{filepath.stem}.{uuid.uuid4().hex}.partial.mat"
+    try:
+        scipy.io.savemat(
+            partial, {"ensemble_result": mat_data}, oned_as="row", do_compression=True
+        )
+        replace_retrying(partial, filepath)
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        raise
     logging.info(f"Saved ensemble result to {filepath}")
 
     return str(filepath)
@@ -377,11 +392,9 @@ def save_ensemble_coordinates_from_config_distributed(
             # Create meshgrid (MATLAB-style 1-based coords)
             x_grid, y_grid = np.meshgrid(x_centers + 1, y_physical + 1, indexing="xy")
 
-            # Keep as float32 — float16 ULP exceeds grid spacing for large
-            # images (e.g. >4096 px: ULP=4, but step may be 2), collapsing
-            # adjacent coordinates to the same value.
-            coords_struct["x"][i] = x_grid
-            coords_struct["y"][i] = y_grid
+            # float32 like every saved float field, whatever the centres' dtype
+            coords_struct["x"][i] = _as_float32(x_grid, "x")
+            coords_struct["y"][i] = _as_float32(y_grid, "y")
         else:
             # Empty arrays for non-selected passes
             coords_struct["x"][i] = np.array([], dtype=np.float32)
@@ -438,13 +451,6 @@ def _create_ensemble_struct_all_passes(
     if runs_to_save is None:
         runs_to_save = passes_to_save
 
-    # Get dtype from first pass for creating empty arrays
-    first_pass = ensemble_result.passes[0]
-    if first_pass.ux_mat is not None and first_pass.ux_mat.size > 0:
-        data_dtype = first_pass.ux_mat.dtype
-    else:
-        data_dtype = np.float64
-
     # Create structured dtype with all ensemble fields
     dtype = [
         ("ux", object),
@@ -492,7 +498,8 @@ def _create_ensemble_struct_all_passes(
     ensemble_struct = np.empty((n_passes,), dtype=dtype)
 
     # Initialize all passes with empty arrays
-    empty = np.empty((0, 0), dtype=data_dtype)
+    # Placeholders for passes not in runs_to_save, float32 like every float field
+    empty = np.empty((0, 0), dtype=np.float32)
     for i in range(n_passes):
         ensemble_struct["ux"][i] = empty
         ensemble_struct["uy"][i] = empty
@@ -544,13 +551,9 @@ def _create_ensemble_struct_all_passes(
         uy_physical = pass_result.uy_mat
 
         if ux_physical is not None:
-            ensemble_struct["ux"][local_idx] = _convert_to_half_precision(
-                ux_physical, "ux"
-            )
+            ensemble_struct["ux"][local_idx] = _as_float32(ux_physical, "ux")
         if uy_physical is not None:
-            ensemble_struct["uy"][local_idx] = _convert_to_half_precision(
-                uy_physical, "uy"
-            )
+            ensemble_struct["uy"][local_idx] = _as_float32(uy_physical, "uy")
 
         # Stress tensors - saved raw in y-down image convention (V not negated, so UV not flipped)
         UU_uncorrected = pass_result.UU_stress
@@ -625,80 +628,80 @@ def _create_ensemble_struct_all_passes(
 
         # Save corrected stresses (or uncorrected if no correction applied)
         if UU_to_save is not None:
-            ensemble_struct["UU_stress"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["UU_stress"][local_idx] = _as_float32(
                 UU_to_save, "UU_stress"
             )
         if VV_to_save is not None:
-            ensemble_struct["VV_stress"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["VV_stress"][local_idx] = _as_float32(
                 VV_to_save, "VV_stress"
             )
         if UV_to_save is not None:
-            ensemble_struct["UV_stress"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["UV_stress"][local_idx] = _as_float32(
                 UV_to_save, "UV_stress"
             )
 
         # Save uncorrected stresses (always, for reference and verification)
         if UU_uncorrected is not None:
-            ensemble_struct["UU_stress_uncorrected"][local_idx] = (
-                _convert_to_half_precision(UU_uncorrected, "UU_stress_uncorrected")
+            ensemble_struct["UU_stress_uncorrected"][local_idx] = _as_float32(
+                UU_uncorrected, "UU_stress_uncorrected"
             )
         if VV_uncorrected is not None:
-            ensemble_struct["VV_stress_uncorrected"][local_idx] = (
-                _convert_to_half_precision(VV_uncorrected, "VV_stress_uncorrected")
+            ensemble_struct["VV_stress_uncorrected"][local_idx] = _as_float32(
+                VV_uncorrected, "VV_stress_uncorrected"
             )
         if UV_uncorrected is not None:
-            ensemble_struct["UV_stress_uncorrected"][local_idx] = (
-                _convert_to_half_precision(UV_uncorrected, "UV_stress_uncorrected")
+            ensemble_struct["UV_stress_uncorrected"][local_idx] = _as_float32(
+                UV_uncorrected, "UV_stress_uncorrected"
             )
 
         # Save window averaging corrections (L²/12 effect)
         if UU_window_corr is not None:
-            ensemble_struct["UU_window_correction"][local_idx] = (
-                _convert_to_half_precision(UU_window_corr, "UU_window_correction")
+            ensemble_struct["UU_window_correction"][local_idx] = _as_float32(
+                UU_window_corr, "UU_window_correction"
             )
         if VV_window_corr is not None:
-            ensemble_struct["VV_window_correction"][local_idx] = (
-                _convert_to_half_precision(VV_window_corr, "VV_window_correction")
+            ensemble_struct["VV_window_correction"][local_idx] = _as_float32(
+                VV_window_corr, "VV_window_correction"
             )
         if UV_window_corr is not None:
-            ensemble_struct["UV_window_correction"][local_idx] = (
-                _convert_to_half_precision(UV_window_corr, "UV_window_correction")
+            ensemble_struct["UV_window_correction"][local_idx] = _as_float32(
+                UV_window_corr, "UV_window_correction"
             )
 
         # Save particle extent corrections (σ_A effect)
         if UU_particle_corr is not None:
-            ensemble_struct["UU_particle_correction"][local_idx] = (
-                _convert_to_half_precision(UU_particle_corr, "UU_particle_correction")
+            ensemble_struct["UU_particle_correction"][local_idx] = _as_float32(
+                UU_particle_corr, "UU_particle_correction"
             )
         if VV_particle_corr is not None:
-            ensemble_struct["VV_particle_correction"][local_idx] = (
-                _convert_to_half_precision(VV_particle_corr, "VV_particle_correction")
+            ensemble_struct["VV_particle_correction"][local_idx] = _as_float32(
+                VV_particle_corr, "VV_particle_correction"
             )
         if UV_particle_corr is not None:
-            ensemble_struct["UV_particle_correction"][local_idx] = (
-                _convert_to_half_precision(UV_particle_corr, "UV_particle_correction")
+            ensemble_struct["UV_particle_correction"][local_idx] = _as_float32(
+                UV_particle_corr, "UV_particle_correction"
             )
 
-        # Save total correction (window + particle) for backward compatibility
+        # Total correction: the sum of the window and particle terms saved above
         if UU_window_corr is not None and UU_particle_corr is not None:
             UU_total_corr = UU_window_corr + UU_particle_corr
-            ensemble_struct["UU_correction"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["UU_correction"][local_idx] = _as_float32(
                 UU_total_corr, "UU_correction"
             )
         if VV_window_corr is not None and VV_particle_corr is not None:
             VV_total_corr = VV_window_corr + VV_particle_corr
-            ensemble_struct["VV_correction"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["VV_correction"][local_idx] = _as_float32(
                 VV_total_corr, "VV_correction"
             )
         if UV_window_corr is not None and UV_particle_corr is not None:
             UV_total_corr = UV_window_corr + UV_particle_corr
-            ensemble_struct["UV_correction"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["UV_correction"][local_idx] = _as_float32(
                 UV_total_corr, "UV_correction"
             )
 
         # Normalized peak height - no row reversal needed
         if pass_result.peakheight is not None:
-            ensemble_struct["peakheight"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["peakheight"][local_idx] = _as_float32(
                 pass_result.peakheight, "peakheight"
             )
 
@@ -708,53 +711,47 @@ def _create_ensemble_struct_all_passes(
 
         # Sigma parameters (AB) - no row reversal needed
         if pass_result.sig_AB_x is not None:
-            ensemble_struct["sig_AB_x"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_AB_x"][local_idx] = _as_float32(
                 pass_result.sig_AB_x, "sig_AB_x"
             )
         if pass_result.sig_AB_y is not None:
-            ensemble_struct["sig_AB_y"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_AB_y"][local_idx] = _as_float32(
                 pass_result.sig_AB_y, "sig_AB_y"
             )
         if pass_result.sig_AB_xy is not None:
-            ensemble_struct["sig_AB_xy"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_AB_xy"][local_idx] = _as_float32(
                 pass_result.sig_AB_xy, "sig_AB_xy"
             )
 
         # Sigma parameters (A) - no row reversal needed
         if pass_result.sig_A_x is not None:
-            ensemble_struct["sig_A_x"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_A_x"][local_idx] = _as_float32(
                 pass_result.sig_A_x, "sig_A_x"
             )
         if pass_result.sig_A_y is not None:
-            ensemble_struct["sig_A_y"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_A_y"][local_idx] = _as_float32(
                 pass_result.sig_A_y, "sig_A_y"
             )
         if pass_result.sig_A_xy is not None:
-            ensemble_struct["sig_A_xy"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["sig_A_xy"][local_idx] = _as_float32(
                 pass_result.sig_A_xy, "sig_A_xy"
             )
 
         # Gaussian offset parameters (background levels) - no row reversal needed
         if pass_result.c_A is not None:
-            ensemble_struct["c_A"][local_idx] = _convert_to_half_precision(
-                pass_result.c_A, "c_A"
-            )
+            ensemble_struct["c_A"][local_idx] = _as_float32(pass_result.c_A, "c_A")
         if pass_result.c_B is not None:
-            ensemble_struct["c_B"][local_idx] = _convert_to_half_precision(
-                pass_result.c_B, "c_B"
-            )
+            ensemble_struct["c_B"][local_idx] = _as_float32(pass_result.c_B, "c_B")
         if pass_result.c_AB is not None:
-            ensemble_struct["c_AB"][local_idx] = _convert_to_half_precision(
-                pass_result.c_AB, "c_AB"
-            )
+            ensemble_struct["c_AB"][local_idx] = _as_float32(pass_result.c_AB, "c_AB")
 
         # Window centers and size (1D arrays)
         if pass_result.win_ctrs_x is not None:
-            ensemble_struct["win_ctrs_x"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["win_ctrs_x"][local_idx] = _as_float32(
                 pass_result.win_ctrs_x, "win_ctrs_x"
             )
         if pass_result.win_ctrs_y is not None:
-            ensemble_struct["win_ctrs_y"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["win_ctrs_y"][local_idx] = _as_float32(
                 pass_result.win_ctrs_y, "win_ctrs_y"
             )
         if pass_result.window_size is not None:
@@ -766,21 +763,21 @@ def _create_ensemble_struct_all_passes(
 
         # Predictor fields - saved raw in y-down image convention (pred_y not negated)
         if pass_result.pred_x is not None:
-            ensemble_struct["pred_x"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["pred_x"][local_idx] = _as_float32(
                 pass_result.pred_x, "pred_x"
             )
         if pass_result.pred_y is not None:
-            ensemble_struct["pred_y"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["pred_y"][local_idx] = _as_float32(
                 pass_result.pred_y, "pred_y"
             )
 
         # Padded predictor fields (on previous pass grid + boundary padding)
         if pass_result.padded_pred_x is not None:
-            ensemble_struct["padded_pred_x"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["padded_pred_x"][local_idx] = _as_float32(
                 pass_result.padded_pred_x, "padded_pred_x"
             )
         if pass_result.padded_pred_y is not None:
-            ensemble_struct["padded_pred_y"][local_idx] = _convert_to_half_precision(
+            ensemble_struct["padded_pred_y"][local_idx] = _as_float32(
                 pass_result.padded_pred_y, "padded_pred_y"
             )
 
@@ -811,7 +808,7 @@ def _create_piv_struct_all_passes(
         List of pass indices (0-based) to save with data. If None, save all passes.
         For passes not in this list, empty arrays will be saved.
     save_mode : str
-        "full" saves all 12 fields; "minimal" saves only ux, uy, b_mask.
+        "full" saves all 13 fields; "minimal" saves only ux, uy, b_mask.
 
     Returns
     -------
@@ -855,15 +852,9 @@ def _create_piv_struct_all_passes(
     # Create the struct with shape (n_passes_to_save,)
     piv_struct = np.empty((n_passes_to_save,), dtype=dtype)
 
-    # Get dtype from first pass for creating empty arrays
-    first_pass = piv_result.passes[0]
-    if first_pass.ux_mat is not None and first_pass.ux_mat.size > 0:
-        data_dtype = first_pass.ux_mat.dtype
-    else:
-        data_dtype = np.float64
-
     # Initialize all passes with empty arrays
-    empty = np.empty((0, 0), dtype=data_dtype)
+    # Placeholders for passes not in runs_to_save, float32 like every float field
+    empty = np.empty((0, 0), dtype=np.float32)
     for i in range(n_passes_to_save):
         for field_name in piv_struct.dtype.names:
             piv_struct[field_name][i] = empty
@@ -878,13 +869,9 @@ def _create_piv_struct_all_passes(
         # flip. Plotted as stored; the physical y-up view comes from the calibrated
         # output's coordinates, not from a display-time negation.
         if pass_result.ux_mat is not None:
-            piv_struct["ux"][local_idx] = _convert_to_half_precision(
-                pass_result.ux_mat, "ux"
-            )
+            piv_struct["ux"][local_idx] = _as_float32(pass_result.ux_mat, "ux")
         if pass_result.uy_mat is not None:
-            piv_struct["uy"][local_idx] = _convert_to_half_precision(
-                pass_result.uy_mat, "uy"
-            )
+            piv_struct["uy"][local_idx] = _as_float32(pass_result.uy_mat, "uy")
 
         # Use b_mask from pass_result (no row reversal needed)
         if pass_result.b_mask is not None:
@@ -900,31 +887,30 @@ def _create_piv_struct_all_passes(
         if pass_result.nan_mask is not None:
             piv_struct["nan_mask"][local_idx] = pass_result.nan_mask
 
-        # int8 reason codes (nan_reason_codes.py) — kept int8, no half-precision
+        # int8 reason codes (nan_reason_codes.py)
         if pass_result.nan_reason is not None:
             piv_struct["nan_reason"][local_idx] = pass_result.nan_reason
 
         # Window centers are 1D arrays
         if pass_result.win_ctrs_x is not None:
-            piv_struct["win_ctrs_x"][local_idx] = _convert_to_half_precision(
+            piv_struct["win_ctrs_x"][local_idx] = _as_float32(
                 pass_result.win_ctrs_x, "win_ctrs_x"
             )
         if pass_result.win_ctrs_y is not None:
-            piv_struct["win_ctrs_y"][local_idx] = _convert_to_half_precision(
+            piv_struct["win_ctrs_y"][local_idx] = _as_float32(
                 pass_result.win_ctrs_y, "win_ctrs_y"
             )
 
         if pass_result.peak_mag is not None:
-            piv_struct["peak_mag"][local_idx] = _convert_to_half_precision(
+            piv_struct["peak_mag"][local_idx] = _as_float32(
                 pass_result.peak_mag, "peak_mag"
             )
         # peak detectability (peak1/peak2, PIVware SNR type 2) — 2D per
         # window, so readers auto-discover it as a plottable variable.
-        # Kept float32: the ratio is unbounded (clean planes reach ~1e5,
-        # a near-zero second peak) and would clamp at float16's 65504.
+        # Unbounded: clean planes reach ~1e5 (a near-zero second peak).
         if pass_result.peak_ratio is not None:
-            piv_struct["peak_ratio"][local_idx] = pass_result.peak_ratio.astype(
-                np.float32, copy=False
+            piv_struct["peak_ratio"][local_idx] = _as_float32(
+                pass_result.peak_ratio, "peak_ratio"
             )
         if pass_result.peak_choice is not None:
             piv_struct["peak_choice"][local_idx] = (
@@ -938,7 +924,7 @@ def _create_piv_struct_all_passes(
         # Same grid as ux/uy — the actual predictor correction added to correlation displacement.
         # Saved raw in y-down image convention (uy component not negated).
         if pass_result.predictor_field is not None:
-            piv_struct["predictor_field"][local_idx] = _convert_to_half_precision(
+            piv_struct["predictor_field"][local_idx] = _as_float32(
                 pass_result.predictor_field, "predictor_field"
             )
         if pass_result.window_size is not None:
@@ -1063,37 +1049,18 @@ def get_ensemble_output_path(
     )
 
 
-def _convert_to_half_precision(
-    arr: np.ndarray, field_name: str = "unknown"
-) -> np.ndarray:
+def _as_float32(arr: np.ndarray, field_name: str) -> np.ndarray:
+    """Cast a float field to float32, the on-disk dtype of uncalibrated results.
+
+    ``scipy.io.savemat`` stores float32 as MATLAB ``single`` and ``loadmat`` returns
+    float32, so every value computed in float32 reads back exactly.
+    Calibrated outputs (``pivtools_gui/calibration/runio.py``) stay float64.
     """
-    Convert float arrays to half precision (float16) for space saving.
-
-    Clamps values to float16 range to prevent overflow warnings.
-    float16 max is ~65504.
-    """
-    if arr is None or arr.size == 0:
-        return arr
-    if arr.dtype.kind == "f":
-        # float16 range: approximately [-65504, 65504]
-        FLOAT16_MAX = 65504.0
-
-        # Check for values that would overflow
-        finite_vals = arr[np.isfinite(arr)]
-        if finite_vals.size > 0:
-            max_abs = np.abs(finite_vals).max()
-            if max_abs > FLOAT16_MAX:
-                logging.warning(
-                    f"Field '{field_name}' has values exceeding float16 range: "
-                    f"max |value| = {max_abs:.2e}, clamping to ±{FLOAT16_MAX}"
-                )
-
-        # Clamp to float16 range before conversion
-        clamped = np.clip(arr, -FLOAT16_MAX, FLOAT16_MAX)
-        # Preserve NaN values (clip converts them to the clamp boundary)
-        clamped = np.where(np.isnan(arr), np.nan, clamped)
-        return clamped.astype(np.float16)
-    return arr
+    if arr.dtype.kind != "f":
+        raise TypeError(
+            f"Field '{field_name}' is {arr.dtype}, expected a float array to save as float32"
+        )
+    return np.asarray(arr, dtype=np.float32)
 
 
 # =============================================================================
@@ -1120,10 +1087,21 @@ def load_ensemble_result(
     tuple
         (PIVEnsembleResult, n_passes_loaded)
 
+    Raises
+    ------
+    ValueError
+        If a pass holds a stress but not its ``*_stress_uncorrected`` field.
+
     Notes
     -----
     Data is stored raw in y-down image convention (matching the compute pipeline),
     so uy / UV_stress / pred_y / padded_pred_y are loaded without any sign reversal.
+
+    The stresses loaded into ``PIVEnsemblePassResult.UU_stress`` etc. are the file's
+    ``*_stress_uncorrected`` fields. In memory those attributes hold the uncorrected
+    stress, which the writer gradient-corrects on every save; loading the saved
+    (corrected) ``UU_stress`` would apply the correction twice on resume. Float
+    fields load in the file's dtype, float32 or float64.
     """
     mat = scipy.io.loadmat(str(file_path), struct_as_record=False, squeeze_me=True)
 
@@ -1146,47 +1124,59 @@ def load_ensemble_result(
                 )
                 continue
             struct = data.flat[pass_idx]
-            pass_result = _struct_to_ensemble_pass_result(struct)
+            pass_result = _struct_to_ensemble_pass_result(struct, pass_idx, file_path)
             ensemble_result.add_pass(pass_result)
     else:
         # Single pass case
         if passes_to_load is None or 0 in passes_to_load:
-            pass_result = _struct_to_ensemble_pass_result(data)
+            pass_result = _struct_to_ensemble_pass_result(data, 0, file_path)
             ensemble_result.add_pass(pass_result)
 
     logging.info(f"Loaded {len(ensemble_result.passes)} passes from {file_path}")
     return ensemble_result, len(ensemble_result.passes)
 
 
-def _struct_to_ensemble_pass_result(struct) -> PIVEnsemblePassResult:
+def _struct_to_ensemble_pass_result(
+    struct, pass_idx: int, file_path: Path
+) -> PIVEnsemblePassResult:
     """
     Convert MATLAB struct to PIVEnsemblePassResult.
 
     Data is stored raw in y-down image convention (matching the compute pipeline),
-    so no sign reversal is applied on load.
+    so no sign reversal is applied on load. Stresses come from the
+    ``*_stress_uncorrected`` fields (see ``load_ensemble_result``).
     """
 
     def get_array(name: str) -> Optional[np.ndarray]:
-        """Safely get attribute and convert to numpy array."""
+        """The field as an array, or None when absent or saved empty."""
         val = getattr(struct, name, None)
         if val is None:
             return None
         arr = np.asarray(val)
         if arr.size == 0:
             return None
-        # Convert from float16 back to float32 for computation
-        if arr.dtype == np.float16:
-            arr = arr.astype(np.float32)
         return arr
+
+    def uncorrected_stress(component: str) -> Optional[np.ndarray]:
+        """The uncorrected stress; refuse a pass whose file lacks it."""
+        uncorrected = get_array(f"{component}_stress_uncorrected")
+        if uncorrected is None and get_array(f"{component}_stress") is not None:
+            raise ValueError(
+                f"{file_path}: pass {pass_idx + 1} holds {component}_stress but no "
+                f"{component}_stress_uncorrected. Resume reloads the uncorrected "
+                f"stress so the gradient correction is applied once, and this file "
+                f"does not hold it. Re-run the ensemble from pass 1."
+            )
+        return uncorrected
 
     # Core velocity fields - saved raw in y-down image convention (no negation to reverse)
     ux = get_array("ux")
     uy = get_array("uy")
 
     # Stress tensors - saved raw in y-down image convention (no negation to reverse)
-    UU_stress = get_array("UU_stress")
-    VV_stress = get_array("VV_stress")
-    UV_stress = get_array("UV_stress")
+    UU_stress = uncorrected_stress("UU")
+    VV_stress = uncorrected_stress("VV")
+    UV_stress = uncorrected_stress("UV")
 
     # Predictor fields - saved raw in y-down image convention (no negation to reverse)
     pred_x = get_array("pred_x")

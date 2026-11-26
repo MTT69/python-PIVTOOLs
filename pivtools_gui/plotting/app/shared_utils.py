@@ -21,6 +21,7 @@ from scipy.io import loadmat
 from pivtools_core.config import get_config
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths
+from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     PEAK_STACK_INDEX_VAR,
     PEAK_STACK_VAR,
@@ -604,21 +605,31 @@ def parse_plot_params(req) -> Dict:
     }
 
 
-def validate_and_get_paths(params: Dict) -> Dict[str, Path]:
+def validate_and_get_paths(
+    params: Dict, live_run_preview: bool = False
+) -> Dict[str, Path]:
     """
     Validate parameters and resolve data paths.
 
+    The viewer's one path resolution, so it is also where the viewer refuses a
+    PIV output folder whose run is running or failed (``require_finished_run``).
+
     Args:
         params: Dict from parse_plot_params
+        live_run_preview: True only for the Run PIV tab's preview of the run in
+            progress, which reads the folder while its run is running. A failed
+            run is refused even then.
 
     Returns:
         Dict of resolved paths
 
     Raises:
         ValueError: If path resolution fails
+        UnfinishedRunError: The folder's run manifest says running or failed
+            (a ValueError).
     """
     try:
-        return get_data_paths(
+        paths = get_data_paths(
             base_dir=params["base_path"],
             num_frame_pairs=get_config().num_frame_pairs,
             cam=params["camera"],
@@ -632,6 +643,8 @@ def validate_and_get_paths(params: Dict) -> Dict[str, Path]:
     except Exception as e:
         logger.error(f"Path resolution failed: {e}")
         raise ValueError(f"Failed to resolve paths: {e}") from e
+    require_finished_run(paths["data_dir"], allow_running=live_run_preview)
+    return paths
 
 
 def peak_mag_as_drawn(pr: Any) -> np.ndarray:

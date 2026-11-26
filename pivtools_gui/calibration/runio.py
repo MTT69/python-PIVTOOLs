@@ -27,6 +27,7 @@ import yaml
 
 from pivtools_core.config import CALIBRATION_ACTIVE_METHODS, Config
 from pivtools_core.paths import get_data_paths
+from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
 from pivtools_gui.utils.worker_pool import (
     get_max_workers,
     get_worker_payload,
@@ -231,6 +232,7 @@ def plan_apply_units(
                     cameras=(cam1, cam2),
                 )
             ]
+            _require_finished_runs(units)
             _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
@@ -280,6 +282,7 @@ def plan_apply_units(
                     cameras=(cam,),
                 )
             ]
+            _require_finished_runs(units)
             _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
@@ -310,8 +313,36 @@ def plan_apply_units(
                         cameras=(int(cam),),
                     )
                 )
+    _require_finished_runs(units)
     _check_frames(full_cfg, source, units, base_indices)
     return units
+
+
+def _require_finished_runs(units: List[Dict]) -> None:
+    """Refuse the plan if any unit's uncalibrated vectors come from an unfinished run.
+
+    Every uncalibrated folder the plan reads (``uncal``, or ``uncal1`` and
+    ``uncal2`` for stereo) is checked with ``unfinished_run_reason``, the rule
+    behind ``require_finished_run``, before any job starts; all refused folders
+    are named together.
+
+    Raises:
+        UnfinishedRunError: a folder's run manifest says running or failed (a
+            ``ValueError``).
+    """
+    reasons = []
+    for unit in units:
+        for key in ("uncal", "uncal1", "uncal2"):
+            if key in unit:
+                reason = unfinished_run_reason(unit[key])
+                if reason is not None:
+                    reasons.append(f"{unit['label']}: {reason}")
+    if reasons:
+        joined = "\n  - ".join(reasons)
+        raise UnfinishedRunError(
+            f"Calibration not applied: {len(reasons)} input folder(s) hold an "
+            f"unfinished PIV run.\n  - {joined}"
+        )
 
 
 def _check_frames(

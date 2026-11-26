@@ -660,7 +660,7 @@ infilling:
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 ensemble_outlier_detection:
   enabled: true
@@ -675,7 +675,7 @@ ensemble_infilling:
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 plots:
   save_extension: .png
@@ -743,8 +743,8 @@ instantaneous_piv:
   peak_fit_impl: batch
   secondary_peak: false
   predictor_smoothing: true
-  predictor_boundary_conditions: []
-  image_warp_interpolation: cubic
+  # cubic | lanczos3 | lanczos4 (image warp kernel between passes)
+  image_warp_interpolation: lanczos4
   save_mode: minimal
   save_compression: false
   dump_correlation_planes: false
@@ -758,7 +758,8 @@ ensemble_piv:
   # divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)
   envelope_divide: false
   skip_background_subtraction: false
-  image_warp_interpolation: cubic
+  # cubic | lanczos3 | lanczos4 (image warp kernel; the noise floor uses the same taps)
+  image_warp_interpolation: lanczos4
   # correlation | image | window_mean | correlation+window_mean | image+window_mean
   # | correlation+dc_zero | image+dc_zero (finalize DC-bin zero, no per-pair mean)
   background_subtraction_method: correlation
@@ -802,7 +803,6 @@ ensemble_piv:
   - 32
   resume_from_pass: 0
   predictor_smoothing: false
-  predictor_boundary_conditions: []
   persist_images: false
   window_type: square
 calibration:
@@ -860,6 +860,7 @@ def create_default_config(config_path):
 def instantaneous_command(args):
     """Run instantaneous PIV processing."""
     from pivtools_core import instantaneous
+    from pivtools_core.run_errors import RunRefused
 
     if args.active_paths:
         # Checked here first, so a refusal names --active-paths, not the
@@ -887,9 +888,13 @@ def instantaneous_command(args):
         print(f"Camera override: {args.camera}")
 
     try:
-        instantaneous.main()
+        instantaneous.main(overwrite=args.overwrite)
     except SystemExit as e:
         sys.exit(e.code if e.code is not None else 0)
+    except RunRefused:
+        # Nothing was written, and the message names each folder and its remedy,
+        # so the CLI's main() prints it as an error line, without a traceback.
+        raise
     except Exception as e:
         print(f"Error: {e}")
         import traceback
@@ -901,6 +906,7 @@ def instantaneous_command(args):
 def ensemble_command(args):
     """Run ensemble PIV processing."""
     from pivtools_core import ensemble
+    from pivtools_core.run_errors import RunRefused
 
     if args.active_paths:
         # Checked here first, so a refusal names --active-paths, not the
@@ -928,9 +934,13 @@ def ensemble_command(args):
         print(f"Camera override: {args.camera}")
 
     try:
-        ensemble.main()
+        ensemble.main(overwrite=args.overwrite)
     except SystemExit as e:
         sys.exit(e.code if e.code is not None else 0)
+    except RunRefused:
+        # Nothing was written, and the message names each folder and its remedy,
+        # so the CLI's main() prints it as an error line, without a traceback.
+        raise
     except Exception as e:
         print(f"Error: {e}")
         import traceback
@@ -995,6 +1005,13 @@ def main():
         default=None,
         help="Camera number to process (default: all from config)",
     )
+    instantaneous_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="clear every output folder this run writes before starting (the GUI's "
+        "overwrite dialog does the same); without it a run refuses a folder that "
+        "already holds results",
+    )
     instantaneous_parser.set_defaults(func=instantaneous_command)
 
     # ensemble command
@@ -1013,6 +1030,13 @@ def main():
         type=int,
         default=None,
         help="Camera number to process (default: all from config)",
+    )
+    ensemble_parser.add_argument(
+        "--overwrite",
+        action="store_true",
+        help="clear every output folder this run writes before starting (the GUI's "
+        "overwrite dialog does the same); without it a run refuses a folder that "
+        "already holds results",
     )
     ensemble_parser.set_defaults(func=ensemble_command)
 
