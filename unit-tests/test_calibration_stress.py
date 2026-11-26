@@ -167,6 +167,48 @@ def test_runio_ensemble_roundtrip(tmp_path):
     assert np.allclose(out["ux"][0], 8.0 * mmpp / dt / 1000.0)
 
 
+def test_calibrated_ensemble_file_saves_every_float_field_as_float32(tmp_path):
+    """One float dtype on disk: calibrated and passed-through float fields are float32.
+
+    The input mixes a float32 pass-through field (as the PIV writer saves it), a float64
+    one (as older files hold), and integer fields. Every float field comes out float32,
+    the passed-through values unchanged by more than that one rounding, and the integer
+    fields keep their dtype and values.
+    """
+    dt = 5e-4
+    m = build_scale_factor_record(
+        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=dt, x_dir="right", y_dir="down"
+    ).camera_model
+    xg = np.array([[0.0, 10.0], [0.0, 10.0]])
+    yg = np.array([[0.0, 0.0], [20.0, 20.0]])
+    peak = np.array([[0.1, 0.2], [0.3, 0.7]])
+    nan_reason = np.array([[0, 1], [2, 0]], dtype=np.int32)
+    b_mask = np.array([[0, 1], [0, 0]], dtype=np.uint8)
+    fields = ("ux", "uy", "UU_stress", "VV_stress", "UV_stress")
+    extra = ("win_ctrs_x", "peakheight", "nan_reason", "b_mask")
+    er = np.empty((1,), dtype=[(k, "O") for k in fields + extra])
+    for k in fields:
+        er[k][0] = np.full((2, 2), 4.0, dtype=np.float32)
+    er["win_ctrs_x"][0] = np.array([[1.0, 11.0]], dtype=np.float32)
+    er["peakheight"][0] = peak
+    er["nan_reason"][0] = nan_reason
+    er["b_mask"][0] = b_mask
+    scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
+
+    runio.calibrate_ensemble_file(
+        tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+    )
+    out = scipy.io.loadmat(str(tmp_path / "out.mat"))["ensemble_result"].reshape(-1)
+    for k in fields + ("win_ctrs_x", "peakheight"):
+        assert out[k][0].dtype == np.float32, k
+    np.testing.assert_array_equal(out["win_ctrs_x"][0], [[1.0, 11.0]])
+    np.testing.assert_array_equal(out["peakheight"][0], peak.astype(np.float32))
+    assert out["nan_reason"][0].dtype == np.int32
+    np.testing.assert_array_equal(out["nan_reason"][0], nan_reason)
+    assert out["b_mask"][0].dtype == np.uint8
+    np.testing.assert_array_equal(out["b_mask"][0], b_mask)
+
+
 def test_ensemble_shape_mismatch_raises(tmp_path):
     """A grid that does not match coordinates.mat must FAIL, not write raw px through.
 

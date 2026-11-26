@@ -203,3 +203,63 @@ def test_an_unknown_masking_mode_is_refused(tmp_path):
         MaskError, match=r"masking\.mode 'polygon'.*'file', 'rectangular'"
     ):
         load_mask_for_camera(1, cfg)
+
+
+def test_the_removed_mask_threshold_key_is_refused(tmp_path):
+    """masking.mask_threshold was removed: a config naming it is refused at the
+    option checks a run makes first, and by the vector-mask build."""
+    from pivtools_core.image_handling.load_images import compute_vector_mask
+    from pivtools_core.validation import processing_option_findings
+
+    cfg = _make_config(tmp_path, {**FILE_MASKING, "mask_threshold": 0.01})
+    with pytest.raises(ValueError, match=r"masking\.mask_threshold was removed"):
+        cfg.validate_masking()
+    findings = processing_option_findings(cfg, ["instantaneous", "ensemble"])
+    assert sum("mask_threshold" in f for f in findings) == 2, findings
+    with pytest.raises(ValueError, match="mask_threshold"):
+        compute_vector_mask(np.zeros(CAM_SHAPES[1], bool), cfg, 1, ensemble=False)
+
+
+def test_a_vector_is_masked_only_when_its_window_centre_is_under_the_mask(tmp_path):
+    """Camera 1 is 64 x 96 px; 32 px windows at 50 % sit at x = 15.5, 31.5, ... The
+    mask covers columns 0-39: the centres on pixels 16 and 32 are masked; the window
+    at 47.5 (pixel 48) holds 8 masked columns but is correlated."""
+    from pivtools_core.image_handling.load_images import compute_vector_mask
+
+    cfg = _make_config(tmp_path, FILE_MASKING)
+    mask = np.zeros(CAM_SHAPES[1], bool)
+    mask[:, :40] = True
+    (vm,) = compute_vector_mask(mask, cfg, 1, ensemble=False)
+    assert vm.shape == (3, 5)
+    assert np.all(vm[:, :2]) and not vm[:, 2:].any()
+
+
+def test_single_mode_vector_mask_uses_image_coordinates(tmp_path):
+    """Single-mode window centres are taken without the sum-window padding: a mask on
+    the first 9 columns masks exactly the vectors centred on pixels 0-8."""
+    from pivtools_core.image_handling.load_images import compute_vector_mask
+    from pivtools_core.window_utils import compute_window_centers_single_mode
+
+    cfg = _make_config(tmp_path, FILE_MASKING)
+    cfg.data["ensemble_piv"] = {
+        "window_size": [[8, 8]],
+        "overlap": [50],
+        "type": ["single"],
+        "sum_window": [16, 16],
+    }
+    mask = np.zeros(CAM_SHAPES[1], bool)
+    mask[:, :9] = True
+    (vm,) = compute_vector_mask(mask, cfg, 1, ensemble=True)
+    result = compute_window_centers_single_mode(
+        image_shape=CAM_SHAPES[1],
+        window_size=(8, 8),
+        sum_window=(16, 16),
+        overlap=50,
+        validate=True,
+    )
+    image_x = np.asarray(result.win_ctrs_x) - result.padding[2]
+    expected_cols = np.floor(image_x + 0.5) <= 8
+    assert expected_cols.any() and not expected_cols.all()
+    assert result.padding[2] > 0, "the case needs a padded frame to mean anything"
+    np.testing.assert_array_equal(vm.all(axis=0), expected_cols)
+    np.testing.assert_array_equal(vm.any(axis=0), expected_cols)

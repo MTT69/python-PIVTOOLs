@@ -8,10 +8,11 @@ answer, 91 % of that test's 0.355 grey tolerance, and every case there had pred_
 definitions in ``fused_warp.c``:
 
   * predictor upsampling: pixel -> fractional window index by linear lookup, then Keys
-    a = -0.75 on the predictor grid with replicated borders (every mode);
+    a = -0.5 on the predictor grid with replicated borders (every mode);
   * image sampling: mode 0 Keys a = -0.75 (4 taps), mode 1 Lanczos-3 (6 taps) and mode 2
-    Lanczos-4 (8 taps), the Lanczos weights divided by their sum, zero outside the image;
-    frame A at (y, x) - d/2, frame B at (y, x) + d/2.
+    Lanczos-4 (8 taps), the Lanczos weights divided by their sum; a sample point outside
+    the frame has no data (NaN), and the taps of a point inside it that reach past the
+    edge take the edge pixel; frame A at (y, x) - d/2, frame B at (y, x) + d/2.
 
 The C Lanczos weights come from a 4096-step lookup table with linear interpolation, so
 they differ from the exact windowed sinc by the table's interpolation error; the
@@ -53,7 +54,8 @@ LANCZOS_RADIUS = {MODES["lanczos3"]: 3, MODES["lanczos4"]: 4}
 # 1 - 2^-16 (the top rows of the C weight table) and frame A at 2^-16 (the bottom
 # rows). Exact in float32 at every coordinate of the test image (< 256 px).
 HALF_SHIFT_JUST_BELOW_ONE_PX = 1.0 - 2.0**-16
-KEYS_A = -0.75  # fused_warp.c keys_weights_4
+PREDICTOR_KEYS_A = -0.5  # fused_warp.c keys_weights_pred (predictor upsampling)
+IMAGE_KEYS_A = -0.75  # fused_warp.c keys_weights_4 (mode 0 image sampling)
 
 # Kernel against the float64 reference [grey levels, image range ~250]. Measured over
 # 5 seeds on 2026-11-16: max 3.3e-4, mean 2.0e-5 grey (float32 coordinate round-off times
@@ -120,7 +122,7 @@ def warp(lib, img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, mode):
 
 
 # ------------------------------------------------------------------------------ reference
-def keys_weights(d, a=KEYS_A):
+def keys_weights(d, a):
     """Weights at taps floor-1 .. floor+2 for fractional position d (float64)."""
 
     def k(t):
@@ -154,8 +156,8 @@ def reference_dense_predictor(pred, ctrs_y, ctrs_x, shape):
         np.float32
     )
     iy, ix = np.floor(fy).astype(int), np.floor(fx).astype(int)
-    wy = keys_weights((fy - iy).astype(np.float64))
-    wx = keys_weights((fx - ix).astype(np.float64))
+    wy = keys_weights((fy - iy).astype(np.float64), PREDICTOR_KEYS_A)
+    wx = keys_weights((fx - ix).astype(np.float64), PREDICTOR_KEYS_A)
     dense = np.zeros((H, W))
     p = pred.astype(np.float64)
     for m in range(4):
@@ -167,40 +169,53 @@ def reference_dense_predictor(pred, ctrs_y, ctrs_x, shape):
 
 
 def reference_sample(img, fy, fx, mode):
-    """Sample img at float32 coordinates (fy, fx); zero outside the image."""
+    """Sample img at float32 coordinates (fy, fx).
+
+    A point outside [0, H-1] x [0, W-1] is NaN (no data); taps of a point inside the
+    frame that fall outside it take the nearest edge pixel.
+    """
     H, W = img.shape
     fy, fx = fy.astype(np.float32), fx.astype(np.float32)
     iy, ix = np.floor(fy).astype(int), np.floor(fx).astype(int)
     dy, dx = (fy - iy).astype(np.float64), (fx - ix).astype(np.float64)
     if mode == 0:
-        wy, wx, first = keys_weights(dy), keys_weights(dx), -1
+        wy, wx, first = (
+            keys_weights(dy, IMAGE_KEYS_A),
+            keys_weights(dx, IMAGE_KEYS_A),
+            -1,
+        )
     else:
         a = LANCZOS_RADIUS[mode]
         wy, wx, first = lanczos_weights(dy, a), lanczos_weights(dx, a), -(a - 1)
     out = np.zeros(fy.shape)
     im = img.astype(np.float64)
     for m in range(len(wy)):
-        r = iy + first + m
-        ok_r = (r >= 0) & (r < H)
+        r = np.clip(iy + first + m, 0, H - 1)
         for n in range(len(wx)):
-            c = ix + first + n
-            ok = ok_r & (c >= 0) & (c < W)
-            out += np.where(
-                ok, wy[m] * wx[n] * im[np.clip(r, 0, H - 1), np.clip(c, 0, W - 1)], 0.0
-            )
-    return out
+            c = np.clip(ix + first + n, 0, W - 1)
+            out += wy[m] * wx[n] * im[r, c]
+    inside = (fy >= 0) & (fy <= H - 1) & (fx >= 0) & (fx <= W - 1)
+    return np.where(inside, out, np.nan)
 
 
 def reference_warp(img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, mode):
     """Exact float64 symmetric warp: A sampled at x - d/2, B at x + d/2."""
     H, W = img_a.shape
+    return reference_warp_dense(
+        img_a,
+        img_b,
+        reference_dense_predictor(pred_dy, ctrs_y, ctrs_x, (H, W)),
+        reference_dense_predictor(pred_dx, ctrs_y, ctrs_x, (H, W)),
+        mode,
+    )
+
+
+def reference_warp_dense(img_a, img_b, dense_dy, dense_dx, mode):
+    """The symmetric warp of ``reference_warp`` for a given per-pixel displacement."""
+    H, W = img_a.shape
     half = np.float32(0.5)
-    hy = half * reference_dense_predictor(pred_dy, ctrs_y, ctrs_x, (H, W)).astype(
-        np.float32
-    )
-    hx = half * reference_dense_predictor(pred_dx, ctrs_y, ctrs_x, (H, W)).astype(
-        np.float32
-    )
+    hy = half * dense_dy.astype(np.float32)
+    hx = half * dense_dx.astype(np.float32)
     yy, xx = np.meshgrid(
         np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij"
     )
@@ -215,7 +230,7 @@ H, W = 160, 208  # not square
 N_PY, N_PX = 9, 12
 WINDOW_STEP_PX = 16
 # Rows/columns dropped at each side for the reproduction tests: one window step, so no
-# sample reaches the zero fill outside the image.
+# sample point leaves the frame and no tap is replicated.
 INNER = np.s_[WINDOW_STEP_PX:-WINDOW_STEP_PX, WINDOW_STEP_PX:-WINDOW_STEP_PX]
 
 
@@ -270,9 +285,62 @@ def test_matches_exact_reference(lib, mode, case):
     img_a, img_b = smooth_image(seed_for(1)), smooth_image(seed_for(2))
     out_a, out_b = warp(lib, img_a, img_b, pred_dy, pred_dx, cy, cx, MODES[mode])
     ref_a, ref_b = reference_warp(img_a, img_b, pred_dy, pred_dx, cy, cx, MODES[mode])
-    err = np.abs(np.concatenate([(out_a - ref_a).ravel(), (out_b - ref_b).ravel()]))
+    out = np.concatenate([out_a.ravel(), out_b.ravel()])
+    ref = np.concatenate([ref_a.ravel(), ref_b.ravel()])
+    # Sample points outside the frame: NaN in both, at the same pixels.
+    np.testing.assert_array_equal(np.isnan(out), np.isnan(ref))
+    has_data = ~np.isnan(ref)
+    assert (~has_data).any(), "no sample point left the frame: the edge is untested"
+    err = np.abs(out[has_data] - ref[has_data])
     record(
         f"fused_warp_exact[{mode},{case}]",
+        max_abs_grey=err.max(),
+        mean_abs_grey=err.mean(),
+    )
+    assert err.max() < MAX_ABS_TOL_GREY, f"max |C - exact| {err.max():.2e} grey"
+    assert err.mean() < MEAN_ABS_TOL_GREY, f"mean |C - exact| {err.mean():.2e} grey"
+
+
+# Linear-predictor grid: 16 px spacing, padded like the correlator's so every pixel maps
+# to a node index t with 1 <= t <= n - 2 (all four Keys taps on nodes).
+LINEAR_PAD_FIRST_CENTRE_PX = -24.5
+LINEAR_N_PY, LINEAR_N_PX = 14, 17
+
+
+def _linear_dy(y, x):
+    return -0.6 + 0.015 * y + 0.01 * x
+
+
+def _linear_dx(y, x):
+    return 1.2 + 0.02 * x - 0.012 * y
+
+
+@pytest.mark.parametrize("mode", list(MODES))
+def test_linear_predictor_is_upsampled_exactly(lib, mode):
+    """A predictor linear in pixel position is upsampled to the same line at every pixel
+    (Keys a = -0.5 is exact on a line; a = -0.75 misses by up to 0.047 node spacings,
+    here up to 0.015 px). The reference warps with the analytic per-pixel displacement,
+    so it does not model the predictor kernel at all."""
+    cy = (LINEAR_PAD_FIRST_CENTRE_PX + WINDOW_STEP_PX * np.arange(LINEAR_N_PY)).astype(
+        np.float32
+    )
+    cx = (LINEAR_PAD_FIRST_CENTRE_PX + WINDOW_STEP_PX * np.arange(LINEAR_N_PX)).astype(
+        np.float32
+    )
+    gy, gx = np.meshgrid(cy.astype(np.float64), cx.astype(np.float64), indexing="ij")
+    pred_dy = _linear_dy(gy, gx).astype(np.float32)
+    pred_dx = _linear_dx(gy, gx).astype(np.float32)
+    yy, xx = np.meshgrid(np.arange(H), np.arange(W), indexing="ij")
+    img_a, img_b = smooth_image(seed_for(3)), smooth_image(seed_for(4))
+    out_a, out_b = warp(lib, img_a, img_b, pred_dy, pred_dx, cy, cx, MODES[mode])
+    ref_a, ref_b = reference_warp_dense(
+        img_a, img_b, _linear_dy(yy, xx), _linear_dx(yy, xx), MODES[mode]
+    )
+    err = np.abs(
+        np.concatenate([(out_a - ref_a)[INNER].ravel(), (out_b - ref_b)[INNER].ravel()])
+    )
+    record(
+        f"fused_warp_linear_predictor[{mode}]",
         max_abs_grey=err.max(),
         mean_abs_grey=err.mean(),
     )

@@ -19,6 +19,7 @@ from loguru import logger
 from pivtools_core.config import ACTIVE_PATHS_ENV, Config
 from pivtools_core.image_handling.load_images import load_mask_for_camera
 from pivtools_core.run_errors import FAILURE_LINE_PREFIX
+from pivtools_core.run_manifest import code_version, plan_run_units, preflight
 from pivtools_core.validation import require_processing_options
 
 # How refusals name the dataset checkboxes of the GUI's Run PIV tab.
@@ -91,7 +92,10 @@ def run_selection_label(selection: object) -> str:
 
 
 def require_piv_job_inputs(
-    cfg: Config, active_paths: Optional[list[int]], mode: str
+    cfg: Config,
+    active_paths: Optional[list[int]],
+    mode: str,
+    allow_code_change: bool = False,
 ) -> None:
     """Refuse, before a PIV job starts, any input the job would refuse.
 
@@ -110,16 +114,34 @@ def require_piv_job_inputs(
 
     3. The processing options of ``mode`` the correlators would refuse
        (``require_processing_options``): a removed or misspelt taper, warp
-       kernel or infill method (``ProcessingOptionError``), or an unknown mode.
+       kernel or infill method, or an unknown filter type
+       (``ProcessingOptionError``), or an unknown mode.
+    4. For an ensemble resume (``ensemble_piv.resume_from_pass`` above 0), the
+       job's own output-folder preflight (``run_manifest.preflight``), which only
+       reads: ``CodeVersionChanged`` when the saved passes came from another
+       PIVTOOLs version and ``allow_code_change`` is False, ``RunRefused`` for
+       any other refusal.
 
-    The first two check the same datasets, the ones the job will process.
-    All these errors are bad input, answered 400 with their message
-    (``pivtools_gui.errors.BAD_INPUT_ERRORS``).
+    The checks cover the same datasets, the ones the job will process. All these
+    errors are bad input, answered 400 with their message
+    (``pivtools_gui.errors.BAD_INPUT_ERRORS``), except ``CodeVersionChanged``,
+    which the Run PIV route answers itself so the GUI can ask to continue.
     """
     require_processing_options(cfg, (mode,))
-    cfg.require_frame_pairs(job_paths(cfg, active_paths))
+    paths = job_paths(cfg, active_paths)
+    cfg.require_frame_pairs(paths)
     for path_idx, camera in job_units(cfg, active_paths):
         load_mask_for_camera(camera, cfg, source_path_idx=path_idx)
+    if mode == "ensemble" and cfg.ensemble_resume_from_pass > 0:
+        preflight(
+            plan_run_units(cfg, "ensemble", paths=paths),
+            mode="ensemble",
+            resume_from_pass=cfg.ensemble_resume_from_pass,
+            overwrite=False,
+            num_passes=cfg.ensemble_num_passes,
+            version=code_version(),
+            allow_code_change=allow_code_change,
+        )
 
 
 def failure_from_log(log_file: Path) -> Optional[str]:
@@ -291,6 +313,7 @@ class PIVRunner:
         active_paths: Optional[list[int]] = None,
         config_overrides: Optional[dict] = None,
         mode: str = "instantaneous",
+        allow_code_change: bool = False,
     ) -> dict:
         """
         Start a new PIV computation job as a subprocess.
@@ -313,6 +336,9 @@ class PIVRunner:
             Configuration overrides to apply before running (future feature).
         mode : str
             PIV mode: "instantaneous" or "ensemble". Defaults to "instantaneous".
+        allow_code_change : bool
+            Ensemble only: start the script with ``--allow-code-change``, so a
+            resume may join passes saved by another PIVTOOLs version.
 
         Returns
         -------
@@ -333,9 +359,11 @@ class PIVRunner:
                         "finish, or cancel it, before starting another."
                     ),
                 }
-            return self._launch(active_paths, mode)
+            return self._launch(active_paths, mode, allow_code_change)
 
-    def _launch(self, active_paths: Optional[list[int]], mode: str) -> dict:
+    def _launch(
+        self, active_paths: Optional[list[int]], mode: str, allow_code_change: bool
+    ) -> dict:
         """Start the job's subprocess and register it (``start_piv_job``'s work)."""
         job_id = self._generate_job_id()
         log_file = self.log_dir / f"{job_id}.log"
@@ -347,6 +375,8 @@ class PIVRunner:
         else:
             script_path = self.project_root / "pivtools_core" / "instantaneous.py"
         cmd = [python_exe, str(script_path)]
+        if mode == "ensemble" and allow_code_change:
+            cmd.append("--allow-code-change")
 
         # Open log file
         log_handle = open(log_file, "w", buffering=1)  # Line buffered

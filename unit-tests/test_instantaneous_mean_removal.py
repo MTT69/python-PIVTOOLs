@@ -20,8 +20,7 @@ swapped tapers miss the reference by far more than the tolerance.
 
 A window with no intensity variation (a uniform or saturated patch) has zero energy after
 the mean is removed. It carries no displacement information and is reported as a failed
-peak, checked here at the C seam and end to end through the correlator. A taper whose
-weights do not sum to a positive value is refused with ``ERROR_BAD_TAPER``.
+peak, checked here at the C seam and end to end through the correlator.
 """
 
 from __future__ import annotations
@@ -40,13 +39,13 @@ from accuracy_fields import (
 )
 
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
-from pivtools_cli.piv.piv_backend.c_error_codes import C_ERROR_NAMES
 from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
     InstantaneousCorrelatorCPU,
     bind_bulkxcorr2d,
     bulkxcorr2d_library_path,
 )
 from pivtools_cli.piv.piv_backend.nan_reason_codes import NAN_FIT_FAIL
+from pivtools_cli.piv.piv_backend.no_data import MAX_MISSING_FRACTION
 from pivtools_core.config import Config
 
 # Frame (rows, cols) and a non-square window (rows, cols) with a 2 x 2 grid of
@@ -124,8 +123,6 @@ def _correlate(lib, pair, w_a, w_b) -> tuple[int, dict]:
         for k in ("x", "y", "height", "sx", "sy", "sxy")
     }
     out["ratio"] = np.zeros((1, ny, nx), np.float32)
-    # 255 is neither flag value, so a window the C side does not write shows up.
-    out["large_disp"] = np.full((1, ny, nx), 255, np.uint8)
     planes = np.full(ny * nx * WINDOW[0] * WINDOW[1], np.nan, np.float32)
     rc = lib.bulkxcorr2d(
         np.ascontiguousarray(pair[0][None]),
@@ -137,7 +134,6 @@ def _correlate(lib, pair, w_a, w_b) -> tuple[int, dict]:
         CENTRES_Y,
         np.array([ny, nx], np.int32),
         w_a,
-        False,
         w_b,
         np.array(WINDOW, np.int32),
         N_PEAKS,
@@ -149,8 +145,9 @@ def _correlate(lib, pair, w_a, w_b) -> tuple[int, dict]:
         out["sy"],
         out["sxy"],
         out["ratio"],
-        out["large_disp"],
         ctypes.c_void_p(planes.ctypes.data),
+        MAX_MISSING_FRACTION,
+        np.zeros(out["ratio"].shape, np.uint8),
     )
     out["planes"] = planes.reshape(ny, nx, *WINDOW)
     return int(rc), out
@@ -269,6 +266,58 @@ def test_reference_check_rejects_the_wrong_estimators(lib, tapers):
         )
 
 
+# Pre-scaled float images far above any camera's range: the window energies stay
+# finite in float32, their product does not.
+LARGE_IMAGE_SCALE = 1e8
+
+
+@pytest.mark.parametrize("taper", ["square", "gaussian"])
+def test_peak_height_is_unchanged_on_large_valued_images(lib, taper):
+    """The normalised peak height is scale-free even where E_A * E_B overflows float32."""
+    pair = _particle_pair(1000.0)
+    large = (pair.astype(np.float64) * LARGE_IMAGE_SCALE).astype(np.float32)
+    w = _taper(taper)
+    wd = w.astype(np.float64)
+    energies = [
+        (((win - (wd * win).sum() / wd.sum()) * wd) ** 2).sum()
+        for _, _, win in _windows(large[0].astype(np.float64))
+    ]
+    assert min(energies) < np.finfo(np.float32).max
+    assert min(energies) ** 2 > np.finfo(np.float32).max, "scale too small to overflow"
+    rc_s, small_out = _correlate(lib, pair, w, w)
+    rc_l, large_out = _correlate(lib, large, w, w)
+    assert rc_s == rc_l == 0
+    rel = np.abs(large_out["height"] - small_out["height"]) / small_out["height"]
+    assert rel.max() < HEIGHT_RTOL, f"peak heights {large_out['height'].ravel()}"
+    np.testing.assert_allclose(large_out["x"], small_out["x"], atol=1e-3)
+    np.testing.assert_allclose(large_out["y"], small_out["y"], atol=1e-3)
+
+
+@pytest.mark.parametrize("taper", ["square", "gaussian"])
+@pytest.mark.parametrize("nan_frame", ["A", "B"])
+def test_window_with_a_nan_pixel_is_correlated_without_it(lib, taper, nan_frame):
+    """A NaN pixel has no data: the window is correlated on the other pixels, with a
+    finite vector and peak height, never a NaN reaching an output, and the other
+    windows are unchanged."""
+    pair = _particle_pair(1000.0)
+    r0 = int(np.floor(CENTRES_Y[0] - (WINDOW[0] - 1) / 2 + 0.5))
+    c0 = int(np.floor(CENTRES_X[0] - (WINDOW[1] - 1) / 2 + 0.5))
+    holed = pair.copy()
+    holed["AB".index(nan_frame), r0 + 5, c0 + 7] = np.nan
+    w = _taper(taper)
+    rc0, clean = _correlate(lib, pair, w, w)
+    rc, out = _correlate(lib, holed, w, w)
+    assert rc0 == rc == 0
+    assert np.isfinite(out["x"][0, 0, 0, 0]) and np.isfinite(out["y"][0, 0, 0, 0])
+    assert out["height"][0, 0, 0, 0] > 0.0
+    for key in ("height", "sx", "sy", "sxy", "ratio", "planes"):
+        assert np.isfinite(out[key]).all(), f"non-finite {key}"
+    others = np.ones((len(CENTRES_Y), len(CENTRES_X)), bool)
+    others[0, 0] = False
+    for key in ("x", "y", "height"):
+        np.testing.assert_array_equal(out[key][0, 0][others], clean[key][0, 0][others])
+
+
 @pytest.mark.parametrize("taper", ["square", "gaussian"])
 @pytest.mark.parametrize("uniform_frames", ["A", "B", "AB"])
 def test_uniform_window_is_reported_as_a_failed_peak(lib, taper, uniform_frames):
@@ -285,8 +334,6 @@ def test_uniform_window_is_reported_as_a_failed_peak(lib, taper, uniform_frames)
     for key in ("height", "sx", "sy", "sxy"):
         assert out[key][0, 0, 0, 0] == 0.0, f"{key} = {out[key][0, 0, 0, 0]}"
     assert out["ratio"][0, 0, 0] == 0.0
-    # Not correlated, so C leaves the large-displacement flag as the caller set it.
-    assert out["large_disp"][0, 0, 0] == 255
     assert not out["planes"][0, 0].any(), (
         "the uniform window's dumped plane is not zero"
     )
@@ -295,12 +342,92 @@ def test_uniform_window_is_reported_as_a_failed_peak(lib, taper, uniform_frames)
     others = np.ones((len(CENTRES_Y), len(CENTRES_X)), bool)
     others[0, 0] = False
     assert np.isfinite(out["x"][0, 0][others]).all(), "a window with particles failed"
-    assert (out["large_disp"][0][others] == 0).all(), "a correlated window not written"
 
 
+def _correlate_constant_frame(lib, window, level: float, taper: str) -> dict:
+    """``bulkxcorr2d`` on a frame that is one window of constant ``level``."""
+    frame = np.full(window, level, np.float32)
+    w = np.ascontiguousarray(
+        CrossCorrelator._window_weight_fun(window, taper), np.float32
+    )
+    out = {
+        k: np.zeros((1, 1, 1, 1), np.float32)
+        for k in ("x", "y", "height", "sx", "sy", "sxy")
+    }
+    out["ratio"] = np.zeros((1, 1, 1), np.float32)
+    planes = np.full(window[0] * window[1], np.nan, np.float32)
+    rc = lib.bulkxcorr2d(
+        frame[None],
+        frame[None],
+        np.zeros((1, 1), np.float32),
+        np.array(window, np.int32),
+        1,
+        np.array([(window[1] - 1) / 2], np.float32),
+        np.array([(window[0] - 1) / 2], np.float32),
+        np.array([1, 1], np.int32),
+        w,
+        w,
+        np.array(window, np.int32),
+        N_PEAKS,
+        PEAK_FINDER_PARABOLIC,
+        out["x"],
+        out["y"],
+        out["height"],
+        out["sx"],
+        out["sy"],
+        out["sxy"],
+        out["ratio"],
+        ctypes.c_void_p(planes.ctypes.data),
+        MAX_MISSING_FRACTION,
+        np.zeros(out["ratio"].shape, np.uint8),
+    )
+    assert rc == 0
+    out["planes"] = planes
+    return out
+
+
+# Window sizes (rows, cols) and grey levels of the constant-frame sweep. The float32
+# taper-weighted mean of a constant window misses the constant by up to an ulp, unevenly
+# over sizes and levels (a non-integer level, large windows, the gaussian taper); the
+# residual is a copy of the taper that correlates perfectly with itself. The sweep
+# covers where that happened, up to the 16-bit full scale.
+CONSTANT_WINDOWS = [
+    (16, 16),
+    (24, 24),
+    (32, 32),
+    (32, 48),
+    (48, 48),
+    (64, 64),
+    (96, 96),
+    (128, 128),
+]
+CONSTANT_LEVELS = [1.0, 37.3, 255.0, 1000.0, 4095.0, 16383.0, 65535.0]
+
+
+@pytest.mark.parametrize("level", CONSTANT_LEVELS)
+@pytest.mark.parametrize("window", CONSTANT_WINDOWS, ids=lambda w: f"{w[0]}x{w[1]}")
+@pytest.mark.parametrize("taper", ["square", "gaussian"])
+def test_constant_frame_is_reported_as_a_failed_peak(lib, taper, window, level):
+    """A constant window is never correlated, whatever its size, level or taper."""
+    out = _correlate_constant_frame(lib, window, level, taper)
+    assert np.isnan(out["x"]).all() and np.isnan(out["y"]).all(), (
+        f"correlated: x={out['x'].item()}, y={out['y'].item()}, "
+        f"height={out['height'].item()}"
+    )
+    assert out["height"].item() == 0.0
+    assert not out["planes"].any()
+
+
+@pytest.mark.parametrize("peak_finder", ["gauss6", "gauss3"])
 @pytest.mark.parametrize("window_type", ["square", "gaussian"])
-def test_saturated_patch_is_flagged_through_the_correlator(tmp_path, window_type):
-    """End to end: windows inside a saturated block get the failed-peak reason."""
+def test_saturated_patch_is_flagged_through_the_correlator(
+    tmp_path, window_type, peak_finder
+):
+    """End to end: windows inside a saturated block get the failed-peak reason.
+
+    The 3-point fit converges on any plane, so with it a correlated constant window
+    would come out as a valid zero vector; the LM fits happen to fail on that plane.
+    """
     shape = (256, 256)
     pair = _particle_pair(1000.0, shape)
     block = (slice(64, 192), slice(64, 192))
@@ -322,6 +449,7 @@ def test_saturated_patch_is_flagged_through_the_correlator(tmp_path, window_type
                         "overlap": [50],
                         "runs": [1],
                         "window_type": window_type,
+                        "peak_finder": peak_finder,
                     }
                 },
             )
@@ -341,16 +469,7 @@ def test_saturated_patch_is_flagged_through_the_correlator(tmp_path, window_type
     assert inside.sum() > 0
     reason = np.asarray(result.nan_reason)
     assert (reason[inside] == NAN_FIT_FAIL).all(), (
-        f"{window_type}: reasons inside the saturated block {np.unique(reason[inside])}"
+        f"{window_type}, {peak_finder}: reasons inside the saturated block "
+        f"{np.unique(reason[inside])}"
     )
     assert np.asarray(result.nan_mask)[inside].all()
-
-
-@pytest.mark.parametrize("zero_frame", ["A", "B"])
-def test_taper_that_does_not_sum_positive_is_refused(lib, zero_frame):
-    pair = _particle_pair(1000.0)
-    w = _taper("gaussian")
-    zero = np.zeros_like(w)
-    w_a, w_b = (zero, w) if zero_frame == "A" else (w, zero)
-    rc, _ = _correlate(lib, pair, w_a, w_b)
-    assert C_ERROR_NAMES.get(rc, "").startswith("ERROR_BAD_TAPER"), f"code {rc}"

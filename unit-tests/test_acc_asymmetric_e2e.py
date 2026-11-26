@@ -65,13 +65,15 @@ WARP_KERNELS = ("cubic", "lanczos3", "lanczos4")
 # p95 pins of the template's default warp kernel, PIN_FACTOR x the value measured on
 # 23 Nov 2026 (float32 saves, harmonic final infill, weighted window mean removed before
 # the taper), committed seed (worst pair and component for instantaneous, worst
-# component for ensemble) [px]. Only the default kernel is pinned; when the default
+# component for ensemble) [px]. Instantaneous and ensemble std were re-measured on
+# 25 Nov 2026 with the predictor interpolated by Keys a = -0.5 (0.0109 -> 0.0096 and
+# 0.0306 -> 0.0304). Only the default kernel is pinned; when the default
 # changes these must be re-measured, which test_p95_pins_belong_to_the_default_kernel
 # enforces.
 P95_PIN_KERNEL = "lanczos4"
 P95_MEASURED_PX = {
-    "instantaneous": 0.0109,
-    "ensemble/std_128_64_32": 0.0306,
+    "instantaneous": 0.0096,
+    "ensemble/std_128_64_32": 0.0304,
     "ensemble/std32_single16_single16": 0.0505,
 }
 P95_PIN_PX = {k: PIN_FACTOR * v for k, v in P95_MEASURED_PX.items()}

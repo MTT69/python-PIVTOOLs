@@ -12,6 +12,7 @@ Usage:
     python -m pivtools_core.ensemble
 """
 
+import argparse
 import os
 
 from pivtools_core.config import Config
@@ -36,6 +37,7 @@ from dask.distributed import Client
 
 from pivtools_cli.piv.piv_backend.factory import make_correlator_backend
 from pivtools_cli.piv.piv_backend.infilling import fill_masked_predictor
+from pivtools_cli.piv.piv_backend.no_data import mean_over_frames_with_data
 from pivtools_cli.piv.piv_backend.single_pass_accumulator import SinglePassAccumulator
 from pivtools_cli.piv.piv_result import PIVEnsembleResult
 from pivtools_cli.piv.save_results import (
@@ -63,9 +65,10 @@ from pivtools_core.image_handling.load_images import (
 )
 from pivtools_core.run_errors import PairCountError, run_as_script
 from pivtools_core.run_manifest import (
+    ALLOW_CODE_CHANGE_HELP,
     MANIFEST_NAME,
     RunUnit,
-    code_identity,
+    code_version,
     fail_current_unit,
     plan_run_units,
     preflight,
@@ -228,8 +231,13 @@ def process_pass_worker_accumulate(
         del sums_futures  # release the merged warp sums held on the worker
         n_phase_a = image_bg_sums["n_images"]
         _require_all_pairs(n_phase_a, config, f"Phase A of pass {pass_idx + 1}")
-        A_mean = (image_bg_sums["warp_A_sum"] / n_phase_a).astype(np.float32)
-        B_mean = (image_bg_sums["warp_B_sum"] / n_phase_a).astype(np.float32)
+        # Over the frames with data at each pixel: NaN where none has data.
+        A_mean = mean_over_frames_with_data(
+            image_bg_sums["warp_A_sum"], image_bg_sums["warp_A_count"]
+        )
+        B_mean = mean_over_frames_with_data(
+            image_bg_sums["warp_B_sum"], image_bg_sums["warp_B_count"]
+        )
         scattered_mean_images = scatter_unique(client, (A_mean, B_mean), broadcast=True)
         logger.info(f"  Phase A complete: mean images from {n_phase_a} pairs")
 
@@ -383,6 +391,8 @@ def process_pass_worker_accumulate(
     if image_bg_sums is not None:
         final["warp_A_sum"] = image_bg_sums["warp_A_sum"]
         final["warp_B_sum"] = image_bg_sums["warp_B_sum"]
+        final["warp_A_count"] = image_bg_sums["warp_A_count"]
+        final["warp_B_count"] = image_bg_sums["warp_B_count"]
 
     # Report transfer bytes during this pass
     try:
@@ -645,10 +655,10 @@ def run_ensemble_piv(
                 f"Loaded only {n_loaded} passes but need {start_pass_idx} for resume_from_pass={resume_from_pass}"
             )
 
-        # Load previous passes into accumulator
-        # Note: n_images is tracked per-batch, but for resume we use total images from config
-        # The final save combines all passes with their original statistics
-        accumulator.load_previous_passes(loaded_result, config.num_images)
+        # Load previous passes into accumulator. The resumed passes count their own
+        # frame pairs as they accumulate (checked against config.num_frame_pairs);
+        # the final save combines all passes with their original statistics.
+        accumulator.load_previous_passes(loaded_result)
 
         # Extract predictor from last loaded pass
         last_pass = loaded_result.passes[-1]
@@ -859,15 +869,16 @@ def _require_complete_ensemble(output_path: Path) -> None:
         )
 
 
-def main(overwrite: bool = False):
+def main(overwrite: bool = False, allow_code_change: bool = False):
     """Main entry point for ensemble PIV processing.
 
     Every unit (one dataset, one camera) gets a ``run_manifest.json``. Before the
     cluster starts, every unit's output folder is checked and a populated one is
     refused (``RunRefused``), unless ``overwrite`` clears them all first. With
     ``ensemble_piv.resume_from_pass`` a unit resumes only from an unfinished run
-    made with the same processing settings that saved the passes before it. A
-    unit that fails is marked ``failed`` and the other units still run; the run
+    made with the same processing settings that saved the passes before it, and
+    by the same PIVTOOLs version unless ``allow_code_change`` (otherwise
+    ``CodeVersionChanged``, a ``RunRefused``). A unit that fails is marked ``failed`` and the other units still run; the run
     then raises ``RunFailed`` naming every failed unit, so the process exits
     non-zero.
     """
@@ -884,14 +895,15 @@ def main(overwrite: bool = False):
 
     units = plan_run_units(config, "ensemble")
     resume_from_pass = config.ensemble_resume_from_pass
-    code = code_identity()
+    version = code_version()
     decisions = preflight(
         units,
         mode="ensemble",
         resume_from_pass=resume_from_pass,
         overwrite=overwrite,
         num_passes=config.ensemble_num_passes,
-        code=code,
+        version=version,
+        allow_code_change=allow_code_change,
     )
 
     # Set up environment
@@ -1032,7 +1044,7 @@ def main(overwrite: bool = False):
             n_pairs=config.num_frame_pairs,
             run_id=run_timestamp,
             resume_from_pass=resume_from_pass,
-            code=code,
+            version=version,
             save_snapshot=save_snapshot,
             process_unit=process_unit,
             stop_requested=lambda: _shutdown_requested,
@@ -1054,5 +1066,16 @@ def main(overwrite: bool = False):
             print(f"Total elapsed time: {elapsed:.2f} seconds", flush=True)
 
 
+def _script_main() -> None:
+    """The GUI job runner's entry, ``ensemble.py [--allow-code-change]``."""
+    parser = argparse.ArgumentParser(prog="ensemble.py")
+    parser.add_argument(
+        "--allow-code-change",
+        action="store_true",
+        help=ALLOW_CODE_CHANGE_HELP,
+    )
+    main(allow_code_change=parser.parse_args().allow_code_change)
+
+
 if __name__ == "__main__":
-    run_as_script(main)
+    run_as_script(_script_main)

@@ -57,6 +57,10 @@ FRAMES_BEFORE_CANCEL = 3
 # Grid inside both stereo cameras' overlap (centred on the principal point of
 # test_calibration_self_cal's 1600x1200 pair).
 STEREO_GRID = GridSpec(origin_px=(600.0, 450.0), extent_px=(400.0, 300.0))
+# Calibrated results are saved as float32 (MATLAB single): the calibration runs in
+# float64 and the write rounds once, a relative error of at most 2**-24 (about 6e-8).
+# 1e-6 leaves headroom for that rounding and still catches any real scaling error.
+FLOAT32_RTOL = 1e-6
 
 
 def _wait(client, job_id: str) -> dict:
@@ -145,21 +149,33 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
             # x_dir right (col_sign +1), y_dir up (row_sign -1): v flips the image-down y.
             expect_u = k * BASE_UX_PX / ppm / 1000.0 / dt
             expect_v = -k * BASE_UY_PX / ppm / 1000.0 / dt
-            np.testing.assert_allclose(pr["ux"][2], expect_u, rtol=1e-9)
-            np.testing.assert_allclose(pr["uy"][2], expect_v, rtol=1e-9)
+            np.testing.assert_allclose(pr["ux"][2], expect_u, rtol=FLOAT32_RTOL)
+            np.testing.assert_allclose(pr["uy"][2], expect_v, rtol=FLOAT32_RTOL)
             assert pr["ux"][2].shape == pass_shape
+            assert pr["ux"][2].dtype == pr["uy"][2].dtype == np.float32
+            assert pr["ux"][0].dtype == np.float32, "empty passes are float32 too"
             assert pr["b_mask"][2].dtype == np.uint8
 
         coords = _read_struct(out / "coordinates.mat", "coordinates")
         assert coords["x"][0].size == 0
         assert coords["x"][2].shape == pass_shape
+        assert coords["x"][2].dtype == coords["y"][2].dtype == np.float32
+        assert coords["x"][0].dtype == np.float32
 
         er = _read_struct(out / "ensemble_result.mat", "ensemble_result")
         scale = 1.0 / (ppm**2 * dt**2 * 1e6)
-        np.testing.assert_allclose(er["UU"][2], ENSEMBLE_UU_PX2 * scale, rtol=1e-9)
-        np.testing.assert_allclose(er["VV"][2], ENSEMBLE_VV_PX2 * scale, rtol=1e-9)
+        np.testing.assert_allclose(
+            er["UU"][2], ENSEMBLE_UU_PX2 * scale, rtol=FLOAT32_RTOL
+        )
+        np.testing.assert_allclose(
+            er["VV"][2], ENSEMBLE_VV_PX2 * scale, rtol=FLOAT32_RTOL
+        )
         # The y flip (row_sign -1) negates the cross term.
-        np.testing.assert_allclose(er["UV"][2], -ENSEMBLE_UV_PX2 * scale, rtol=1e-9)
+        np.testing.assert_allclose(
+            er["UV"][2], -ENSEMBLE_UV_PX2 * scale, rtol=FLOAT32_RTOL
+        )
+        for name in er.dtype.names:
+            assert all(v.dtype == np.float32 for v in er[name]), name
 
 
 def test_scale_factor_apply_stamps_every_unit_once(chain):
@@ -253,3 +269,8 @@ def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypat
     pr = _read_struct(out / "00001.mat", "piv_result")
     assert {"ux", "uy", "uz", "b_mask"} <= set(pr.dtype.names)
     assert np.isfinite(np.asarray(pr["ux"][-1], dtype=float)).any()
+    for name in ("ux", "uy", "uz"):
+        assert all(v.dtype == np.float32 for v in pr[name]), name
+    coords = _read_struct(out / "coordinates.mat", "coordinates")
+    assert all(v.dtype == np.float32 for v in coords["x"])
+    assert all(v.dtype == np.float32 for v in coords["y"])

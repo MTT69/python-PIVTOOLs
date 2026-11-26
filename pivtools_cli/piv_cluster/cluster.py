@@ -35,6 +35,13 @@ LOOPBACK_ANY_PORT = "127.0.0.1:0"
 # first worker before any task is submitted, so the queue wait is not counted.
 NO_WORKERS_TIMEOUT = "5m"
 
+# How long the scheduler waits for a worker's heartbeat before removing it as
+# dead. Long C calls (correlation, warp, k-space fit) release the GIL through
+# ctypes, so the worker's heartbeat keeps running through them; five minutes is
+# distributed's own default, set here so the scheduler of both cluster types runs
+# with it explicitly.
+WORKER_TTL = "5m"
+
 # Teardown timings carried over from the runners' shutdown blocks. Each close
 # gets a bounded wait so a hung scheduler cannot hold the process open, and the
 # pauses let workers and Tornado's async callbacks finish before the next step,
@@ -142,7 +149,10 @@ def make_cluster(
         # The scheduler runs in this process and reads its settings from
         # dask.config when it is built; LocalCluster's config= reaches workers only.
         with dask.config.set(
-            {"distributed.scheduler.no-workers-timeout": NO_WORKERS_TIMEOUT}
+            {
+                "distributed.scheduler.no-workers-timeout": NO_WORKERS_TIMEOUT,
+                "distributed.scheduler.worker-ttl": WORKER_TTL,
+            }
         ):
             cluster = LocalCluster(
                 n_workers=config.dask_workers_per_node,
@@ -153,9 +163,6 @@ def make_cluster(
                 silence_logs=logging.WARNING,
                 config={
                     "distributed.worker.profile.enabled": False,
-                    # Increase heartbeat tolerance for long-running C calls
-                    # that block the worker thread (e.g., dense PIV passes with 700+ windows)
-                    "distributed.scheduler.worker-ttl": "30m",  # Default: 60s
                     "distributed.worker.heartbeat": "5s",  # Default: 1s
                     "distributed.comm.timeouts.connect": "60s",  # Default: 30s
                     "distributed.comm.timeouts.tcp": "600s",  # Default: 30s
@@ -173,10 +180,10 @@ def make_cluster(
 
         import dask
 
-        # Set heartbeat tolerance for long-running C calls on SLURM too
+        # The Slurm scheduler also runs in this process, built by SLURMCluster.
         dask.config.set(
             {
-                "distributed.scheduler.worker-ttl": "30m",
+                "distributed.scheduler.worker-ttl": WORKER_TTL,
                 "distributed.worker.heartbeat": "5s",
                 "distributed.comm.timeouts.connect": "60s",
                 "distributed.comm.timeouts.tcp": "600s",

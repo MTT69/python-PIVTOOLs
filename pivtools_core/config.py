@@ -6,9 +6,11 @@ import tempfile
 import threading
 import time
 from pathlib import Path
-from typing import TYPE_CHECKING, List, Optional, Tuple
+from typing import TYPE_CHECKING, Any, List, Optional, Tuple
 
 import yaml
+
+from .image_handling.path_utils import CONTAINER_IMAGE_TYPES
 
 if TYPE_CHECKING:
     from .image_handling.readers.pivraw_reader import PivrawAlignment
@@ -72,8 +74,102 @@ WINDOW_TYPES = ("square", "gaussian")
 WARP_KERNEL_MODES = {"cubic": 0, "lanczos3": 1, "lanczos4": 2}
 WARP_KERNEL_DEFAULT = "lanczos4"
 
+# Preprocessing filter types (``filters[*].type``). Temporal filters work across
+# the frames of a batch; spatial filters work frame by frame. Single source of
+# truth for the config check and the filter pipeline (processing/dask_pipeline.py).
+TEMPORAL_FILTER_TYPES = ("time", "pod")
+SPATIAL_FILTER_TYPES = (
+    "gaussian",
+    "median",
+    "norm",
+    "maxnorm",
+    "norm2",
+    "ssmin",
+    "meannorm",
+    "lmax",
+    "invert",
+    "clahe",
+)
+FILTER_TYPES = TEMPORAL_FILTER_TYPES + SPATIAL_FILTER_TYPES
+
+# Outlier tests ({,ensemble_}outlier_detection.methods[*].type). Single source of
+# truth for the config check and the dispatcher (piv_backend/outlier_detection.py).
+OUTLIER_METHODS = ("peak_mag", "median_2d", "sigma", "div_vort")
+
 # Environment variable the GUI's PIV runner sets to choose a job's datasets.
 ACTIVE_PATHS_ENV = "PIV_ACTIVE_PATHS"
+
+# Enumerated options PIVTOOLs defines, accepted in any capitalisation. Each value is
+# lower-cased once, when the config file is read (:func:`_fold_option_case`), so the
+# checks and dispatches downstream compare lower-case names only. Free text (paths,
+# colour maps, Slurm names) keeps its case: those names are case-sensitive elsewhere.
+# Keys holding one name:
+_CASE_FOLDED_NAMES = (
+    ("images", "image_type"),
+    ("instantaneous_piv", "window_type"),
+    ("instantaneous_piv", "image_warp_interpolation"),
+    ("instantaneous_piv", "peak_finder"),
+    ("instantaneous_piv", "peak_fit_impl"),
+    ("instantaneous_piv", "save_mode"),
+    ("ensemble_piv", "window_type"),
+    ("ensemble_piv", "image_warp_interpolation"),
+    ("ensemble_piv", "background_subtraction_method"),
+    ("ensemble_piv", "fit_method"),
+    ("ensemble_piv", "kspace_shape"),
+    ("ensemble_piv", "kspace_floor"),
+    ("processing", "cluster_type"),
+    ("processing", "backend"),
+    ("masking", "mode"),
+    ("masking", "predictor_fill"),
+    ("calibration", "active"),
+    ("infilling", "mid_pass", "method"),
+    ("infilling", "final_pass", "method"),
+    ("ensemble_infilling", "mid_pass", "method"),
+    ("ensemble_infilling", "final_pass", "method"),
+)
+# Keys holding a list of names (one ensemble correlation type per pass):
+_CASE_FOLDED_NAME_LISTS = (("ensemble_piv", "type"),)
+# Keys holding a list of blocks, each naming its kind in ``type``:
+_CASE_FOLDED_TYPE_LISTS = (
+    ("filters",),
+    ("outlier_detection", "methods"),
+    ("ensemble_outlier_detection", "methods"),
+)
+
+
+def _lookup(data: dict, path: Tuple[str, ...]) -> Tuple[Optional[dict], str]:
+    """The mapping holding ``path``'s last key, and that key.
+
+    The mapping is None when a section on the way is absent or not a mapping: the
+    Config property that reads the key then applies its default or its own check.
+    """
+    node: Any = data
+    for part in path[:-1]:
+        node = node.get(part) if isinstance(node, dict) else None
+    return (node if isinstance(node, dict) else None), path[-1]
+
+
+def _fold_option_case(data: dict) -> None:
+    """Lower-case, in place, every enumerated option name in a config mapping.
+
+    Covers the keys in ``_CASE_FOLDED_NAMES``, ``_CASE_FOLDED_NAME_LISTS`` and
+    ``_CASE_FOLDED_TYPE_LISTS``. Only strings change; a value of another type is
+    left for its property to refuse, naming the key.
+    """
+    for path in _CASE_FOLDED_NAMES:
+        parent, key = _lookup(data, path)
+        if parent is not None and isinstance(parent.get(key), str):
+            parent[key] = parent[key].lower()
+    for path in _CASE_FOLDED_NAME_LISTS:
+        parent, key = _lookup(data, path)
+        if parent is not None and isinstance(parent.get(key), list):
+            parent[key] = [v.lower() if isinstance(v, str) else v for v in parent[key]]
+    for path in _CASE_FOLDED_TYPE_LISTS:
+        parent, key = _lookup(data, path)
+        blocks = parent.get(key) if parent is not None else None
+        for block in blocks if isinstance(blocks, list) else ():
+            if isinstance(block, dict) and isinstance(block.get("type"), str):
+                block["type"] = block["type"].lower()
 
 
 def _dataset_number(entry: object) -> Optional[int]:
@@ -108,7 +204,7 @@ def _checked_infill_pass(raw: dict, where: str, default_method: str) -> dict:
     Raises
     ------
     ValueError
-        If the method is not one of ``INFILL_METHODS`` (exact, case-sensitive),
+        If the method is not one of ``INFILL_METHODS`` (lower-cased at config read),
         naming the key and the allowed values.
     """
     block = {"method": default_method, "parameters": {}, **raw}
@@ -120,6 +216,26 @@ def _checked_infill_pass(raw: dict, where: str, default_method: str) -> dict:
             "final-pass default."
         )
     return block
+
+
+def _checked_outlier_methods(data: dict, section: str) -> list:
+    """``<section>.methods``, each entry a block whose ``type`` is in ``OUTLIER_METHODS``.
+
+    Raises
+    ------
+    ValueError
+        An entry that is not a mapping or names another type, naming the entry and
+        the allowed types.
+    """
+    methods = (data.get(section) or {}).get("methods") or []
+    for idx, block in enumerate(methods):
+        kind = block.get("type") if isinstance(block, dict) else None
+        if kind not in OUTLIER_METHODS:
+            raise ValueError(
+                f"Invalid {section}.methods[{idx}].type {kind!r}. Must be one of "
+                f"{OUTLIER_METHODS}."
+            )
+    return methods
 
 
 def _checked_window_type(name: str, section: str) -> str:
@@ -234,6 +350,7 @@ class Config:
             self.data = yaml.safe_load(f)
         if self.data is None:
             self.data = {}
+        _fold_option_case(self.data)
 
         # Auto-detected (H, W) per camera number. Cameras on one rig can differ
         # in sensor size or rotation, so there is no single image shape.
@@ -546,7 +663,7 @@ class Config:
             return False
 
         # Only .set, .cine and .pivraw are true multi-timestamp containers
-        return image_type in ("cine", "pivraw", "lavision_set")
+        return image_type in CONTAINER_IMAGE_TYPES
 
     @property
     def is_single_camera_container(self) -> bool:
@@ -1320,9 +1437,24 @@ class Config:
         return self.data.get("pre_procesing", {}).get("filter_type", None)
 
     @property
-    def filters(self):
-        # Returns the list of filter dicts from config.yaml
-        return self.data.get("filters", [])
+    def filters(self) -> list:
+        """The preprocessing filter blocks (``filters``), in the order they run.
+
+        Raises
+        ------
+        ValueError
+            An entry that is not a mapping, or whose ``type`` is not one of
+            ``FILTER_TYPES``, naming the entry and the allowed types.
+        """
+        filters = self.data.get("filters") or []
+        for idx, spec in enumerate(filters):
+            kind = spec.get("type") if isinstance(spec, dict) else None
+            if kind not in FILTER_TYPES:
+                raise ValueError(
+                    f"Invalid filters[{idx}].type {kind!r}. Must be one of "
+                    f"{FILTER_TYPES}."
+                )
+        return filters
 
     @property
     def gain_normalisation(self) -> bool:
@@ -1925,7 +2057,7 @@ class Config:
     @property
     def backend(self):
         """Return processing backend ('cpu' or 'gpu')."""
-        return self.data.get("processing", {}).get("backend", "cpu").lower()
+        return self.data.get("processing", {}).get("backend", "cpu")
 
     @property
     def num_passes(self):
@@ -2086,8 +2218,8 @@ class Config:
     @property
     def peak_finder(self):
         """Return peak finder method (converted to numeric code)."""
-        peak_finder = (
-            self.data.get("instantaneous_piv", {}).get("peak_finder", "gauss6").lower()
+        peak_finder = self.data.get("instantaneous_piv", {}).get(
+            "peak_finder", "gauss6"
         )
         if peak_finder == "gauss3":
             return 3
@@ -2114,7 +2246,7 @@ class Config:
         raises with instructions to set 'scalar' (no silent fallback). gauss3
         and multi-peak fits always use the scalar path regardless.
         """
-        v = self.data.get("instantaneous_piv", {}).get("peak_fit_impl", "batch").lower()
+        v = self.data.get("instantaneous_piv", {}).get("peak_fit_impl", "batch")
         if v not in ("scalar", "batch"):
             raise ValueError(
                 f"Invalid peak_fit_impl: {v}. Must be 'scalar' or 'batch'."
@@ -2198,25 +2330,6 @@ class Config:
         """
         name = self.data.get("ensemble_piv", {}).get("window_type", "square")
         return _checked_window_type(name, "ensemble_piv")
-
-    @property
-    def ensemble_peak_finder(self):
-        """Return peak finder method for ensemble PIV (converted to numeric code)."""
-        peak_finder = (
-            self.data.get("ensemble_piv", {}).get("peak_finder", "gauss6").lower()
-        )
-        if peak_finder == "gauss3":
-            return 3
-        elif peak_finder == "gauss4":
-            return 4
-        elif peak_finder == "gauss5":
-            return 5
-        elif peak_finder == "gauss6":
-            return 6
-        else:
-            raise ValueError(
-                f"Invalid ensemble peak_finder: {peak_finder}. Must be 'gauss3', 'gauss4', 'gauss5', or 'gauss6'."
-            )
 
     @property
     def ensemble_sum_window(self):
@@ -2711,9 +2824,12 @@ class Config:
         return self.data.get("outlier_detection", {}).get("enabled", True)
 
     @property
-    def outlier_detection_methods(self):
-        """Return list of outlier detection methods with their parameters."""
-        return self.data.get("outlier_detection", {}).get("methods", [])
+    def outlier_detection_methods(self) -> list:
+        """The instantaneous outlier tests, each a block naming its ``type``.
+
+        Raises ValueError on a type not in ``OUTLIER_METHODS``.
+        """
+        return _checked_outlier_methods(self.data, "outlier_detection")
 
     @property
     def infilling_mid_pass(self) -> dict:
@@ -2744,8 +2860,11 @@ class Config:
 
     @property
     def ensemble_outlier_detection_methods(self) -> list:
-        """Return list of ensemble outlier detection methods with their parameters."""
-        return self.data.get("ensemble_outlier_detection", {}).get("methods", [])
+        """The ensemble outlier tests, each a block naming its ``type``.
+
+        Raises ValueError on a type not in ``OUTLIER_METHODS``.
+        """
+        return _checked_outlier_methods(self.data, "ensemble_outlier_detection")
 
     @property
     def ensemble_infilling_mid_pass(self) -> dict:
@@ -3106,23 +3225,25 @@ class Config:
             )
         return method
 
-    @property
-    def mask_threshold(self):
-        """
-        Return mask threshold for vector masking.
+    def validate_masking(self) -> None:
+        """Refuse the removed ``masking.mask_threshold`` key.
 
-        This threshold determines when a vector is masked based on the fraction
-        of masked pixels within its interrogation window:
-        - 0.0: mask vector if any pixel in window is masked
-        - 0.01: mask vector if >1% of pixels in window are masked (default)
-        - 1.0: only mask vector if all pixels in window are masked
+        A vector is masked only when its window centre lies under the mask; every
+        other window is correlated with its masked pixels as no data, and one with
+        more than a quarter of its pixels missing is dropped. No threshold is read.
 
-        Returns
-        -------
-        float
-            Threshold value between 0.0 and 1.0
+        Raises
+        ------
+        ValueError
+            If ``masking.mask_threshold`` is present, naming the key.
         """
-        return self.data.get("masking", {}).get("mask_threshold", 0.01)
+        if "mask_threshold" in self.data.get("masking", {}):
+            raise ValueError(
+                "masking.mask_threshold was removed: a vector is masked only when "
+                "its window centre lies under the mask, and a window with more than "
+                "a quarter of its pixels masked or outside the frame is dropped "
+                "(NaN reason 7). Delete the key from the config."
+            )
 
     def get_mask_path(self, camera_num: int, source_path_idx: int = 0):
         """
@@ -3562,9 +3683,7 @@ class Config:
 
     @property
     def cluster_type(self):
-        cluster_type = (
-            self.data.get("processing", {}).get("cluster_type", "local").lower()
-        )
+        cluster_type = self.data.get("processing", {}).get("cluster_type", "local")
         if cluster_type not in ["local", "slurm"]:
             raise ValueError("cluster_type must be 'local' or 'slurm'")
         return cluster_type

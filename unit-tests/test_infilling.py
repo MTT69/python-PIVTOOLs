@@ -7,7 +7,6 @@ are deliberately duplicated here, not imported, so a change to production maths
 cannot silently move the reference with it.
 """
 
-import cv2
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -25,6 +24,7 @@ from pivtools_cli.piv.piv_backend.infilling import (
     infill_nearest,
     infill_rbf_local,
 )
+from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
 
 # 16x96 windows at 50 % overlap: the retro_tbl geometry that motivated the change.
 RECT_PITCH = (8.0, 48.0)
@@ -328,7 +328,7 @@ def test_fill_masked_predictor_shapes_dtype_and_none():
 
 
 def _predictor_through_warp_chain(field, upsample=4):
-    """Edge-pad, Gaussian-smooth and bicubic-remap one channel, as the predictor is."""
+    """Edge-pad, Gaussian-smooth and Keys-remap one channel, as the predictor is."""
     pad = 2
     p = np.pad(field, pad, mode="edge")
     p = gaussian_filter(p, sigma=1.0, mode="nearest")
@@ -336,9 +336,7 @@ def _predictor_through_warp_chain(field, upsample=4):
     yq = np.linspace(0, ny - 1, (ny - 1) * upsample + 1) + pad
     xq = np.linspace(0, nx - 1, (nx - 1) * upsample + 1) + pad
     mx, my = np.meshgrid(xq.astype(np.float32), yq.astype(np.float32))
-    return cv2.remap(
-        p.astype(np.float32), mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
-    )
+    return keys_remap(p.astype(np.float32), mx, my)
 
 
 def test_predictor_fill_removes_mask_edge_bias(make_figures, output_dir):
@@ -371,7 +369,7 @@ def test_predictor_fill_removes_mask_edge_bias(make_figures, output_dir):
             ax.plot(x, b, label=f"predictor_fill = {method}")
         ax.axvspan(-0.5, 1.5, color="0.85", label="masked windows")
         ax.set_xlabel("window column")
-        ax.set_ylabel("predictor ux bias after pad + smooth + bicubic remap [px]")
+        ax.set_ylabel("predictor ux bias after pad + smooth + Keys remap [px]")
         ax.set_title("Masked-window zeros leak into the predictor; filling removes it")
         ax.legend()
         ax.grid(alpha=0.3)

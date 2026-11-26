@@ -18,6 +18,9 @@ Code  Stage                   Meaning
   3   Post-fit validation     Displacement > 3/4 window
   5   Post-fit validation     Negative variance
   6   Displacement check      Displacement > 3/4 window (in accumulator)
+  7   Pre-fitting             Too little data: over a quarter of the window
+                              outside the frame or under the mask, or a lag of
+                              the stored plane with no valid pixel pair
  10   Outlier detection       Velocity outlier (median test)
  11   Outlier detection       Stress outlier (median test / realizability violation)
 
@@ -36,8 +39,13 @@ import numpy as np
 from dask.distributed import Client
 
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
+from pivtools_cli.piv.piv_backend.cpu_ensemble import _require_c_success
 from pivtools_cli.piv.piv_backend.infilling import apply_infilling
-from pivtools_cli.piv.piv_backend.nan_reason_codes import summarise_reasons
+from pivtools_cli.piv.piv_backend.nan_reason_codes import NAN_NO_DATA, summarise_reasons
+from pivtools_cli.piv.piv_backend.no_data import (
+    MAX_MISSING_FRACTION,
+    mean_over_frames_with_data,
+)
 from pivtools_cli.piv.piv_backend.outlier_detection import apply_outlier_detection
 from pivtools_cli.piv.piv_result import PIVEnsemblePassResult, PIVEnsembleResult
 from pivtools_cli.processing.unique_scatter import scatter_unique
@@ -61,6 +69,8 @@ ENSEMBLE_NAN_REASON_LABELS: dict[int, str] = {
     3: "fitted displacement > 3/4 window",
     5: "negative variance",
     6: "displacement > 3/4 window",
+    7: "too little data (over a quarter of the window outside the frame or under "
+    "the mask)",
     10: "velocity outlier",
     11: "stress outlier",
 }
@@ -133,6 +143,111 @@ def _zero_plane_means(
     planes = flat.reshape(n_windows, corr_size[0], corr_size[1])
     planes = planes - planes.mean(axis=(1, 2), keepdims=True)
     return planes.reshape(-1).astype(flat.dtype, copy=False)
+
+
+def _common_validity(
+    count_a: np.ndarray, count_b: np.ndarray, n_pairs: int, pass_idx: int
+) -> np.ndarray:
+    """The (H, W) map of pixels with data in both frames of every pair of a pass.
+
+    Every pair of a pass is warped by the same predictor and the mask is fixed,
+    so a pixel has data in all pairs or in none: its count is ``n_pairs`` or 0.
+
+    Raises
+    ------
+    ValueError
+        If a pixel has data in some pairs and not in others, naming the pass.
+    """
+    partial = ((count_a > 0) & (count_a < n_pairs)) | (
+        (count_b > 0) & (count_b < n_pairs)
+    )
+    if partial.any():
+        raise ValueError(
+            f"Pass {pass_idx + 1}: {int(partial.sum())} pixels have data in some "
+            f"of the {n_pairs} image pairs and not in others. Pixels without data "
+            "(outside the frame after the warp, or under the mask) must be the same "
+            "in every pair of a pass; a non-finite value in the preprocessed "
+            "images would break this."
+        )
+    return (count_a == n_pairs) & (count_b == n_pairs)
+
+
+def _window_origins(win_ctrs: np.ndarray, n: int) -> np.ndarray:
+    """First pixel of each window along one axis, placed as the C ensemble
+    correlator places it: floor(c - (n - 1) / 2 + 0.5) on the float32 centre, in
+    float32 arithmetic (it receives float32 centres)."""
+    c = np.asarray(win_ctrs, np.float32)
+    return np.floor(c - np.float32((n - 1) / 2) + np.float32(0.5)).astype(int)
+
+
+def _block_missing_counts(
+    valid: np.ndarray, rows0: np.ndarray, cols0: np.ndarray, size: tuple[int, int]
+) -> np.ndarray:
+    """Pixels without data in each block [r0, r0 + size) x [c0, c0 + size).
+
+    Every block must lie inside ``valid``.
+    """
+    missing = np.pad((~valid).astype(np.int64).cumsum(0).cumsum(1), ((1, 0), (1, 0)))
+    r0, c0 = np.asarray(rows0), np.asarray(cols0)
+    r1, c1 = r0 + size[0], c0 + size[1]
+    H, W = valid.shape
+    if r0.min() < 0 or c0.min() < 0 or r1.max() > H or c1.max() > W:
+        raise ValueError("a window reaches outside the frame")
+    return (
+        missing[np.ix_(r1, c1)]
+        - missing[np.ix_(r0, c1)]
+        - missing[np.ix_(r1, c0)]
+        + missing[np.ix_(r0, c0)]
+    )
+
+
+def _window_missing_counts(
+    valid: np.ndarray,
+    win_ctrs_x: np.ndarray,
+    win_ctrs_y: np.ndarray,
+    win_size: tuple[int, int],
+) -> np.ndarray:
+    """Pixels without data in each window, cut as the C correlator cuts windows
+    (placed by ``_window_origins``); every window must lie inside the frame."""
+    return _block_missing_counts(
+        valid,
+        _window_origins(win_ctrs_y, win_size[0]),
+        _window_origins(win_ctrs_x, win_size[1]),
+        win_size,
+    )
+
+
+def _support_envelope(
+    weight_first: np.ndarray,
+    weight_second: np.ndarray,
+    valid: np.ndarray,
+    corr_size: tuple[int, int],
+) -> Optional[np.ndarray]:
+    """Pair-count envelope of one window with pixels without data.
+
+    The generalisation of ``_linear_pair_envelope`` to the window's common support:
+    with s1 = weight_first * valid and s2 = weight_second * valid,
+    E(tau) = sum_x s1(x + tau) s2(x), normalised to 1 at zero lag and cropped to
+    ``corr_size`` with zero lag at ``corr_size // 2``. For an AB plane pass the
+    frame-B weight first (the correlation's own orientation: B shifted against A).
+    Returns None when a lag of the stored plane pairs no valid pixel (its count
+    stays below half the smallest single-pair weight of the two supports, far
+    above the float64 FFT round-off): the plane cannot be divided there.
+    """
+    s1 = np.asarray(weight_first, np.float64) * valid
+    s2 = np.asarray(weight_second, np.float64) * valid
+    h, w = s1.shape
+    ch, cw = corr_size
+    f1 = np.fft.fft2(s1, s=(2 * h, 2 * w))
+    f2 = np.fft.fft2(s2, s=(2 * h, 2 * w))
+    full = np.fft.fftshift(np.fft.ifft2(f1 * np.conj(f2)).real)
+    count = full[h - ch // 2 : h - ch // 2 + ch, w - cw // 2 : w - cw // 2 + cw]
+    w1 = np.asarray(weight_first)
+    w2 = np.asarray(weight_second)
+    no_pair = 0.5 * float(np.min(w1[w1 > 0])) * float(np.min(w2[w2 > 0]))
+    if np.any(count < no_pair):
+        return None
+    return count / count[ch // 2, cw // 2]
 
 
 class SinglePassAccumulator:
@@ -247,6 +362,9 @@ class SinglePassAccumulator:
                     # Running sums for mean computation
                     "sum_warp_A": np.zeros((H, W), dtype=np.float32),
                     "sum_warp_B": np.zeros((H, W), dtype=np.float32),
+                    # Per-pixel count of the pairs with data there
+                    "count_warp_A": np.zeros((H, W), dtype=np.int32),
+                    "count_warp_B": np.zeros((H, W), dtype=np.int32),
                     # Running correlation plane sums (THREE planes for stacked Gaussian)
                     "sum_corr_AA": np.zeros(plane_size, dtype=np.float32),
                     "sum_corr_BB": np.zeros(plane_size, dtype=np.float32),
@@ -281,9 +399,7 @@ class SinglePassAccumulator:
         """Clear profile data for a new profiling run."""
         self.profile_data = {}
 
-    def load_previous_passes(
-        self, ensemble_result: PIVEnsembleResult, n_images: int
-    ) -> None:
+    def load_previous_passes(self, ensemble_result: PIVEnsembleResult) -> None:
         """
         Load previous passes from existing ensemble result for resume functionality.
 
@@ -294,17 +410,11 @@ class SinglePassAccumulator:
         ----------
         ensemble_result : PIVEnsembleResult
             Loaded ensemble result containing completed passes
-        n_images : int
-            Number of images used to generate the loaded result
-            (kept for API compatibility but not used - each pass counts its own images)
         """
-        # NOTE: Do NOT set self.n_images here! Each pass should count its own images
+        # NOTE: Do NOT set self.n_images here! Each pass counts its own frame pairs
         # via accumulate_batch(). Setting it here causes double-counting when resuming.
         self.passes_results = list(ensemble_result.passes)
-        logging.info(
-            f"Loaded {len(self.passes_results)} previous passes for resume "
-            f"(n_images={n_images})"
-        )
+        logging.info(f"Loaded {len(self.passes_results)} previous passes for resume")
 
     def accumulate_batch(self, batch_result: dict, pass_idx: int):
         """
@@ -326,6 +436,8 @@ class SinglePassAccumulator:
         )
         pass_data["sum_warp_A"] += batch_result["warp_A_sum"]
         pass_data["sum_warp_B"] += batch_result["warp_B_sum"]
+        pass_data["count_warp_A"] += batch_result["warp_A_count"]
+        pass_data["count_warp_B"] += batch_result["warp_B_count"]
 
         # Accumulate correlation planes (NO averaging yet)
         pass_data["sum_corr_AA"] += batch_result["corr_AA_sum"].reshape(-1)
@@ -365,6 +477,108 @@ class SinglePassAccumulator:
             )
 
         self.n_images += batch_result["n_images"]
+
+    def _no_data_windows(
+        self,
+        pass_idx: int,
+        pixel_valid: np.ndarray,
+        win_size: tuple[int, int],
+        corr_size: tuple[int, int],
+        envelopes: bool,
+    ) -> tuple[dict[int, tuple[np.ndarray, np.ndarray]], np.ndarray]:
+        """Windows of a pass that have pixels without data.
+
+        A window with more than ``MAX_MISSING_FRACTION`` of its pixels missing is
+        dropped (reason 7). In single mode the count is over the frame-A window
+        (``window_size``, the particles that define the vector) inside the sum
+        window; the zero-filled single-mode padding counts as data.
+
+        With ``envelopes`` (the envelope divide is on), every other window with a
+        missing pixel in its correlated support gets the envelopes of its own
+        support, for its AA/BB and its AB planes (standard: both W * W; single:
+        B * B and B against A); a window whose envelope has a stored-plane lag
+        that pairs no valid pixel cannot be divided there and is dropped too.
+
+        Returns
+        -------
+        support_env : dict of int to (ndarray, ndarray)
+            Flat window index to (auto envelope, AB envelope).
+        drop : ndarray of bool, shape (n_windows,)
+            Windows dropped for missing data. Masked windows are neither.
+        """
+        from pivtools_core.window_utils import (
+            compute_padding_for_single_mode,
+            compute_window_centers,
+            compute_window_centers_single_mode,
+        )
+
+        overlap = self.config.ensemble_overlaps[pass_idx]
+        if self.config.ensemble_type[pass_idx] == "single":
+            sum_window = tuple(self.config.ensemble_sum_window)
+            grid = compute_window_centers_single_mode(
+                image_shape=self.image_shape,
+                window_size=win_size,
+                sum_window=sum_window,
+                overlap=overlap,
+                validate=True,
+            )
+            pt, pb, pl, pr = compute_padding_for_single_mode(win_size, sum_window)
+            # The correlator works in the padded frame, whose zero fill is data.
+            valid = np.pad(pixel_valid, ((pt, pb), (pl, pr)), constant_values=True)
+            # Sum windows placed as the C correlator places them, from the
+            # padded-frame centres it receives as float32.
+            rows0 = _window_origins(grid.win_ctrs_y, sum_window[0])
+            cols0 = _window_origins(grid.win_ctrs_x, sum_window[1])
+            support = sum_window
+            weight_a = CrossCorrelator._window_weight_fun(
+                win_size, "singlepix", sum_window
+            )
+            weight_b = CrossCorrelator._window_weight_fun(
+                sum_window, "bsingle", sum_window
+            )
+            # The frame-A block inside each sum window (singlepix placement).
+            a_rows0 = rows0 + int(np.ceil((sum_window[0] - win_size[0]) / 2))
+            a_cols0 = cols0 + int(np.ceil((sum_window[1] - win_size[1]) / 2))
+            missing_a = _block_missing_counts(valid, a_rows0, a_cols0, win_size)
+        else:
+            grid = compute_window_centers(
+                image_shape=self.image_shape,
+                window_size=win_size,
+                overlap=overlap,
+                validate=True,
+            )
+            valid = pixel_valid
+            rows0 = _window_origins(grid.win_ctrs_y, win_size[0])
+            cols0 = _window_origins(grid.win_ctrs_x, win_size[1])
+            support = win_size
+            weight_a = weight_b = CrossCorrelator._window_weight_fun(
+                win_size, self.config.ensemble_window_type
+            )
+            missing_a = _block_missing_counts(valid, rows0, cols0, win_size)
+        missing_a = missing_a.ravel()
+        if self.vector_masks and pass_idx < len(self.vector_masks):
+            masked = np.asarray(self.vector_masks[pass_idx], bool).ravel()
+        else:
+            masked = np.zeros(missing_a.size, dtype=bool)
+        max_missing = int(np.floor(MAX_MISSING_FRACTION * win_size[0] * win_size[1]))
+        drop = (missing_a > max_missing) & ~masked
+        support_env: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+        if not envelopes:
+            return support_env, drop
+        missing_support = _block_missing_counts(valid, rows0, cols0, support).ravel()
+        n_win_x = len(cols0)
+        for k in np.flatnonzero((missing_support > 0) & ~drop & ~masked):
+            j, i = divmod(int(k), n_win_x)
+            block = valid[
+                rows0[j] : rows0[j] + support[0], cols0[i] : cols0[i] + support[1]
+            ]
+            env_auto = _support_envelope(weight_b, weight_b, block, corr_size)
+            env_ab = _support_envelope(weight_b, weight_a, block, corr_size)
+            if env_auto is None or env_ab is None:
+                drop[k] = True
+            else:
+                support_env[int(k)] = (env_auto, env_ab)
+        return support_env, drop
 
     def _correlate_mean_images(
         self,
@@ -486,7 +700,7 @@ class SinglePassAccumulator:
             np.float32
         )
 
-        correlator.lib.bulkxcorr2d_accumulate_triple(
+        error_code = correlator.lib.bulkxcorr2d_accumulate_triple(
             A_mean_stack,
             B_mean_stack,
             b_mask,
@@ -509,6 +723,7 @@ class SinglePassAccumulator:
             correl_AA_bg,
             correl_BB_bg,
         )
+        _require_c_success(error_code, pass_idx)
         logging.debug(
             f"Pass {pass_idx}: AA_bg after bulkxcorr2d_accumulate_triple: [{correl_AA_bg.min():.3e}, {correl_AA_bg.max():.3e}]"
         )
@@ -574,9 +789,17 @@ class SinglePassAccumulator:
         skip_bg_subtraction = self.config.ensemble_skip_background_subtraction
 
         with self._profile_section(pass_idx, "mean_computation"):
-            # Step 1: Compute mean warped images (always needed for diagnostics/metadata)
-            A_mean = pass_data["sum_warp_A"] / N
-            B_mean = pass_data["sum_warp_B"] / N
+            # Step 1: Compute mean warped images (always needed for diagnostics/metadata),
+            # each pixel over the pairs with data there (NaN where none has).
+            A_mean = mean_over_frames_with_data(
+                pass_data["sum_warp_A"], pass_data["count_warp_A"]
+            )
+            B_mean = mean_over_frames_with_data(
+                pass_data["sum_warp_B"], pass_data["count_warp_B"]
+            )
+            pixel_valid = _common_validity(
+                pass_data["count_warp_A"], pass_data["count_warp_B"], N, pass_idx
+            )
 
             # Step 2: Compute average correlation planes
             R_AA_raw = pass_data["sum_corr_AA"] / N
@@ -741,15 +964,47 @@ class SinglePassAccumulator:
                 env_ab = env_auto
             # env_auto/env_ab and the weights above are computed regardless of the
             # toggle: the coloured floor (weight_B) and the plane sidecar need them.
+            # Windows with pixels without data: over a quarter of the window
+            # missing (single mode: of the frame-A window) drops the window
+            # (reason 7, not fitted). With the envelope divide on, every other such
+            # window's planes carry the envelopes of its own support, divided out in
+            # place of the full-window ones (and a stored-plane lag with no valid
+            # pixel pair drops the window: it cannot be divided there).
             envelope_divide = self.config.ensemble_envelope_divide
+            no_data_drop = np.zeros(total_windows, dtype=bool)
+            support_env: dict[int, tuple[np.ndarray, np.ndarray]] = {}
+            if not pixel_valid.all():
+                support_env, no_data_drop = self._no_data_windows(
+                    pass_idx,
+                    pixel_valid,
+                    tuple(win_size),
+                    corr_size,
+                    envelopes=envelope_divide,
+                )
+                logging.info(
+                    f"Pass {pass_idx + 1}: {int(no_data_drop.sum())} windows dropped "
+                    f"for missing data; {len(support_env)} divided by the envelope of "
+                    "their own support"
+                )
             if envelope_divide:
                 env_auto_f32 = env_auto.astype(np.float32)[None, :, :]
                 env_ab_f32 = env_ab.astype(np.float32)[None, :, :]
                 # E(0)=1 so the peak/center (and norm_factors below) are unchanged;
                 # only the off-peak floor is affected.
-                AA_3d /= env_auto_f32
-                BB_3d /= env_auto_f32
-                AB_3d /= env_ab_f32
+                if support_env:
+                    full_support = np.ones(total_windows, dtype=bool)
+                    full_support[list(support_env)] = False
+                    AA_3d[full_support] /= env_auto_f32
+                    BB_3d[full_support] /= env_auto_f32
+                    AB_3d[full_support] /= env_ab_f32
+                    for k, (env_auto_k, env_ab_k) in support_env.items():
+                        AA_3d[k] /= env_auto_k.astype(np.float32)
+                        BB_3d[k] /= env_auto_k.astype(np.float32)
+                        AB_3d[k] /= env_ab_k.astype(np.float32)
+                else:
+                    AA_3d /= env_auto_f32
+                    BB_3d /= env_auto_f32
+                    AB_3d /= env_ab_f32
                 logging.info(
                     f"Pass {pass_idx + 1}: Envelope divide applied ({envelope_runtype}: "
                     f"AA/BB by their pair-count envelope, AB by its true envelope; "
@@ -926,6 +1181,8 @@ class SinglePassAccumulator:
                 )
         else:
             mask_flat = np.zeros(total_windows, dtype=bool)
+        # Windows dropped for missing data are not fitted either.
+        mask_flat = mask_flat | no_data_drop
 
         # K-space fitting, dispatched across Dask workers.
         # Reading the property here also validates fit_method (a stale
@@ -1084,6 +1341,7 @@ class SinglePassAccumulator:
 
         gauss_results = gauss_flat.reshape(n_win_y, n_win_x, -1)
         statuses = status_flat.reshape(n_win_y, n_win_x)
+        statuses[no_data_drop.reshape(n_win_y, n_win_x)] = NAN_NO_DATA
         initial_guesses = initial_guess_flat.reshape(n_win_y, n_win_x, -1)
 
         # Step 7: Extract velocities from fitted parameters
@@ -1307,14 +1565,17 @@ class SinglePassAccumulator:
                     if vector_mask is not None:
                         valid_for_detection = valid_for_detection & ~vector_mask
                     if valid_for_detection.any():
-                        # Masked windows hold 0 (not data): excluded from the
-                        # median neighbourhoods and never flagged.
+                        # Masked windows hold 0 (not data), and failed or
+                        # dropped windows hold placeholder values: all are
+                        # treated as masked, so they are left out of the median
+                        # neighbourhoods, never flagged, and still count as
+                        # present in the border guard.
                         detected_outliers = apply_outlier_detection(
                             ux_mat,
                             uy_mat,
                             outlier_methods,
                             peak_mag=peakheight,
-                            masked=vector_mask,
+                            masked=vector_mask | outlier_mask,
                         )
                         # Only mark as outliers within valid detection region
                         outlier_mask |= detected_outliers & valid_for_detection
@@ -1438,7 +1699,7 @@ class SinglePassAccumulator:
                 stress_methods = [
                     m
                     for m in outlier_methods
-                    if m.get("type", "").lower() in STRESS_APPLICABLE_METHODS
+                    if m.get("type", "") in STRESS_APPLICABLE_METHODS
                 ]
 
                 stress_outlier_mask = np.zeros((n_win_y, n_win_x), dtype=bool)
@@ -1775,6 +2036,8 @@ class SinglePassAccumulator:
             for key in (
                 "sum_warp_A",
                 "sum_warp_B",
+                "count_warp_A",
+                "count_warp_B",
                 "sum_corr_AA",
                 "sum_corr_BB",
                 "sum_corr_AB",
@@ -1785,6 +2048,8 @@ class SinglePassAccumulator:
         # Clear large arrays (keep metadata for grid info)
         pass_data["sum_warp_A"] = None
         pass_data["sum_warp_B"] = None
+        pass_data["count_warp_A"] = None
+        pass_data["count_warp_B"] = None
         pass_data["sum_corr_AA"] = None
         pass_data["sum_corr_BB"] = None
         pass_data["sum_corr_AB"] = None

@@ -21,7 +21,6 @@ DUMP_KEYS = (
     "pk_loc_y_raw",
     "pk_height_raw",
     "pk_ratio_raw",
-    "large_disp_raw",
     "sx",
     "sy",
     "sxy",
@@ -159,7 +158,7 @@ class TestNpzWriter:
 
     def test_npz_carries_every_dump_key(self, tmp_path, clean_pair):
         """The writer saves every per-pass dump key, so the inspector can explain each
-        window's reason (a large displacement needs ``large_disp_raw``)."""
+        window's reason."""
         result = _run_with_dump(tmp_path, clean_pair)
         out = save_corr_plane_dump(result, tmp_path / "res", 1, "B%05d.mat")
         with np.load(out) as npz:

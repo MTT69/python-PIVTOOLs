@@ -49,6 +49,8 @@ NUM_FRAME_PAIRS = 4
 VECTOR_FORMAT = "%05d.mat"
 # One grid per pass: the passes of a multi-pass result differ in resolution.
 GRIDS = ((2, 3), (3, 4))
+# Window size every synthetic pass records (a required field; unused by the limits).
+WINDOW_SIZE = (32, 32)
 MODE_SCALE = {"uncalibrated": 1.0, "calibrated": 10.0}
 # Frame ux of pass p (1-based) is scale * (PASS_OFFSET[p] + PASS_SLOPE[p] * frame).
 PASS_OFFSET = {1: 0.0, 2: 100.0}
@@ -108,7 +110,10 @@ def _write_frames(base: Path, mode: str, runs_to_save=None) -> Path:
                 ux, uy, _ = per_pass[i]
                 result.add_pass(
                     PIVPassResult(
-                        ux_mat=ux, uy_mat=uy, b_mask=np.zeros(GRIDS[i], dtype=bool)
+                        ux_mat=ux,
+                        uy_mat=uy,
+                        b_mask=np.zeros(GRIDS[i], dtype=bool),
+                        window_size=WINDOW_SIZE,
                     )
                 )
             save_piv_result_distributed(
@@ -157,7 +162,10 @@ def _write_mode(base: Path, mode: str) -> None:
         ux = np.full(grid, MODE_SCALE[mode] * ENSEMBLE_UX[run])
         result.add_pass(
             PIVEnsemblePassResult(
-                ux_mat=ux, uy_mat=ux, b_mask=np.zeros(grid, dtype=bool)
+                ux_mat=ux,
+                uy_mat=ux,
+                b_mask=np.zeros(grid, dtype=bool),
+                window_size=WINDOW_SIZE,
             )
         )
     save_ensemble_result_distributed(result, ensemble)
@@ -346,7 +354,12 @@ def _save_frame(folder: Path, frame: int, passes) -> None:
 
 def _flat_pass(grid, value) -> PIVPassResult:
     ux = np.full(grid, value)
-    return PIVPassResult(ux_mat=ux, uy_mat=ux, b_mask=np.zeros(grid, dtype=bool))
+    return PIVPassResult(
+        ux_mat=ux,
+        uy_mat=ux,
+        b_mask=np.zeros(grid, dtype=bool),
+        window_size=WINDOW_SIZE,
+    )
 
 
 def _limits(client, base, var="inst:ux", run="1"):
@@ -450,6 +463,7 @@ def test_peak_mag_limits_use_the_chosen_peak_the_image_draws(tmp_path, monkeypat
             b_mask=np.zeros(grid, dtype=bool),
             peak_mag=peak_mag,
             peak_choice=peak_choice,
+            window_size=WINDOW_SIZE,
         )
     )
     save_piv_result_distributed(

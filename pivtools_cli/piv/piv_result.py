@@ -18,7 +18,8 @@ class PIVPassResult:
     predictor_field: Optional[np.ndarray] = None
     primary_peak_mag: Optional[np.ndarray] = None
     b_mask: Optional[np.ndarray] = None
-    window_size: Optional[tuple[int, int]] = None
+    # (L_y, L_x) in pixels. Required, as a keyword: the saved result records it.
+    window_size: tuple[int, int] = field(kw_only=True)
     win_ctrs_x: Optional[np.ndarray] = None
     win_ctrs_y: Optional[np.ndarray] = None
     # int8 (n_win_y, n_win_x) — codes in piv_backend/nan_reason_codes.py
@@ -127,8 +128,9 @@ class PIVEnsemblePassResult:
     padded_pred_x: Optional[np.ndarray] = None
     padded_pred_y: Optional[np.ndarray] = None
 
-    # Window info
-    window_size: Optional[tuple[int, int]] = None
+    # Window info. window_size is (L_y, L_x) in pixels, required as a keyword:
+    # the gradient correction subtracts its L^2/12 window-averaging term.
+    window_size: tuple[int, int] = field(kw_only=True)
     win_ctrs_x: Optional[np.ndarray] = None
     win_ctrs_y: Optional[np.ndarray] = None
 

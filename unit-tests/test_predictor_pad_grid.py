@@ -219,30 +219,34 @@ def warp_lib():
     return lib
 
 
-def _keys_weights(frac):
-    """Keys a = -0.75 weights for taps floor-1 .. floor+2 (the C ``keys_weights_4``)."""
-    a = -0.75
+# Keys parameters in fused_warp.c: the predictor upsampling (keys_weights_pred) and the
+# cubic image kernel (keys_weights_4).
+PREDICTOR_KEYS_A = -0.5
+IMAGE_KEYS_A = -0.75
+
+
+def _keys_weights(frac, a):
+    """Keys weights with parameter ``a`` for taps floor-1 .. floor+2."""
     t = np.abs(np.stack([frac + 1, frac, 1 - frac, 2 - frac], axis=-1))
     inner = ((a + 2) * t - (a + 3)) * t * t + 1
     outer = ((a * t - 5 * a) * t + 8 * a) * t - 4 * a
     return np.where(t <= 1, inner, outer)
 
 
-def _keys_1d(values, pos, clamp):
-    """Keys interpolation of ``values`` at fractional positions ``pos`` (float64).
+def _keys_1d(values, pos, clamp, a):
+    """Keys (parameter ``a``) interpolation of ``values`` at positions ``pos`` (float64).
 
-    ``clamp`` True replicates the end values (predictor nodes); False reads 0 outside
-    (the image, BORDER_CONSTANT).
+    Taps past either end take the end value. ``clamp`` True is the predictor nodes
+    (any position); False is the image warp, where a position outside the frame
+    [0, size - 1] has no data and comes back NaN.
     """
     base = np.floor(pos).astype(int)
-    w = _keys_weights(pos - base)
+    w = _keys_weights(pos - base, a)
     taps = base[:, None] + np.arange(-1, 3)[None, :]
+    out = np.sum(w * values[np.clip(taps, 0, values.size - 1)], axis=1)
     if clamp:
-        got = values[np.clip(taps, 0, values.size - 1)]
-    else:
-        inside = (taps >= 0) & (taps < values.size)
-        got = np.where(inside, values[np.clip(taps, 0, values.size - 1)], 0.0)
-    return np.sum(w * got, axis=1)
+        return out
+    return np.where((pos >= 0) & (pos <= values.size - 1), out, np.nan)
 
 
 @pytest.mark.parametrize("axis", ["y", "x"])
@@ -252,7 +256,8 @@ def test_c_warp_index_map_equals_the_uniform_replica(warp_lib, axis, overlap, si
     """The C warp builds its own pixel-to-node map (``build_pred_index_lut``). Warp a
     profile along one axis with a predictor that varies along that axis only, and
     compare with a float64 model that uses the affine replica map
-    ``n_pre + (p - c0) / spacing``, Keys predictor upsampling and Keys image sampling."""
+    ``n_pre + (p - c0) / spacing``, Keys a = -0.5 predictor upsampling and Keys a = -0.75
+    image sampling."""
     shape = (size, size)
     g = _cache(shape, (16, 16), overlap)
     ctrs_y = np.asarray(g.win_ctrs_y_all[0], np.float32)
@@ -287,12 +292,23 @@ def test_c_warp_index_map_equals_the_uniform_replica(warp_lib, axis, overlap, si
     assert rc == 0
 
     replica = n_pre + (p - first) / spacing
-    dense = _keys_1d(pred_1d.astype(np.float32).astype(np.float64), replica, clamp=True)
+    dense = _keys_1d(
+        pred_1d.astype(np.float32).astype(np.float64),
+        replica,
+        clamp=True,
+        a=PREDICTOR_KEYS_A,
+    )
     model_a = _keys_1d(
-        profile.astype(np.float32).astype(np.float64), p - dense / 2, False
+        profile.astype(np.float32).astype(np.float64),
+        p - dense / 2,
+        False,
+        IMAGE_KEYS_A,
     )
     model_b = _keys_1d(
-        profile.astype(np.float32).astype(np.float64), p + dense / 2, False
+        profile.astype(np.float32).astype(np.float64),
+        p + dense / 2,
+        False,
+        IMAGE_KEYS_A,
     )
     half = size // 2
     c_a = out_a[0, :, 0] if axis == "y" else out_a[0, 0, :]
@@ -450,3 +466,157 @@ def test_replicate_wall_rows_stay_near_truth(tmp_path, make_figures, output_dir)
         plt.close(fig)
     assert abs(err[0]) <= WALL_ROW_TOL_PX, f"wall row error {err[0]:+.4f} px"
     assert abs(err[1]) <= WALL_ROW_TOL_PX, f"second row error {err[1]:+.4f} px"
+
+
+# ------------------------------------- warped pair: padded grid vs long uniform grid
+# The production padded grid must warp exactly like an evenly spaced grid continued far past
+# the frame when every node holds the same field. The 16 px window gives spacings of 16, 8
+# and 4 px at 0 / 50 / 75 % overlap. Centres sit on half pixels, so with a power-of-two
+# spacing the C index map seg + (p - c_seg) / sp is exact in float32 on both grids. With
+# another spacing, the reference's larger node index would round its fraction differently,
+# a float32 artefact unrelated to the layout.
+PAD_WARP_WINDOW = 16
+# 512 px fits the 16 px grid exactly; 500 px leaves a 4 px remainder, so the first x and y
+# centres differ (x is anchored at the left edge, y at the bottom).
+PAD_WARP_FRAMES = (512, 500)
+# Reference nodes past the fewest that cover the edge pixel. A 4-tap kernel reaches two nodes
+# beyond its map index, so four more never reach an end node.
+REF_EXTRA_NODES = 4
+# Linear field: 0 -> 4 px across the frame, a few px so the warp moves every pixel.
+LINEAR_SPAN_PX = 4.0
+IMAGE_MAX_COUNTS = 255.0
+NOISE_SEED = 0
+
+
+def _uniform_reference_nodes(
+    ctrs: np.ndarray, spacing: float, extent: int
+) -> np.ndarray:
+    """The measured centres continued at their own spacing, ``REF_EXTRA_NODES`` beyond the
+    fewest nodes that cover the edge pixels: a stand-in for an unbounded uniform grid."""
+    n_pre = int(np.ceil(ctrs[0] / spacing)) + 1 + REF_EXTRA_NODES
+    n_post = int(np.ceil((extent - 1 - ctrs[-1]) / spacing)) + 1 + REF_EXTRA_NODES
+    return np.concatenate(
+        [
+            ctrs[0] - spacing * np.arange(n_pre, 0, -1),
+            ctrs,
+            ctrs[-1] + spacing * np.arange(1, n_post + 1),
+        ]
+    )
+
+
+def _linear_predictor(
+    nodes_y: np.ndarray, nodes_x: np.ndarray, extent: int, axis: str
+) -> tuple[np.ndarray, np.ndarray]:
+    """(dy, dx) on the node grid: a shear dx(y) for ``axis`` 'y', dy(x) for 'x', each the
+    exact linear field at the node position, pad nodes included."""
+    if axis == "y":
+        u = LINEAR_SPAN_PX * nodes_y / (extent - 1)
+        comp = np.broadcast_to(u[:, None], (nodes_y.size, nodes_x.size))
+    else:
+        u = LINEAR_SPAN_PX * nodes_x / (extent - 1)
+        comp = np.broadcast_to(u[None, :], (nodes_y.size, nodes_x.size))
+    comp = np.ascontiguousarray(comp, np.float32)
+    zero = np.zeros_like(comp)
+    return (zero, comp) if axis == "y" else (comp, zero)
+
+
+@pytest.fixture(scope="module")
+def pad_warp_correlator(tmp_path_factory):
+    """Two-pass production correlators (16 px windows, predictor smoothing off), one per
+    frame size and overlap, built on first use."""
+    from corrplane_debug_utils import make_config
+
+    from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
+        InstantaneousCorrelatorCPU,
+    )
+
+    built = {}
+
+    def get(size: int, overlap: int):
+        if (size, overlap) not in built:
+            ws = tmp_path_factory.mktemp(f"padwarp_{size}_{overlap}")
+            win = [PAD_WARP_WINDOW, PAD_WARP_WINDOW]
+            config = make_config(
+                ws,
+                np.zeros((2, size, size), np.float32),
+                {
+                    "window_size": [win, win],
+                    "overlap": [overlap, overlap],
+                    "runs": [2],
+                    "predictor_smoothing": False,
+                    "image_warp_interpolation": "cubic",
+                },
+            )
+            built[size, overlap] = (
+                InstantaneousCorrelatorCPU(config, camera=1),
+                config,
+            )
+        return built[size, overlap]
+
+    return get
+
+
+@pytest.mark.parametrize("axis", ["y", "x"])
+@pytest.mark.parametrize("overlap", OVERLAPS)
+@pytest.mark.parametrize("size", PAD_WARP_FRAMES)
+def test_padded_predictor_warps_like_a_long_uniform_grid(
+    pad_warp_correlator, size, overlap, axis
+):
+    """The pass-1 warped pair from the production padded predictor grid is bit-identical to
+    the pair the same warp makes from a long evenly spaced grid holding the same linear field.
+
+    Every node, pad nodes included, holds the exact field at its own position (not the
+    production replicate pad values), so any difference comes from where the pad nodes sit.
+    A pad node off the uniform spacing (such as a second node at pixel 0) bends the warp's
+    pixel-to-node-index map near the frame edge and breaks the equality.
+
+    Independent of the predictor interpolation kernel. Both pairs come from the production
+    warp library with its own kernel, and equality needs only that every tap the padded grid
+    reads is a node the long grid also holds, at the same position and with the same value.
+    """
+    corr, config = pad_warp_correlator(size, overlap)
+    rng = np.random.default_rng(NOISE_SEED)
+    images_a = np.ascontiguousarray(
+        rng.uniform(0, IMAGE_MAX_COUNTS, (1, size, size)), np.float32
+    )
+    images_b = np.ascontiguousarray(
+        rng.uniform(0, IMAGE_MAX_COUNTS, (1, size, size)), np.float32
+    )
+
+    # Production: the padded pass-0 grid, warped by the pass-1 predictor step.
+    ctrs_y_all = np.asarray(corr.win_ctrs_y_all[0], np.float64)
+    ctrs_x_all = np.asarray(corr.win_ctrs_x_all[0], np.float64)
+    pdy, pdx = _linear_predictor(ctrs_y_all, ctrs_x_all, size, axis)
+    corr.delta_ab_old = np.ascontiguousarray(np.stack([pdy, pdx], axis=-1)[None])
+    warped_a, warped_b, _ = corr._predictor_corrector_batch(
+        1, images_a, images_b, config=config
+    )
+
+    # Reference: the same warp on the measured centres continued far past the frame.
+    ref_y = _uniform_reference_nodes(
+        np.asarray(corr.win_ctrs_y[0], np.float64), float(corr.win_spacing_y[0]), size
+    )
+    ref_x = _uniform_reference_nodes(
+        np.asarray(corr.win_ctrs_x[0], np.float64), float(corr.win_spacing_x[0]), size
+    )
+    rdy, rdx = _linear_predictor(ref_y, ref_x, size, axis)
+    ref_a = np.zeros_like(images_a)
+    ref_b = np.zeros_like(images_b)
+    rc = corr._fw_lib.fused_symmetric_warp_batch(
+        images_a, images_b, ref_a, ref_b, rdy, rdx,
+        1, size, size, ref_y.size, ref_x.size,
+        np.ascontiguousarray(ref_y, np.float32),
+        np.ascontiguousarray(ref_x, np.float32),
+        corr._warp_interp_mode, 0, 0,
+    )  # fmt: skip
+    assert rc == 0, f"reference warp returned {rc}"
+
+    assert not np.array_equal(warped_a, images_a), "the warp did not move frame A"
+    for name, got, ref in (("A", warped_a, ref_a), ("B", warped_b, ref_b)):
+        # Sample points outside the frame are NaN (no data) in both.
+        diff = np.nan_to_num(np.abs(got[0].astype(np.float64) - ref[0]), nan=0.0)
+        worst_y, worst_x = (int(i) for i in np.unravel_index(diff.argmax(), diff.shape))
+        assert np.array_equal(got, ref, equal_nan=True), (
+            f"frame {name}: {int(np.count_nonzero(diff))} pixels differ from the uniform "
+            f"grid, max {diff.max():.3g} counts, worst at (y, x) = ({worst_y}, {worst_x})"
+        )

@@ -140,11 +140,6 @@ def save_corr_plane_dump(
             "patch inside the fitter); all-zero plane = window skipped "
             "(masked/out of bounds)"
         ),
-        "large_disp_note": (
-            "large_disp_raw: 1 = the plane holds a taller peak beyond the "
-            "quarter-window search reach than inside it (reason 6), 0 = not, "
-            "255 = window not correlated (masked, off the frame, or uniform)"
-        ),
     }
     for p_idx, pass_result in enumerate(piv_result.passes):
         dd = pass_result.debug_dump
@@ -157,7 +152,6 @@ def save_corr_plane_dump(
             "pk_loc_y_raw",
             "pk_height_raw",
             "pk_ratio_raw",
-            "large_disp_raw",
             "sx",
             "sy",
             "sxy",
@@ -531,12 +525,16 @@ def _create_ensemble_struct_all_passes(
         ensemble_struct["c_AB"][i] = empty
         ensemble_struct["win_ctrs_x"][i] = empty
         ensemble_struct["win_ctrs_y"][i] = empty
-        ensemble_struct["window_size"][i] = empty
         ensemble_struct["b_mask"][i] = empty
         ensemble_struct["pred_x"][i] = empty
         ensemble_struct["pred_y"][i] = empty
         ensemble_struct["padded_pred_x"][i] = empty
         ensemble_struct["padded_pred_y"][i] = empty
+
+    # Every pass records its window size, saved or not: a resume loads the
+    # unsaved passes too, and every loaded pass needs it.
+    for i, pass_result in enumerate(ensemble_result.passes):
+        ensemble_struct["window_size"][i] = pass_result.window_size
 
     # Fill with actual data for selected passes
     for local_idx, global_pass_idx in enumerate(passes_to_save):
@@ -575,56 +573,51 @@ def _create_ensemble_struct_all_passes(
 
         # Apply gradient correction if enabled
         if gradient_correction and pass_result.sig_A_x is not None:
-            # Get window size from pass_result (L_y, L_x)
+            # Window size of this pass (L_y, L_x)
             window_size = pass_result.window_size
 
-            if window_size is not None:
-                # K-space fitting sets sig_A to zero (particle contribution cancelled
-                # in Fourier space), so only the window averaging term (L²/12) is
-                # applied. This is the dominant term (~95-97% of total correction).
-                kspace_mode = np.all(pass_result.sig_A_x == 0) and np.all(
-                    pass_result.sig_A_y == 0
-                )
-                if kspace_mode:
-                    logging.info(
-                        f"Applying gradient correction to pass {global_pass_idx + 1} "
-                        f"with window_size={window_size} (k-space: window term only, particle term omitted)"
-                    )
-                else:
-                    logging.info(
-                        f"Applying gradient correction to pass {global_pass_idx + 1} with window_size={window_size}"
-                    )
-                (
-                    UU_to_save,
-                    VV_to_save,
-                    UV_to_save,
-                    UU_window_corr,
-                    VV_window_corr,
-                    UV_window_corr,
-                    UU_particle_corr,
-                    VV_particle_corr,
-                    UV_particle_corr,
-                ) = apply_gradient_correction_to_pass(
-                    ux=ux_physical,
-                    uy=uy_physical,
-                    UU_stress=UU_uncorrected,
-                    VV_stress=VV_uncorrected,
-                    UV_stress=UV_uncorrected,
-                    sig_A_x=pass_result.sig_A_x,
-                    sig_A_y=pass_result.sig_A_y,
-                    win_ctrs_x=pass_result.win_ctrs_x,
-                    win_ctrs_y=pass_result.win_ctrs_y,
-                    image_height=image_height if image_height else 0,
-                    window_size=window_size,
-                    # warped passes: correction must use the residual gradient
-                    # (U − pred); pass 0 has pred None/zeros → total gradient
-                    pred_x=pass_result.pred_x,
-                    pred_y=pass_result.pred_y,
+            # K-space fitting sets sig_A to zero (particle contribution cancelled
+            # in Fourier space), so only the window averaging term (L²/12) is
+            # applied. This is the dominant term (~95-97% of total correction).
+            kspace_mode = np.all(pass_result.sig_A_x == 0) and np.all(
+                pass_result.sig_A_y == 0
+            )
+            if kspace_mode:
+                logging.info(
+                    f"Applying gradient correction to pass {global_pass_idx + 1} "
+                    f"with window_size={window_size} (k-space: window term only, particle term omitted)"
                 )
             else:
-                logging.warning(
-                    f"Pass {global_pass_idx + 1}: window_size not available, skipping gradient correction"
+                logging.info(
+                    f"Applying gradient correction to pass {global_pass_idx + 1} with window_size={window_size}"
                 )
+            (
+                UU_to_save,
+                VV_to_save,
+                UV_to_save,
+                UU_window_corr,
+                VV_window_corr,
+                UV_window_corr,
+                UU_particle_corr,
+                VV_particle_corr,
+                UV_particle_corr,
+            ) = apply_gradient_correction_to_pass(
+                ux=ux_physical,
+                uy=uy_physical,
+                UU_stress=UU_uncorrected,
+                VV_stress=VV_uncorrected,
+                UV_stress=UV_uncorrected,
+                sig_A_x=pass_result.sig_A_x,
+                sig_A_y=pass_result.sig_A_y,
+                win_ctrs_x=pass_result.win_ctrs_x,
+                win_ctrs_y=pass_result.win_ctrs_y,
+                image_height=image_height if image_height else 0,
+                window_size=window_size,
+                # warped passes: correction must use the residual gradient
+                # (U − pred); pass 0 has pred None/zeros → total gradient
+                pred_x=pass_result.pred_x,
+                pred_y=pass_result.pred_y,
+            )
 
         # Save corrected stresses (or uncorrected if no correction applied)
         if UU_to_save is not None:
@@ -754,9 +747,6 @@ def _create_ensemble_struct_all_passes(
             ensemble_struct["win_ctrs_y"][local_idx] = _as_float32(
                 pass_result.win_ctrs_y, "win_ctrs_y"
             )
-        if pass_result.window_size is not None:
-            ensemble_struct["window_size"][local_idx] = pass_result.window_size
-
         # Mask - no row reversal needed
         if pass_result.b_mask is not None:
             ensemble_struct["b_mask"][local_idx] = pass_result.b_mask.astype(bool)
@@ -927,8 +917,7 @@ def _create_piv_struct_all_passes(
             piv_struct["predictor_field"][local_idx] = _as_float32(
                 pass_result.predictor_field, "predictor_field"
             )
-        if pass_result.window_size is not None:
-            piv_struct["window_size"][local_idx] = pass_result.window_size
+        piv_struct["window_size"][local_idx] = pass_result.window_size
 
     return piv_struct
 
@@ -1050,11 +1039,11 @@ def get_ensemble_output_path(
 
 
 def _as_float32(arr: np.ndarray, field_name: str) -> np.ndarray:
-    """Cast a float field to float32, the on-disk dtype of uncalibrated results.
+    """Cast a float field to float32, the on-disk dtype of every saved PIV result.
 
     ``scipy.io.savemat`` stores float32 as MATLAB ``single`` and ``loadmat`` returns
-    float32, so every value computed in float32 reads back exactly.
-    Calibrated outputs (``pivtools_gui/calibration/runio.py``) stay float64.
+    float32, so every value computed in float32 reads back exactly. Calibrated outputs
+    (``pivtools_gui/calibration/runio.py``) are saved float32 too.
     """
     if arr.dtype.kind != "f":
         raise TypeError(
@@ -1186,13 +1175,16 @@ def _struct_to_ensemble_pass_result(
     padded_pred_x = get_array("padded_pred_x")
     padded_pred_y = get_array("padded_pred_y")
 
-    # Window size (tuple)
-    window_size_val = getattr(struct, "window_size", None)
-    window_size = None
-    if window_size_val is not None:
-        ws = np.asarray(window_size_val).flatten()
-        if ws.size >= 2:
-            window_size = (int(ws[0]), int(ws[1]))
+    # Window size (L_y, L_x): every pass records it, and a resume needs it.
+    ws = np.asarray(getattr(struct, "window_size", np.empty(0))).flatten()
+    if ws.size != 2:
+        raise ValueError(
+            f"{file_path}: pass {pass_idx + 1} holds no window_size (found "
+            f"{ws.tolist()}). Every pass of an ensemble result records its window "
+            "size (L_y, L_x); this file was written without it. Re-run the "
+            "ensemble from pass 1."
+        )
+    window_size = (int(ws[0]), int(ws[1]))
 
     # Mask
     b_mask = get_array("b_mask")

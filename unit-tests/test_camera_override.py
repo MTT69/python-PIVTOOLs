@@ -121,8 +121,9 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
 
     seen = {}
 
-    def _fake_main(overwrite=False):
-        # Capture what main() would observe at run time.
+    def _fake_main(overwrite=False, **flags):
+        # Capture what main() would observe at run time. Ensemble's main also
+        # takes allow_code_change.
         seen["piv_camera"] = os.environ.get("PIV_CAMERA")
         seen["overwrite"] = overwrite
 
@@ -141,7 +142,9 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
     handler = getattr(cli, f"{command}_command")
 
     # Flag present -> env set, visible to main()
-    handler(Namespace(active_paths=None, camera=5, overwrite=False))
+    handler(
+        Namespace(active_paths=None, camera=5, overwrite=False, allow_code_change=False)
+    )
     assert seen["piv_camera"] == "5"
     assert seen["overwrite"] is False
 
@@ -153,6 +156,10 @@ def test_handler_sets_and_clears_env(command, monkeypatch):
 
     # Stale value inherited + flag absent -> cleared, main() sees no override
     monkeypatch.setenv("PIV_CAMERA", "3")
-    handler(Namespace(active_paths=None, camera=None, overwrite=True))
+    handler(
+        Namespace(
+            active_paths=None, camera=None, overwrite=True, allow_code_change=False
+        )
+    )
     assert seen["piv_camera"] is None
     assert seen["overwrite"] is True

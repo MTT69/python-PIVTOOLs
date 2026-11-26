@@ -294,7 +294,7 @@ _LIB_PATH = (
     / "lib"
     / f"libfusedwarp{'.dll' if sys.platform.startswith('win') else '.so'}"
 )
-# Border dropped after the C warp [px]: it zero-fills outside the frame, the
+# Border dropped after the C warp [px]: it has no data (NaN) outside the frame, the
 # Python taps wrap; 8 px clears the widest (8-tap) stencil.
 _C_WARP_BORDER = 8
 

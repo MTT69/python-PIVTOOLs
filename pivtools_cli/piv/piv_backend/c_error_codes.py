@@ -14,7 +14,8 @@ C_ERROR_NAMES: dict[int, str] = {
     4: "ERROR_NOPLAN_BWD (FFT backward plan failed)",
     8: "ERROR_NOPLAN (general plan error)",
     9: "ERROR_OUT_OF_BOUNDS (array access out of bounds)",
-    16: "ERROR_BAD_TAPER (a window taper's weights do not sum to a positive value)",
+    16: "ERROR_BAD_NO_DATA_ARGS (missing-pixel fraction outside [0, 1) or no "
+    "dropped-window output)",
     ERROR_BAD_INTERP_MODE: "ERROR_BAD_INTERP_MODE (image-warp interp_mode not 0, 1 or 2)",
     64: "ERROR_WINDOW_TOO_SMALL (an instantaneous window is under 5 px on an axis, "
     "too small for the peak search region)",

@@ -23,8 +23,9 @@ from scipy.io import savemat
 from scipy.ndimage import median_filter as scipy_median
 
 from pivtools_cli.piv.piv_backend.factory import make_correlator_backend
+from pivtools_cli.piv.piv_backend.no_data import pixel_validity_map
 from pivtools_cli.processing.unique_scatter import scatter_unique
-from pivtools_core.config import Config
+from pivtools_core.config import SPATIAL_FILTER_TYPES, TEMPORAL_FILTER_TYPES, Config
 from pivtools_core.image_handling.load_images import MaskError
 
 logger = logging.getLogger(__name__)
@@ -72,8 +73,6 @@ def _save_intermediate_frame(
 # =============================================================================
 # FILTER HELPERS
 # =============================================================================
-
-TEMPORAL_FILTERS = {"time", "pod"}
 
 
 class _BatchProgress:
@@ -180,10 +179,13 @@ def apply_all_filters_slim(
     if filter_specs is None:
         filter_specs = []
 
-    # Validate input
+    # A block of another rank returned as it came would reach the correlator
+    # unfiltered and unmasked.
     if block.ndim != 4:
-        logger.warning(f"apply_all_filters_slim: Expected 4D block, got {block.ndim}D")
-        return block
+        raise ValueError(
+            "apply_all_filters_slim needs a 4-D block (pairs, 2 frames, H, W), "
+            f"got a {block.ndim}-D block of shape {block.shape}"
+        )
 
     N, C, H, W = block.shape
     logger.debug(f"Applying filters to block: shape={block.shape}")
@@ -275,7 +277,7 @@ def apply_all_filters_slim(
     for spec in filter_specs:
         filter_type = spec.get("type")
 
-        if filter_type in TEMPORAL_FILTERS:
+        if filter_type in TEMPORAL_FILTER_TYPES:
             # Temporal filter (needs full batch)
             if filter_type == "pod":
                 eps_auto_psi = spec.get("eps_auto_psi", 0.01)
@@ -569,7 +571,12 @@ def _apply_spatial_filters_numpy(
                         )
 
         else:
-            logger.warning(f"Unknown spatial filter type: {filter_type}")
+            # Config.filters refuses an unknown type when the config is read; the
+            # GUI preview routes hand their filter list in directly.
+            raise ValueError(
+                f"Unknown spatial filter type {filter_type!r}. Must be one of "
+                f"{SPATIAL_FILTER_TYPES}."
+            )
 
     return block
 
@@ -693,7 +700,9 @@ def scatter_immutable_data(
         ensemble: Whether this is ensemble mode
 
     Returns:
-        Dict with 'cache' and 'masks' keys containing scattered futures
+        Dict of scattered futures: 'cache', 'masks' (vector masks per pass, or
+        None) and 'valid' (the camera's pixel validity map, True = data, or None
+        without a pixel mask)
     """
     logger.info("Scattering immutable data to workers...")
 
@@ -716,9 +725,17 @@ def scatter_immutable_data(
         mask_size = sum(m.nbytes for m in vector_masks) / 1024
         logger.info(f"  Scattered vector masks ({mask_size:.1f} KB)")
 
+    # Scatter the pixel validity map (the pixels the correlators may use)
+    scattered_valid = None
+    valid = pixel_validity_map(pixel_mask)
+    if valid is not None:
+        scattered_valid = scatter_unique(client, valid, broadcast=True)
+        logger.info(f"  Scattered pixel validity map ({valid.nbytes / 1024:.1f} KB)")
+
     return {
         "cache": scattered_cache,
         "masks": scattered_masks,
+        "valid": scattered_valid,
     }
 
 
@@ -733,6 +750,7 @@ def correlate_and_save_batch(
     config: Config,
     scattered_cache: dict,
     scattered_masks: Optional[List[np.ndarray]],
+    scattered_valid: Optional[np.ndarray],
     output_path: Path,
     runs_to_save: List[int],
     vector_format: str,
@@ -749,6 +767,7 @@ def correlate_and_save_batch(
         config: Configuration object
         scattered_cache: Pre-scattered correlator cache
         scattered_masks: Pre-scattered vector masks
+        scattered_valid: Pre-scattered pixel validity map, or None
         output_path: Directory for saving results
         runs_to_save: Which PIV runs to save
         vector_format: Format string for output files
@@ -765,6 +784,7 @@ def correlate_and_save_batch(
         start_img_idx,
         config,
         scattered_masks,
+        scattered_valid,
         scattered_cache,
         output_path,
         runs_to_save,
@@ -783,7 +803,8 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
     Args:
         r1, r2: Results from correlate_batch_for_accumulation containing:
             - corr_AA_sum, corr_BB_sum, corr_AB_sum: Correlation planes
-            - warp_A_sum, warp_B_sum: Warped image sums
+            - warp_A_sum, warp_B_sum: Warped image sums over the frames with data
+            - warp_A_count, warp_B_count: Per-pixel count of those frames
             - n_images: Image count
 
     Returns:
@@ -801,6 +822,8 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
         "corr_AB_sum": r1["corr_AB_sum"] + r2["corr_AB_sum"],
         "warp_A_sum": r1["warp_A_sum"] + r2["warp_A_sum"],
         "warp_B_sum": r1["warp_B_sum"] + r2["warp_B_sum"],
+        "warp_A_count": r1["warp_A_count"] + r2["warp_A_count"],
+        "warp_B_count": r1["warp_B_count"] + r2["warp_B_count"],
         "n_images": r1["n_images"] + r2["n_images"],
         "n_win_x": r1["n_win_x"],
         "n_win_y": r1["n_win_y"],
@@ -821,6 +844,8 @@ def reduce_warp_sums(r1: dict, r2: dict) -> dict:
     return {
         "warp_A_sum": r1["warp_A_sum"] + r2["warp_A_sum"],
         "warp_B_sum": r1["warp_B_sum"] + r2["warp_B_sum"],
+        "warp_A_count": r1["warp_A_count"] + r2["warp_A_count"],
+        "warp_B_count": r1["warp_B_count"] + r2["warp_B_count"],
         "n_images": r1["n_images"] + r2["n_images"],
     }
 
@@ -949,12 +974,15 @@ def correlate_worker_batches(
         precomputed_cache=cache,
         vector_masks=masks,
         active_pass_idx=pass_idx,
+        pixel_valid=pixel_validity_map(pixel_mask),
     )
 
     progress = _BatchProgress(progress_var_name)
 
     warp_A_total = None
     warp_B_total = None
+    count_A_total = None
+    count_B_total = None
     corr_totals = None
     n_total = 0
     metadata = {}
@@ -1023,9 +1051,13 @@ def correlate_worker_batches(
             if warp_A_total is None:
                 warp_A_total = lightweight["warp_A_sum"].copy()
                 warp_B_total = lightweight["warp_B_sum"].copy()
+                count_A_total = lightweight["warp_A_count"].copy()
+                count_B_total = lightweight["warp_B_count"].copy()
             else:
                 warp_A_total += lightweight["warp_A_sum"]
                 warp_B_total += lightweight["warp_B_sum"]
+                count_A_total += lightweight["warp_A_count"]
+                count_B_total += lightweight["warp_B_count"]
 
         n_total += lightweight["n_images"]
 
@@ -1050,6 +1082,8 @@ def correlate_worker_batches(
         return {
             "warp_A_sum": warp_A_total,
             "warp_B_sum": warp_B_total,
+            "warp_A_count": count_A_total,
+            "warp_B_count": count_B_total,
             "n_images": n_total,
         }
 
@@ -1060,11 +1094,15 @@ def correlate_worker_batches(
         result = corr_totals
         result["warp_A_sum"] = np.zeros_like(A_mean, dtype=np.float32)
         result["warp_B_sum"] = np.zeros_like(A_mean, dtype=np.float32)
+        result["warp_A_count"] = np.zeros(A_mean.shape, dtype=np.int32)
+        result["warp_B_count"] = np.zeros(A_mean.shape, dtype=np.int32)
     else:
         # Copy accumulated correlation buffers ONCE
         result = correlator.get_accumulated_correlation(pass_idx)
         result["warp_A_sum"] = warp_A_total
         result["warp_B_sum"] = warp_B_total
+        result["warp_A_count"] = count_A_total
+        result["warp_B_count"] = count_B_total
     result["n_images"] = n_total
     result["n_win_x"] = len(correlator.win_ctrs_x[pass_idx])
     result["n_win_y"] = len(correlator.win_ctrs_y[pass_idx])

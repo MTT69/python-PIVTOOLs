@@ -25,7 +25,8 @@ EXPORT int  fused_warp_get_impl(void);
  * Fused symmetric image warp for predictor-corrector PIV.
  *
  * Combines three operations into a single pass:
- *   1. Upsample coarse predictor field (nPY x nPX) to dense (H x W) via bicubic interpolation
+ *   1. Upsample coarse predictor field (nPY x nPX) to dense (H x W) via Keys a=-0.5
+ *      cubic interpolation (every interp_mode; exact on a linear field)
  *   2. Build symmetric coordinate maps: map_A = pixel - delta/2, map_B = pixel + delta/2
  *   3. Warp both input images using bicubic, Lanczos-3 or Lanczos-4 sampling
  *

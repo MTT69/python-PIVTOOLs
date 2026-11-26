@@ -82,12 +82,16 @@ def run_correlator(
     config: Config,
     images: np.ndarray,
     vector_masks: Optional[List[np.ndarray]] = None,
+    pixel_valid: Optional[np.ndarray] = None,
 ):
-    """Run correlate_batch on one pair; returns the single PIVResult."""
+    """Run correlate_batch on one pair; returns the single PIVResult.
+
+    ``pixel_valid`` is the (H, W) map of pixels with data (None: every pixel).
+    """
     batch = images[None].astype(np.float32)  # (1, 2, H, W)
     correlator = InstantaneousCorrelatorCPU(config, camera=1)
     results = correlator.correlate_batch(
-        batch, config=config, vector_masks=vector_masks
+        batch, config=config, vector_masks=vector_masks, pixel_valid=pixel_valid
     )
     assert len(results) == 1
     return results[0]

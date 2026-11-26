@@ -126,7 +126,6 @@ filters:
 masking:
   enabled: false
   mask_file_pattern: mask_Cam%d.mat
-  mask_threshold: 0.01
   mode: file
   rectangular:
     top: 0

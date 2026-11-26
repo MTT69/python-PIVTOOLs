@@ -164,6 +164,16 @@ class RunRefused(ValueError):
     """
 
 
+class CodeVersionChanged(RunRefused):
+    """An ensemble resume would join passes saved by another PIVTOOLs version.
+
+    Raised by the preflight only when every refused folder is refused for this
+    reason alone, so allowing the change (``--allow-code-change``, or the GUI's
+    "Continue?") lets the run start. The message names the folders, not the
+    versions.
+    """
+
+
 class RunFailed(RuntimeError):
     """One or more run units (one dataset, one camera) failed.
 

@@ -33,6 +33,7 @@ from pivtools_cli.piv.save_results import get_output_path
 from pivtools_cli.preprocessing.preprocess import apply_filters_to_batch
 from pivtools_cli.run_import import RunImportConflict, import_run
 from pivtools_core.config import (
+    TEMPORAL_FILTER_TYPES,
     ActivePathsError,
     Config,
     MaskingConfigError,
@@ -55,6 +56,7 @@ from pivtools_core.image_handling.path_utils import (
 )
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import count_vector_files_by_name, get_data_paths
+from pivtools_core.run_errors import CodeVersionChanged
 from pivtools_core.run_manifest import (
     MANIFEST_NAME,
     STATUS_COMPLETE,
@@ -66,6 +68,7 @@ from pivtools_core.validation import (
     later_loop_findings,
     require_processing_options,
     validate_memory_for_images,
+    validate_pair_files,
 )
 
 # Calibration is calibration (the legacy v1 `calibration` package was retired — its
@@ -825,7 +828,7 @@ def filter_single_frame():
         return jsonify({"error": str(e)}), 400
 
     # Check if any batch filters are present (should use /filter endpoint instead)
-    batch_filters = [f for f in filters if f.get("type") in ("time", "pod")]
+    batch_filters = [f for f in filters if f.get("type") in TEMPORAL_FILTER_TYPES]
     if batch_filters:
         return (
             jsonify(
@@ -852,13 +855,10 @@ def filter_single_frame():
 
         if filters or mask is not None:
             # Single-frame preview: exclude temporal filters (need multiple frames)
-            from pivtools_cli.processing.dask_pipeline import (
-                TEMPORAL_FILTERS,
-                apply_all_filters_slim,
-            )
+            from pivtools_cli.processing.dask_pipeline import apply_all_filters_slim
 
             single_frame_specs = [
-                f for f in filters if f.get("type") not in TEMPORAL_FILTERS
+                f for f in filters if f.get("type") not in TEMPORAL_FILTER_TYPES
             ]
             arr = apply_all_filters_slim(
                 arr, filter_specs=single_frame_specs, pixel_mask=mask
@@ -933,6 +933,18 @@ def download_image():
 @api_bp.route("/status", methods=["GET"])
 def get_status():
     return jsonify({"processing": processing})
+
+
+def _adds_a_finding(read_error: Optional[Exception], container: bool) -> bool:
+    """Whether a failed first or last pair read is reported as its own finding.
+
+    A missing file of a per-frame type (standard rasters, .im7) is already a
+    finding of ``validate_pair_files``, which names it; any other read failure,
+    and every container failure, is reported.
+    """
+    if read_error is None:
+        return False
+    return container or not isinstance(read_error, FileNotFoundError)
 
 
 @api_bp.route("/validate_files", methods=["POST"])
@@ -1143,6 +1155,12 @@ def validate_files():
             loop_errors = later_loop_findings(
                 cfg, cfg.source_paths[source_path_idx], camera_num
             )
+            # The run's own frame-file check for this dataset and camera: every
+            # file each pair opens, so a frame missing between the first and last
+            # pair fails here as it fails the run.
+            pair_file_errors = validate_pair_files(
+                cfg, paths=[source_path_idx], cameras=[camera_num]
+            )
 
             # `found_count` is the real int count for standard/im7/.set/.cine; a
             # container whose count cannot be read fails validation with the
@@ -1156,13 +1174,16 @@ def validate_files():
             # Setup-only findings, appended after the core text (never replacing
             # it). Pair reads and per-pattern failures only add information when
             # the core passed; a core failure already names the cause.
+            # A per-frame type's missing file is named by the run's own check
+            # (pair_file_errors), so a pair read that failed only because a file
+            # is missing adds no finding of its own: one finding per missing file.
             findings = []
             if core_valid:
-                if first_frame_error is not None:
+                if _adds_a_finding(first_frame_error, cfg.is_container_format):
                     findings.append(
                         f"First pair could not be read: {first_frame_error}"
                     )
-                if last_frame_error is not None:
+                if _adds_a_finding(last_frame_error, cfg.is_container_format):
                     findings.append(
                         f"Last pair ({num_pairs}) could not be read: {last_frame_error}"
                     )
@@ -1172,6 +1193,7 @@ def validate_files():
                     if not pv.get("valid", True)
                 )
             findings.extend(loop_errors)
+            findings.extend(pair_file_errors)
             status = "ok" if core_valid and not findings else "error"
             if ab_count_warning and status == "error":
                 findings.append(ab_count_warning)
@@ -1237,7 +1259,7 @@ def validate_files():
             }
 
         except Exception as e:
-            logger.error(f"Validation error for camera {camera_num}: {e}")
+            logger.exception(f"Validation error for camera {camera_num}: {e}")
             results[f"camera_{camera_num}"] = {
                 "status": "error",
                 "error": str(e),
@@ -1779,8 +1801,15 @@ def run_piv():
         "source_path_idx": 0,    // Index of source path (legacy, use active_paths)
         "base_path_idx": 0,      // Index of base path (legacy, use active_paths)
         "active_paths": [0, 1],  // List of path indices to process (optional)
-        "mode": "instantaneous"  // PIV mode: "instantaneous" or "ensemble"
+        "mode": "instantaneous", // PIV mode: "instantaneous" or "ensemble"
+        "allow_code_change": false  // ensemble resume: join passes saved by
+                                    // another PIVTOOLs version (optional)
     }
+
+    An ensemble resume whose saved passes came from another PIVTOOLs version,
+    without ``allow_code_change``, starts nothing and answers 409 with
+    ``{"status": "code_version_changed", "error": <message>}``: the GUI asks
+    whether to continue and re-sends the request with ``allow_code_change: true``.
     """
     data = request.get_json() or {}
 
@@ -1790,12 +1819,31 @@ def run_piv():
     base_path_idx = data.get("base_path_idx", 0)
     active_paths = data.get("active_paths")  # List of path indices to process
     mode = data.get("mode", "instantaneous")  # PIV mode: instantaneous or ensemble
+    allow_code_change = data.get("allow_code_change", False)
+    if not isinstance(allow_code_change, bool):
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": (
+                        "allow_code_change must be true or false, got "
+                        f"{allow_code_change!r}"
+                    ),
+                }
+            ),
+            400,
+        )
 
     # The selection and pairing (PAIR_COUNT_ERRORS), masks (MaskError,
-    # MaskingConfigError) and processing options (ProcessingOptionError) are
-    # checked before any job starts; each is a 400 with its message (errors.py),
-    # so the null pair count /config reports can never launch one.
-    require_piv_job_inputs(get_config(), active_paths, mode)
+    # MaskingConfigError), processing options (ProcessingOptionError) and an
+    # ensemble resume's output folders (RunRefused) are checked before any job
+    # starts; each is a 400 with its message (errors.py), so the null pair count
+    # /config reports can never launch one. A resume refused only for a version
+    # change is the 409 the GUI asks "Continue?" about.
+    try:
+        require_piv_job_inputs(get_config(), active_paths, mode, allow_code_change)
+    except CodeVersionChanged as exc:
+        return jsonify({"status": "code_version_changed", "error": str(exc)}), 409
 
     # Get the runner and start the job
     runner = get_runner()
@@ -1805,6 +1853,7 @@ def run_piv():
         base_path_idx=base_path_idx,
         active_paths=active_paths,
         mode=mode,
+        allow_code_change=allow_code_change,
     )
 
     # "busy": another PIV job is still running, so this one was not started.

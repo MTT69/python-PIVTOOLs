@@ -177,7 +177,10 @@ static void run_batch(const float *planes, int L_real, int fit_type,
                       float *loc /*[3][W]*/, float *std /*[3][W]*/)
 {
 	int N[2] = { PLANE_N, PLANE_N };
-	lsqpeaklocate_lm_batch(planes, L_real, N, fit_type, loc, std, g_gate_weight);
+	const float *lane_weight[PK_LANES];
+	for (int l = 0; l < PK_LANES; ++l) lane_weight[l] = g_gate_weight;
+	lsqpeaklocate_lm_batch(planes, L_real, N, fit_type, loc, std,
+	                       g_gate_weight ? lane_weight : NULL);
 }
 
 /* fill one battery plane for the given case index (mix of clean shapes) */

@@ -582,7 +582,6 @@ def _masked_config(src, out, n_pairs, fill, *, ensemble):
             "enabled": True,
             "mode": "rectangular",
             "rectangular": {"top": 0, "bottom": 0, "left": left, "right": 0},
-            "mask_threshold": 0.01,
             "predictor_fill": fill,
         },
     }

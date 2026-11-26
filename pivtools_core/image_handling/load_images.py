@@ -92,8 +92,9 @@ def read_single_frame(
         ValueError: If the image cannot be read or format is unsupported
     """
     # Container formats need an existence check upfront (one file, many frames).
-    # Standard formats skip this — the reader raises on missing files directly.
-    if image_type in ("lavision_set", "lavision_im7", "cine", "pivraw"):
+    # Per-frame formats (standard rasters, .im7) skip it: their readers raise the
+    # same FileNotFoundError on a missing file.
+    if image_type in CONTAINER_IMAGE_TYPES:
         file_path = Path(file_path)
         if not file_path.exists():
             raise FileNotFoundError(f"Image file not found: {file_path}")
@@ -997,29 +998,24 @@ def compute_vector_mask(
     ensemble: bool = None,
 ) -> List[np.ndarray]:
     """
-    Compute binary vector masks for each PIV pass based on pixel mask.
+    Masked vectors of each PIV pass: those whose window centre lies under the mask.
 
-    This function is analogous to MATLAB's compute_b_mask. It convolves the
-    pixel mask with box filters matching the interrogation window size for
-    each pass, then interpolates at window center positions and applies a
-    threshold to determine which vectors should be masked.
+    Every other window is correlated; its masked pixels are no data, left out of
+    the correlation, and a window with too many of them is dropped by the
+    correlator with its own reason code. The centre is placed on a pixel with the
+    correlator's window rounding, pixel floor(c + 0.5), so a half-integer centre
+    takes the pixel after it.
 
     Uses centralized window_utils for consistency with PIV processing.
-    Supports both standard and single mode ensemble PIV.
-
-    The process:
-    1. For each pass, get the window size and overlap
-    2. Compute window center positions using centralized utilities
-    3. Convolve pixel mask with box filter of window size
-    4. Interpolate the filtered mask at window centers
-    5. Apply threshold to create binary mask (True = masked)
+    Supports both standard and single mode ensemble PIV; single-mode centres are
+    taken in image coordinates (without the sum-window padding).
 
     Parameters
     ----------
     pixel_mask : np.ndarray
         Boolean pixel mask of shape (H, W) where True indicates masked regions
     config : Config
-        Configuration object containing window sizes, overlap, and mask threshold
+        Configuration object containing window sizes and overlap
     camera : int
         1-based camera number. Its image shape sets the window grid, so the
         vector masks match the grid that camera's correlator produces.
@@ -1038,52 +1034,28 @@ def compute_vector_mask(
     ------
     MaskError
         If ``pixel_mask`` is not the camera's image shape. It is never resized.
-
-    Notes
-    -----
-    The mask threshold (config.mask_threshold) determines the sensitivity:
-    - 0.0: mask vector if any pixel in window is masked
-    - 0.5: mask vector if >50% of pixels in window are masked
-    - 1.0: only mask vector if all pixels in window are masked
-
-    A typical value is 0.5, meaning vectors are masked if more than half
-    of the interrogation window overlaps with masked regions.
     """
     if pixel_mask is None:
         return []
+    config.validate_masking()
 
-    # CRITICAL: Use the camera's image shape for window grid computation to
-    # match correlator/accumulator, NOT pixel_mask.shape. This ensures the
-    # vector mask grid dimensions match the PIV data grid.
+    # Use the camera's image shape for the window grid, so the vector mask grid
+    # matches the correlator's.
     H, W = config.image_shape_for(camera)
-    logging.debug(f"compute_vector_mask: camera {camera} image shape = ({H}, {W})")
-    logging.debug(f"compute_vector_mask: pixel_mask.shape = {pixel_mask.shape}")
-
     require_mask_fits_camera(
         pixel_mask, config, camera, "(the pixel mask given for the vector grid)"
     )
+    pixel_mask = np.asarray(pixel_mask, dtype=bool)
+
+    is_ensemble = (
+        ensemble
+        if ensemble is not None
+        else bool(getattr(config, "ensemble_piv", False))
+    )
+    num_passes = len(config.ensemble_window_sizes) if is_ensemble else config.num_passes
 
     vector_masks = []
-    threshold = config.mask_threshold
-
-    # Determine if we're in ensemble mode
-    # If explicit parameter is provided, use it; otherwise use config.ensemble_piv flag
-    if ensemble is not None:
-        is_ensemble = ensemble
-    else:
-        # Fall back to config flag (should be set correctly by caller)
-        is_ensemble = hasattr(config, "ensemble_piv") and config.ensemble_piv
-    logging.debug(
-        f"compute_vector_mask: is_ensemble={is_ensemble} (explicit={ensemble}, config.ensemble_piv={getattr(config, 'ensemble_piv', None)})"
-    )
-
-    if is_ensemble:
-        num_passes = len(config.ensemble_window_sizes)
-    else:
-        num_passes = config.num_passes
-
     for pass_idx in range(num_passes):
-        # Get window size and overlap for this pass
         if is_ensemble:
             win_y, win_x = config.ensemble_window_sizes[pass_idx]
             overlap = config.ensemble_overlaps[pass_idx]
@@ -1093,9 +1065,7 @@ def compute_vector_mask(
             overlap = config.overlap[pass_idx]
             runtype = "standard"
 
-        # Use centralized window center computation
         if runtype == "single":
-            # Single mode: use sum window for positioning
             result = compute_window_centers_single_mode(
                 image_shape=(H, W),
                 window_size=(win_y, win_x),
@@ -1103,77 +1073,35 @@ def compute_vector_mask(
                 overlap=overlap,
                 validate=True,
             )
+            pad_top, _, pad_left, _ = result.padding
+            ctrs_y = np.asarray(result.win_ctrs_y, np.float64) - pad_top
+            ctrs_x = np.asarray(result.win_ctrs_x, np.float64) - pad_left
         else:
-            # Standard mode
             result = compute_window_centers(
                 image_shape=(H, W),
                 window_size=(win_y, win_x),
                 overlap=overlap,
                 validate=True,
             )
+            ctrs_y = np.asarray(result.win_ctrs_y, np.float64)
+            ctrs_x = np.asarray(result.win_ctrs_x, np.float64)
 
-        win_ctrs_x = result.win_ctrs_x
-        win_ctrs_y = result.win_ctrs_y
-        n_win_x = result.n_win_x
-        n_win_y = result.n_win_y
-
-        # Use geometric overlap check instead of box filter convolution
-        # This avoids asymmetry issues with even-sized kernels
-        b_mask_pass = np.zeros((n_win_y, n_win_x), dtype=bool)
-
-        # Calculate window bounds for each window center
-        # A window of size W centered at C covers pixels [C - W/2, C + W/2)
-        # Using floor to match C code: floor(C - (W-1)/2 + 0.5) to floor(C + (W-1)/2 + 0.5)
-        half_win_y = (win_y - 1) / 2.0
-        half_win_x = (win_x - 1) / 2.0
-
-        for iy in range(n_win_y):
-            y_center = win_ctrs_y[iy]
-            y_min = int(np.floor(y_center - half_win_y + 0.5))
-            y_max = int(np.floor(y_center + half_win_y + 0.5))
-
-            for ix in range(n_win_x):
-                x_center = win_ctrs_x[ix]
-                x_min = int(np.floor(x_center - half_win_x + 0.5))
-                x_max = int(np.floor(x_center + half_win_x + 0.5))
-
-                # Check overlap: window [y_min, y_max] × [x_min, x_max] with pixel mask
-                # Count masked pixels in window region
-                y_min_clip = max(0, y_min)
-                y_max_clip = min(H, y_max + 1)
-                x_min_clip = max(0, x_min)
-                x_max_clip = min(W, x_max + 1)
-
-                if y_max_clip > y_min_clip and x_max_clip > x_min_clip:
-                    window_region = pixel_mask[
-                        y_min_clip:y_max_clip, x_min_clip:x_max_clip
-                    ]
-                    overlap_fraction = np.sum(window_region) / (win_y * win_x)
-                    b_mask_pass[iy, ix] = overlap_fraction > threshold
-
+        rows = np.floor(ctrs_y + 0.5).astype(np.intp)
+        cols = np.floor(ctrs_x + 0.5).astype(np.intp)
+        if rows.min() < 0 or rows.max() >= H or cols.min() < 0 or cols.max() >= W:
+            raise ValueError(
+                f"pass {pass_idx + 1}: window centres fall outside the {H} x {W} px "
+                f"frame (rows {rows.min()}..{rows.max()}, columns "
+                f"{cols.min()}..{cols.max()})"
+            )
+        b_mask_pass = np.ascontiguousarray(pixel_mask[np.ix_(rows, cols)])
         vector_masks.append(b_mask_pass)
 
-        # Log mask shape for debugging rectangular window support
         logging.debug(
-            f"compute_vector_mask: Pass {pass_idx}: window=({win_y}, {win_x}), "
-            f"grid=({n_win_y}, {n_win_x}), mask_shape={b_mask_pass.shape}"
-        )
-
-        # Log statistics for this pass (debug level only)
-        masked_vectors = np.sum(b_mask_pass)
-        total_vectors = b_mask_pass.size
-        mask_fraction = masked_vectors / total_vectors if total_vectors > 0 else 0
-
-        # Find which rows are masked for debugging
-        masked_rows_y = np.any(b_mask_pass, axis=1)  # Which Y indices have any masks
-        np.where(masked_rows_y)[0]
-
-        logging.debug(
-            "Pass {}: {}/{} vectors masked ({:.1f}%), window size: ({}, {})",
+            "Pass %d: %d/%d vectors masked (centre under the mask), window (%d, %d)",
             pass_idx + 1,
-            masked_vectors,
-            total_vectors,
-            mask_fraction * 100,
+            int(b_mask_pass.sum()),
+            b_mask_pass.size,
             win_y,
             win_x,
         )

@@ -826,7 +826,6 @@ preprocessing:
 masking:
   enabled: false
   mask_file_pattern: mask_Cam%d.mat
-  mask_threshold: 0.01
   mode: file
   rectangular:
     top: 0
@@ -934,7 +933,9 @@ def ensemble_command(args):
         print(f"Camera override: {args.camera}")
 
     try:
-        ensemble.main(overwrite=args.overwrite)
+        ensemble.main(
+            overwrite=args.overwrite, allow_code_change=args.allow_code_change
+        )
     except SystemExit as e:
         sys.exit(e.code if e.code is not None else 0)
     except RunRefused:
@@ -966,6 +967,7 @@ def main():
         help=f"show the full traceback on error (also {DEBUG_ENV_VAR}=1)",
     )
     subparsers = parser.add_subparsers(dest="command", help="Available commands")
+    from pivtools_core.run_manifest import ALLOW_CODE_CHANGE_HELP
 
     # init command
     init_parser = subparsers.add_parser(
@@ -1037,6 +1039,11 @@ def main():
         help="clear every output folder this run writes before starting (the GUI's "
         "overwrite dialog does the same); without it a run refuses a folder that "
         "already holds results",
+    )
+    ensemble_parser.add_argument(
+        "--allow-code-change",
+        action="store_true",
+        help=ALLOW_CODE_CHANGE_HELP,
     )
     ensemble_parser.set_defaults(func=ensemble_command)
 

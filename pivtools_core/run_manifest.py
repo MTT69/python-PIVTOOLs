@@ -26,16 +26,21 @@ files, no manifest                        refuse, name ``--overwrite``
 manifest with a different config hash     refuse, name the differing keys
 manifest complete, same hash              refuse, name ``--overwrite``
 manifest running/failed, same hash        ensemble with resume_from_pass: resume when
-                                          the passes before it were saved, the code
-                                          is the same and no live process owns it;
+                                          the passes before it were saved, the
+                                          package version is the same (or the change
+                                          is allowed) and no live process owns it;
                                           otherwise refuse, name ``--overwrite``
 ========================================  ============================================
 
 The hash covers the processing sections of the config as written, the unit's camera
 and source, and each mask file's bytes. A default the code fills in for an absent key
-changes only with the code, so a resume also requires the same *code identity*
-(:func:`code_identity`): the package version, the git commit and uncommitted changes
-of a source checkout, and the bytes of the compiled C libraries.
+changes only with the code, so a resume also compares the PIVTOOLs package
+version string (:func:`code_version`, the installed package's metadata version).
+That string changes only at a release: code changed between releases, a rebuilt C
+library or uncommitted edits leave it the same and are not detected. A resume on
+another version, or where either side is the unidentified ``UNKNOWN_VERSION`` of a
+source tree that is not installed, is refused with ``CodeVersionChanged`` unless
+the caller allows it (``--allow-code-change``, or the GUI's "Continue?").
 
 Readers of PIV output folders call :func:`require_finished_run`: a folder whose
 manifest says ``running`` or ``failed`` is refused. A folder with no manifest (every
@@ -44,7 +49,6 @@ result written before manifests existed) is read as before.
 
 from __future__ import annotations
 
-import functools
 import hashlib
 import json
 import logging
@@ -52,7 +56,6 @@ import os
 import re
 import shutil
 import socket
-import subprocess
 import time
 import uuid
 from dataclasses import dataclass
@@ -62,19 +65,20 @@ from typing import Any, Callable, Dict, List, Optional
 
 import psutil
 
-from pivtools_core.run_errors import RunFailed, RunRefused
+from pivtools_core import UNKNOWN_VERSION
+from pivtools_core.run_errors import CodeVersionChanged, RunFailed, RunRefused
 
 logger = logging.getLogger(__name__)
 
 MANIFEST_NAME = "run_manifest.json"
-MANIFEST_SCHEMA = 2
+MANIFEST_SCHEMA = 3
 STATUS_RUNNING = "running"
 STATUS_COMPLETE = "complete"
 STATUS_FAILED = "failed"
 STATUSES = (STATUS_RUNNING, STATUS_COMPLETE, STATUS_FAILED)
 MODES = ("instantaneous", "ensemble")
 
-# Every field a schema-2 manifest carries. ``passes_completed`` and
+# Every field a schema-3 manifest carries. ``passes_completed`` and
 # ``resumed_from_pass`` are null for instantaneous units. ``pid``, ``hostname`` and
 # ``process_started`` name the process that last set the manifest running.
 MANIFEST_FIELDS = (
@@ -93,7 +97,7 @@ MANIFEST_FIELDS = (
     "error",
     "passes_completed",
     "resumed_from_pass",
-    "code_identity",
+    "pivtools_version",
     "pid",
     "hostname",
     "process_started",
@@ -145,15 +149,6 @@ UNHASHED_KEYS = {
     ),
 }
 
-# Source trees whose uncommitted changes are part of the code identity: the
-# processing code and the C sources it builds (pivtools_cli/lib). The GUI's code and
-# static bundle do not change a run's numbers.
-_IDENTITY_SOURCES = ("pivtools_core", "pivtools_cli", "setup.py")
-_C_LIBRARY_SUFFIXES = (".dll", ".so", ".dylib")
-_GIT_TIMEOUT_S = 30
-# The version a source tree that is not installed reports (pivtools_core/__init__.py).
-_UNINSTALLED_VERSION = "0.0.0+unknown"
-
 # Retry window for a manifest another process holds open (Windows refuses to replace
 # an open file) or is still writing (an exclusive create is written after it
 # appears): 50 attempts 20 ms apart, one second in all.
@@ -168,12 +163,18 @@ _CREATE_TIME_TOLERANCE_S = 0.01
 _MAX_KEYS_SHOWN = 8
 _ABSENT = "<absent>"
 _OVERWRITE_HINT = "--overwrite (the GUI's overwrite dialog does the same)"
+# Help text of --allow-code-change, on the CLI ensemble command and the GUI's
+# script entry (pivtools_core/ensemble.py).
+ALLOW_CODE_CHANGE_HELP = (
+    "let an ensemble_piv.resume_from_pass resume join passes saved by another "
+    "PIVTOOLs version; without it that resume is refused"
+)
 # A unit folder is base/uncalibrated_piv/<pairs>/Cam<k>/<mode>.
 _CAMERA_FOLDER = re.compile(r"Cam\d+")
 
 
 class ManifestError(ValueError):
-    """A ``run_manifest.json`` that cannot be read or lacks schema-2 fields."""
+    """A ``run_manifest.json`` that cannot be read or lacks schema-3 fields."""
 
 
 class UnfinishedRunError(ValueError):
@@ -204,89 +205,17 @@ class RunUnit:
         return f"camera {self.camera} of path {self.path_idx} ({self.source_path})"
 
 
-# ------------------------------------------------------------------ code identity
+# ------------------------------------------------------------------ code version
 
 
-def _git(root: Path, *args: str) -> Optional[str]:
-    """``git -C root <args>`` stdout, or None when git cannot be run here.
+def code_version() -> str:
+    """The PIVTOOLs package version this process runs, compared before a resume.
 
-    Raises:
-        RuntimeError: git ran in a checkout and failed.
-    """
-    try:
-        proc = subprocess.run(
-            ["git", "-C", str(root), *args],
-            capture_output=True,
-            timeout=_GIT_TIMEOUT_S,
-            check=False,
-        )
-    except FileNotFoundError:
-        logger.warning(
-            "git is not installed, so the source checkout at %s is identified by "
-            "version only; an ensemble resume will be refused",
-            root,
-        )
-        return None
-    if proc.returncode != 0:
-        raise RuntimeError(
-            f"git {' '.join(args)} failed in {root} (exit {proc.returncode}): "
-            f"{proc.stderr.decode(errors='replace').strip()}"
-        )
-    return proc.stdout.decode(errors="replace")
-
-
-@functools.lru_cache(maxsize=1)
-def code_identity() -> Dict[str, Any]:
-    """What code this process runs: compared before a resume is allowed.
-
-    - ``pivtools_version``: the installed package version;
-    - ``git_commit`` and ``git_diff_sha256``: for a source checkout, the commit and
-      the SHA-256 of ``git diff HEAD`` over :data:`_IDENTITY_SOURCES` (None outside
-      a checkout, or without git). Untracked files are not seen;
-    - ``c_libraries_sha256``: the bytes of every compiled library in
-      ``pivtools_cli/lib``, the numerics actually loaded;
-    - ``established``: whether the Python code is identified at all. True for a
-      checkout with git, or a package installed into site-packages (where the
-      version names the code). False for a source tree without git, whose version
-      may be stale metadata; a resume is then refused.
-
-    Computed once per process.
+    ``UNKNOWN_VERSION`` when the package is not installed.
     """
     from pivtools_core import __version__
 
-    root = Path(__file__).resolve().parents[1]
-    commit = diff_sha = None
-    if (root / ".git").exists():
-        head = _git(root, "rev-parse", "HEAD")
-        if head is not None:
-            commit = head.strip()
-            diff = _git(root, "diff", "HEAD", "--binary", "--", *_IDENTITY_SOURCES)
-            diff_sha = hashlib.sha256((diff or "").encode("utf-8")).hexdigest()
-    lib_dir = root / "pivtools_cli" / "lib"
-    libraries = {
-        p.name: hashlib.sha256(p.read_bytes()).hexdigest()
-        for p in sorted(lib_dir.iterdir())
-        if p.suffix in _C_LIBRARY_SUFFIXES
-    }
-    installed = any(part in ("site-packages", "dist-packages") for part in root.parts)
-    return {
-        "pivtools_version": __version__,
-        "git_commit": commit,
-        "git_diff_sha256": diff_sha,
-        "c_libraries_sha256": libraries,
-        "established": commit is not None
-        or (installed and __version__ != _UNINSTALLED_VERSION),
-    }
-
-
-def _identity_differences(old: Dict[str, Any], new: Dict[str, Any]) -> List[str]:
-    """``key: old -> new`` for every identity field that differs."""
-    keys = sorted((set(old) | set(new)) - {"established"})
-    return [
-        f"{key}: {old.get(key, _ABSENT)!r} -> {new.get(key, _ABSENT)!r}"
-        for key in keys
-        if old.get(key, _ABSENT) != new.get(key, _ABSENT)
-    ]
+    return __version__
 
 
 # ------------------------------------------------------------------ config hash
@@ -393,13 +322,13 @@ def _load_json(path: Path) -> Any:
 
 
 def read_manifest(path: Path) -> Dict[str, Any]:
-    """Load a manifest and require every schema-2 field and a known status.
+    """Load a manifest and require every schema-3 field and a known status.
 
     A file held open by a writer, or caught between its exclusive creation and its
     content, is retried for up to one second.
 
     Raises:
-        ManifestError: the file cannot be read or parsed, or is not a schema-2
+        ManifestError: the file cannot be read or parsed, or is not a schema-3
             manifest. The message names the file.
     """
     path = Path(path)
@@ -497,14 +426,16 @@ def start_unit(
     config_snapshot: str,
     run_id: str,
     resume_from_pass: int,
-    code: Dict[str, Any],
+    version: str,
 ) -> Dict[str, Any]:
     """Mark a unit ``running``; call before it writes its first result.
 
     ``decision`` is the unit's :func:`preflight` result. A fresh unit's manifest is
     created exclusively. A ``resume`` keeps the folder's manifest and sets
     ``passes_completed`` to the passes the resume loads (``resume_from_pass - 1``),
-    which is what the resumed run's first save holds.
+    which is what the resumed run's first save holds. ``version`` is this
+    process's :func:`code_version`; a resume records it too, so a version change
+    allowed once is not asked about again.
 
     Raises:
         RunRefused: a fresh unit's manifest was created by another run meanwhile.
@@ -520,6 +451,7 @@ def start_unit(
             error=None,
             passes_completed=resume_from_pass - 1,
             resumed_from_pass=resume_from_pass,
+            pivtools_version=version,
             **_this_process(),
         )
     if decision != "run":
@@ -540,7 +472,7 @@ def start_unit(
         "error": None,
         "passes_completed": 0 if mode == "ensemble" else None,
         "resumed_from_pass": None,
-        "code_identity": code,
+        "pivtools_version": version,
         **_this_process(),
     }
     _create_manifest(unit.output_path, fields)
@@ -605,7 +537,7 @@ def run_units(
     n_pairs: int,
     run_id: str,
     resume_from_pass: int,
-    code: Dict[str, Any],
+    version: str,
     save_snapshot: Callable[[RunUnit], Path],
     process_unit: Callable[[RunUnit], None],
     stop_requested: Callable[[], bool],
@@ -645,7 +577,7 @@ def run_units(
                 config_snapshot=snapshots[unit.path_idx].name,
                 run_id=run_id,
                 resume_from_pass=resume_from_pass,
-                code=code,
+                version=version,
             )
         except Exception as exc:
             if not failures:
@@ -700,9 +632,13 @@ def _mask_file_sha256(config, camera: int, path_idx: int) -> Optional[str]:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def plan_run_units(config, mode: str) -> List[RunUnit]:
+def plan_run_units(
+    config, mode: str, paths: Optional[List[int]] = None
+) -> List[RunUnit]:
     """Every (dataset, camera) unit a run processes, in processing order.
 
+    ``paths`` are the dataset indices; None is ``config.active_paths``, the run's
+    own selection. The GUI passes the selection its job will be started with.
     The output folders are the writer's own (``save_results.get_output_path``),
     resolved without creating them. Each unit's payload is :func:`hashed_config`
     plus ``unit.mask_sha256``.
@@ -712,7 +648,7 @@ def plan_run_units(config, mode: str) -> List[RunUnit]:
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}, got {mode!r}")
     units = []
-    for path_idx in config.active_paths:
+    for path_idx in config.active_paths if paths is None else paths:
         source_path = Path(config.source_paths[path_idx])
         for camera in config.camera_numbers:
             output_path = get_output_path(
@@ -820,7 +756,8 @@ def preflight(
     resume_from_pass: int,
     overwrite: bool,
     num_passes: Optional[int],
-    code: Dict[str, Any],
+    version: str,
+    allow_code_change: bool = False,
 ) -> Dict[Path, str]:
     """Decide every unit before anything is written; report all refusals together.
 
@@ -828,12 +765,15 @@ def preflight(
     and run from scratch, so it cannot be combined with a resume (the clear would
     delete the result the resume loads), and a folder a live run is writing is
     refused rather than cleared. ``num_passes`` is the ensemble pass count (None for
-    instantaneous).
+    instantaneous). ``version`` is this process's :func:`code_version`;
+    ``allow_code_change`` lets a resume join passes saved by another version.
 
     Returns:
         ``{output_path: "run" | "resume"}``.
 
     Raises:
+        CodeVersionChanged: every refused folder is refused only because its saved
+            passes came from another package version. Nothing was written.
         RunRefused: one or more folders hold results the run must not be mixed
             with, or a live run owns them. Nothing was written or cleared.
     """
@@ -845,7 +785,7 @@ def preflight(
             "drop --overwrite to resume."
         )
     decisions: Dict[Path, str] = {}
-    refusals: List[str] = []
+    refusals: List[Exception] = []
     for unit in units:
         try:
             if overwrite:
@@ -858,15 +798,21 @@ def preflight(
                     payload=unit.payload,
                     resume_from_pass=resume_from_pass,
                     num_passes=num_passes,
-                    code=code,
+                    version=version,
+                    allow_code_change=allow_code_change,
                 )
         except (RunRefused, ManifestError) as exc:
-            refusals.append(str(exc))
+            refusals.append(exc)
     if refusals:
-        raise RunRefused(
+        refusal = (
+            CodeVersionChanged
+            if all(isinstance(exc, CodeVersionChanged) for exc in refusals)
+            else RunRefused
+        )
+        raise refusal(
             f"Refusing to start: {len(refusals)} of {len(units)} output folder(s) "
             "hold results this run must not be mixed with. Nothing was written.\n  - "
-            + "\n  - ".join(refusals)
+            + "\n  - ".join(str(exc) for exc in refusals)
         )
     if overwrite:
         for unit in units:
@@ -894,11 +840,18 @@ def check_output_dir(
     payload: Dict[str, Any],
     resume_from_pass: int,
     num_passes: Optional[int],
-    code: Dict[str, Any],
+    version: str,
+    allow_code_change: bool = False,
 ) -> str:
     """Apply the refusal table to one unit folder. Returns ``"run"`` or ``"resume"``.
 
+    ``version`` is this process's :func:`code_version`. A resume of passes saved by
+    another version runs only with ``allow_code_change``.
+
     Raises:
+        CodeVersionChanged: the folder could be resumed, but its saved passes came
+            from another package version, or either version is
+            ``UNKNOWN_VERSION``, and ``allow_code_change`` is False.
         RunRefused: the folder holds results a new run must not be mixed with. The
             message names the folder, the reason and what resolves it.
         ManifestError: the folder's manifest is damaged or of another schema.
@@ -948,27 +901,21 @@ def check_output_dir(
     done = old["passes_completed"]
     if resuming:
         _refuse_live_owner(output_dir, "resumed")
-        if not code["established"]:
-            raise RunRefused(
-                f"{output_dir}: a resume needs the same code as the run that wrote "
-                "the saved passes, but this process's code cannot be identified (a "
-                "source tree without git, whose version is not a release). Run from "
-                f"a git checkout or an installed release, or re-run with "
-                f"{_OVERWRITE_HINT}."
-            )
-        changed = _identity_differences(old["code_identity"], code)
-        if changed:
-            raise RunRefused(
-                f"{output_dir}: the code changed since the run that saved its passes "
-                f"({'; '.join(changed)}). Resuming would mix two versions of the "
-                f"processing in one result. Re-run with {_OVERWRITE_HINT}."
-            )
         if resume_from_pass - 1 > done:
             raise RunRefused(
                 f"{output_dir}: ensemble_piv.resume_from_pass={resume_from_pass} needs "
                 f"passes 1..{resume_from_pass - 1} saved, but the {status} run saved "
                 f"{done}. Set resume_from_pass to at most {min(done + 1, num_passes)}, "
                 f"or re-run with {_OVERWRITE_HINT}."
+            )
+        unidentified = UNKNOWN_VERSION in (old["pivtools_version"], version)
+        changed = unidentified or old["pivtools_version"] != version
+        if changed and not allow_code_change:
+            raise CodeVersionChanged(
+                f"{output_dir}: the PIVTOOLs version changed since the run that "
+                "saved its passes, so the resume would join passes computed by two "
+                "versions in one result. Resume anyway with --allow-code-change "
+                f"(the GUI asks first), or re-run with {_OVERWRITE_HINT}."
             )
         return "resume"
     hint = (

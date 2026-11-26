@@ -182,6 +182,30 @@ class TestPerPairNormalization:
             rel = np.abs(p1 - p2).max() / np.abs(p1).max()
             assert rel < 1e-4
 
+    def test_large_valued_images_normalise_like_small_ones(
+        self, triple_lib, image_pairs
+    ):
+        """Per-pair normalisation is scale-free even where E_AA * E_BB overflows float32.
+
+        Pre-scaled float images can carry values far above any camera's range; the
+        normalisation must not form the energy product in float32.
+        """
+        imgs_a, imgs_b = image_pairs
+        scale = np.float32(1e8)
+        lo = IMG // 2 - WIN // 2
+        win = (imgs_a[0, lo : lo + WIN, lo : lo + WIN] * np.float64(scale)).astype(
+            np.float64
+        )
+        energy = ((win - win.mean()) ** 2).sum()
+        assert energy**2 > np.finfo(np.float32).max, "scale too small to overflow"
+        assert energy < np.finfo(np.float32).max
+        small = run_triple(triple_lib, imgs_a, imgs_b, 1, 1)
+        large = run_triple(triple_lib, imgs_a * scale, imgs_b * scale, 1, 1)
+        for p1, p2 in zip(small, large, strict=True):
+            assert np.isfinite(p2).all()
+            rel = np.abs(p1 - p2).max() / np.abs(p1).max()
+            assert rel < 1e-4
+
     def test_unit_auto_peaks(self, triple_lib, image_pairs):
         """Each pair contributes unit auto zero-lag: summed peak = N."""
         imgs_a, imgs_b = image_pairs

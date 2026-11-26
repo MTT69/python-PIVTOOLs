@@ -31,7 +31,7 @@ def make_correlator_backend(
     :param active_pass_idx: If set, only allocate correlation buffers for this pass (ensemble only)
     :return: Correlator backend instance
     """
-    backend = getattr(config, "backend", "cpu").lower()
+    backend = getattr(config, "backend", "cpu")
 
     if ensemble:
         # Import here to avoid circular imports and surface a clear build error

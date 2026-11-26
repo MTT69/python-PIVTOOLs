@@ -22,7 +22,7 @@ from test_run_piv_mask_preflight import _two_dataset_rig
 from pivtools_core.config import ACTIVE_PATHS_ENV
 from pivtools_core.run_errors import FAILURE_LINE_PREFIX, RunFailed, failure_line
 from pivtools_core.run_manifest import (
-    code_identity,
+    code_version,
     fail_unit,
     finish_unit,
     plan_run_units,
@@ -173,7 +173,7 @@ def _start(cfg, mode: str) -> list:
             config_snapshot="config_t.yaml",
             run_id="t",
             resume_from_pass=0,
-            code=code_identity(),
+            version=code_version(),
         )
     return units
 

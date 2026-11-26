@@ -232,7 +232,11 @@ def _check_source_images(
 _MISSING_FILES_NAMED = 5
 
 
-def validate_pair_files(config: Config) -> List[str]:
+def validate_pair_files(
+    config: Config,
+    paths: Optional[Sequence[int]] = None,
+    cameras: Optional[Sequence[int]] = None,
+) -> List[str]:
     """Every frame file the run opens exists, by the name the reader opens.
 
     For every active dataset, every loop of it and every selected camera, each
@@ -257,8 +261,13 @@ def validate_pair_files(config: Config) -> List[str]:
     file that exists but cannot be decoded is not caught here; the run fails
     on it by name.
 
+    The run's check (``validate_config``) and the GUI's Setup check
+    (``/backend/validate_files``, one dataset and camera at a time) both call it.
+
     Args:
         config: Configuration object.
+        paths: Dataset indices to check; None is ``config.active_paths``.
+        cameras: Camera numbers to check; None is ``config.camera_numbers``.
 
     Returns:
         One finding per dataset, loop and camera with missing files, naming the
@@ -301,7 +310,7 @@ def validate_pair_files(config: Config) -> List[str]:
     expected = sum(len(names) for _, names in pair_names)
 
     findings: List[str] = []
-    for path_idx in config.active_paths:
+    for path_idx in config.active_paths if paths is None else paths:
         source = config.source_paths[path_idx]
         for loop_idx in range(config.num_loops):
             loop_source = config.get_loop_source_path(source, loop_idx)
@@ -311,7 +320,7 @@ def validate_pair_files(config: Config) -> List[str]:
                 if config.num_loops > 1
                 else ""
             )
-            for camera in config.camera_numbers:
+            for camera in config.camera_numbers if cameras is None else cameras:
                 where = f"{_unit_label(config, path_idx, camera)}{loop_part}"
                 camera_path = camera_path_for(config, loop_source, camera)
                 try:
@@ -377,20 +386,28 @@ class ProcessingOptionError(ValueError):
     """
 
 
-# The option reads each pipeline's correlator makes when it is built. Each raises
-# ValueError naming the key and the allowed values (a removed taper, warp kernel
-# or infill method included). Validation makes the same reads first, so a run is
-# refused before its output folders are checked, cleared or written.
+# The option reads each pipeline makes when its correlator and filter pipeline are
+# built. Each raises ValueError naming the key and the allowed values (a removed
+# taper, warp kernel or infill method, an unknown filter type or outlier test, or
+# the removed masking.mask_threshold key, included).
+# Validation makes the same reads first, so a run is refused before its output
+# folders are checked, cleared or written.
 _OPTION_READS: Dict[str, Tuple[Callable[[Config], object], ...]] = {
     "instantaneous": (
         lambda c: c.window_type,
         lambda c: c.instantaneous_image_warp_interpolation,
         lambda c: c.validate_infilling(ensemble=False),
+        lambda c: c.filters,
+        lambda c: c.outlier_detection_methods,
+        lambda c: c.validate_masking(),
     ),
     "ensemble": (
         lambda c: c.ensemble_window_type,
         lambda c: c.ensemble_image_warp_interpolation,
         lambda c: c.validate_infilling(ensemble=True),
+        lambda c: c.filters,
+        lambda c: c.ensemble_outlier_detection_methods,
+        lambda c: c.validate_masking(),
     ),
 }
 
@@ -508,7 +525,7 @@ def validate_config(
     if errors:
         return False, "\n".join(errors), warnings
 
-    image_type = config.image_type  # Already case-normalized via _detect_image_type()
+    image_type = config.image_type  # lower-cased when the config was read
     for path_idx in config.active_paths:
         _check_source_images(config, path_idx, errors, warnings)
 

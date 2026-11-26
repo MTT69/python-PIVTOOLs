@@ -52,7 +52,7 @@ from pivtools_core.image_handling.load_images import (
 from pivtools_core.run_errors import run_as_script
 from pivtools_core.run_manifest import (
     RunUnit,
-    code_identity,
+    code_version,
     fail_current_unit,
     plan_run_units,
     preflight,
@@ -115,6 +115,7 @@ def process_instantaneous_sliding_window(
             scattered_config,
             scattered["cache"],
             scattered["masks"],
+            scattered["valid"],
             output_path,
             config.instantaneous_runs_0based,
             config.vector_format,
@@ -159,6 +160,7 @@ def process_instantaneous_sliding_window(
                 scattered_config,
                 scattered["cache"],
                 scattered["masks"],
+                scattered["valid"],
                 output_path,
                 config.instantaneous_runs_0based,
                 config.vector_format,
@@ -395,14 +397,14 @@ def main(overwrite: bool = False):
         sys.exit(1)
 
     units = plan_run_units(config, "instantaneous")
-    code = code_identity()
+    version = code_version()
     decisions = preflight(
         units,
         mode="instantaneous",
         resume_from_pass=0,
         overwrite=overwrite,
         num_passes=None,
-        code=code,
+        version=version,
     )
 
     # Set up environment
@@ -518,7 +520,7 @@ def main(overwrite: bool = False):
             n_pairs=config.num_frame_pairs,
             run_id=run_timestamp,
             resume_from_pass=0,
-            code=code,
+            version=version,
             save_snapshot=save_snapshot,
             process_unit=process_unit,
             stop_requested=lambda: _shutdown_requested,

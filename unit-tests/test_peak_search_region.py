@@ -1,16 +1,13 @@
-"""The instantaneous peak search region and the large-displacement flag, at the C seam.
+"""The instantaneous peak search region, at the C seam.
 
 The correlation plane of an N-sample axis has its zero lag at index N // 2. The peak
 search takes the tallest positive non-strict 3x3 local maximum among the integer lags
 -N // 4 .. +N // 4 on each axis (the quarter rule |d| <= N/4, the same reach on both
-sides). A displacement beyond that reach cannot be found; when the plane holds a taller
-local maximum outside the region (less the 2-sample fit border along the plane edge)
-than the tallest one inside it, the window is flagged as a large displacement.
+sides). A displacement beyond that reach cannot be found.
 
-Seams: ``lsqpeaklocate_lm`` and ``peak_detectability`` (the region), the exported
-``peak_beyond_search_region`` (the flag on a plane), and ``bulkxcorr2d`` (the per-window
-flag output, scalar and batch peak fitters). Planes are built by hand, so the expected
-pick and flag of every case follow from the definitions above, not from the code.
+Seams: ``lsqpeaklocate_lm`` and ``peak_detectability`` (the region), and ``bulkxcorr2d``
+(per-window vectors, scalar and batch peak fitters). Planes are built by hand, so the
+expected pick of every case follows from the definitions above, not from the code.
 """
 
 from __future__ import annotations
@@ -30,11 +27,11 @@ from accuracy_fields import (
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
 from pivtools_cli.piv.piv_backend.c_error_codes import C_ERROR_NAMES
 from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
-    LARGE_DISP_NOT_CORRELATED,
     InstantaneousCorrelatorCPU,
     bind_bulkxcorr2d,
     bulkxcorr2d_library_path,
 )
+from pivtools_cli.piv.piv_backend.no_data import MAX_MISSING_FRACTION
 from pivtools_core.config import Config
 
 # Width of the hand-built correlation peaks [samples]: sigma 1 keeps the shoulders one
@@ -63,8 +60,6 @@ def lib() -> ctypes.CDLL:
     handle.lsqpeaklocate_lm.restype = None
     handle.peak_detectability.argtypes = [f32, i32]
     handle.peak_detectability.restype = ctypes.c_float
-    handle.peak_beyond_search_region.argtypes = [f32, i32]
-    handle.peak_beyond_search_region.restype = ctypes.c_int
     handle.peak_search_fits_plane.argtypes = [i32]
     handle.peak_search_fits_plane.restype = ctypes.c_int
     return handle
@@ -125,48 +120,6 @@ def test_detectability_counts_peaks_at_both_ends_of_the_reach(lib):
         assert ratio == pytest.approx(2.5, rel=1e-5), f"second peak at {lag2}: {ratio}"
 
 
-def _flag(lib, plane: np.ndarray) -> int:
-    return int(lib.peak_beyond_search_region(plane, np.array(plane.shape, np.int32)))
-
-
-# Each case: (row lag, col lag, height) peaks on a 32 x 32 plane (reach +-8 lags, zero
-# lag at index 16, fit border = plane indices 0, 1, 30, 31 = lags -16, -15, +14, +15),
-# and whether the window is flagged.
-FLAG_CASES = {
-    "in_reach_only": ([(3, -2, 1.0)], 0),
-    "peak_at_plus_reach_only": ([(8, 8, 1.0)], 0),
-    "peak_at_minus_reach_only": ([(-8, -8, 1.0)], 0),
-    "taller_peak_one_lag_beyond": ([(0, 0, 0.5), (9, 0, 1.0)], 1),
-    "taller_peak_one_lag_below": ([(0, 0, 0.5), (0, -9, 1.0)], 1),
-    "taller_peak_far_beyond": ([(0, 0, 0.5), (13, -14, 1.0)], 1),
-    "lower_peak_beyond": ([(0, 0, 1.0), (12, 0, 0.5)], 0),
-    "equal_peak_beyond_keeps_pick": ([(0, 0, 1.0), (12, 0, 1.0)], 0),
-    "only_a_peak_beyond": ([(12, 3, 1.0)], 1),
-    "taller_peak_on_plus_fit_border": ([(0, 0, 0.5), (14, 0, 1.0)], 0),
-    "taller_peak_on_minus_fit_border": ([(0, 0, 0.5), (0, -15, 1.0)], 0),
-    "taller_peak_just_inside_plus_fit_border": ([(0, 0, 0.5), (13, 0, 1.0)], 1),
-    "taller_peak_just_inside_minus_fit_border": ([(0, 0, 0.5), (0, -14, 1.0)], 1),
-}
-
-
-@pytest.mark.parametrize("case", list(FLAG_CASES))
-def test_flag_marks_a_taller_peak_outside_the_reach(lib, case):
-    peaks, expected = FLAG_CASES[case]
-    assert _flag(lib, _plane((32, 32), peaks)) == expected
-
-
-def test_flag_on_a_flat_plane_is_zero(lib):
-    assert _flag(lib, np.zeros((32, 32), np.float32)) == 0
-    assert _flag(lib, np.full((32, 32), -1.0, np.float32)) == 0
-
-
-def test_flag_uses_each_axis_own_reach(lib):
-    """32 rows x 64 cols: reach +-8 rows, +-16 cols. A col lag of 12 is inside."""
-    shape = (32, 64)
-    assert _flag(lib, _plane(shape, [(0, 0, 0.5), (0, 12, 1.0)])) == 0
-    assert _flag(lib, _plane(shape, [(0, 0, 0.5), (12, 0, 1.0)])) == 1
-
-
 @pytest.mark.parametrize(
     ("shape", "fits"), [((4, 32), 0), ((32, 4), 0), ((5, 5), 1), ((8, 8), 1)]
 )
@@ -176,7 +129,7 @@ def test_search_region_fits_plane(lib, shape, fits):
 
 
 # ---------------------------------------------------------------------------------------
-# bulkxcorr2d: the per-window flag output on particle images
+# bulkxcorr2d: per-window vectors on particle images
 # ---------------------------------------------------------------------------------------
 # A 3 x 3 grid of non-overlapping 64 px windows inside a 256 px frame (0-based centres).
 FRAME = (256, 256)
@@ -229,7 +182,6 @@ def _correlate(
     out = {k: np.zeros((1, 1, ny, nx), np.float32) for k in ("x", "y", "h")}
     out.update({k: np.zeros((1, 1, ny, nx), np.float32) for k in ("sx", "sy", "sxy")})
     ratio = np.zeros((1, ny, nx), np.float32)
-    flag = np.full((1, ny, nx), LARGE_DISP_NOT_CORRELATED, np.uint8)
     taper = np.ascontiguousarray(
         CrossCorrelator._window_weight_fun(WINDOW, "gaussian"), np.float32
     )
@@ -245,7 +197,6 @@ def _correlate(
             CENTRES,
             np.array([ny, nx], np.int32),
             taper,
-            False,
             taper,
             np.array(WINDOW, np.int32),
             1,
@@ -257,45 +208,33 @@ def _correlate(
             out["sy"],
             out["sxy"],
             ratio,
-            flag,
             None,
+            MAX_MISSING_FRACTION,
+            np.zeros(ratio.shape, np.uint8),
         )
     finally:
         xcorr_lib.bulkxcorr2d_set_peakfit_impl(0)
     assert rc == 0, f"bulkxcorr2d returned {rc}"
-    return {"x": out["x"][0, 0], "y": out["y"][0, 0], "flag": flag[0]}
+    return {"x": out["x"][0, 0], "y": out["y"][0, 0]}
 
 
 @pytest.mark.parametrize("shift", [(0, 16), (0, -16), (16, 0), (-16, 0), (16, -16)])
-def test_shift_of_a_quarter_window_is_found_and_not_flagged(xcorr_lib, shift):
+def test_shift_of_a_quarter_window_is_found(xcorr_lib, shift):
     dy, dx = shift
     res = _correlate(xcorr_lib, _particle_pair(dy, dx))
-    assert (res["flag"] == 0).all(), f"shift {shift}: flags {res['flag'].tolist()}"
     err = np.hypot(res["x"] - dx, res["y"] - dy)
     assert np.isfinite(err).all() and err.max() < SHIFT_TOL_PX, (
         f"shift {shift}: errors {np.round(err, 3).tolist()}"
     )
 
 
-@pytest.mark.parametrize("shift", [(0, 22), (0, -22), (20, 0), (-20, 0), (19, 19)])
-def test_shift_beyond_the_reach_is_flagged(xcorr_lib, shift):
-    res = _correlate(xcorr_lib, _particle_pair(*shift))
-    assert (res["flag"] == 1).all(), f"shift {shift}: flags {res['flag'].tolist()}"
-
-
-def test_shift_inside_the_reach_is_not_flagged(xcorr_lib):
-    res = _correlate(xcorr_lib, _particle_pair(3, -5))
-    assert (res["flag"] == 0).all(), f"flags {res['flag'].tolist()}"
-
-
 @pytest.mark.parametrize("shift", [(0, 22), (3, -5), (0, 16)])
-def test_scalar_and_batch_fitters_give_identical_flags_and_vectors(xcorr_lib, shift):
+def test_scalar_and_batch_fitters_give_identical_vectors(xcorr_lib, shift):
     if not xcorr_lib.bulkxcorr2d_peakfit_batch_available():
         pytest.skip("batch peak fitter not compiled into this build")
     pair = _particle_pair(*shift)
     scalar = _correlate(xcorr_lib, pair, peakfit_impl=0)
     batch = _correlate(xcorr_lib, pair, peakfit_impl=1)
-    np.testing.assert_array_equal(scalar["flag"], batch["flag"])
     np.testing.assert_allclose(batch["x"], scalar["x"], atol=1e-4, equal_nan=True)
     np.testing.assert_allclose(batch["y"], scalar["y"], atol=1e-4, equal_nan=True)
 
@@ -315,33 +254,17 @@ def test_window_too_small_for_the_search_is_refused(xcorr_lib):
         np.array([127.5], np.float32),
         np.array([1, 1], np.int32),
         ones,
-        False,
         ones,
         np.array(small, np.int32),
         1,
         PEAK_FINDER_PARABOLIC,
         *(zeros.copy() for _ in range(6)),
         np.zeros((1, 1, 1), np.float32),
-        np.zeros((1, 1, 1), np.uint8),
         None,
+        MAX_MISSING_FRACTION,
+        np.zeros((1, 1, 1), np.uint8),
     )
     assert C_ERROR_NAMES.get(rc, "").startswith("ERROR_WINDOW_TOO_SMALL"), f"code {rc}"
-
-
-def test_windows_c_does_not_correlate_keep_the_callers_value(xcorr_lib):
-    """A masked window and a window running off the frame are skipped by C, so their
-    flag stays as the caller set it; every correlated window gets 0 or 1."""
-    off_frame = np.array([63.5, 127.5, 240.5], np.float32)  # last window ends at 272 px
-    mask = np.zeros((3, 3), np.float32)
-    mask[1, 1] = 1.0
-    res = _correlate(xcorr_lib, _particle_pair(0, 22), centres_x=off_frame, mask=mask)
-    flag = res["flag"]
-    assert (flag[:, 2] == LARGE_DISP_NOT_CORRELATED).all(), flag.tolist()
-    assert flag[1, 1] == LARGE_DISP_NOT_CORRELATED, flag.tolist()
-    correlated = np.ones((3, 3), bool)
-    correlated[:, 2] = False
-    correlated[1, 1] = False
-    assert (flag[correlated] == 1).all(), flag.tolist()
 
 
 def test_correlator_refuses_a_window_too_small_for_the_search(tmp_path):
@@ -374,7 +297,7 @@ def test_correlator_refuses_a_window_too_small_for_the_search(tmp_path):
 
 
 # ---------------------------------------------------------------------------------------
-# the C search, detectability and flag against an independent Python replica
+# the C search and detectability against an independent Python replica
 # ---------------------------------------------------------------------------------------
 def _local_max(planes: np.ndarray) -> np.ndarray:
     """Non-strict 3x3 local maxima (no neighbour strictly larger); plane-edge samples are
@@ -393,9 +316,8 @@ def _local_max(planes: np.ndarray) -> np.ndarray:
 
 def _replica(plane: np.ndarray) -> dict:
     """The search region rows N0//2 - N0//4 .. N0//2 + N0//4 (inclusive, and the same for
-    columns): tallest positive candidate first in row-major order, the detectability
-    ratio of the two tallest, and the flag (a strictly taller candidate in the rest of
-    the plane less the 2-sample fit border)."""
+    columns): tallest positive candidate first in row-major order, and the detectability
+    ratio of the two tallest."""
     h, w = plane.shape
     r0, r1 = h // 2 - h // 4, h // 2 + h // 4 + 1
     c0, c1 = w // 2 - w // 4, w // 2 + w // 4 + 1
@@ -407,11 +329,7 @@ def _replica(plane: np.ndarray) -> dict:
     h_in = float(inside.flat[k])
     values = np.sort(plane[cand & region])[::-1]
     ratio = float(values[0] / values[1]) if values.size >= 2 else 0.0
-    fit = np.zeros(plane.shape, bool)
-    fit[2 : h - 2, 2 : w - 2] = True
-    outside = cand & fit & ~region
-    flag = int(outside.any() and plane[outside].max() > h_in)
-    return {"h_in": h_in, "pick": divmod(k, w), "ratio": ratio, "flag": flag}
+    return {"h_in": h_in, "pick": divmod(k, w), "ratio": ratio}
 
 
 def _c_outputs(lib, plane: np.ndarray) -> dict:
@@ -423,7 +341,6 @@ def _c_outputs(lib, plane: np.ndarray) -> dict:
         "height": float(loc[2]),
         "loc": (float(loc[0]), float(loc[1])),
         "ratio": float(lib.peak_detectability(plane, n)),
-        "flag": int(lib.peak_beyond_search_region(plane, n)),
     }
 
 
@@ -445,8 +362,8 @@ REPLICA_SHAPES = [
     (18, 34),
     (48, 16),
 ]
-# Random planes per shape: smooth noise plus a few peaks anywhere, so taller peaks fall
-# inside, on and outside the region edge in different planes.
+# Random planes per shape: smooth noise plus a few peaks anywhere, so the tallest peak
+# falls inside, on and outside the region edge in different planes.
 RANDOM_PLANES = 300
 REPLICA_SEED = 61
 
@@ -464,13 +381,11 @@ def _random_plane(rng, shape) -> np.ndarray:
 
 
 @pytest.mark.parametrize("shape", REPLICA_SHAPES, ids=lambda s: f"{s[0]}x{s[1]}")
-def test_c_search_and_flag_equal_the_replica_on_random_planes(lib, shape):
+def test_c_search_equals_the_replica_on_random_planes(lib, shape):
     rng = np.random.default_rng(seed_for(REPLICA_SEED) + shape[0] * 1000 + shape[1])
-    n_flagged = 0
     for k in range(RANDOM_PLANES):
         plane = _random_plane(rng, shape)
         ref, got = _replica(plane), _c_outputs(lib, plane)
-        assert got["flag"] == ref["flag"], f"{shape} plane {k}: flag"
         assert got["ratio"] == pytest.approx(ref["ratio"], rel=1e-6), f"plane {k}"
         # The 3-point fit returns the picked sample's height unless the pick sits on
         # the fit border (only possible at +N//4 when N <= 8): then NaN and height 0.
@@ -480,28 +395,6 @@ def test_c_search_and_flag_equal_the_replica_on_random_planes(lib, shape):
         )
         expected_height = 0.0 if on_border else ref["h_in"]
         assert got["height"] == expected_height, f"{shape} plane {k}: pick height"
-        n_flagged += ref["flag"]
-    if _flag_area_is_empty(shape):
-        assert n_flagged == 0
-    else:
-        assert 0 < n_flagged < RANDOM_PLANES, f"{shape}: {n_flagged} flagged"
-
-
-def _flag_area_is_empty(shape) -> bool:
-    """True when the search region covers the whole plane less the fit border, so no
-    peak can lie beyond the reach where a fit could reach it (an 8-sample axis: region
-    indices 2..6, fit-reachable 2..5)."""
-    return all(n // 2 - n // 4 <= 2 and n // 2 + n // 4 >= n - 3 for n in shape)
-
-
-def test_the_flag_cannot_fire_on_an_8_px_window(lib):
-    """At N = 8 every fit-reachable sample is inside the search region, so even a tall
-    peak at the plane edge does not flag the window."""
-    assert _flag_area_is_empty((8, 8)) and not _flag_area_is_empty((12, 12))
-    plane = np.zeros((8, 8), np.float32)
-    plane[4, 4] = 0.5
-    plane[1, 1] = 1.0  # beyond the reach, but on the fit border
-    assert lib.peak_beyond_search_region(plane, np.array([8, 8], np.int32)) == 0
 
 
 # Hand-built planes on 18 x 18 (reach -4 .. +4 lags, zero lag at index 9): single-sample
@@ -510,27 +403,27 @@ def test_the_flag_cannot_fire_on_an_8_px_window(lib):
 TIE_BACKGROUND = 0.01
 TIE_CASES = {
     # two equal spikes inside: the first in row-major order is picked
-    "equal_inside_first_wins": ([(-3, 2, 1.0), (3, -2, 1.0)], (-3, 2), 0),
-    # equal spike outside the reach: not strictly taller, no flag
-    "equal_outside_keeps_pick": ([(0, 0, 1.0), (6, 0, 1.0)], (0, 0), 0),
-    # a two-sample plateau across the +reach edge: the inside sample is a candidate,
-    # the outside one is equal, so it is picked and not flagged
-    "plateau_across_edge": ([(4, 0, 1.0), (5, 0, 1.0)], (4, 0), 0),
+    "equal_inside_first_wins": ([(-3, 2, 1.0), (3, -2, 1.0)], (-3, 2)),
+    # an equal spike outside the reach is not a candidate
+    "equal_outside_keeps_pick": ([(0, 0, 1.0), (6, 0, 1.0)], (0, 0)),
+    # a two-sample plateau across the +reach edge: the inside sample is a candidate
+    # and is picked
+    "plateau_across_edge": ([(4, 0, 1.0), (5, 0, 1.0)], (4, 0)),
     # the -reach edge at -4 lags is reachable on a 2 mod 4 size
-    "spike_at_minus_reach": ([(-4, -4, 1.0)], (-4, -4), 0),
-    "spike_one_beyond_minus_reach": ([(0, 0, 0.5), (-5, 0, 1.0)], (0, 0), 1),
+    "spike_at_minus_reach": ([(-4, -4, 1.0)], (-4, -4)),
+    # a taller spike one lag beyond -reach is outside the search: the inside one wins
+    "taller_spike_one_beyond_minus_reach": ([(0, 0, 0.5), (-5, 0, 1.0)], (0, 0)),
 }
 
 
 @pytest.mark.parametrize("case", list(TIE_CASES))
 def test_c_equals_the_replica_on_ties_and_plateaus(lib, case):
-    spikes, pick_lag, flag = TIE_CASES[case]
+    spikes, pick_lag = TIE_CASES[case]
     plane = np.full((18, 18), TIE_BACKGROUND, np.float32)
     for lr, lc, v in spikes:
         plane[9 + lr, 9 + lc] = v
     ref, got = _replica(plane), _c_outputs(lib, plane)
     assert ref["pick"] == (9 + pick_lag[0], 9 + pick_lag[1]), "replica pick"
-    assert ref["flag"] == got["flag"] == flag
     assert got["height"] == pytest.approx(ref["h_in"])
     # The fit moves at most half a sample from the picked sample (half on a plateau).
     assert abs(got["loc"][0] - 9 - pick_lag[0]) <= 0.5, got["loc"]

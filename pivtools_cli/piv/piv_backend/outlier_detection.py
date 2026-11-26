@@ -17,6 +17,8 @@ from numpy.lib.stride_tricks import sliding_window_view
 from scipy import ndimage as ndi
 from scipy.signal import convolve2d
 
+from pivtools_core.config import OUTLIER_METHODS
+
 # Border/hole guard of median_outlier_detection. The guard window is the
 # immediate 3x3 around a node (the node itself included) and is deliberately
 # independent of the median window ``size``. A node is rejected when fewer
@@ -448,7 +450,7 @@ def apply_outlier_detection(
     combined_mask = np.zeros(ux.shape, dtype=bool)
 
     for method_cfg in methods:
-        method_type = method_cfg.get("type", "").lower()
+        method_type = method_cfg.get("type", "")
 
         if method_type == "peak_mag":
             if peak_mag is None:
@@ -490,7 +492,10 @@ def apply_outlier_detection(
             combined_mask |= mask
 
         else:
-            raise ValueError(f"Unknown outlier detection method: {method_type}")
+            raise ValueError(
+                f"Unknown outlier detection method {method_type!r}. Must be one of "
+                f"{OUTLIER_METHODS}."
+            )
 
     if masked is not None:
         combined_mask &= ~masked

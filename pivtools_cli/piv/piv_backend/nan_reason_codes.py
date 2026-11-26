@@ -5,7 +5,7 @@ Per-window int8 codes recording WHY a vector was invalidated, stored on
 ``PIVPassResult.nan_reason`` and written to the ``full`` save-mode .mat
 struct. Codes are aligned with the ensemble taxonomy in
 ``single_pass_accumulator.py`` where the meanings match (-1 masked,
-1 fit failure, 6 displacement check, 10 outlier); instantaneous-only
+1 fit failure, 6 displacement check, 7 too little data, 10 outlier); instantaneous-only
 stages use fresh numbers that do not collide with ensemble meanings.
 
 This module is deliberately matplotlib-free so the interactive manual
@@ -23,6 +23,7 @@ NAN_MASKED = -1
 NAN_VALID = 0
 NAN_FIT_FAIL = 1
 NAN_LARGE_DISP = 6
+NAN_NO_DATA = 7
 NAN_UNCLASSIFIED = 9
 NAN_OUTLIER = 10
 NAN_SECONDARY_OUTLIER = 12
@@ -32,9 +33,10 @@ NAN_REASON_LABELS: dict[int, str] = {
     NAN_MASKED: "masked window",
     NAN_VALID: "valid",
     NAN_FIT_FAIL: "peak-fit failure (no peak / LM did not converge)",
-    NAN_LARGE_DISP: "large displacement (taller correlation peak beyond the "
-    "quarter-window search reach, or after the first pass a fitted residual "
+    NAN_LARGE_DISP: "large displacement (after the first pass, a fitted residual "
     "beyond a quarter window)",
+    NAN_NO_DATA: "too little data (over a quarter of the window outside the frame "
+    "or under the mask)",
     NAN_UNCLASSIFIED: "unclassified (in nan_mask, no stage claimed it)",
     NAN_OUTLIER: "outlier detection (primary peak)",
     NAN_SECONDARY_OUTLIER: "outlier detection (substituted secondary peak)",

@@ -12,6 +12,8 @@ worker, two OMP threads. Pins:
 - with two datasets, one failing, the other completes and the run exits non-zero;
 - an ensemble resume is refused when a processing setting changed, and runs
   when none did;
+- an ensemble resume of passes saved by another PIVTOOLs version is refused,
+  and runs with ``--allow-code-change``;
 - the script entry prints the one failure line the GUI reads.
 """
 
@@ -273,6 +275,28 @@ def test_an_ensemble_resume_with_the_same_settings_completes(tmp_path):
     assert manifest["status"] == "complete"
     assert manifest["resumed_from_pass"] == 2
     assert manifest["passes_completed"] == 2
+
+
+def test_an_ensemble_resume_on_another_version_needs_the_allow_flag(tmp_path):
+    root = _workspace(tmp_path, "ensemble")
+    assert _run(root, "ensemble").returncode == 0
+    out = _out_dir(root, "ensemble")
+    _interrupted_after_pass_one(out)
+    manifest = _manifest(out)
+    manifest["pivtools_version"] = "0.0.1"
+    (out / "run_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    _edit_config(root, lambda c: c["ensemble_piv"].update(resume_from_pass=2))
+
+    refused = _run(root, "ensemble")
+    assert refused.returncode != 0
+    assert "--allow-code-change" in refused.stderr
+    assert _manifest(out)["status"] == "running"
+
+    allowed = _run(root, "ensemble", "--allow-code-change")
+    assert allowed.returncode == 0, _tail(allowed)
+    manifest = _manifest(out)
+    assert manifest["status"] == "complete"
+    assert manifest["resumed_from_pass"] == 2
 
 
 def test_the_gui_script_entry_prints_the_failure_line(tmp_path):

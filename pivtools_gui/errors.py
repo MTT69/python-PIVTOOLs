@@ -28,6 +28,7 @@ from pivtools_core.config import (
 from pivtools_core.image_handling.load_images import MaskError
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.image_handling.readers.set_reader import SetConfigError
+from pivtools_core.run_errors import RunRefused
 from pivtools_core.run_manifest import ManifestError, UnfinishedRunError
 from pivtools_core.validation import ProcessingOptionError
 
@@ -43,6 +44,7 @@ BAD_INPUT_ERRORS = (
     PairingStrideError,
     PivrawError,
     ProcessingOptionError,
+    RunRefused,
     SetConfigError,
     UnfinishedRunError,
 )
@@ -71,8 +73,10 @@ def register_json_error_handlers(app: Flask) -> None:
     fractional or missing rectangular margin). So is a dataset selection that
     names no real dataset (``ActivePathsError``). So is a PIV output folder a
     reader refuses because its run manifest says running or failed
-    (``UnfinishedRunError``), a damaged run manifest (``ManifestError``), and a
-    removed or misspelt processing option (``ProcessingOptionError``).
+    (``UnfinishedRunError``), a damaged run manifest (``ManifestError``), a
+    removed or misspelt processing option (``ProcessingOptionError``), and an
+    ensemble resume its output folders refuse (``RunRefused``; the Run PIV route
+    answers a version change alone with its own 409 first).
     Everything else becomes a 500 whose traceback goes to the loguru log, not to
     the browser.
     """

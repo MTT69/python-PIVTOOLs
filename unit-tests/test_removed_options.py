@@ -108,13 +108,6 @@ def test_missing_method_gets_the_pass_default(empty_config, section, pass_key, p
     assert "method" not in empty_config.data[section][pass_key]  # config data untouched
 
 
-@pytest.mark.parametrize(("section", "pass_key", "prop"), INFILL_PASSES)
-def test_infill_method_names_are_exact(empty_config, section, pass_key, prop):
-    empty_config.data[section] = {pass_key: {"method": "Harmonic"}}
-    with pytest.raises(ValueError, match=f"{section}.{pass_key}.method"):
-        getattr(empty_config, prop)
-
-
 @pytest.mark.parametrize("ensemble", [False, True])
 def test_validate_infilling_names_the_bad_pass(empty_config, ensemble):
     section = "ensemble_infilling" if ensemble else "infilling"

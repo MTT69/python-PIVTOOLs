@@ -24,6 +24,8 @@ from scipy.ndimage import gaussian_filter
 from pivtools_cli.piv.piv_backend.base import CrossCorrelator
 from pivtools_cli.piv.piv_backend.c_error_codes import describe_c_error
 from pivtools_cli.piv.piv_backend.lib_guard import require_cpu_supported
+from pivtools_cli.piv.piv_backend.no_data import require_finite_frames, write_no_data
+from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
 from pivtools_core.config import Config, warp_kernel_mode
 from pivtools_core.run_errors import EnsembleCorrelationError
 from pivtools_core.window_utils import (
@@ -60,11 +62,15 @@ def _require_predictor(pass_idx: int, predictor_field: Optional[np.ndarray]) -> 
         )
 
 
-# The peak count handed to the C correlator in ensemble mode. With bEnsemble set it
-# writes no peak output and uses the count only to size two scratch buffers
-# (PIV_2d_cross_correlate.c); ensemble peaks are fitted in Python from the summed
-# planes. So it is fixed, not read from a config key that would have no effect.
-ENSEMBLE_C_PEAK_COUNT = 1
+def _sum_with_data(frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel sum of (N, H, W) frames over the frames with data, and that count.
+
+    A pixel is NaN in a frame where it has no data (outside the frame after the
+    warp, or under the mask); the mean image is the sum over the count.
+    """
+    has_data = ~np.isnan(frames)
+    total = np.where(has_data, frames, np.float32(0.0)).sum(axis=0, dtype=np.float32)
+    return total, has_data.sum(axis=0, dtype=np.int32)
 
 
 class EnsembleCorrelatorCPU(CrossCorrelator):
@@ -89,6 +95,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         precomputed_cache: Optional[dict] = None,
         vector_masks: Optional[List[np.ndarray]] = None,
         active_pass_idx: Optional[int] = None,
+        pixel_valid: Optional[np.ndarray] = None,
     ) -> None:
         """Build the ensemble correlator for one camera's image shape.
 
@@ -99,6 +106,10 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             built on the client for one camera; carries that camera's shape.
         :param vector_masks: Pre-computed vector masks for each pass
         :param active_pass_idx: If set, only allocate buffers for this pass
+        :param pixel_valid: (H, W) bool map of pixels with data
+            (``no_data.pixel_validity_map``), or None without a pixel mask. Pixels
+            without data are NaN in the frames this correlator warps and
+            correlates; the C correlator leaves them out of both windows.
         """
         super().__init__()
         self._require_one_shape_source(camera, precomputed_cache)
@@ -119,38 +130,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         # Use the cached class attributes
         self.lib = EnsembleCorrelatorCPU._lib_corr
         self._fw_lib = EnsembleCorrelatorCPU._lib_fw
-        self.lib.bulkxcorr2d.restype = ctypes.c_ubyte
-        self.lib.bulkxcorr2d.argtypes = [
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            ctypes.c_bool,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkRatio (2026-07-13; zeros on the ensemble path)
-            np.ctypeslib.ndpointer(
-                dtype=np.uint8, flags="C_CONTIGUOUS"
-            ),  # uLargeDisp (not written on the ensemble path)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-        ]
-
         # New ensemble accumulation function (Option C: window-parallel)
         self.lib.bulkxcorr2d_accumulate.restype = ctypes.c_ubyte
         self.lib.bulkxcorr2d_accumulate.argtypes = [
@@ -280,6 +259,12 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
 
         # Initialize vector masks
         self.vector_masks = vector_masks if vector_masks is not None else []
+        if pixel_valid is not None and pixel_valid.shape != (self.H, self.W):
+            raise ValueError(
+                f"the pixel validity map is {pixel_valid.shape} but the camera's "
+                f"images are {(self.H, self.W)}"
+            )
+        self.pixel_valid = pixel_valid
 
         # Pre-allocate correlation plane buffers (reused across batches).
         # When active_pass_idx is set, only allocate for that single pass —
@@ -310,11 +295,11 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             )
 
         # Disable OpenCV's internal threading — we manage parallelism ourselves
-        # via the thread pool below. Without this, each cv2.remap spawns its own
-        # threads, causing N_pool × N_opencv contention.
+        # (thread pool below, OpenMP in the C libraries); OpenCV threads on top
+        # would cause N_pool × N_opencv contention.
         cv2.setNumThreads(1)
 
-        # Reusable thread pool for GIL-releasing operations (cv2.remap).
+        # Reusable thread pool for GIL-releasing operations.
         # Sized to omp_threads — safe because the pool is idle while
         # bulkxcorr2d_accumulate runs (OpenMP) and vice versa.
         self._n_threads = max(1, int(config.omp_threads))
@@ -414,38 +399,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             ctypes.c_int,  # round_shifts
         ]
 
-        cls._lib_corr.bulkxcorr2d.restype = ctypes.c_ubyte
-        cls._lib_corr.bulkxcorr2d.argtypes = [
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,  # N_images (2026-07-13: was MISSING here — this
-            # binding was latent/dead but would have crashed if exercised)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            ctypes.c_bool,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkRatio (2026-07-13)
-            np.ctypeslib.ndpointer(
-                dtype=np.uint8, flags="C_CONTIGUOUS"
-            ),  # uLargeDisp (not written on the ensemble path)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-        ]
-
         # New ensemble accumulation function (Option C: window-parallel)
         cls._lib_corr.bulkxcorr2d_accumulate.restype = ctypes.c_ubyte
         cls._lib_corr.bulkxcorr2d_accumulate.argtypes = [
@@ -472,89 +425,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 dtype=np.float32, flags="C_CONTIGUOUS"
             ),  # fCorrelPlane_Sum (output)
         ]
-
-    def _run_correlation_kernel(
-        self, img1, img2, weight1, weight2, b_mask, common_args
-    ):
-        """
-        Wraps the heavy C arguments for bulkxcorr2d calls.
-
-        Parameters
-        ----------
-        img1 : np.ndarray
-            First image
-        img2 : np.ndarray
-            Second image
-        weight1 : np.ndarray
-            Weight for first image
-        weight2 : np.ndarray
-            Weight for second image
-        b_mask : np.ndarray
-            Mask array
-        common_args : tuple
-            Common arguments: (image_size, wx, wy, n_win, w_size, n_peaks,
-                             i_peak, pk_x, pk_y, pk_h, sx, sy, sxy, out_plane)
-
-        Returns
-        -------
-        tuple
-            (error_code, out_plane)
-        """
-        # Unpack common args
-        (
-            N,
-            img_size,
-            wx,
-            wy,
-            n_win,
-            w_size,
-            n_peaks,
-            i_peak,
-            pk_x,
-            pk_y,
-            pk_h,
-            sx,
-            sy,
-            sxy,
-            out_plane,
-        ) = common_args
-
-        # Clear output plane before use
-        out_plane.fill(0)
-
-        # Scratch for the fPkRatio and uLargeDisp outputs: the ensemble path
-        # (bEnsemble=True) runs no peak search and never writes them — discarded.
-        pk_ratio_scratch = np.zeros(
-            (int(N), int(n_win[0]), int(n_win[1])), dtype=np.float32
-        )
-        large_disp_scratch = np.zeros(pk_ratio_scratch.shape, dtype=np.uint8)
-
-        err = self.lib.bulkxcorr2d(
-            np.ascontiguousarray(img1),
-            np.ascontiguousarray(img2),
-            b_mask,
-            img_size,
-            N,
-            wx,
-            wy,
-            n_win,
-            weight1,
-            True,  # b_ensemble
-            weight2,
-            w_size,
-            n_peaks,
-            i_peak,
-            pk_x,
-            pk_y,
-            pk_h,
-            sx,
-            sy,
-            sxy,
-            pk_ratio_scratch,
-            large_disp_scratch,
-            out_plane,
-        )
-        return err, out_plane
 
     def _run_correlation_accumulate(
         self,
@@ -965,8 +835,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
 
         # Process each image batch
         try:
-            image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-            image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+            image_a_stack, image_b_stack = self._frames(images)
 
             # Warp images if predictor field is provided (pass > 0)
             with self._profile_section(pass_idx, "predictor_corrector"):
@@ -995,8 +864,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             # Compute warp sums BEFORE padding (for accumulation in original image space)
             # This ensures warp sums have shape (H, W) not (H_padded, W_padded)
             with self._profile_section(pass_idx, "warp_sum"):
-                warp_A_sum = images_a_prime.sum(axis=0)
-                warp_B_sum = images_b_prime.sum(axis=0)
+                warp_A_sum, warp_A_count = _sum_with_data(images_a_prime)
+                warp_B_sum, warp_B_count = _sum_with_data(images_b_prime)
             logging.debug(
                 f"Pass {pass_idx}: warp_A_sum shape {warp_A_sum.shape} (expected {H}x{W})"
             )
@@ -1072,6 +941,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                     "corr_AB_sum": correl_AB_sum.copy(),
                     "warp_A_sum": warp_A_sum.copy(),
                     "warp_B_sum": warp_B_sum.copy(),
+                    "warp_A_count": warp_A_count.copy(),
+                    "warp_B_count": warp_B_count.copy(),
                     "n_images": N,
                     "n_win_x": n_win_x,
                     "n_win_y": n_win_y,
@@ -1094,6 +965,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 result = {
                     "warp_A_sum": warp_A_sum,
                     "warp_B_sum": warp_B_sum,
+                    "warp_A_count": warp_A_count,
+                    "warp_B_count": warp_B_count,
                     "n_images": N,
                     "n_win_x": n_win_x,
                     "n_win_y": n_win_y,
@@ -1182,8 +1055,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         )
 
         # Extract A and B frames
-        image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-        image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+        image_a_stack, image_b_stack = self._frames(images)
 
         # Warp images by the previous pass's predictor (pass > 0)
         if pass_idx > 0:
@@ -1208,8 +1080,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             images_b_prime = image_b_stack
 
         # Compute warp sums
-        warp_A_sum = images_a_prime.sum(axis=0)
-        warp_B_sum = images_b_prime.sum(axis=0)
+        warp_A_sum, warp_A_count = _sum_with_data(images_a_prime)
+        warp_B_sum, warp_B_count = _sum_with_data(images_b_prime)
 
         logging.debug(
             f"Pass {pass_idx} [warp-only]: warp_A_sum shape {warp_A_sum.shape}, "
@@ -1219,6 +1091,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         return {
             "warp_A_sum": warp_A_sum.copy(),
             "warp_B_sum": warp_B_sum.copy(),
+            "warp_A_count": warp_A_count.copy(),
+            "warp_B_count": warp_B_count.copy(),
             "n_images": N,
             "smoothed_predictor": smoothed_predictor,
             "padded_predictor": self.delta_ab_old.copy() if pass_idx > 0 else None,
@@ -1302,8 +1176,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         )
 
         # Extract and convert images
-        image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-        image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+        image_a_stack, image_b_stack = self._frames(images)
 
         # Warp images by the previous pass's predictor (pass > 0)
         if pass_idx > 0:
@@ -1416,66 +1289,21 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             "first_pair_B": images_b_prime[0].copy() if is_first_batch else None,
         }
 
-    def _set_lib_arguments_ensemble(
-        self, config: Config, win_size: list, pass_idx: int, N: int
-    ):
+    def _frames(self, images: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Frames A and B of an (N, 2, H, W) batch as float32 copies, no-data pixels NaN.
+
+        Always copies: the warp sums, the mean-image subtraction and the NaN under
+        the mask write into them, and the caller's batch may be held by its worker
+        for the next pass. A non-finite pixel in the batch is refused
+        (``require_finite_frames``) before the mask's NaN are written.
         """
-        Set up arguments for the cross-correlation library call.
-
-        For single mode, win_size_arr should be SumWindow (the actual correlation size),
-        not the small window size.
-        """
-        n_win_y = len(self.win_ctrs_y[pass_idx])
-        n_win_x = len(self.win_ctrs_x[pass_idx])
-        total_windows = n_win_y * n_win_x
-
-        # Use actual correlation size (SumWindow for single mode)
-        corr_size = self.window_sizes_for_corr[pass_idx]
-        win_size_arr = np.ascontiguousarray(np.array(corr_size, dtype=np.int32))
-        n_windows = np.ascontiguousarray(np.array([n_win_y, n_win_x], dtype=np.int32))
-
-        if self.vector_masks and pass_idx < len(self.vector_masks):
-            b_mask = np.ascontiguousarray(
-                self.vector_masks[pass_idx].astype(np.float32)
-            )
-        else:
-            b_mask = np.ascontiguousarray(
-                np.zeros((n_win_y, n_win_x), dtype=np.float32)
-            )
-
-        n_peaks = ENSEMBLE_C_PEAK_COUNT
-        i_peak_finder = config.ensemble_peak_finder
-        b_ensemble = True
-        correl_plane_out = np.ascontiguousarray(
-            np.zeros(N * total_windows * corr_size[0] * corr_size[1], dtype=np.float32)
-        )
-
-        # The six peak outputs share one 1-element buffer. The C library writes
-        # fPkLocX..fSxy only under ``if (!bEnsemble)``, and this call passes
-        # b_ensemble = True, so they are never written in ensemble mode.
-        pk_loc_x = pk_loc_y = pk_height = sx = sy = sxy = np.ascontiguousarray(
-            np.zeros((1,), dtype=np.float32)
-        )
-        point_spread_a = np.zeros_like(correl_plane_out)
-        point_spread_b = np.zeros_like(correl_plane_out)
-
-        return (
-            win_size_arr,
-            n_windows,
-            b_mask,
-            n_peaks,
-            i_peak_finder,
-            b_ensemble,
-            pk_loc_x,
-            pk_loc_y,
-            pk_height,
-            sx,
-            sy,
-            sxy,
-            correl_plane_out,
-            point_spread_a,
-            point_spread_b,
-        )
+        frames = [
+            np.array(images[:, channel, :, :], dtype=np.float32) for channel in (0, 1)
+        ]
+        require_finite_frames(*frames)
+        for stack in frames:
+            write_no_data(stack, self.pixel_valid)
+        return frames[0], frames[1]
 
     def _fused_warp_batch(self, images_a, images_b):
         """Warp N image pairs using fused C kernel with self.delta_ab_old (shared predictor).
@@ -1647,9 +1475,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             )
 
         # Predictor-to-window remap stays in Python (small grid, needed for output);
-        # fixed at bicubic, matching instantaneous (cpu_instantaneous.py)
-        interp_flag = cv2.INTER_CUBIC
-
+        # Keys a = -0.5, the same kernel as the C upsampling and as instantaneous.
         with self._profile_section(pass_idx, "pc_predictor_remap"):
             map_x, map_y = self.cached_predictor_maps[pass_idx]
             if map_x is None or map_y is None:
@@ -1658,12 +1484,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 )
 
             for d in range(2):
-                delta_ab_pred[..., d] = cv2.remap(
-                    self.delta_ab_old[..., d],
-                    map_x,
-                    map_y,
-                    interp_flag,
-                    borderMode=cv2.BORDER_REPLICATE,
+                delta_ab_pred[..., d] = keys_remap(
+                    self.delta_ab_old[..., d], map_x, map_y
                 )
 
             # Predictor rounding: the recorded per-window predictor must match

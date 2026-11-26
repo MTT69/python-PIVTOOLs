@@ -73,7 +73,12 @@ def _write_frames(data_dir: Path) -> None:
     for f in range(1, NUM_FRAME_PAIRS + 1):
         result = PIVResult()
         result.add_pass(
-            PIVPassResult(ux_mat=_ux(), uy_mat=_ux(), b_mask=np.zeros(GRID, dtype=bool))
+            PIVPassResult(
+                ux_mat=_ux(),
+                uy_mat=_ux(),
+                b_mask=np.zeros(GRID, dtype=bool),
+                window_size=(32, 32),
+            )
         )
         save_piv_result_distributed(
             result, data_dir, f, vector_fmt=VECTOR_FORMAT, save_mode="minimal"

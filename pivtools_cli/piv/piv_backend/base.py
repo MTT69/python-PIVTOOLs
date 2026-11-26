@@ -20,8 +20,8 @@ def _uniform_pad_nodes(
 
     The predictor is padded by replicate (``np.pad`` mode 'edge'); these are the
     positions of those padded nodes. Uniform spacing keeps the node-index
-    interpolation (Keys in ``fused_warp.c``, ``cv2.remap`` for the add-back)
-    consistent with pixel distance: the old pad ``arange(0, ...)`` topped up with
+    interpolation (Keys a = -0.5, in ``fused_warp.c`` and in ``predictor_interp`` for
+    the add-back) consistent with pixel distance: the old pad ``arange(0, ...)`` topped up with
     ``max(0, first - spacing)`` put two nodes at pixel 0 (and at ``extent - 1``),
     a ghost node inside the frame edge.
 

@@ -38,7 +38,7 @@ static inline int clampi(int v, int lo, int hi) {
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Branchless Keys bicubic weights (a = -0.75, matches cv2.INTER_CUBIC)       */
+/* Branchless Keys bicubic image weights (a = -0.75, matches cv2.INTER_CUBIC) */
 /*                                                                             */
 /* For fractional position d in [0,1), computes the 4 weights at stencil      */
 /* offsets -1, 0, +1, +2 from floor.  Eliminates branches and fabsf from      */
@@ -64,7 +64,56 @@ static inline void keys_weights_4(float d, float w[4]) {
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Bicubic sample from image with BORDER_CONSTANT = 0                         */
+/* Keys weights for the predictor upsampling (a = -0.5)                        */
+/*                                                                             */
+/* The predictor is a smooth displacement field on the coarse window grid.     */
+/* Keys a = -0.5 is the member of the family that is exact on a linear field   */
+/* (approximation order three; Thevenaz, Blu & Unser 2000, "Interpolation      */
+/* revisited"); a = -0.75 misses a line by up to 0.047 node spacings, a        */
+/* displacement error proportional to the velocity gradient. The add-back      */
+/* sampler in predictor_interp.py uses the same a: change both together.       */
+/* Same stencil and |t| ranges as keys_weights_4.                              */
+/* ─────────────────────────────────────────────────────────────────────────── */
+
+#define PREDICTOR_KEYS_A (-0.5f)
+
+static inline void keys_weights_pred(float d, float w[4]) {
+    const float a = PREDICTOR_KEYS_A;
+    float s0 = 1.0f + d;     /* |t| for stencil offset -1 */
+    float q2 = 1.0f - d;     /* |t| for stencil offset +1 */
+    float s3 = 2.0f - d;     /* |t| for stencil offset +2 */
+
+    /* Inner lobe: ((a+2)*|t| - (a+3))*|t|^2 + 1 */
+    w[1] = ((a + 2.0f) * d  - (a + 3.0f)) * d  * d  + 1.0f;
+    w[2] = ((a + 2.0f) * q2 - (a + 3.0f)) * q2 * q2 + 1.0f;
+
+    /* Outer lobe: ((a*|t| - 5a)*|t| + 8a)*|t| - 4a */
+    w[0] = ((a * s0 + (-5.0f * a)) * s0 + 8.0f * a) * s0 + (-4.0f * a);
+    w[3] = ((a * s3 + (-5.0f * a)) * s3 + 8.0f * a) * s3 + (-4.0f * a);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────── */
+/* Pixels the warp has no data for                                             */
+/*                                                                             */
+/* A sample point outside the frame, [0, H-1] x [0, W-1], has no data: the     */
+/* sample is NaN. For a point inside the frame whose stencil reaches past the  */
+/* edge, the taps outside take the nearest edge pixel (replicate), so a point  */
+/* at the frame edge reproduces the edge pixel. A NaN pixel in the input (a    */
+/* masked pixel) reaches every output whose stencil covers it through the      */
+/* weighted sum, so the output is NaN there too; this relies on IEEE NaN       */
+/* propagation, which -ffast-math or /fp:fast would break (the build keeps     */
+/* both off, and a test checks it). The correlator leaves NaN pixels out of    */
+/* both windows.                                                               */
+/* ─────────────────────────────────────────────────────────────────────────── */
+
+/* 1 when (fy, fx) lies inside the frame. Written as a positive test so that a
+   NaN coordinate also counts as outside. */
+static inline int sample_point_in_frame(float fy, float fx, int H, int W) {
+    return fy >= 0.0f && fy <= (float)(H - 1) && fx >= 0.0f && fx <= (float)(W - 1);
+}
+
+/* ─────────────────────────────────────────────────────────────────────────── */
+/* Bicubic sample from image (no data outside the frame, see above)            */
 /* ─────────────────────────────────────────────────────────────────────────── */
 
 static inline float bicubic_sample(const float *img, float fy, float fx, int H, int W,
@@ -91,12 +140,11 @@ static inline float bicubic_sample(const float *img, float fy, float fx, int H, 
     if (use_simd && iy >= 0 && iy + 3 < H && ix >= 0 && ix + 3 < W) {
         val = bicubic_sample_interior(img, wy, wx, iy, ix, W);
     } else {
+        if (!sample_point_in_frame(fy, fx, H, W)) return NAN;
         for (m = 0; m < 4; m++) {
-            row = iy + m;
-            if (row < 0 || row >= H) continue;  /* BORDER_CONSTANT = 0 */
+            row = clampi(iy + m, 0, H - 1);      /* replicate the edge */
             for (n = 0; n < 4; n++) {
-                col = ix + n;
-                if (col < 0 || col >= W) continue;  /* BORDER_CONSTANT = 0 */
+                col = clampi(ix + n, 0, W - 1);
                 val += wy[m] * wx[n] * img[row * W + col];
             }
         }
@@ -115,8 +163,9 @@ static inline float bicubic_sample(const float *img, float fy, float fx, int H, 
 /* sinc's weights do not sum to 1 (Lanczos-3: 0.9943 at a half-pixel), so each */
 /* set is divided by its sum: a constant image comes back unchanged, and the   */
 /* k-space noise floor, which assumes normalised weights, matches the warp.    */
-/* Predictor upsampling stays bicubic regardless — smooth displacement fields  */
-/* don't benefit from Lanczos's sharper frequency response.                    */
+/* Predictor upsampling uses Keys a = -0.5 (keys_weights_pred) in every image  */
+/* mode: smooth displacement fields don't benefit from Lanczos's sharper        */
+/* frequency response.                                                         */
 /* ─────────────────────────────────────────────────────────────────────────── */
 
 static inline float lanczos_weight(float t, int a) {
@@ -182,7 +231,7 @@ static inline void lanczos_weights_lut(float d, const float *lut, int taps, floa
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Lanczos sample from image with BORDER_CONSTANT = 0  (LUT-accelerated)       */
+/* Lanczos sample from image, no data outside the frame (LUT-accelerated)      */
 /*                                                                             */
 /* radius is a literal 3 or 4 at every call site (warp_row_lanczos_radius), so */
 /* after inlining the tap loops and the interior-sampler choice are fixed.     */
@@ -215,12 +264,11 @@ static inline float lanczos_sample(const float *img, float fy, float fx,
         return lanczos3_sample_interior(img, wy, wx, iy, ix, W);
     }
 
+    if (!sample_point_in_frame(fy, fx, H, W)) return NAN;
     for (m = 0; m < taps; m++) {
-        row = iy + m;
-        if (row < 0 || row >= H) continue;  /* BORDER_CONSTANT = 0 */
+        row = clampi(iy + m, 0, H - 1);          /* replicate the edge */
         for (n = 0; n < taps; n++) {
-            col = ix + n;
-            if (col < 0 || col >= W) continue;  /* BORDER_CONSTANT = 0 */
+            col = clampi(ix + n, 0, W - 1);
             val += wy[m] * wx[n] * img[row * W + col];
         }
     }
@@ -228,12 +276,12 @@ static inline float lanczos_sample(const float *img, float fy, float fx,
 }
 
 /* ─────────────────────────────────────────────────────────────────────────── */
-/* Bicubic predictor interpolation with precomputed y-weights, both fields    */
-/* at once.                                                                    */
+/* Keys (a = -0.5) predictor interpolation with precomputed y-weights, both  */
+/* fields at once.                                                             */
 /*                                                                             */
 /* The predictor y-index (fiy) is constant for all columns in a row, so the   */
 /* caller precomputes the 4 y-weights and base row index once per row.         */
-/* Only the x-weights vary per pixel — saves 8 keys_weight evals per pixel.   */
+/* Only the x-weights vary per pixel — saves 8 keys_weights_pred evals/pixel. */
 /* The dy and dx predictor fields are sampled at the SAME (fx, iy_base), so   */
 /* the floorf/x-weights/clamped indices are computed once and both fields      */
 /* accumulate in one 4×4 pass (they only differ in the base pointer). The     */
@@ -254,7 +302,7 @@ static inline void bicubic_pred_wy_pair(
     float val_b = 0.0f;
     int m, n, row, col;
 
-    keys_weights_4(dx, wx);
+    keys_weights_pred(dx, wx);
 
     for (m = 0; m < 4; m++) {
         row = clampi(iy_base + m, 0, nPY - 1);  /* BORDER_REPLICATE */
@@ -382,8 +430,8 @@ static inline void warp_row_lanczos(
         float fix = pred_idx_x[j];
         int idx = i * W + j;
 
-        /* Phase A: bicubic predictor interpolation, both fields in one pass
-           (predictor field stays bicubic) */
+        /* Phase A: Keys a = -0.5 predictor interpolation, both fields in one
+           pass (the predictor never uses the Lanczos image kernel) */
         float dense_dy, dense_dx;
         bicubic_pred_wy_pair(pred_dy, pred_dx, pred_wy, pred_iy_base, fix, nPY, nPX,
                              &dense_dy, &dense_dx);
@@ -509,7 +557,7 @@ EXPORT int fused_symmetric_warp(
             int pred_iy_base = (int)fiy_floor - 1;
             float pred_frac_dy = fiy - fiy_floor;
             float pred_wy[4];
-            keys_weights_4(pred_frac_dy, pred_wy);
+            keys_weights_pred(pred_frac_dy, pred_wy);
 
             warp_row_bicubic(img_a, img_b, out_a, out_b, pred_dy, pred_dx,
                              pred_idx_x, pred_wy, pred_iy_base, i, H, W, nPY, nPX,
@@ -528,7 +576,7 @@ EXPORT int fused_symmetric_warp(
             int pred_iy_base = (int)fiy_floor - 1;
             float pred_frac_dy = fiy - fiy_floor;
             float pred_wy[4];
-            keys_weights_4(pred_frac_dy, pred_wy);
+            keys_weights_pred(pred_frac_dy, pred_wy);
 
             warp_row_lanczos_radius(img_a, img_b, out_a, out_b, pred_dy, pred_dx,
                                     pred_idx_x, pred_wy, pred_iy_base, i, H, W, nPY, nPX,
@@ -607,7 +655,7 @@ EXPORT int fused_symmetric_warp_batch(
             int pred_iy_base = (int)fiy_floor - 1;
             float pred_frac_dy = fiy - fiy_floor;
             float pred_wy[4];
-            keys_weights_4(pred_frac_dy, pred_wy);
+            keys_weights_pred(pred_frac_dy, pred_wy);
 
             warp_row_bicubic(cur_img_a, cur_img_b, cur_out_a, cur_out_b,
                              cur_pred_dy, cur_pred_dx, pred_idx_x, pred_wy,
@@ -636,7 +684,7 @@ EXPORT int fused_symmetric_warp_batch(
             int pred_iy_base = (int)fiy_floor - 1;
             float pred_frac_dy = fiy - fiy_floor;
             float pred_wy[4];
-            keys_weights_4(pred_frac_dy, pred_wy);
+            keys_weights_pred(pred_frac_dy, pred_wy);
 
             warp_row_lanczos_radius(cur_img_a, cur_img_b, cur_out_a, cur_out_b,
                                     cur_pred_dy, cur_pred_dx, pred_idx_x, pred_wy,

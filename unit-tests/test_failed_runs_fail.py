@@ -175,6 +175,74 @@ def test_ensemble_c_error_code_raises_naming_the_code(tmp_path, monkeypatch):
         correlator.correlate_batch_for_accumulation(_pair_batch(cfg), cfg, pass_idx=0)
 
 
+@pytest.mark.parametrize("phase", ["accumulate", "warp_sums", "mean_subtracted"])
+def test_ensemble_refuses_a_non_finite_pixel_from_preprocessing(tmp_path, phase):
+    """A NaN at the same pixel of every pair would otherwise pass for a pixel without
+    data; pixels without data come only from the mask and the warp."""
+    from pivtools_cli.piv.piv_backend.cpu_ensemble import EnsembleCorrelatorCPU
+    from pivtools_core.run_errors import EnsembleCorrelationError
+
+    cfg = _make_config(tmp_path)
+    correlator = EnsembleCorrelatorCPU(cfg, camera=1)
+    batch = _pair_batch(cfg).astype(np.float32)
+    batch[:, :, 10, 20] = np.nan
+    match = r"pixel\(s\) of the preprocessed frames are not finite"
+    if phase == "accumulate":
+        with pytest.raises(EnsembleCorrelationError, match=match):
+            correlator.correlate_batch_for_accumulation(batch, cfg, pass_idx=0)
+    elif phase == "warp_sums":
+        with pytest.raises(ValueError, match=match):
+            correlator.compute_warp_sums_only(batch, cfg, pass_idx=0)
+    else:
+        mean = np.zeros(FRAME_SHAPE, np.float32)
+        with pytest.raises(ValueError, match=match):
+            correlator.correlate_mean_subtracted_batch(
+                batch, cfg, pass_idx=0, A_mean=mean, B_mean=mean
+            )
+
+
+def test_ensemble_mean_subtraction_leaves_the_callers_batch_unchanged(tmp_path):
+    """The 'image' background subtracts the mean images from its own copies: the
+    batch, which a worker may hold for the next pass, is not written (pass 0, no
+    warp and no pixel mask, used to hand out views of the batch)."""
+    from pivtools_cli.piv.piv_backend.cpu_ensemble import EnsembleCorrelatorCPU
+
+    cfg = _make_config(tmp_path)
+    correlator = EnsembleCorrelatorCPU(cfg, camera=1)
+    batch = _pair_batch(cfg).astype(np.float32)
+    before = batch.copy()
+    mean = np.full(FRAME_SHAPE, 100.0, np.float32)
+    correlator.correlate_mean_subtracted_batch(
+        batch, cfg, pass_idx=0, A_mean=mean, B_mean=mean
+    )
+    np.testing.assert_array_equal(batch, before)
+
+
+def test_background_correlation_c_error_raises(tmp_path, monkeypatch):
+    """A non-zero code from the C call that correlates the mean images (the
+    'correlation' background) fails the pass instead of leaving zero planes."""
+    from pivtools_cli.piv.piv_backend.cpu_ensemble import EnsembleCorrelatorCPU
+    from pivtools_cli.piv.piv_backend.single_pass_accumulator import (
+        SinglePassAccumulator,
+    )
+    from pivtools_core.run_errors import EnsembleCorrelationError
+
+    cfg = _make_config(tmp_path)
+    EnsembleCorrelatorCPU(cfg, camera=1)  # loads the class-level library
+    monkeypatch.setattr(
+        EnsembleCorrelatorCPU._lib_corr,
+        "bulkxcorr2d_accumulate_triple",
+        lambda *args: C_ERROR_CODE,
+    )
+    acc = SinglePassAccumulator(cfg, 1)
+    mean = np.ones(FRAME_SHAPE, np.float32)
+    with pytest.raises(
+        EnsembleCorrelationError,
+        match=rf"Pass 1: .*error code {C_ERROR_CODE}: ERROR_OUT_OF_BOUNDS",
+    ):
+        acc._correlate_mean_images(mean, mean, 0)
+
+
 def test_c_error_names_match_the_c_header():
     """Both correlators name C error codes from one table; it must equal the
     ERROR_* defines the C libraries return."""
@@ -392,6 +460,7 @@ def test_instantaneous_all_invalid_pair_is_named_by_its_global_pair(
             first_pair,
             cfg,
             None,
+            None,
             _instantaneous_cache(cfg),
             out,
             None,
@@ -463,6 +532,7 @@ def test_instantaneous_all_invalid_pair_counts_its_reasons(tmp_path):
             _pair_batch(cfg)[:1].copy(),
             1,
             cfg,
+            None,
             None,
             _instantaneous_cache(cfg),
             tmp_path / "vectors",
@@ -882,6 +952,8 @@ def test_reducing_two_worker_results_keeps_the_predictor_from_either_side():
         "corr_AB_sum": plane,
         "warp_A_sum": image,
         "warp_B_sum": image,
+        "warp_A_count": np.full(FRAME_SHAPE, 2, np.int32),
+        "warp_B_count": np.full(FRAME_SHAPE, 2, np.int32),
         "n_images": 2,
         "n_win_x": 3,
         "n_win_y": 3,
@@ -899,6 +971,7 @@ def test_reducing_two_worker_results_keeps_the_predictor_from_either_side():
     for key, value in metadata.items():
         assert merged[key] is value, key
     assert merged["n_images"] == 4
+    assert np.all(merged["warp_A_count"] == 4) and np.all(merged["warp_B_count"] == 4)
 
 
 def test_ensemble_pass_2_without_its_smoothed_predictor_raises(

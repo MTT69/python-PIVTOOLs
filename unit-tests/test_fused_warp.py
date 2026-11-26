@@ -241,6 +241,17 @@ def call_kernel_batch(
     return outs_a, outs_b
 
 
+def max_abs_diff_same_nan(x: np.ndarray, y: np.ndarray) -> float:
+    """Largest |x - y| over pixels with data, after requiring NaN at the same pixels.
+
+    The warp writes NaN where a sample point leaves the frame (no data), so two runs
+    agree only if their NaN patterns agree and their finite values do.
+    """
+    np.testing.assert_array_equal(np.isnan(x), np.isnan(y))
+    has_data = ~np.isnan(x)
+    return float(np.max(np.abs(x[has_data] - y[has_data])))
+
+
 def make_grid_image(H, W, spacing=16):
     """Create a grid-pattern test image with smooth variation."""
     img = np.zeros((H, W), dtype=np.float32)
@@ -338,7 +349,9 @@ class TestScalarSimdEquivalence:
         finally:
             fused_warp_lib.fused_warp_set_impl(1)  # restore default
 
-        max_d = float(max(np.max(np.abs(opt_a - ref_a)), np.max(np.abs(opt_b - ref_b))))
+        max_d = max(
+            max_abs_diff_same_nan(opt_a, ref_a), max_abs_diff_same_nan(opt_b, ref_b)
+        )
         # 1e-3 on 0..255 data (~4e-6 relative) absorbs FMA/reassociation; today's
         # interior split is exact (0.0), the headroom is for the SIMD path.
         assert max_d < 1e-3, (
@@ -423,10 +436,9 @@ class TestBatchMatchesSinglePair:
                 ctrs_x,
                 interp_mode,
             )
-            d = float(
-                max(
-                    np.max(np.abs(outs_a[k] - ref_a)), np.max(np.abs(outs_b[k] - ref_b))
-                )
+            d = max(
+                max_abs_diff_same_nan(outs_a[k], ref_a),
+                max_abs_diff_same_nan(outs_b[k], ref_b),
             )
             pred_kind = "shared" if shared_predictor else "per-image"
             assert d == 0.0, (
@@ -528,7 +540,8 @@ assert lib.fused_symmetric_warp(img, img, ref[0], ref[1], pdy, pdx, H, W, 3, 3,
                                 ctrs, ctrs, mode, 0) == 0
 assert codes == [0] * n_threads, codes
 for a, b in outs:
-    assert np.array_equal(a, ref[0]) and np.array_equal(b, ref[1])
+    assert np.array_equal(a, ref[0], equal_nan=True)
+    assert np.array_equal(b, ref[1], equal_nan=True)
 print("ok")
 """
 
@@ -550,3 +563,170 @@ def test_first_lanczos_calls_from_many_threads_agree(interp_mode):
         check=False,
     )
     assert run.returncode == 0 and run.stdout.strip() == "ok", run.stdout + run.stderr
+
+
+# ---------------------------------------------------------------------------
+# No data: sample points outside the frame and NaN (masked) input pixels
+# ---------------------------------------------------------------------------
+# Stencil of each kernel: first tap offset from floor(position), number of taps.
+STENCIL = {0: (-1, 4), 1: (-2, 6), 2: (-3, 8)}
+# Uniform half-shifts used below [px]; any non-integer values do.
+NO_DATA_HALF_DY, NO_DATA_HALF_DX = 0.375, -0.625
+
+
+def _one_node_predictor(half_dy: float, half_dx: float):
+    """A one-node predictor grid: every pixel gets exactly (2*half_dy, 2*half_dx).
+
+    With a single centre the Keys weights are exactly (0, 1, 0, 0), so the dense
+    displacement is the node value with no rounding, at every pixel of any frame.
+    """
+    pred_dy = np.full((1, 1), 2.0 * half_dy, np.float32)
+    pred_dx = np.full((1, 1), 2.0 * half_dx, np.float32)
+    ctrs = np.zeros(1, np.float32)
+    return pred_dy, pred_dx, ctrs
+
+
+def _sample_points(H: int, W: int, sign: float):
+    """Float32 sample coordinates of frame A (sign -1) or B (sign +1)."""
+    yy, xx = np.meshgrid(
+        np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij"
+    )
+    return (
+        yy + np.float32(sign * NO_DATA_HALF_DY),
+        xx + np.float32(sign * NO_DATA_HALF_DX),
+    )
+
+
+def _outside_frame(fy, fx, H, W):
+    return ~((fy >= 0) & (fy <= H - 1) & (fx >= 0) & (fx <= W - 1))
+
+
+class TestNoDataOutsideFrameAndUnderMask:
+    """A warp sample has no data (NaN) when its sample point is outside the frame or
+    its stencil covers a NaN input pixel; every other sample is unchanged."""
+
+    @pytest.mark.parametrize("impl", [0, 1], ids=["scalar", "simd"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_constant_image_is_reproduced_up_to_the_frame_edge(
+        self, fused_warp_lib, interp_mode, impl
+    ):
+        """Taps past the edge of a sample point inside the frame take the edge pixel, so
+        a constant image stays constant in the edge band (zero fill dimmed it), and the
+        sample points outside the frame are NaN."""
+        H, W = 40, 56
+        img = np.full((H, W), 100.0, np.float32)
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        try:
+            fused_warp_lib.fused_warp_set_impl(impl)
+            out_a, out_b = call_kernel(
+                fused_warp_lib, img, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+        finally:
+            fused_warp_lib.fused_warp_set_impl(1)
+        for out, sign in ((out_a, -1.0), (out_b, 1.0)):
+            outside = _outside_frame(*_sample_points(H, W, sign), H, W)
+            assert outside.any() and (~outside).any()
+            np.testing.assert_array_equal(np.isnan(out), outside)
+            # Normalised weights: a constant comes back to float32 round-off.
+            assert np.max(np.abs(out[~outside] / 100.0 - 1.0)) < 1e-6
+
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_nan_pixel_reaches_exactly_its_stencil_footprint(
+        self, fused_warp_lib, interp_mode
+    ):
+        """One NaN input pixel (a masked pixel) makes NaN every output whose stencil
+        covers it (taps x taps outputs) and no other; the outputs it does not reach are
+        bit-identical to the warp of the image without it. A build with fast-math would
+        let the NaN vanish from the weighted sum or leak past its footprint."""
+        H, W = 64, 72
+        rng = np.random.default_rng(7)
+        img = (rng.random((H, W)) * 200.0 + 20.0).astype(np.float32)
+        holed = img.copy()
+        nan_y, nan_x = 30, 41
+        holed[nan_y, nan_x] = np.nan
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        ref_a, _ = call_kernel(
+            fused_warp_lib, img, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+        )
+        out_a, out_b = call_kernel(
+            fused_warp_lib, holed, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+        )
+        first, taps = STENCIL[interp_mode]
+        fy, fx = _sample_points(H, W, -1.0)
+        row0 = np.floor(fy).astype(int) + first
+        col0 = np.floor(fx).astype(int) + first
+        covers = (
+            (row0 <= nan_y)
+            & (nan_y < row0 + taps)
+            & (col0 <= nan_x)
+            & (nan_x < col0 + taps)
+        )
+        outside = _outside_frame(fy, fx, H, W)
+        assert covers.sum() == taps * taps
+        np.testing.assert_array_equal(np.isnan(out_a), covers | outside)
+        np.testing.assert_array_equal(out_a[~covers], ref_a[~covers])
+        # Frame B saw no NaN input: only its own out-of-frame points are NaN.
+        np.testing.assert_array_equal(
+            np.isnan(out_b), _outside_frame(*_sample_points(H, W, 1.0), H, W)
+        )
+
+    @pytest.mark.parametrize("impl", [0, 1], ids=["scalar", "simd"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_pixels_with_the_stencil_inside_are_unchanged_by_the_frame_edge(
+        self, fused_warp_lib, interp_mode, impl
+    ):
+        """A frame cut out of a larger one warps, at every pixel whose stencil stays
+        inside the cut, bit-identically to the larger frame: the edge rule touches only
+        the edge band."""
+        big_h, big_w, margin = 96, 104, 16
+        rng = np.random.default_rng(11)
+        big = (rng.random((big_h, big_w)) * 200.0 + 20.0).astype(np.float32)
+        cut = np.ascontiguousarray(big[margin:-margin, margin:-margin])
+        H, W = cut.shape
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        try:
+            fused_warp_lib.fused_warp_set_impl(impl)
+            big_a, big_b = call_kernel(
+                fused_warp_lib, big, big, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+            cut_a, cut_b = call_kernel(
+                fused_warp_lib, cut, cut, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+        finally:
+            fused_warp_lib.fused_warp_set_impl(1)
+        first, taps = STENCIL[interp_mode]
+        for big_out, cut_out, sign in ((big_a, cut_a, -1.0), (big_b, cut_b, 1.0)):
+            fy, fx = _sample_points(H, W, sign)
+            r0 = np.floor(fy).astype(int) + first
+            c0 = np.floor(fx).astype(int) + first
+            inside = (r0 >= 0) & (r0 + taps <= H) & (c0 >= 0) & (c0 + taps <= W)
+            assert inside.sum() > 0.5 * H * W
+            np.testing.assert_array_equal(
+                cut_out[inside], big_out[margin:-margin, margin:-margin][inside]
+            )
+
+
+# Compiler flags that let the compiler assume no NaN (or reassociate past one). The
+# no-data pixels travel as NaN from the warp to the correlator's window preparation,
+# so any of these silently breaks them.
+FAST_MATH_FLAGS = (
+    "-ffast-math",
+    "-Ofast",
+    "-ffinite-math-only",
+    "-fno-honor-nans",
+    "/fp:fast",
+)
+
+
+def test_build_never_enables_fast_math():
+    """No string in setup.py (the compile flags) names a fast-math flag."""
+    import ast
+
+    tree = ast.parse((_PROJECT_ROOT / "setup.py").read_text(encoding="utf-8"))
+    strings = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    offending = [s for s in strings if any(flag in s for flag in FAST_MATH_FLAGS)]
+    assert not offending, f"fast-math flag in setup.py: {offending}"

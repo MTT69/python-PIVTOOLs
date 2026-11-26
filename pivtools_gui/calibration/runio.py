@@ -594,10 +594,31 @@ def _frame_set_mismatch(
 
 
 def _as2d(a) -> np.ndarray:
+    """A loaded struct field as a float64 array, the precision the calibration runs in.
+
+    Widening the float32 fields PIV saves is exact; only the write rounds (``_saved``).
+    """
     arr = np.asarray(a)
     if arr.dtype == object:
         arr = arr.item()
     return np.asarray(arr, dtype=np.float64)
+
+
+def _saved(arr: np.ndarray) -> np.ndarray:
+    """A calibrated float field as written to disk: float32 (MATLAB ``single``).
+
+    Calibrated results are saved in the same float dtype as uncalibrated PIV results.
+    The calibration runs in float64, so the write rounds once (at most 2**-24 relative).
+    """
+    arr = np.asarray(arr)
+    if arr.dtype.kind != "f":
+        raise TypeError(f"expected a float field to save as float32, got {arr.dtype}")
+    return arr.astype(np.float32, copy=False)
+
+
+def _empty_field() -> np.ndarray:
+    """The placeholder written for a pass that holds no data."""
+    return np.array([], dtype=np.float32)
 
 
 def read_coordinates(coords_path: Path) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
@@ -747,6 +768,13 @@ def calibrate_ensemble_file(
             er["UU" + suf][i] = cu
             er["VV" + suf][i] = cv
             er["UV" + suf][i] = cuv
+    # One float dtype on disk: the calibrated fields and every passed-through float
+    # field (window centres, peak heights, ...) are written float32 alike.
+    for nm in names:
+        for i in range(er.shape[0]):
+            val = er[nm][i]
+            if isinstance(val, np.ndarray) and val.dtype.kind == "f":
+                er[nm][i] = _saved(val)
     scipy.io.savemat(
         str(out_path), {"ensemble_result": er}, oned_as="row", do_compression=True
     )
@@ -756,13 +784,13 @@ def _coords_struct(
     per_pass: Dict[int, Tuple[np.ndarray, np.ndarray]], n_passes: int
 ) -> np.ndarray:
     st = np.empty((n_passes,), dtype=[("x", object), ("y", object)])
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i in per_pass:
-            st["x"][i], st["y"][i] = per_pass[i]
+            x, y = per_pass[i]
+            st["x"][i], st["y"][i] = _saved(x), _saved(y)
         else:
-            st["x"][i] = empty
-            st["y"][i] = empty
+            st["x"][i] = _empty_field()
+            st["y"][i] = _empty_field()
     return st
 
 
@@ -773,14 +801,13 @@ def _vectors_struct(
     st = np.empty(
         (n_passes,), dtype=[("ux", object), ("uy", object), ("b_mask", object)]
     )
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i in per_pass:
             ux, uy, b = per_pass[i]
-            st["ux"][i], st["uy"][i] = ux, uy
-            st["b_mask"][i] = b if b is not None else empty
+            st["ux"][i], st["uy"][i] = _saved(ux), _saved(uy)
+            st["b_mask"][i] = b if b is not None else _empty_field()
         else:
-            st["ux"][i] = st["uy"][i] = st["b_mask"][i] = empty
+            st["ux"][i] = st["uy"][i] = st["b_mask"][i] = _empty_field()
     return st
 
 
@@ -877,13 +904,12 @@ def _stereo_frame_task(
         (n_passes,),
         dtype=[("ux", object), ("uy", object), ("uz", object), ("b_mask", object)],
     )
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i == p:
-            st["ux"][i], st["uy"][i], st["uz"][i] = U, V, Wc
+            st["ux"][i], st["uy"][i], st["uz"][i] = _saved(U), _saved(V), _saved(Wc)
             st["b_mask"][i] = bmask
         else:
-            st["ux"][i] = st["uy"][i] = st["uz"][i] = st["b_mask"][i] = empty
+            st["ux"][i] = st["uy"][i] = st["uz"][i] = st["b_mask"][i] = _empty_field()
     scipy.io.savemat(
         str(out_path), {"piv_result": st}, oned_as="row", do_compression=True
     )
