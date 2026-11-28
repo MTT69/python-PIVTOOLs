@@ -1062,7 +1062,6 @@ class TestUncalibratedDiagnosticsTarget:
     def test_mean_peak_height_is_gone(self):
         """The dead statistic must not come back."""
         assert "mean_peak_height" not in VectorStatisticsProcessor.VALID_STATISTICS
-        assert "mean_peak_height" not in VectorStatisticsProcessor.STAT_NAME_MAPPING
         assert VectorStatisticsProcessor.DIAGNOSTIC_STATISTICS == {
             "correlation_quality"
         }

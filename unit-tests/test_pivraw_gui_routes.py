@@ -5,7 +5,10 @@ raises ``PivrawError`` naming the camera and the reason. A route that lets it
 become a 500 shows the user "internal error" for a recording they must re-take.
 Routes that read pairs answer 400 with the reader's text. The two config routes
 must still return the config (the GUI loads it on mount and cannot change the
-source otherwise), so they carry the reader's text in ``images.pairing_error``.
+source otherwise), so they carry the reader's text in ``computed.pairing_error``,
+beside the document rather than in it. A config.yaml that fails the schema is
+refused when it is read, so the config route answers CONFIG_REFUSED, naming the
+key at fault.
 """
 
 import pytest
@@ -34,9 +37,9 @@ def _client(tmp_path, monkeypatch, case="df_2cam_missed_trigger_cam2"):
     work = tmp_path / "work"
     work.mkdir()
     config_path = write_piv_config(work, run, 2, 4)
+    # Results beside the run, where the vector-job tests make their results folder.
     data = yaml.safe_load(config_path.read_text())
     data["paths"]["base_paths"] = [str(tmp_path / "out")]
-    data["calibration"] = {"active": "charuco", "calibration_sources": []}
     config_path.write_text(yaml.dump(data))
     # Some routes take a fresh Config() from the working directory.
     monkeypatch.chdir(work)
@@ -80,17 +83,15 @@ def test_config_loads_and_carries_the_refusal(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
     r = client.get("/backend/config")
     assert r.status_code == 200
-    images = r.get_json()["images"]
-    assert images["num_frame_pairs"] is None
-    assert images["per_loop_frame_pairs"] is None
-    assert REFUSAL in images["pairing_error"]
+    computed = r.get_json()["computed"]
+    assert computed["num_frame_pairs"] is None
+    assert computed["per_loop_frame_pairs"] is None
+    assert REFUSAL in computed["pairing_error"]
 
 
-def test_config_loads_and_carries_a_selection_that_names_no_dataset(
-    tmp_path, monkeypatch
-):
-    """A .pivraw pair count aligns the selected runs, so a selection naming no
-    real run has no count: the setup page must still load and show why."""
+def test_config_refuses_a_selection_that_names_no_dataset(tmp_path, monkeypatch):
+    """A selection naming no real run is refused when config.yaml is read, so
+    the config route answers CONFIG_REFUSED for the file, naming the key."""
     monkeypatch.delenv("PIV_ACTIVE_PATHS", raising=False)
     client = _client(tmp_path, monkeypatch, case="df_2cam_clean")
     config_path = tmp_path / "work" / "config.yaml"
@@ -99,19 +100,20 @@ def test_config_loads_and_carries_a_selection_that_names_no_dataset(
     config_path.write_text(yaml.dump(data))
 
     r = client.get("/backend/config")
-    assert r.status_code == 200
-    images = r.get_json()["images"]
-    assert images["num_frame_pairs"] is None
-    assert "Dataset 5 in paths.active_paths is out of range" in images["pairing_error"]
+    assert r.status_code == 503
+    body = r.get_json()
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["paths.active_paths[0]"]
+    assert body["text"].startswith("config.yaml was refused: 1 problem.")
 
 
 def test_update_config_saves_and_carries_the_refusal(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
     r = client.post("/backend/update_config", json={"images": {"num_images": 6}})
     assert r.status_code == 200
-    images = r.get_json()["updated"]["images"]
-    assert images["num_frame_pairs"] is None
-    assert REFUSAL in images["pairing_error"]
+    computed = r.get_json()["computed"]
+    assert computed["num_frame_pairs"] is None
+    assert REFUSAL in computed["pairing_error"]
     assert yaml.safe_load(open("config.yaml"))["images"]["num_images"] == 6
 
 
@@ -130,24 +132,25 @@ def test_a_source_change_carries_the_new_pair_status(tmp_path, monkeypatch):
         "/backend/update_config", json={"paths": {"source_paths": [str(clean)]}}
     )
     assert r.status_code == 200
-    images = r.get_json()["updated"]["images"]
-    assert images["num_frame_pairs"] == 2
-    assert "pairing_error" not in images
+    computed = r.get_json()["computed"]
+    assert computed["num_frame_pairs"] == 2
+    assert computed["pairing_error"] is None
 
     r = client.post(
         "/backend/update_config", json={"paths": {"source_paths": [str(refused)]}}
     )
-    images = r.get_json()["updated"]["images"]
-    assert images["num_frame_pairs"] is None
-    assert REFUSAL in images["pairing_error"]
-    assert set(images) == {"num_frame_pairs", "per_loop_frame_pairs", "pairing_error"}
+    computed = r.get_json()["computed"]
+    assert computed["num_frame_pairs"] is None
+    assert REFUSAL in computed["pairing_error"]
+    assert "images" not in r.get_json()["updated"]
 
 
-def test_an_update_of_another_section_carries_no_images(tmp_path, monkeypatch):
+def test_an_update_of_another_section_carries_no_pair_status(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch)
     r = client.post("/backend/update_config", json={"filters": []})
     assert r.status_code == 200
     assert "images" not in r.get_json()["updated"]
+    assert "computed" not in r.get_json()
 
 
 @pytest.mark.parametrize("mode", ["instantaneous", "ensemble"])
@@ -244,10 +247,8 @@ def test_run_piv_starts_a_clean_run(tmp_path, monkeypatch):
 def test_vector_job_starts_refuse_the_run_as_400(tmp_path, monkeypatch, url, body):
     """Job routes on other blueprints read the shared config singleton, so the
     real app is used with that singleton pointed at the refused run."""
-    import pivtools_core.config as config_module
 
     _client(tmp_path, monkeypatch)  # builds the run and chdirs to its config
-    monkeypatch.setattr(config_module, "_CONFIG", None)
     results = tmp_path / "out"
     results.mkdir()
     body = dict(body)
@@ -262,6 +263,6 @@ def test_vector_job_starts_refuse_the_run_as_400(tmp_path, monkeypatch, url, bod
 
 def test_config_of_a_clean_run_has_its_pairs_and_no_error(tmp_path, monkeypatch):
     client = _client(tmp_path, monkeypatch, case="df_2cam_clean")
-    images = client.get("/backend/config").get_json()["images"]
-    assert images["num_frame_pairs"] == 2
-    assert "pairing_error" not in images
+    computed = client.get("/backend/config").get_json()["computed"]
+    assert computed["num_frame_pairs"] == 2
+    assert computed["pairing_error"] is None

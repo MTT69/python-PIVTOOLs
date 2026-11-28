@@ -24,26 +24,27 @@ from argparse import Namespace
 from pathlib import Path
 
 import pytest
-import yaml
 
 # Ensure production code is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fixtures.configs import make_test_config
 
 from pivtools_core.config import Config
 
 
 def _write_config(tmp_path, camera_count=5, camera_numbers=(1, 2, 3, 4, 5)):
-    """Write a minimal config.yaml with just the paths block the property reads."""
-    cfg = {
-        "paths": {
-            "camera_count": camera_count,
-            "camera_numbers": list(camera_numbers),
-        }
-    }
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
-    return Config(path=str(config_path))
+    """Write the template config with the camera count and numbers under test."""
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "camera_count": camera_count,
+                "camera_numbers": list(camera_numbers),
+            }
+        },
+    )
+    return Config(path=str(path))
 
 
 @pytest.fixture(autouse=True)

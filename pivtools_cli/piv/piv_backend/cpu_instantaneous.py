@@ -151,7 +151,6 @@ class InstantaneousCorrelatorCPU(CrossCorrelator):
         """
         super().__init__()
         self._require_one_shape_source(camera, precomputed_cache)
-        config.validate_infilling(ensemble=False)
         # Image-warp interp_mode; an unknown kernel name raises here, before any pair.
         self._warp_interp_mode = warp_kernel_mode(
             config.instantaneous_image_warp_interpolation

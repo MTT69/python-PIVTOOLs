@@ -3,6 +3,8 @@ paths:
   - /set_me
   source_paths:
   - /set_me
+  active_paths:
+  - 0
   camera_numbers:
   - 1
   camera_count: 1
@@ -14,11 +16,12 @@ images:
   - B%05d_B.tif
   vector_format:
   - '%05d.mat'
-  dtype: float32
   start_index: 1
   frame_stride: 0
   pair_stride: 1
   pairing_preset: ab_format
+  image_type: standard
+  use_camera_subfolders: false
 batches:
   size: 25
 logging:
@@ -26,15 +29,20 @@ logging:
   level: INFO
   console: true
 processing:
-  instantaneous: true
-  ensemble: false
   backend: cpu
   debug: false
   auto_compute_params: false
   omp_threads: 2
   dask_workers_per_node: 4
   dask_memory_limit: 3GB
+  dask_max_in_flight_per_worker: 3
+  cluster_type: local
+  open_dashboard: false
+  dask_nanny: false
+  post_processing_workers: null
   always_batch: true
+  instantaneous: true
+  ensemble: false
 outlier_detection:
   enabled: true
   methods:
@@ -43,44 +51,67 @@ outlier_detection:
   - epsilon: 0.2
     threshold: 2
     type: median_2d
+    size: 5
 infilling:
   mid_pass:
     method: harmonic
-    parameters:
-      ksize: 3
+    parameters: {}
   final_pass:
     enabled: true
     method: harmonic
-    parameters:
-      ksize: 3
+    parameters: {}
 ensemble_outlier_detection:
   enabled: true
   methods:
   - epsilon: 0.2
     threshold: 2
     type: median_2d
+    size: 5
 ensemble_infilling:
   mid_pass:
     method: harmonic
-    parameters:
-      ksize: 3
+    parameters: {}
   final_pass:
     enabled: true
     method: harmonic
-    parameters:
-      ksize: 3
+    parameters: {}
 plots:
   save_extension: .png
   save_pickle: true
   fontsize: 14
   title_fontsize: 16
-videos:
-- endpoint: ''
-  type: instantaneous
-  use_merged: false
+video:
+  base_path_idx: 0
+  camera: 1
+  data_source: calibrated
   variable: ux
-  video_length: 100
-statistics_extraction: null
+  run: 1
+  piv_type: instantaneous
+  cmap: default
+  source_endpoint: regular
+  lower: ''
+  upper: ''
+  fps: 30
+  crf: 15
+  resolution: 1080p
+statistics:
+  enabled_methods:
+    mean_velocity: true
+    mean_stresses: true
+    mean_tke: true
+    mean_vorticity: true
+    mean_divergence: true
+    correlation_quality: false
+    inst_velocity: true
+    inst_stresses: true
+    inst_vorticity: true
+    inst_divergence: true
+    inst_gamma: true
+  gamma_radius: 5
+  save_figures: true
+  type_name: instantaneous
+  source_endpoint: regular
+  process_uncalibrated: false
 instantaneous_piv:
   window_size:
   - - 128
@@ -95,13 +126,27 @@ instantaneous_piv:
   - 50
   runs:
   - 3
-  time_resolved: false
   window_type: gaussian
   num_peaks: 1
   peak_finder: gauss3
+  peak_fit_impl: batch
   secondary_peak: false
   predictor_smoothing: false
+  image_warp_interpolation: lanczos4
+  save_mode: minimal
+  save_compression: false
+  dump_correlation_planes: false
 ensemble_piv:
+  fit_method: kspace
+  kspace_shape: gaussian
+  kspace_floor: coloured
+  envelope_divide: false
+  skip_background_subtraction: false
+  image_warp_interpolation: lanczos4
+  background_subtraction_method: correlation
+  per_pair_normalization: false
+  predictor_rounding: false
+  gradient_correction: false
   window_size:
   - - 128
     - 128
@@ -124,15 +169,23 @@ ensemble_piv:
   sum_window:
   - 16
   - 16
+  sum_fitting_window_enabled: true
+  sum_fitting_window:
+  - 32
+  - 32
   resume_from_pass: 0
   predictor_smoothing: false
+  persist_images: false
+  window_type: square
 calibration:
   # Pointer only — per-source state lives in <source>/calibration/settings.yaml
   calibration_sources: []
-  source: ''
   source_idx: 0
   active: scale_factor
+  source: ''
 filters: []
+preprocessing:
+  gain_normalisation: false
 masking:
   enabled: false
   mask_file_pattern: mask_Cam%d.mat
@@ -142,50 +195,20 @@ masking:
     bottom: 0
     left: 0
     right: 0
+  predictor_fill: harmonic
 merging:
   type_name: instantaneous
-  endpoint: ''
-  max_workers: 8
+  base_path_idx: 0
   cameras: []
-  active_paths: []
-statistics:
-  active_paths: []
-  cameras: []
-  include_merged: false
-  gamma_radius: 5
-  save_figures: true
-  type_name: instantaneous
-  enabled_methods:
-    mean_velocity: true
-    reynolds_stress: true
-    normal_stress: true
-    mean_tke: true
-    mean_vorticity: true
-    mean_divergence: true
-    inst_velocity: true
-    inst_fluctuations: true
-    inst_vorticity: true
-    inst_divergence: true
-    inst_gamma: true
 transforms:
   base_path_idx: 0
   type_name: instantaneous
-  active_paths: []
-  include_merged: false
   cameras: {}
-video:
-  base_path_idx: 0
-  camera: 1
-  data_source: calibrated
+  source_endpoint: regular
+videos:
+- endpoint: ''
+  type: instantaneous
+  use_merged: false
   variable: ux
-  run: 1
-  piv_type: instantaneous
-  cmap: default
-  lower: ''
-  upper: ''
-  fps: 30
-  crf: 15
-  resolution: 1080p
-  active_paths: []
-  cameras: []
-  include_merged: false
+  video_length: 100
+statistics_extraction: null

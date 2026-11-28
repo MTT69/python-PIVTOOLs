@@ -240,7 +240,7 @@ def test_malformed_calibration_settings_are_refused_by_name(tmp_path, text):
     path.parent.mkdir(parents=True)
     path.write_text(text, encoding="utf-8")
     config_path = tmp_path / "config.yaml"
-    with pytest.raises(cs.CalibrationSettingsError) as excinfo:
+    with pytest.raises(cs.CalibrationSettingsRefused) as excinfo:
         import_run(run, config_path)
     assert str(path) in str(excinfo.value)
     assert not config_path.exists()

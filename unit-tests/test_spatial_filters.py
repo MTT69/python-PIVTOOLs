@@ -19,6 +19,8 @@ from pivtools_cli.processing.dask_pipeline import (
     _apply_spatial_filters_numpy,
     apply_all_filters_slim,
 )
+from pivtools_core.config_schema import defaults_for
+from pivtools_core.config_schema.spec import FILTER_TYPES
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -57,7 +59,7 @@ class TestGaussianFilter:
         np.testing.assert_allclose(result, expected, rtol=1e-5)
 
     def test_shape_dtype(self, synthetic_block):
-        spec = [{"type": "gaussian", "sigma": 1.0}]
+        spec = [{"type": "gaussian", "sigma": 1.0, "size": [7, 7]}]
         result = _apply_spatial_filters_numpy(synthetic_block.copy(), spec)
         assert result.shape == synthetic_block.shape
         assert result.dtype == synthetic_block.dtype
@@ -68,13 +70,6 @@ class TestMedianFilter:
         spec = [{"type": "median", "size": [5, 5]}]
         result = _apply_spatial_filters_numpy(synthetic_block.copy(), spec)
         expected = scipy_median(synthetic_block, size=(1, 1, 5, 5))
-        np.testing.assert_array_equal(result, expected)
-
-    def test_even_size_made_odd(self, synthetic_block):
-        """Even sizes are bumped to odd."""
-        spec = [{"type": "median", "size": [4, 6]}]
-        result = _apply_spatial_filters_numpy(synthetic_block.copy(), spec)
-        expected = scipy_median(synthetic_block, size=(1, 1, 5, 7))
         np.testing.assert_array_equal(result, expected)
 
 
@@ -283,7 +278,7 @@ class TestPixelMaskThenSpatial:
         mask = np.zeros((32, 32), dtype=bool)
         mask[10:20, 10:20] = True  # mask center
 
-        filter_specs = [{"type": "gaussian", "sigma": 2.0}]
+        filter_specs = [{"type": "gaussian", "sigma": 2.0, "size": [7, 7]}]
         result = apply_all_filters_slim(
             block,
             filter_specs=filter_specs,
@@ -306,7 +301,7 @@ class TestApplyAllFiltersSlim:
     def test_matches_manual_pieces(self, synthetic_block):
         """apply_all_filters_slim produces identical output to calling pieces."""
         filter_specs = [
-            {"type": "gaussian", "sigma": 1.0},
+            {"type": "gaussian", "sigma": 1.0, "size": [7, 7]},
             {"type": "norm", "size": [5, 5], "max_gain": 1.0},
         ]
 
@@ -328,7 +323,7 @@ class TestApplyAllFiltersSlim:
         mask = np.zeros((64, 64), dtype=bool)
         mask[:5, :5] = True
 
-        filter_specs = [{"type": "gaussian", "sigma": 1.0}]
+        filter_specs = [{"type": "gaussian", "sigma": 1.0, "size": [7, 7]}]
 
         unified = apply_all_filters_slim(
             synthetic_block,
@@ -364,12 +359,12 @@ class TestApplyAllFiltersSlim:
         and is respected).
         """
         specs_a = [
-            {"type": "gaussian", "sigma": 2.0},
+            {"type": "gaussian", "sigma": 2.0, "size": [7, 7]},
             {"type": "median", "size": [5, 5]},
         ]
         specs_b = [
             {"type": "median", "size": [5, 5]},
-            {"type": "gaussian", "sigma": 2.0},
+            {"type": "gaussian", "sigma": 2.0, "size": [7, 7]},
         ]
 
         result_a = apply_all_filters_slim(
@@ -387,3 +382,33 @@ class TestApplyAllFiltersSlim:
         assert not np.array_equal(result_a, result_b), (
             "Different filter orderings should produce different results"
         )
+
+
+# ---------------------------------------------------------------------------
+# Every parameter comes from the entry
+# ---------------------------------------------------------------------------
+
+
+def _filter_parameters():
+    """(filter, parameter) for every parameter the schema requires of a filter."""
+    return [
+        (name, key)
+        for name in FILTER_TYPES
+        for key in defaults_for("filter", name)
+        if key != "type"
+    ]
+
+
+@pytest.mark.parametrize("name, key", _filter_parameters())
+def test_a_filter_lacking_a_parameter_raises_naming_it(name, key):
+    """No hidden default stands in for a parameter the entry does not carry.
+
+    config.yaml and the GUI previews are checked against the schema before a
+    filter list reaches here; a caller handing in a plain dict without a
+    parameter gets a KeyError naming it, never a filter at a size nobody wrote.
+    """
+    spec = defaults_for("filter", name)
+    del spec[key]
+    block = np.random.default_rng(3).random((4, 2, 16, 16)).astype(np.float32)
+    with pytest.raises(KeyError, match=key):
+        apply_all_filters_slim(block, filter_specs=[spec])

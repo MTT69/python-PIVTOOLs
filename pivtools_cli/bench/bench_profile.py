@@ -65,7 +65,7 @@ def _dataset_files(config, dataset: str, n_images: int) -> list[Path]:
     eviction. Best-effort — returns whatever exists for the configured format."""
     files: list[Path] = []
     fmt = config.image_format  # tuple of one or two printf patterns
-    start = config.data.get("images", {}).get("start_index", 1)
+    start = config.start_index
     src = Path(dataset)
     for idx in range(start, start + n_images):
         for pattern in fmt:
@@ -76,17 +76,6 @@ def _dataset_files(config, dataset: str, n_images: int) -> list[Path]:
             if p.is_file():
                 files.append(p)
     return files
-
-
-def _vector_format(config) -> str:
-    """Output filename pattern. Stored under ``images.vector_format`` (a one-element
-    list in current configs); fall back to the production default."""
-    vf = config.data.get("images", {}).get("vector_format")
-    if isinstance(vf, (list, tuple)) and vf:
-        return vf[0]
-    if isinstance(vf, str):
-        return vf
-    return "B%05d.mat"
 
 
 def evict_cache(files: list[Path]) -> bool:
@@ -174,8 +163,7 @@ def profile_instantaneous(
     :param camera: camera number; defaults to the config's first active camera.
     """
     if camera is None:
-        cams = config.data.get("paths", {}).get("camera_numbers") or [1]
-        camera = cams[0]
+        camera = config.data["paths"]["camera_numbers"][0]
 
     # Precondition #1: make the thread count explicit. The kernel reads
     # OMP_NUM_THREADS (all cores if unset), so the harness owns it — otherwise the
@@ -202,7 +190,7 @@ def profile_instantaneous(
     runs_to_save = config.instantaneous_runs_0based
     save_mode = config.instantaneous_save_mode
     save_compression = config.instantaneous_save_compression
-    vector_fmt = _vector_format(config)
+    vector_fmt = config.vector_format
 
     # Read once (timed): on warm this is RAM-served; on cold it's first-touch disk.
     images, read_s = _read_batch(camera, config, dataset)
@@ -218,7 +206,7 @@ def profile_instantaneous(
     # by config.batch_size in _apply_filters_chunked. Pixel masking stays out of scope.
     filter_specs = get_filter_specs(config)
     do_filter = bool(filter_specs)
-    filter_types = [f.get("type") for f in filter_specs] if filter_specs else []
+    filter_types = [f["type"] for f in filter_specs] if filter_specs else []
     images_for_corr = (
         _apply_filters_chunked(images, config, filter_specs) if do_filter else images
     )

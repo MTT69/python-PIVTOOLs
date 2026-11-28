@@ -10,7 +10,7 @@ from typing import List, Optional
 
 import cv2
 import numpy as np
-import yaml
+from fixtures.configs import make_test_config
 
 from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
     InstantaneousCorrelatorCPU,
@@ -26,8 +26,9 @@ def make_config(
     """Write a one-pair instantaneous workspace and return its Config.
 
     ``images`` is (2, H, W); the pair is written to disk so Config can
-    auto-detect the image shape. ``piv_overrides`` merges into the
-    ``instantaneous_piv`` section.
+    auto-detect the image shape. The config is the template plus these
+    settings; ``piv_overrides`` merges into the ``instantaneous_piv`` section
+    and must pass the config schema.
     """
     workspace.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(workspace / "B00001_A.tif"), images[0].astype(np.float32))
@@ -42,7 +43,7 @@ def make_config(
     }
     piv.update(piv_overrides or {})
 
-    cfg = {
+    overrides = {
         "paths": {
             "source_paths": [str(workspace)],
             "base_paths": [str(workspace)],
@@ -60,11 +61,12 @@ def make_config(
             "vector_format": ["B%05d.mat"],
         },
         "processing": {"backend": "cpu", "omp_threads": 2},
-        "batches": {"batch_size": 1},
         "instantaneous_piv": piv,
         "outlier_detection": {
             "enabled": True,
-            "methods": [{"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}],
+            "methods": [
+                {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1, "size": 5}
+            ],
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
@@ -73,9 +75,7 @@ def make_config(
         "filters": [],
         "masking": {"enabled": False},
     }
-    cfg_path = workspace / "config.yaml"
-    cfg_path.write_text(yaml.dump(cfg))
-    return Config(path=str(cfg_path))
+    return Config(path=str(make_test_config(workspace, overrides)))
 
 
 def run_correlator(

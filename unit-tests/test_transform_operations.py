@@ -16,6 +16,7 @@ Usage:
     pytest unit-tests/test_transform_operations.py -v
 """
 
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -172,6 +173,15 @@ class TestSimplifyTransformations:
 # ===========================================================================
 # Tests: apply_transformation_to_piv_result — velocity transforms
 # ===========================================================================
+
+
+class TestSimplifyRefusesUnknownNames:
+    """A name simplify cannot place would drop out of the list in silence."""
+
+    @pytest.mark.parametrize("name", ["flip_ud   ", "flip_sideways", "scale_up:2"])
+    def test_an_unknown_name_raises_naming_it(self, name):
+        with pytest.raises(ValueError, match=re.escape(name.partition(":")[0])):
+            simplify_transformations(["rotate_180", name])
 
 
 class TestApplyTransformVelocity:

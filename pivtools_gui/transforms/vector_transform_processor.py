@@ -23,6 +23,7 @@ import numpy as np
 from loguru import logger
 
 from pivtools_core.config import Config, get_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.paths import get_data_paths
 from pivtools_core.vector_loading import is_run_valid
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
@@ -39,6 +40,7 @@ from .transform_operations import (
     load_mat_for_transform,
     mat_dict_to_saveable,
     process_frame_worker,
+    read_pending_transformations,
     restore_original_data,
     save_mat_from_transform,
     simplify_transformations,
@@ -170,6 +172,13 @@ class VectorTransformProcessor:
         Creates a backup on first transformation, allowing later restoration.
         Subsequent transformations are cumulative.
 
+        The frame's new pending list is saved to config.yaml before any vector
+        file is written: :meth:`Config.save` checks the change first, so a list
+        the config refuses leaves the frame, its coordinates and config.yaml as
+        they were. Should a vector file then fail to write, config.yaml holds the
+        list the frame was meant to get; the frame keeps its old list, so a retry
+        computes and saves the same list again.
+
         Args:
             frame: Frame number (1-based)
             camera: Camera number
@@ -181,6 +190,11 @@ class VectorTransformProcessor:
             - has_original: bool (True if backup exists)
             - pending_transformations: list of applied transformations
             - error: str (if failed)
+
+        Raises:
+            ConfigRefused: config.yaml refuses the frame's new pending list
+                (``ConfigUpdateRefused``), or is refused on read; no file is
+                written.
         """
         trans = transformation or (
             self.transformations[0] if self.transformations else None
@@ -209,6 +223,8 @@ class VectorTransformProcessor:
                     "error": f"'{piv_result_key}' not found in {mat_file.name}",
                 }
             piv_result = mat[piv_result_key]
+            # Read before anything is changed: an unreadable list refuses here.
+            pending = read_pending_transformations(mat, mat_file)
 
             # Load coordinates if they exist
             coords_file = data_dir / COORDINATES_FILENAME
@@ -221,34 +237,8 @@ class VectorTransformProcessor:
             # Create backups on first transformation
             mat, coords_mat = backup_original_data(mat, coords_mat)
 
-            # Initialize or update pending transformations list with robust conversion
-            if "pending_transformations" not in mat:
-                mat["pending_transformations"] = []
-            else:
-                pt = mat["pending_transformations"]
-                if isinstance(pt, np.ndarray):
-                    # Handle numpy arrays (may be object array of strings)
-                    if pt.ndim == 0:
-                        # Scalar array (single element)
-                        item = pt.item()
-                        mat["pending_transformations"] = [str(item)] if item else []
-                    else:
-                        # Multi-element array
-                        mat["pending_transformations"] = [
-                            str(x) for x in pt.flatten().tolist()
-                        ]
-                elif isinstance(pt, str):
-                    # Single string
-                    mat["pending_transformations"] = [pt]
-                elif not isinstance(pt, list):
-                    # Other iterable
-                    mat["pending_transformations"] = list(pt) if pt else []
-
-            mat["pending_transformations"].append(trans)
             # Simplify the transformation list (e.g., rotate_90_cw + rotate_90_ccw = [])
-            mat["pending_transformations"] = simplify_transformations(
-                mat["pending_transformations"]
-            )
+            mat["pending_transformations"] = simplify_transformations([*pending, trans])
 
             # Apply transformation to all non-empty runs in piv_result
             if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
@@ -273,6 +263,12 @@ class VectorTransformProcessor:
                 if coords is not None:
                     apply_transformation_to_coordinates(coords, 1, trans)
 
+            # config.yaml first (the CLI reads the list from there): save()
+            # refuses before writing, so a refused list writes no vector file.
+            config = get_config()
+            config.set_camera_transforms(camera, mat["pending_transformations"])
+            config.save()
+
             # Save back the mat file (convert structs to proper format)
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
 
@@ -280,17 +276,14 @@ class VectorTransformProcessor:
             if coords_mat is not None:
                 save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
-            # Also save to config.yaml for CLI integration
-            config = get_config()
-            config.set_camera_transforms(camera, mat["pending_transformations"])
-            config.save()
-
             return {
                 "success": True,
                 "has_original": True,
                 "pending_transformations": mat["pending_transformations"],
             }
 
+        except ConfigRefused:
+            raise
         except Exception as e:
             logger.exception(f"Error transforming frame {frame}: {e}")
             return {"success": False, "error": str(e)}
@@ -298,6 +291,9 @@ class VectorTransformProcessor:
     def clear_transformations(self, frame: int, camera: int) -> Dict:
         """
         Restore original data for a frame (undo all transformations).
+
+        config.yaml's list for the camera is cleared before the restored files
+        are written, as :meth:`transform_single_frame` saves its list first.
 
         Args:
             frame: Frame number (1-based)
@@ -308,6 +304,10 @@ class VectorTransformProcessor:
             - success: bool
             - has_original: bool (False after clear)
             - error: str (if failed)
+
+        Raises:
+            ConfigRefused: config.yaml refuses the cleared list, or is refused on
+                read; no file is written.
         """
         try:
             paths = self._get_data_paths(camera)
@@ -335,19 +335,21 @@ class VectorTransformProcessor:
             # Restore from backups
             mat, coords_mat = restore_original_data(mat, coords_mat)
 
+            # config.yaml first: save() refuses before writing anything.
+            config = get_config()
+            config.clear_camera_transforms(camera)
+            config.save()
+
             # Save back (convert structs to proper format)
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
 
             if coords_mat is not None:
                 save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
-            # Clear transforms from config.yaml
-            config = get_config()
-            config.clear_camera_transforms(camera)
-            config.save()
-
             return {"success": True, "has_original": False}
 
+        except ConfigRefused:
+            raise
         except Exception as e:
             logger.exception(f"Error clearing transformations: {e}")
             return {"success": False, "error": str(e)}
@@ -381,21 +383,10 @@ class VectorTransformProcessor:
 
             mat = load_mat_for_transform(mat_file)
 
-            has_backup = has_original_backup(mat)
-            pending_transforms = []
-            if "pending_transformations" in mat:
-                pt = mat["pending_transformations"]
-                if isinstance(pt, np.ndarray):
-                    pending_transforms = pt.tolist()
-                elif isinstance(pt, list):
-                    pending_transforms = pt
-                else:
-                    pending_transforms = [str(pt)]
-
             return {
                 "success": True,
-                "has_original": has_backup,
-                "pending_transformations": pending_transforms,
+                "has_original": has_original_backup(mat),
+                "pending_transformations": read_pending_transformations(mat, mat_file),
             }
 
         except Exception as e:
@@ -482,19 +473,7 @@ class VectorTransformProcessor:
 
             source_mat = load_mat_for_transform(source_mat_file)
 
-            # Get pending transformations
-            if "pending_transformations" not in source_mat:
-                return {
-                    "success": False,
-                    "error": "No pending transformations found on source frame",
-                }
-
-            transformations = source_mat["pending_transformations"]
-            if isinstance(transformations, np.ndarray):
-                transformations = transformations.tolist()
-            elif not isinstance(transformations, list):
-                transformations = [str(transformations)]
-
+            transformations = read_pending_transformations(source_mat, source_mat_file)
             if not transformations:
                 return {"success": False, "error": "No transformations to apply"}
 

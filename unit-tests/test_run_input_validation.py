@@ -10,9 +10,11 @@ config with no pair to process and a first frame that will not read are
 refused by name.
 
 Rectangular mask margins. ``masking.rectangular`` must name exactly top,
-bottom, left and right, each a whole number of pixels, 0 or more, and must
-leave a pixel of each camera's images unmasked. A bad or missing block is
-refused when it is read, naming the allowed values.
+bottom, left and right, each a whole number of pixels, 0 or more: a bad or
+missing block is refused when config.yaml is read, whether masking is on or
+off, naming the key and the allowed values. The margins must also leave a pixel
+of each camera's images unmasked, which only the image size can tell, so that
+is refused when the mask is built and by the check before processing.
 """
 
 from pathlib import Path
@@ -21,11 +23,14 @@ from typing import Any
 import numpy as np
 import pytest
 import tifffile
+from fixtures.configs import Whole, make_refused_test_config, make_test_config
 from fixtures.diagnosis import write_config
 from fixtures.lavision import write_dark_im7
+from fixtures.refusals import issues_at_read, write_without
 from flask import Flask
 
 from pivtools_core.config import Config
+from pivtools_core.config_schema import Issue, refusal_text
 from pivtools_core.image_handling.load_images import create_rectangular_mask
 from pivtools_core.validation import validate_config
 
@@ -45,13 +50,18 @@ def _write_ab_pairs(folder: Path, n_pairs: int = N_PAIRS) -> None:
             )
 
 
-def _ab_config(tmp_path: Path, sources: list, cameras: int = 1, **blocks) -> Config:
-    """An A/B-format config over ``sources``, every one active."""
+def _ab_blocks(tmp_path: Path, sources: list, cameras: int = 1, **blocks) -> dict:
+    """The config sections of an A/B-format setup over ``sources``, every one active.
+
+    ``blocks`` update the ``paths`` and ``images`` sections key by key and add any
+    other section whole.
+    """
     paths = {
         "source_paths": [str(s) for s in sources],
         "base_paths": [str(tmp_path / f"out{i}") for i in range(len(sources))],
         "camera_count": cameras,
         "camera_numbers": list(range(1, cameras + 1)),
+        "active_paths": None,
     }
     images = {
         "image_format": AB_FORMAT,
@@ -62,7 +72,12 @@ def _ab_config(tmp_path: Path, sources: list, cameras: int = 1, **blocks) -> Con
     }
     images.update(blocks.pop("images", {}))
     paths.update(blocks.pop("paths", {}))
-    return write_config(tmp_path, paths=paths, images=images, **blocks)
+    return {"paths": paths, "images": images, **blocks}
+
+
+def _ab_config(tmp_path: Path, sources: list, cameras: int = 1, **blocks) -> Config:
+    """An A/B-format config over ``sources``, every one active."""
+    return write_config(tmp_path, **_ab_blocks(tmp_path, sources, cameras, **blocks))
 
 
 # --------------------------------------------------------------------- frame files
@@ -224,15 +239,16 @@ def test_a_pattern_whose_case_differs_from_the_files_validates(tmp_path):
     assert valid, error
 
 
-@pytest.mark.parametrize(
-    "image_format",
-    [["frame_A.tif", "frame_B.tif"], ["B%05d_%d_A.tif", "B%05d_%d_B.tif"]],
-)
-def test_a_pattern_without_exactly_one_frame_field_is_refused(tmp_path, image_format):
-    """No frame-number field, or two: refused naming the key, never a TypeError."""
+def test_a_pattern_with_two_frame_fields_is_refused(tmp_path):
+    """Two frame-number fields: refused naming the key, never a TypeError.
+
+    A pattern with no field is a fixed frame (test_fixed_reference_frame.py).
+    """
     _write_ab_pairs(tmp_path / "run")
     cfg = _ab_config(
-        tmp_path, [tmp_path / "run"], images={"image_format": image_format}
+        tmp_path,
+        [tmp_path / "run"],
+        images={"image_format": ["B%05d_%d_A.tif", "B%05d_%d_B.tif"]},
     )
 
     valid, error, _ = validate_config(cfg)
@@ -290,73 +306,110 @@ def test_an_unreadable_first_frame_with_rectangular_masking_is_a_finding(tmp_pat
 # ------------------------------------------------------------------------ margins
 
 RECT = {"top": 0, "bottom": 0, "left": 0, "right": 0}
+RECTANGULAR_MODE = {"enabled": True, "mode": "rectangular"}
+
+
+def _masked_blocks(tmp_path: Path, masking: dict) -> dict:
+    """The config sections of a one-path A/B dataset with ``masking`` set."""
+    return _ab_blocks(tmp_path, [tmp_path / "run"], masking=masking)
+
+
+def _write_rect_config(
+    tmp_path: Path, rect: dict, masking: dict = RECTANGULAR_MODE
+) -> Path:
+    """Write a one-path TIFF dataset and its config, ``masking.rectangular`` = ``rect``."""
+    _write_ab_pairs(tmp_path / "run")
+    return make_test_config(
+        tmp_path, _masked_blocks(tmp_path, {**masking, "rectangular": rect})
+    )
+
+
+def _write_refused_rect_config(
+    tmp_path: Path, rect: Any, masking: dict = RECTANGULAR_MODE
+) -> Path:
+    """As :func:`_write_rect_config`, with a ``rect`` the schema refuses set as
+    written, so a partial or malformed block is the only problem in the file."""
+    _write_ab_pairs(tmp_path / "run")
+    return make_refused_test_config(
+        tmp_path,
+        _masked_blocks(tmp_path, masking),
+        {"masking": {"rectangular": Whole(rect)}},
+    )
 
 
 def _rect_config(tmp_path: Path, rect: Any) -> Config:
     """A one-path TIFF config with rectangular masking set to ``rect``."""
-    _write_ab_pairs(tmp_path / "run")
-    return _ab_config(
-        tmp_path,
-        [tmp_path / "run"],
-        masking={"enabled": True, "mode": "rectangular", "rectangular": rect},
-    )
+    return Config(path=str(_write_rect_config(tmp_path, rect)))
+
+
+def test_margins_covering_every_row_are_refused_when_the_mask_is_built(tmp_path):
+    """5 + 3 rows mask all 8: only the image size tells, so the mask builder refuses."""
+    cfg = _rect_config(tmp_path, {"top": 5, "bottom": 3, "left": 0, "right": 0})
+    with pytest.raises(ValueError, match="masking.rectangular"):
+        create_rectangular_mask(cfg, 1)
 
 
 @pytest.mark.parametrize(
-    "rect",
+    ("rect", "issue_paths"),
     [
-        {"top": -16, "bottom": 0, "left": 0, "right": 0},
-        {"top": 8.5, "bottom": 0, "left": 0, "right": 0},
-        {"top": "16", "bottom": 0, "left": 0, "right": 0},
-        {"top": 16},
-        {"top": 5, "bottom": 3, "left": 0, "right": 0},  # covers all 8 rows
+        ({**RECT, "top": -16}, ["masking.rectangular.top"]),
+        ({**RECT, "top": 8.5}, ["masking.rectangular.top"]),
+        ({**RECT, "top": "16"}, ["masking.rectangular.top"]),
+        (
+            {"top": 16},
+            [
+                "masking.rectangular.bottom",
+                "masking.rectangular.left",
+                "masking.rectangular.right",
+            ],
+        ),
+        (None, ["masking.rectangular"]),
+        ([0, 0, 0, 0], ["masking.rectangular"]),
+        ({**RECT, "top": True}, ["masking.rectangular.top"]),
+        ({**RECT, "centre": 0}, ["masking.rectangular.centre"]),
+    ],
+    ids=[
+        "negative",
+        "fractional",
+        "string",
+        "partial",
+        "null",
+        "list",
+        "bool",
+        "unknown-side",
     ],
 )
-def test_rectangular_margins_validated(tmp_path, rect):
-    """Negative, fractional, string, partial, and covering all 8 rows."""
-    cfg = _rect_config(tmp_path, rect)
-    with pytest.raises(ValueError, match="masking.rectangular"):
-        create_rectangular_mask(cfg, 1)
+def test_malformed_margins_are_refused_at_config_read(tmp_path, rect, issue_paths):
+    """Each bad block is refused naming the key at fault, and nothing else."""
+    issues = issues_at_read(_write_refused_rect_config(tmp_path, rect))
+    assert sorted(issue.path for issue in issues) == issue_paths
 
 
-@pytest.mark.parametrize(
-    "rect",
-    [None, [0, 0, 0, 0], {**RECT, "top": True}, {**RECT, "centre": 0}],
-)
-def test_malformed_margins_are_refused_at_config_read(tmp_path, rect):
-    cfg = _rect_config(tmp_path, rect)
-    with pytest.raises(ValueError, match="masking.rectangular"):
-        _ = cfg.mask_rectangular_settings
-
-
-def test_a_missing_rectangular_block_is_refused_in_rectangular_mode(tmp_path):
-    """A config without the block is stale; it is never read as zero margins."""
-    _write_ab_pairs(tmp_path / "run")
-    cfg = _ab_config(
-        tmp_path, [tmp_path / "run"], masking={"enabled": True, "mode": "rectangular"}
+@pytest.mark.parametrize("enabled", [True, False], ids=["masking-on", "masking-off"])
+def test_a_missing_rectangular_block_is_refused_at_config_read(tmp_path, enabled):
+    """A config without the block is stale, with masking on or off; it is never
+    read as zero margins."""
+    path = write_without(
+        tmp_path,
+        ("masking", "rectangular"),
+        _masked_blocks(tmp_path, {"enabled": enabled, "mode": "rectangular"}),
     )
-
-    with pytest.raises(ValueError, match="masking.rectangular is missing"):
-        create_rectangular_mask(cfg, 1)
-    valid, error, _ = validate_config(cfg)
-    assert not valid
-    assert "masking.rectangular is missing" in error
-
-
-def test_no_rectangular_block_is_needed_with_masking_off(tmp_path):
-    _write_ab_pairs(tmp_path / "run")
-    cfg = _ab_config(tmp_path, [tmp_path / "run"], masking={"enabled": False})
-    valid, error, _ = validate_config(cfg)
-    assert valid, error
+    assert issues_at_read(path) == [
+        Issue(
+            "masking.rectangular",
+            "required section is missing",
+            "a fresh config from `pivtools-cli init` has it",
+        )
+    ]
 
 
 def test_a_negative_margin_names_the_side_and_the_allowed_values(tmp_path):
-    cfg = _rect_config(tmp_path, {**RECT, "left": -3})
-    with pytest.raises(ValueError) as info:
-        _ = cfg.mask_rectangular_settings
-    assert "masking.rectangular.left" in str(info.value)
-    assert "-3" in str(info.value)
-    assert "0 or more" in str(info.value)
+    issues = issues_at_read(_write_refused_rect_config(tmp_path, {**RECT, "left": -3}))
+    [issue] = issues
+    assert issue.path == "masking.rectangular.left"
+    assert "-3" in issue.message
+    assert ">= 0" in issue.message
+    assert "masking.rectangular.left" in refusal_text(issues)
 
 
 def test_margins_covering_every_column_name_the_largest_allowed_sum(tmp_path):
@@ -383,37 +436,34 @@ def test_the_largest_margins_leaving_one_pixel_are_accepted(tmp_path):
     assert int((~create_rectangular_mask(cfg, 1)).sum()) == 1
 
 
-@pytest.mark.parametrize(
-    "rect",
-    [{**RECT, "top": "4"}, {"top": 5, "bottom": 3, "left": 0, "right": 0}],
-)
-def test_validate_config_refuses_bad_margins_before_processing(tmp_path, rect):
+def test_validate_config_refuses_margins_covering_the_image_before_processing(
+    tmp_path,
+):
     """The CLI gate reports the margin error, before the cluster starts."""
-    valid, error, _ = validate_config(_rect_config(tmp_path, rect))
+    cfg = _rect_config(tmp_path, {"top": 5, "bottom": 3, "left": 0, "right": 0})
+    valid, error, _ = validate_config(cfg)
     assert not valid
     assert "masking.rectangular" in error
 
 
-def test_validate_config_ignores_margins_when_masking_is_off(tmp_path):
-    """The margins are read only by rectangular masking."""
-    _write_ab_pairs(tmp_path / "run")
-    cfg = _ab_config(
-        tmp_path,
-        [tmp_path / "run"],
-        masking={"enabled": False, "mode": "rectangular", "rectangular": {"top": -1}},
+def test_a_bad_margin_is_refused_at_config_read_with_masking_off(tmp_path):
+    """Every key of the file is checked on every read, including the margins of
+    a masking mode that is off."""
+    path = _write_refused_rect_config(
+        tmp_path, {**RECT, "top": -1}, {"enabled": False, "mode": "rectangular"}
     )
-    valid, error, _ = validate_config(cfg)
-    assert valid, error
+    assert [issue.path for issue in issues_at_read(path)] == ["masking.rectangular.top"]
 
 
-def test_gui_mask_preview_answers_a_bad_margin_with_400(tmp_path, monkeypatch):
-    """The GUI's mask routes reach the margin check; the user sees its message."""
+def test_gui_mask_preview_refuses_a_config_with_a_bad_margin_naming_it(
+    tmp_path, monkeypatch
+):
+    """The GUI's mask preview route refuses the file and names the margin at fault."""
     import pivtools_gui.app as gui_app
     from pivtools_gui.errors import register_json_error_handlers
 
-    cfg = _rect_config(tmp_path, {**RECT, "bottom": -2})
+    _write_refused_rect_config(tmp_path, {**RECT, "bottom": -2})
     monkeypatch.chdir(tmp_path)
-    monkeypatch.setattr(gui_app, "get_config", lambda: cfg)
     app = Flask(__name__)
     register_json_error_handlers(app)
     app.register_blueprint(gui_app.api_bp)
@@ -423,22 +473,74 @@ def test_gui_mask_preview_answers_a_bad_margin_with_400(tmp_path, monkeypatch):
         json={"camera": 1, "frame_idx": 1, "filters": [], "source_path_idx": 0},
     )
 
-    assert response.status_code == 400
-    assert "masking.rectangular.bottom" in response.get_json()["error"]
+    assert response.status_code == 503
+    body = response.get_json()
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["masking.rectangular.bottom"]
 
 
-def test_gui_mask_status_reports_a_bad_margin_as_not_usable(tmp_path, monkeypatch):
-    """The Masking tab's status check says the mask is refused, and why."""
+def test_gui_mask_status_refuses_a_config_with_a_bad_margin_naming_it(
+    tmp_path, monkeypatch
+):
+    """The Masking tab's status check refuses the file and names the margin at fault."""
+    from pivtools_gui.errors import register_json_error_handlers
     from pivtools_gui.masking.app import views as masking_views
 
-    cfg = _rect_config(tmp_path, {**RECT, "top": 2.5})
-    monkeypatch.setattr(masking_views, "_cfg", lambda: cfg)
+    _write_refused_rect_config(tmp_path, {**RECT, "top": 2.5})
+    monkeypatch.chdir(tmp_path)
     app = Flask(__name__)
+    register_json_error_handlers(app)
     app.register_blueprint(masking_views.masking_bp, url_prefix="/backend")
 
     response = app.test_client().get("/backend/mask_status?basepath_idx=0&camera=1")
 
-    assert response.status_code == 200
+    assert response.status_code == 503
     body = response.get_json()
-    assert body["ok"] is False
-    assert "masking.rectangular.top" in body["message"]
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["masking.rectangular.top"]
+
+
+# ------------------------------------------------------------------ start index
+
+# Digits before the frame-number field (a run number) are not the frame index.
+RUN_FORMAT = ["run2_%05d_A.tif", "run2_%05d_B.tif"]
+
+
+def _write_run_pairs(folder: Path, first: int, last: int) -> None:
+    """A/B pairs ``run2_<first>_A.tif`` ... ``run2_<last>_B.tif`` in ``folder``."""
+    folder.mkdir(parents=True, exist_ok=True)
+    for pair in range(first, last + 1):
+        for pattern in RUN_FORMAT:
+            tifffile.imwrite(folder / (pattern % pair), np.full(FRAME_SHAPE, pair))
+
+
+def _start_index_warnings(warnings: list) -> list:
+    """The start-index warnings, in the Setup check's and the old run check's wording."""
+    return [w for w in warnings if "the start index is" in w or "start_index is" in w]
+
+
+def test_the_start_index_is_read_from_the_frame_field_not_the_first_digits(tmp_path):
+    """Files numbered from 1 with start_index 1: no start-index warning."""
+    _write_run_pairs(tmp_path / "run", 1, N_PAIRS)
+    cfg = _ab_config(tmp_path, [tmp_path / "run"], images={"image_format": RUN_FORMAT})
+
+    valid, error, warnings = validate_config(cfg)
+
+    assert valid, error
+    assert _start_index_warnings(warnings) == []
+
+
+def test_files_numbered_from_0_under_start_index_1_are_named_as_the_setup_check_does(
+    tmp_path,
+):
+    """Every frame 1..N exists, so the run passes; the 0-based switch is offered."""
+    _write_run_pairs(tmp_path / "run", 0, N_PAIRS)
+    cfg = _ab_config(tmp_path, [tmp_path / "run"], images={"image_format": RUN_FORMAT})
+
+    valid, error, warnings = validate_config(cfg)
+
+    assert valid, error
+    assert _start_index_warnings(warnings) == [
+        "Camera 1: Files start at 0 but the start index is 1 — switch to 0-based "
+        "indexing"
+    ]

@@ -11,20 +11,26 @@ from __future__ import annotations
 import logging
 
 import yaml
+from fixtures.configs import config_document
 
 from pivtools_gui.calibration import runio
 
 
 def _write_snapshot(base, stamp, calibration):
-    """A minimal run snapshot with sections either side of the calibration block."""
+    """A run snapshot of the template config, with sections either side of the
+    calibration block and ``calibration`` as the run archived it."""
     base.mkdir(parents=True, exist_ok=True)
     path = base / f"config_{stamp}.yaml"
-    data = {
-        "paths": {"base_paths": [str(base)], "source_paths": [r"E:\Synthetic\Planar"]},
-        "images": {"num_images": 4000, "image_shape": [2048, 2048]},
-        "calibration": calibration,
-        "masking": {"enabled": False},
-    }
+    data = config_document(
+        {
+            "paths": {
+                "base_paths": [str(base)],
+                "source_paths": [r"E:\Synthetic\Planar"],
+            },
+            "images": {"num_images": 4000},
+            "calibration": calibration,
+        }
+    )
     with open(path, "w", encoding="utf-8") as f:
         yaml.dump(data, f, default_flow_style=False, sort_keys=False)
     return path

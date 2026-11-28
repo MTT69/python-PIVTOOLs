@@ -11,7 +11,6 @@ recorder cannot be made to write (a software tick, a flipped camera clock).
 
 import numpy as np
 import pytest
-import yaml
 from fixtures.diagnosis import make_ctx
 from fixtures.pivraw import (
     CONTRACT_DIR,
@@ -478,6 +477,7 @@ def test_validate_config_reports_every_runs_findings(tmp_path):
     cfg = _config_with_base(tmp_path, first, num_images=4)
     cfg.data["paths"]["source_paths"] = [str(first), str(second)]
     cfg.data["paths"]["base_paths"] = [str(tmp_path / "o1"), str(tmp_path / "o2")]
+    cfg.data["paths"]["active_paths"] = [0, 1]
     ok, error, warnings = validate_config(cfg)
     assert ok, error
     assert any(
@@ -498,11 +498,8 @@ def test_validate_config_refuses_a_run_that_cannot_align(tmp_path):
 
 
 def _config_with_base(tmp_path, run, num_images):
-    config_path = write_piv_config(tmp_path, run, 2, num_images)
-    data = yaml.safe_load(config_path.read_text())
-    data["paths"]["base_paths"] = [str(tmp_path / "out")]
-    config_path.write_text(yaml.dump(data))
-    return Config(path=str(config_path))
+    """A two-camera config over ``run`` with its output folder under ``tmp_path``."""
+    return Config(path=str(write_piv_config(tmp_path, run, 2, num_images)))
 
 
 # ---------------------------------------------------------------------------
@@ -637,6 +634,7 @@ def test_two_runs_with_different_pair_counts_are_refused(tmp_path):
     three = copy_case(tmp_path, "df_2cam_missed_trigger_cam2")
     cfg = Config(path=str(write_piv_config(tmp_path, two, 2, 6)))
     cfg.data["paths"]["source_paths"] = [str(two), str(three)]
+    cfg.data["paths"]["active_paths"] = [0, 1]
     cfg.data["paths"]["camera_numbers"] = [1]
     with pytest.raises(PivrawError, match="same number of aligned pairs") as info:
         cfg.num_frame_pairs

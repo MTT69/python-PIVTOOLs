@@ -23,10 +23,8 @@ from test_calibration_apply_chain import (  # noqa: E402  (sibling-test reuse)
     _uncal,
     _wait,
     chain,  # noqa: F401  (pytest fixture)
+    save_stereo_source,
 )
-from test_calibration_self_cal import _stereo_record
-
-from pivtools_gui.calibration import record as REC
 
 # 1-based frame whose camera-2 file loses the reconstructed pass.
 SKIPPED_FRAME = 2
@@ -34,9 +32,7 @@ SKIPPED_FRAME = 2
 
 def test_stereo_apply_reports_skipped_frames(chain):
     client, base, source, _stamps = chain
-    REC.save_stereo(
-        _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
-    )
+    save_stereo_source(source)
     write_stereo_vector_sets(
         _uncal(base, 1), _uncal(base, 2), N_FRAMES, grid=STEREO_GRID
     )
@@ -70,9 +66,7 @@ def test_stereo_apply_reports_skipped_frames(chain):
 
 def test_stereo_apply_without_skips_reports_zero(chain):
     client, base, source, _stamps = chain
-    REC.save_stereo(
-        _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
-    )
+    save_stereo_source(source)
     write_stereo_vector_sets(
         _uncal(base, 1), _uncal(base, 2), N_FRAMES, grid=STEREO_GRID
     )

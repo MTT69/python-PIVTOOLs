@@ -25,10 +25,11 @@ from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from pivtools_cli.cli import DEFAULT_CONFIG_YAML
 from pivtools_core import calibration_settings as cs
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import Config
+from pivtools_core.config_schema import template_document
+from pivtools_core.config_schema.spec import IMAGE_TYPE_PIVRAW, IMAGE_TYPE_STANDARD
 from pivtools_core.image_handling.readers.pivraw_reader import (
     DOUBLE_FRAME,
     DOUBLE_FRAME_STRIDES,
@@ -59,7 +60,7 @@ RESULTS_DIRNAME = "results"
 APP_CALIBRATION_DIRNAME = "calibration"
 APP_CALIBRATION_CAMERA_DIR = "Cam{slot}"
 APP_CALIBRATION_IMAGE_FORMAT = "%05d.tif"
-APP_CALIBRATION_IMAGE_TYPE = "standard"
+APP_CALIBRATION_IMAGE_TYPE = IMAGE_TYPE_STANDARD
 
 
 class RunImportConflict(FileExistsError):
@@ -158,20 +159,21 @@ def _calibration_source(project: Path, cameras: Tuple[int, ...]) -> Path:
 
 
 def _stored_rig_dt(source: Path) -> Optional[float]:
-    """``rig.dt`` of an existing settings file, None when the file or value is absent.
+    """``rig.dt`` of an existing settings file, None when there is no file or dt is unset.
 
     Read as stored (:func:`calibration_settings.read_stored_settings`), not
-    through ``load_settings``, which refuses a file still missing its image
-    block.
+    through ``load_settings``, which refuses a file whose image format or type
+    is not set yet.
 
     Raises:
         OSError: The settings file cannot be read.
-        calibration_settings.CalibrationSettingsError: It is not a YAML mapping.
+        calibration_settings.CalibrationSettingsRefused: The sidecar schema
+            refuses it.
     """
     stored = cs.read_stored_settings(source)
     if stored is None:
         return None
-    return (stored.get("rig") or {}).get("dt")
+    return stored["rig"]["dt"]
 
 
 def _build_config(
@@ -184,7 +186,7 @@ def _build_config(
 ) -> Dict[str, Any]:
     """The CLI template with the run's paths, cameras, images and calibration source."""
     preset, frame_stride, pair_stride = PAIRING[mode]
-    data = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    data = template_document()
     data["paths"].update(
         {
             "base_paths": [str(base_path)],
@@ -199,7 +201,7 @@ def _build_config(
         {
             "num_images": num_images,
             "image_format": [PIVRAW_IMAGE_FORMAT],
-            "image_type": "pivraw",
+            "image_type": IMAGE_TYPE_PIVRAW,
             "start_index": 1,
             "num_loops": 1,
             "frame_stride": frame_stride,
@@ -322,8 +324,9 @@ def import_run(
         RunImportConflict: ``force`` is False and ``config_path`` exists, or
             the calibration settings hold a different ``rig.dt``; it names
             every such conflict.
-        calibration_settings.CalibrationSettingsError: The calibration
-            settings file is malformed; nothing is written.
+        calibration_settings.CalibrationSettingsRefused: The sidecar schema
+            refuses the calibration settings file on disk, or the dt it would
+            store; nothing is written.
         ValueError: The config does not validate.
         OSError: A file cannot be read or written; the config is unchanged.
     """

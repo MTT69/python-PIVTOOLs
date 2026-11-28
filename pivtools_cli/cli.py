@@ -30,6 +30,7 @@ import argparse
 import os
 import sys
 from pathlib import Path
+from typing import Callable
 
 # =============================================================================
 # HELPER FUNCTIONS
@@ -112,9 +113,7 @@ def transform_command(args):
 
     # Update config if CLI specified source_endpoint
     if args.source_endpoint or args.merged:
-        config.data.setdefault("transforms", {})["source_endpoint"] = (
-            source_endpoint or "regular"
-        )
+        config.data["transforms"]["source_endpoint"] = source_endpoint or "regular"
         config.save()
         print(
             f"Updated config: transforms.source_endpoint = {source_endpoint or 'regular'}"
@@ -278,7 +277,7 @@ def statistics_command(args):
 
     if use_stereo:
         # Update config to persist stereo workflow
-        config.data.setdefault("statistics", {})["workflow"] = "stereo"
+        config.data["statistics"]["workflow"] = "stereo"
         config.data["statistics"]["source_endpoint"] = "stereo"
         config.save()
         print(
@@ -286,7 +285,7 @@ def statistics_command(args):
         )
     elif use_merged:
         # Update config to persist the workflow
-        config.data.setdefault("statistics", {})["workflow"] = "after_merge"
+        config.data["statistics"]["workflow"] = "after_merge"
         config.data["statistics"]["source_endpoint"] = "merged"
         config.save()
         print(
@@ -587,279 +586,45 @@ def init_command(args):
     print(f"Edit {config_path} to configure your PIV analysis")
 
 
-# The CLI layer of the three-layer config defaults (CLAUDE.md gotcha 1): it must
-# agree with the Config properties and the frontend fallbacks.
-DEFAULT_CONFIG_YAML = """
-paths:
-  base_paths:
-  - /setme
-  source_paths:
-  - /setme
-  active_paths:
-  - 0
-  camera_numbers:
-  - 1
-  camera_count: 1
-  camera_subfolders: []
-images:
-  num_images: 100
-  image_format:
-  - B%05d_A.tif
-  - B%05d_B.tif
-  vector_format:
-  - '%05d.mat'
-  start_index: 1
-  frame_stride: 0
-  pair_stride: 1
-  pairing_preset: ab_format
-  image_type: standard
-  use_camera_subfolders: false   # IM7 only: one single-camera .im7 per Cam{N} folder
-batches:
-  size: 10
-logging:
-  file: pypiv.log
-  level: INFO
-  console: true
-processing:
-  backend: cpu
-  debug: false
-  auto_compute_params: false
-  omp_threads: 4
-  dask_workers_per_node: 1
-  dask_memory_limit: 12GB
-  dask_max_in_flight_per_worker: 3
-  cluster_type: local
-  # Required when cluster_type is slurm - nnodes has no default and raises if
-  # unset. Uncomment and set before switching cluster_type.
-  # slurm:
-  #   nnodes: 4
-  #   walltime: '01:00:00'
-  #   memory_limit: 100GB
-  #   partition: normal
-  #   interface: ib0
-  #   job_extra: []
-  #   prologue: []
-  open_dashboard: false
-  dask_nanny: false
-  post_processing_workers: null
-  always_batch: true
-  instantaneous: true
-  ensemble: false
-outlier_detection:
-  enabled: true
-  methods:
-  - threshold: 0.2
-    type: peak_mag
-  - epsilon: 0.1
-    threshold: 2
-    size: 5
-    type: median_2d
-infilling:
-  mid_pass:
-    method: nearest
-    parameters: {}
-  final_pass:
-    enabled: true
-    method: harmonic
-    parameters: {}
-ensemble_outlier_detection:
-  enabled: true
-  methods:
-  - epsilon: 0.1
-    threshold: 2
-    size: 5
-    type: median_2d
-ensemble_infilling:
-  mid_pass:
-    method: nearest
-    parameters: {}
-  final_pass:
-    enabled: true
-    method: harmonic
-    parameters: {}
-plots:
-  save_extension: .png
-  save_pickle: true
-  fontsize: 14
-  title_fontsize: 16
-video:
-  base_path_idx: 0
-  camera: 1
-  data_source: calibrated
-  variable: ux
-  run: 1
-  piv_type: instantaneous
-  cmap: viridis
-  source_endpoint: regular
-  lower: ''
-  upper: ''
-  fps: 30
-  crf: 15
-  resolution: 1080p
-statistics:
-  enabled_methods:
-    mean_velocity: true
-    mean_stresses: true
-    mean_tke: true
-    mean_vorticity: true
-    mean_divergence: true
-    correlation_quality: false
-    inst_velocity: true
-    inst_stresses: true
-    inst_vorticity: true
-    inst_divergence: true
-    inst_gamma: true
-  gamma_radius: 5
-  save_figures: true
-  type_name: instantaneous
-  source_endpoint: regular
-  # Run the diagnostic statistics (correlation_quality) against uncalibrated
-  # vectors, writing to statistics/uncalibrated/. The quality channels exist
-  # only in uncalibrated files, so this is the sole route to them.
-  process_uncalibrated: false
-instantaneous_piv:
-  window_size:
-  - - 128
-    - 128
-  - - 64
-    - 64
-  - - 32
-    - 32
-  - - 16
-    - 16
-  overlap:
-  - 50
-  - 50
-  - 50
-  - 50
-  runs:
-  - 3
-  - 4
-  window_type: gaussian
-  num_peaks: 1
-  peak_finder: gauss6
-  # batch = SIMD multi-width LM fitter (needs a clang build); scalar = portable
-  # fallback. A non-clang build raises on `batch` and names `scalar` in the error.
-  peak_fit_impl: batch
-  secondary_peak: false
-  predictor_smoothing: true
-  # cubic | lanczos3 | lanczos4 (image warp kernel between passes)
-  image_warp_interpolation: lanczos4
-  save_mode: minimal
-  save_compression: false
-  dump_correlation_planes: false
-ensemble_piv:
-  # kspace (batched-LM joint fit) — the only production fitter
-  fit_method: kspace
-  # gaussian | kx4 | ky4 | kx4+ky4 — quartic kurtosis terms
-  kspace_shape: gaussian
-  # coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)
-  kspace_floor: coloured
-  # divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)
-  envelope_divide: false
-  skip_background_subtraction: false
-  # cubic | lanczos3 | lanczos4 (image warp kernel; the noise floor uses the same taps)
-  image_warp_interpolation: lanczos4
-  # correlation | image | window_mean | correlation+window_mean | image+window_mean
-  # | correlation+dc_zero | image+dc_zero (finalize DC-bin zero, no per-pair mean)
-  background_subtraction_method: correlation
-  # per_pair_normalization requires background_subtraction_method: window_mean (exactly)
-  per_pair_normalization: false
-  predictor_rounding: false
-  gradient_correction: false
-  # std passes: FFT sizes only (8, 12, 16, 24, 32, 48, 64, 96, 128).
-  # single passes: also 4 and 6 - window_size is the Frame-A mask support
-  # inside sum_window, not an FFT length. Grid spacing follows it, so plane
-  # memory grows as 1/spacing^2: a 4 px A window costs 16x a 16 px one.
-  window_size:
-  - - 128
-    - 128
-  - - 64
-    - 64
-  - - 32
-    - 32
-  overlap:
-  - 50
-  - 50
-  - 50
-  type:
-  - std
-  - std
-  - std
-  runs:
-  - 1
-  - 2
-  - 3
-  store_planes: false
-  save_diagnostics: false
-  # single-mode correlation size, and a genuine FFT size: built sizes ONLY
-  # (the small Frame-A sizes above are not legal here). Must be >= window_size.
-  sum_window:
-  - 32
-  - 32
-  sum_fitting_window_enabled: true
-  sum_fitting_window:
-  - 32
-  - 32
-  resume_from_pass: 0
-  predictor_smoothing: false
-  persist_images: false
-  window_type: square
-calibration:
-  # Pointer only. Everything else (image format, board geometry, dt, global
-  # coordinates) lives in the per-source settings sidecar at
-  # <source>/calibration/settings.yaml — seed one with
-  # `pivtools-cli init-settings` or via the GUI calibration tab.
-  calibration_sources: []
-  source_idx: 0              # which calibration_sources entry the calibration commands use
-  # Which saved model downstream code should use. Stored values are the GUI tab
-  # ids: charuco | dotboard | scale_factor | stereo_charuco | stereo_dotboard |
-  # stereo_stepped. The three stereo_* values make Config.is_stereo_setup true.
-  # Required: a missing or blank value raises. Calibration routes/commands reject
-  # an unknown id, and so does Config.is_stereo_setup.
-  active: charuco
-filters: []
-preprocessing:
-  # gain_normalisation: per-frame laser-gain divide (two-pass regression against
-  # the ensemble mean image over unmasked pixels) before all filters
-  gain_normalisation: false
-masking:
-  enabled: false
-  mask_file_pattern: mask_Cam%d.mat
-  mode: file
-  rectangular:
-    top: 0
-    bottom: 0
-    left: 0
-    right: 0
-  # Fill for masked vector windows before they seed the next pass's predictor:
-  # harmonic | nearest | none ('none' = masked windows stay 0, old behaviour).
-  # Saved outputs keep masked windows at 0 regardless.
-  predictor_fill: harmonic
-merging:
-  type_name: instantaneous
-  base_path_idx: 0
-transforms:
-  base_path_idx: 0
-  type_name: instantaneous
-  cameras: {}
-  source_endpoint: regular
-
-"""
-
-
 def create_default_config(config_path):
-    """Create a default config.yaml file"""
+    """Write a fresh config.yaml: the config schema's template, comments included."""
+    from pivtools_core.config_schema import SCHEMA, emit_template
+
     # Explicit UTF-8 so the template never depends on Windows' cp1252 default.
     with open(config_path, "w", encoding="utf-8") as f:
-        f.write(DEFAULT_CONFIG_YAML.strip())
+        f.write(emit_template(SCHEMA))
     print(f"Created default config.yaml at {config_path}")
+
+
+def _run_piv(run: Callable[[], None]) -> None:
+    """Run a PIV entry point for the instantaneous or ensemble command.
+
+    A refused run or config (``RunRefused``, ``ConfigRefused``) wrote nothing and
+    names each folder or config problem and its remedy, so it is passed to the
+    CLI's ``main()``, which prints it without a traceback. Any other error is
+    printed with its traceback and exits 1; the entry point's own exit code is
+    kept.
+    """
+    from pivtools_core.config_schema import ConfigRefused
+    from pivtools_core.run_errors import RunRefused
+
+    try:
+        run()
+    except SystemExit as e:
+        sys.exit(e.code if e.code is not None else 0)
+    except (RunRefused, ConfigRefused):
+        raise
+    except Exception as e:
+        print(f"Error: {e}")
+        import traceback
+
+        traceback.print_exc()
+        sys.exit(1)
 
 
 def instantaneous_command(args):
     """Run instantaneous PIV processing."""
     from pivtools_core import instantaneous
-    from pivtools_core.run_errors import RunRefused
 
     if args.active_paths:
         # Checked here first, so a refusal names --active-paths, not the
@@ -886,26 +651,12 @@ def instantaneous_command(args):
     if args.camera is not None:
         print(f"Camera override: {args.camera}")
 
-    try:
-        instantaneous.main(overwrite=args.overwrite)
-    except SystemExit as e:
-        sys.exit(e.code if e.code is not None else 0)
-    except RunRefused:
-        # Nothing was written, and the message names each folder and its remedy,
-        # so the CLI's main() prints it as an error line, without a traceback.
-        raise
-    except Exception as e:
-        print(f"Error: {e}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    _run_piv(lambda: instantaneous.main(overwrite=args.overwrite))
 
 
 def ensemble_command(args):
     """Run ensemble PIV processing."""
     from pivtools_core import ensemble
-    from pivtools_core.run_errors import RunRefused
 
     if args.active_paths:
         # Checked here first, so a refusal names --active-paths, not the
@@ -932,22 +683,11 @@ def ensemble_command(args):
     if args.camera is not None:
         print(f"Camera override: {args.camera}")
 
-    try:
-        ensemble.main(
+    _run_piv(
+        lambda: ensemble.main(
             overwrite=args.overwrite, allow_code_change=args.allow_code_change
         )
-    except SystemExit as e:
-        sys.exit(e.code if e.code is not None else 0)
-    except RunRefused:
-        # Nothing was written, and the message names each folder and its remedy,
-        # so the CLI's main() prints it as an error line, without a traceback.
-        raise
-    except Exception as e:
-        print(f"Error: {e}")
-        import traceback
-
-        traceback.print_exc()
-        sys.exit(1)
+    )
 
 
 # Environment switch equivalent to ``--debug``: keep the traceback on a reported error.
@@ -1254,10 +994,20 @@ def main():
         parser.print_help()
         return
 
+    from pivtools_core.config_schema import ConfigRefused
     from pivtools_gui.calibration.inputs_store import InputsCorrupt, InputsReadError
 
     try:
         args.func(args)
+    except ConfigRefused as refusal:
+        # config.yaml or a source's calibration settings.yaml failed its schema or
+        # does not parse, or a command's save of one was refused: the refusal's own
+        # message, which for a refused file names the file and lists every problem
+        # with the manual link, and for a refused save says the change was not saved.
+        if args.debug or os.environ.get(DEBUG_ENV_VAR) == "1":
+            raise
+        print(str(refusal), file=sys.stderr)
+        sys.exit(1)
     except (
         ValueError,
         FileNotFoundError,

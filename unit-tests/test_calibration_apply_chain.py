@@ -41,6 +41,7 @@ from flask import Flask
 from test_calibration_self_cal import _stereo_record
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_core.paths import get_data_paths
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
@@ -112,6 +113,20 @@ def chain(tmp_path, monkeypatch):
     yield app.test_client(), base, source, stamps
 
 
+# The image block of the stereo source's settings file: the frame check reads the
+# calibration images it names (none are on disk here).
+CALIBRATION_IMAGES = {"image_format": "calib%05d.tif", "image_type": "standard"}
+
+
+def save_stereo_source(source: Path) -> None:
+    """A dotboard stereo record for cameras 1 and 2, and the source's settings file,
+    which the stereo apply requires, naming the calibration images."""
+    REC.save_stereo(
+        _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
+    )
+    cs.save_settings(source, {"image": CALIBRATION_IMAGES})
+
+
 def _save_scale_factor_models(source: Path) -> None:
     for cam, (ppm, dt) in SCALE_FACTOR_RIG.items():
         rec = build_scale_factor_record(
@@ -132,7 +147,12 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
         write_vector_set(_uncal(base, cam), N_FRAMES)
 
     resp = client.post(
-        "/calibration/apply", json={"board": "scale_factor", "interpolator": "linear"}
+        "/calibration/apply",
+        json={
+            "board": "scale_factor",
+            "interpolator": "linear",
+            "type_name": TYPE_NAME,
+        },
     ).get_json()
     assert resp["success"] is True, resp
     status = _wait(client, resp["job_id"])
@@ -185,7 +205,12 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
         write_vector_set(_uncal(base, cam), 2, with_ensemble=False)
 
     resp = client.post(
-        "/calibration/apply", json={"board": "scale_factor", "interpolator": "linear"}
+        "/calibration/apply",
+        json={
+            "board": "scale_factor",
+            "interpolator": "linear",
+            "type_name": TYPE_NAME,
+        },
     ).get_json()
     assert _wait(client, resp["job_id"])["status"] == "completed"
 
@@ -196,16 +221,39 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
 
 
 # ---------------------------------------------------------------------------
+# Stereo: a settings file whose calibration images are not named yet
+# ---------------------------------------------------------------------------
+
+
+def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
+    """The stereo knobs are read from the file as stored, but the frame check needs
+    the calibration images it names: an unset image format is refused, naming the
+    file and the key, before any job starts."""
+    client, base, source, _stamps = chain
+    save_stereo_source(source)
+    cs.save_settings(source, {"image": {"image_format": None, "image_type": None}})
+    write_stereo_vector_sets(
+        _uncal(base, 1), _uncal(base, 2), N_FRAMES, grid=STEREO_GRID
+    )
+    resp = client.post(
+        "/calibration/apply",
+        json={"board": "dotboard", "stereo": True, "dt": 1e-3},
+    ).get_json()
+    assert resp == {
+        "success": False,
+        "error": f"Calibration settings {cs.settings_path(source)} has "
+        "image.image_format unset. Set it in the GUI Calibration tab or in the file.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Stereo: real pinhole pair, cancel mid-run
 # ---------------------------------------------------------------------------
 
 
 def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypatch):
     client, base, source, stamps = chain
-    REC.save_stereo(
-        _stereo_record(),
-        REC.stereo_model_dir_for_source(source, 1, 2, "dotboard"),
-    )
+    save_stereo_source(source)
     write_stereo_vector_sets(
         _uncal(base, 1),
         _uncal(base, 2),

@@ -1,7 +1,6 @@
 """The shipped profile configs carry a pointer-only calibration block.
 
-``Config.active_calibration_method`` raises when ``calibration.active`` is missing,
-and ``Config._normalize_calibration_block`` drops every non-pointer key on save, so
+``Config`` refuses any calibration key but the pointer keys when it reads a file, so
 the profile YAMLs must hold exactly the pointer keys the CLI template writes.
 """
 
@@ -23,5 +22,4 @@ def test_profile_config_calibration_block_is_pointer_only(name: str) -> None:
 
     assert cfg.active_calibration_method == "charuco"
     assert cfg.calibration_sources == []
-    assert set(cfg.calibration) <= set(Config._CALIBRATION_POINTER_KEYS)
     assert cfg.calibration == CLI_TEMPLATE_BLOCK

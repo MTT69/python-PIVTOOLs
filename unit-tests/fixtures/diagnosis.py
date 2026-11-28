@@ -3,7 +3,7 @@
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional
 
-import yaml
+import numpy as np
 from flask import Flask
 from flask.testing import FlaskClient
 
@@ -19,6 +19,9 @@ from pivtools_core.image_handling.source_diagnosis import (
     RuleInput,
     scan_source,
 )
+
+from .configs import OUTPUT_FOLDER, make_test_config
+from .im7_v1 import build_im7_v1_pack20
 
 
 def make_ctx(source_path: Any, **overrides: Any) -> DiagnosisContext:
@@ -82,26 +85,76 @@ def touch(folder: Path, names: Iterable[str]) -> None:
         (folder / name).touch()
 
 
-def write_config(tmp_path: Path, **blocks: dict) -> Config:
-    """Write a minimal ``config.yaml`` and load it.
+def write_im7(path: Path, frames: int = 1) -> None:
+    """Write an ``.im7`` holding ``frames`` distinct 4x6 frames, parents created.
 
-    ``blocks`` (``paths`` / ``images`` / ``calibration``) are merged key by key
-    over a valid single-camera standard default.
+    Its header is real, so ``get_im7_frame_count`` reads ``frames`` from it.
     """
-    cfg = {
+    pixels = np.arange(frames * 24, dtype=np.uint16).reshape(frames, 4, 6)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(build_im7_v1_pack20(pixels)[0])
+
+
+def davis_im7_project(root: Path, frames: int = 1) -> Path:
+    """A DaVis project holding an ``.im7`` export, in the shape DaVis writes it.
+
+    Every ``.set`` here is a project file, not a recording: ``Properties.set`` has
+    no folder, ``Calibration.set`` and ``DewarpedImages1.set`` have folders without
+    frame streams, and ``camera1.set``/``camera2.set`` sit beside ``.im7`` folders.
+    Each camera's ``.im7`` holds ``frames`` frames. Returns the export folder
+    (``root/Calibration``).
+    """
+    (root / "Properties.set").write_bytes(b"stub")
+    (root / "Calibration.set").write_bytes(b"stub")
+    export = root / "Calibration"
+    touch(export, ["Calibration.xml", "camera1.set", "camera2.set"])
+    for camera in ("camera1", "camera2"):
+        for name in ("B00001.im7", "B00002.im7"):
+            write_im7(export / camera / name, frames)
+        touch(export / camera, ["MarkTable.xml"])
+    (export / "DewarpedImages1.set").write_bytes(b"stub")
+    write_im7(export / "DewarpedImages1" / "B00001.im7")
+    touch(export / "DewarpedImages1", ["CalibrationPlates.xml"])
+    return export
+
+
+def write_config(tmp_path: Path, **blocks: Dict[str, Any]) -> Config:
+    """Write ``tmp_path/config.yaml`` from the template and load it.
+
+    The config is a single-camera standard source at ``tmp_path/src`` with one
+    ``B%05d.tif`` pattern starting at 1, output under ``tmp_path/out``, every
+    source path active, and the template for every other key. ``blocks``
+    (``paths`` / ``images`` / ``calibration`` / any other section) are merged key
+    by key over those settings, so a test names only what it changes.
+
+    Parameters
+    ----------
+    tmp_path : Path
+        The test's temporary folder; the config is written in it.
+    **blocks : dict
+        Valid settings per section.
+
+    Raises
+    ------
+    ConfigRefused
+        When ``blocks`` fail the schema; nothing is written.
+    """
+    settings: Dict[str, Dict[str, Any]] = {
         "paths": {
             "source_paths": [str(tmp_path / "src")],
+            "base_paths": [str(tmp_path / OUTPUT_FOLDER)],
             "camera_count": 1,
             "camera_numbers": [1],
         },
         "images": {"image_format": ["B%05d.tif"], "start_index": 1},
-        "calibration": {},
     }
     for name, block in blocks.items():
-        cfg.setdefault(name, {}).update(block)
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+        settings[name] = {**settings.get(name, {}), **block}
+    # The template activates the first dataset only; these configs have always
+    # meant every dataset (null selects them all), so a multi-source test checks
+    # all of them.
+    settings["paths"].setdefault("active_paths", None)
+    return Config(path=str(make_test_config(tmp_path, settings)))
 
 
 def piv_route_response(

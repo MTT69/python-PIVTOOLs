@@ -25,6 +25,8 @@ from pivtools_cli.piv.piv_backend.infilling import (
     infill_rbf_local,
 )
 from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
+from pivtools_core.config_schema import defaults_for
+from pivtools_core.config_schema.spec import RBF_KERNELS, RBF_KERNELS_NEEDING_EPSILON
 
 # 16x96 windows at 50 % overlap: the retro_tbl geometry that motivated the change.
 RECT_PITCH = (8.0, 48.0)
@@ -232,7 +234,12 @@ def test_every_method_fills_and_returns_float32(method):
     u_in = u.copy()
     u_in[excl] = 0.0
     ox, oy = apply_infilling(
-        u_in, u_in, mask, {"method": method}, spacing=RECT_PITCH, exclude=excl
+        u_in,
+        u_in,
+        mask,
+        defaults_for("infill", method),
+        spacing=RECT_PITCH,
+        exclude=excl,
     )
     assert ox.dtype == np.float32 and oy.dtype == np.float32
     assert np.all(np.isfinite(ox[mask])) and np.all(np.isfinite(oy[mask]))
@@ -284,10 +291,10 @@ def test_griddata_uniform_scaling_matches_index_space():
     u = _bilinear((30, 20), UNIT_PITCH)
     mask = rng.random((30, 20)) < 0.15
     a, _ = apply_infilling(
-        u, u, mask, {"method": "griddata_linear"}, spacing=(4.0, 4.0)
+        u, u, mask, defaults_for("infill", "griddata_linear"), spacing=(4.0, 4.0)
     )
     b, _ = apply_infilling(
-        u, u, mask, {"method": "griddata_linear"}, spacing=UNIT_PITCH
+        u, u, mask, defaults_for("infill", "griddata_linear"), spacing=UNIT_PITCH
     )
     assert np.abs(a[mask] - b[mask]).max() < 1e-4
 
@@ -376,3 +383,82 @@ def test_predictor_fill_removes_mask_edge_bias(make_figures, output_dir):
         fig.tight_layout()
         fig.savefig(output_dir / "infilling_predictor_mask_edge_bias.png", dpi=110)
         plt.close(fig)
+
+
+# ------------------------------------------------ every parameter comes from the block
+def _infill_parameters():
+    """(method, parameter) for every parameter the schema requires of an infill method."""
+    return [
+        (method, key)
+        for method in INFILL_METHODS
+        for key in defaults_for("infill", method)["parameters"]
+    ]
+
+
+@pytest.mark.parametrize("method, key", _infill_parameters())
+def test_an_infill_method_lacking_a_parameter_raises_naming_it(method, key):
+    """No hidden default stands in for a parameter the block does not carry.
+
+    The schema refuses such a block when config.yaml is read; a caller handing in
+    a plain dict without it gets a KeyError naming the parameter, never a fill at
+    a value nobody wrote (a misspelt n_neighbours once ran with 32).
+    """
+    block = defaults_for("infill", method)
+    del block["parameters"][key]
+    u = np.zeros((6, 6))
+    mask = np.zeros((6, 6), bool)
+    mask[3, 3] = True
+    with pytest.raises(KeyError, match=key):
+        apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [m for m in INFILL_METHODS if defaults_for("infill", m)["parameters"]],
+)
+def test_an_infill_method_lacking_its_parameters_block_raises_naming_it(method):
+    block = defaults_for("infill", method)
+    del block["parameters"]
+    u = np.zeros((6, 6))
+    mask = np.zeros((6, 6), bool)
+    mask[3, 3] = True
+    with pytest.raises(KeyError, match="parameters"):
+        apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+
+
+# ------------------------------------------------ rbf kernels that need a shape parameter
+def _rbf_block(kernel: str, epsilon) -> dict:
+    block = defaults_for("infill", "rbf_local")
+    block["parameters"].update(kernel=kernel, epsilon=epsilon)
+    return block
+
+
+@pytest.mark.parametrize("kernel", RBF_KERNELS)
+def test_rbf_local_without_epsilon_raises_exactly_for_the_kernels_the_schema_refuses(
+    kernel,
+):
+    """SciPy needs a shape parameter for every kernel that is not scale invariant.
+
+    A run reaching infilling with such a kernel and no epsilon raises, possibly
+    hours in, so the schema refuses that config at read; this pins the schema's
+    kernel set to what the installed SciPy does.
+    """
+    rng = np.random.default_rng(5)
+    u = _bilinear((20, 20), UNIT_PITCH)
+    mask = rng.random((20, 20)) < 0.1
+    block = _rbf_block(kernel, None)
+    if kernel in RBF_KERNELS_NEEDING_EPSILON:
+        with pytest.raises(ValueError, match="`epsilon` must be specified"):
+            apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+    else:
+        ox, _ = apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+        assert np.all(np.isfinite(ox[mask]))
+
+
+@pytest.mark.parametrize("kernel", RBF_KERNELS_NEEDING_EPSILON)
+def test_rbf_local_fills_with_a_kernel_that_needs_epsilon_once_it_is_given(kernel):
+    rng = np.random.default_rng(6)
+    u = _bilinear((20, 20), UNIT_PITCH)
+    mask = rng.random((20, 20)) < 0.1
+    ox, _ = apply_infilling(u, u, mask, _rbf_block(kernel, 0.5), spacing=UNIT_PITCH)
+    assert np.all(np.isfinite(ox[mask]))

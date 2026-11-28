@@ -34,6 +34,7 @@ from fixtures.vector_sets import (
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.camera_model import CameraModel
@@ -239,6 +240,27 @@ def test_planner_stereo_requires_camera_pair(tmp_path):
         runio.plan_apply_units(cfg, tmp_path, "dotboard", True, "instantaneous")
 
 
+def test_planner_explicit_mono_needs_a_camera(tmp_path):
+    """No first-configured-camera default: the caller names the camera."""
+    cfg = _FakeCfg([tmp_path / "runA"], [2, 3])
+    with pytest.raises(ValueError, match="needs the camera whose model it applies"):
+        runio.plan_apply_units(
+            cfg,
+            tmp_path,
+            "scale_factor",
+            False,
+            None,
+            explicit={"uncal": tmp_path / "u", "out": tmp_path / "o"},
+        )
+
+
+@pytest.mark.parametrize("type_name", [None, ""])
+def test_planner_derived_apply_needs_a_result_type(tmp_path, type_name):
+    cfg = _FakeCfg([tmp_path / "runA"], [1])
+    with pytest.raises(ValueError, match="needs the PIV result type"):
+        runio.plan_apply_units(cfg, tmp_path, "scale_factor", False, type_name)
+
+
 def test_planner_units_carry_their_cameras(tmp_path):
     source = tmp_path / "calib"
     for cam in (2, 3):
@@ -293,7 +315,7 @@ def route(tmp_path, monkeypatch):
 
 
 def _stub_units(monkeypatch, tmp_path, cams=(1,)):
-    def _units(data, full_cfg, source, board, stereo, type_name):
+    def _units(data, full_cfg, source, board, stereo, stored):
         return [
             {
                 "stereo": False,
@@ -392,7 +414,10 @@ def test_planner_errors_are_reported_verbatim(route, monkeypatch, exc, expected)
         ),
     ],
 )
-def test_partial_explicit_override_is_a_400(route, monkeypatch, body, missing):
+def test_partial_explicit_override_is_a_400(
+    route, monkeypatch, tmp_path, body, missing
+):
+    cs.save_settings(tmp_path, {})
     monkeypatch.setattr(
         V.c2runio,
         "plan_apply_units",
@@ -415,16 +440,174 @@ def test_scalar_active_paths_is_a_400(route, monkeypatch, bad):
     assert "active_paths" in resp.get_json()["error"]
 
 
-def test_stereo_apply_without_camera_pair_is_a_400(route, monkeypatch):
-    monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
+def test_stereo_apply_without_settings_is_refused_whatever_the_request(
+    route, monkeypatch, tmp_path
+):
+    """A request naming the kernel, the pair and the model type is still refused when
+    the source has no settings.yaml: the stereo apply reads its stored values, so
+    with no file they would come from the defaults template."""
     monkeypatch.setattr(
         V.c2runio,
         "plan_apply_units",
-        lambda *a, **k: pytest.fail("no camera_pair must not reach the planner"),
+        lambda *a, **k: pytest.fail("must refuse before planning"),
     )
-    resp = _post(route, stereo=True, board="dotboard")
+    body = _post(
+        route,
+        stereo=True,
+        board="dotboard",
+        interpolator="linear",
+        camera_pair=[1, 2],
+        model_type="pinhole",
+    ).get_json()
+    assert body == {"success": False, "error": cs.missing_settings_message(tmp_path)}
+    assert not cs.settings_path(tmp_path).exists()
+
+
+def test_stereo_apply_plans_with_the_stored_pair_and_model_type(
+    route, monkeypatch, tmp_path
+):
+    """A request with no camera pair or model type takes both from the stored file,
+    read as stored: its image format and type are still unset."""
+    cs.save_settings(
+        tmp_path,
+        {
+            "rig": {"camera_pair": [2, 3]},
+            "methods": {"dotboard": {"model_type": "pinhole"}},
+        },
+    )
+    assert cs.read_stored_settings(tmp_path)["image"]["image_format"] is None
+    seen = {}
+
+    def plan(*args, camera_pair, model_type, **kwargs):
+        seen.update(camera_pair=camera_pair, model_type=model_type)
+        return []
+
+    monkeypatch.setattr(V.c2runio, "plan_apply_units", plan)
+    body = _post(route, stereo=True, board="dotboard").get_json()
+    assert body["success"] is False and "no datasets selected" in body["error"]
+    assert seen == {"camera_pair": [2, 3], "model_type": "pinhole"}
+
+
+@pytest.mark.parametrize("board", ["charuco", "dotboard", "stepped"])
+@pytest.mark.parametrize("request_fields", [{}, {"model_type": "pinhole"}])
+def test_mono_apply_without_settings_is_refused_whatever_the_request(
+    route, monkeypatch, tmp_path, board, request_fields
+):
+    """A mono apply of a board fitted from calibration images is refused when the
+    source has no settings.yaml, even with the model type in the request: with no
+    file the model type would come from the defaults template."""
+    monkeypatch.setattr(
+        V.c2runio,
+        "plan_apply_units",
+        lambda *a, **k: pytest.fail("must refuse before planning"),
+    )
+    body = _post(route, stereo=False, board=board, **request_fields).get_json()
+    assert body == {"success": False, "error": cs.missing_settings_message(tmp_path)}
+    assert not cs.settings_path(tmp_path).exists()
+
+
+def _mono_plan(route, monkeypatch, **request_fields) -> dict:
+    """The model type, camera and PIV result type the mono apply hands the planner."""
+    seen = {}
+
+    def plan(config, source, board, stereo, type_name, *, camera, model_type, **kw):
+        seen.update(camera=camera, model_type=model_type, type_name=type_name)
+        return []
+
+    monkeypatch.setattr(V.c2runio, "plan_apply_units", plan)
+    body = _post(route, stereo=False, **request_fields).get_json()
+    assert body["success"] is False and "no datasets selected" in body["error"]
+    return seen
+
+
+def test_mono_apply_plans_with_the_stored_model_type(route, monkeypatch, tmp_path):
+    """A request with no model type takes the board's from the stored file, read as
+    stored: its image format and type are still unset."""
+    cs.save_settings(tmp_path, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    assert cs.read_stored_settings(tmp_path)["image"]["image_format"] is None
+    seen = _mono_plan(route, monkeypatch, board="charuco")
+    assert seen == {
+        "camera": None,
+        "model_type": "polynomial",
+        "type_name": "instantaneous",
+    }
+
+
+def test_mono_apply_request_model_type_wins_over_the_file(route, monkeypatch, tmp_path):
+    cs.save_settings(tmp_path, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    seen = _mono_plan(route, monkeypatch, board="charuco", model_type="pinhole")
+    assert seen["model_type"] == "pinhole"
+
+
+def test_mono_scale_factor_apply_without_settings_plans_image_less(
+    route, monkeypatch, tmp_path
+):
+    """A scale factor typed in without calibration images has no settings.yaml
+    (how the calibration frame check tells it apart): its apply plans with no
+    value from the defaults template, only what the request names."""
+    seen = _mono_plan(route, monkeypatch, board="scale_factor", type_name="ensemble")
+    assert seen == {"camera": None, "model_type": None, "type_name": "ensemble"}
+    assert not cs.settings_path(tmp_path).exists()
+
+
+def test_mono_apply_takes_the_result_type_from_the_file(route, monkeypatch, tmp_path):
+    """A request with no type_name calibrates the result type the apply selector
+    saved (rig.piv_type), not a fixed 'instantaneous'."""
+    cs.save_settings(tmp_path, {"rig": {"piv_type": "ensemble"}})
+    seen = _mono_plan(route, monkeypatch, board="charuco")
+    assert seen["type_name"] == "ensemble"
+
+
+def test_mono_apply_request_type_name_wins_over_the_file(route, monkeypatch, tmp_path):
+    cs.save_settings(tmp_path, {"rig": {"piv_type": "ensemble"}})
+    seen = _mono_plan(route, monkeypatch, board="charuco", type_name="instantaneous")
+    assert seen["type_name"] == "instantaneous"
+
+
+EXPLICIT_MONO = {"uncalibrated_dir": "/u", "calibrated_dir": "/o"}
+
+
+def test_explicit_mono_apply_takes_the_files_camera(route, monkeypatch, tmp_path):
+    """As apply-calibration does: the request's camera, else rig.camera."""
+    cs.save_settings(tmp_path, {"rig": {"camera": 2}})
+    assert (
+        _mono_plan(route, monkeypatch, board="charuco", **EXPLICIT_MONO)["camera"] == 2
+    )
+
+
+def test_explicit_mono_apply_request_camera_wins(route, monkeypatch, tmp_path):
+    cs.save_settings(tmp_path, {"rig": {"camera": 2}})
+    seen = _mono_plan(route, monkeypatch, board="charuco", camera=3, **EXPLICIT_MONO)
+    assert seen["camera"] == 3
+
+
+@pytest.mark.parametrize(
+    "request_fields, error",
+    [
+        (
+            {},
+            "type_name is required: the request names no PIV result type "
+            "(instantaneous or ensemble) and the source has no settings.yaml to "
+            "give rig.piv_type",
+        ),
+        (
+            EXPLICIT_MONO,
+            "camera is required for an explicit apply: the request names none and "
+            "the source has no settings.yaml to give rig.camera",
+        ),
+    ],
+)
+def test_scale_factor_apply_without_settings_assumes_nothing(
+    route, monkeypatch, request_fields, error
+):
+    monkeypatch.setattr(
+        V.c2runio,
+        "plan_apply_units",
+        lambda *a, **k: pytest.fail("must refuse before planning"),
+    )
+    resp = _post(route, stereo=False, board="scale_factor", **request_fields)
     assert resp.status_code == 400
-    assert "camera_pair is required" in resp.get_json()["error"]
+    assert resp.get_json() == {"success": False, "error": error}
 
 
 def test_stereo_interpolator_needs_the_settings_sidecar(route, monkeypatch):
@@ -437,6 +620,48 @@ def test_stereo_interpolator_needs_the_settings_sidecar(route, monkeypatch):
     body = _post(route, stereo=True, board="dotboard", interpolator=None).get_json()
     assert body["success"] is False
     assert "No calibration settings" in body["error"]
+
+
+def test_stereo_interpolator_comes_from_a_settings_file_with_the_image_unset(
+    route, monkeypatch, tmp_path
+):
+    """Stereo apply resamples vectors, never calibration images: a settings.yaml
+    whose image format and type are still unset gives its interpolator."""
+    cs.save_settings(tmp_path, {"rig": {"interpolator": "cubic"}})
+    assert cs.read_stored_settings(tmp_path)["image"]["image_format"] is None
+    monkeypatch.setattr(
+        V,
+        "_apply_units",
+        lambda *a, **k: [
+            {
+                "stereo": True,
+                "record": types.SimpleNamespace(
+                    board_meta={"dt": 1e-4},
+                    sc_z_offset=0.0,
+                    sc_tilt_x=0.0,
+                    sc_tilt_y=0.0,
+                ),
+                "label": "run/Cam1+Cam2",
+                "uncal1": tmp_path / "uncal1",
+                "uncal2": tmp_path / "uncal2",
+                "out": tmp_path / "out",
+                "cameras": (1, 2),
+                "frame_warnings": (),
+            }
+        ],
+    )
+    seen = {}
+
+    def reconstruct(*args, interpolator, **kwargs):
+        seen["interpolator"] = interpolator
+        return [tmp_path / "out" / "00001.mat"], 0
+
+    monkeypatch.setattr(V.c2runio, "reconstruct_stereo_run", reconstruct)
+    monkeypatch.setattr(V.c2runio, "stamp_unit", lambda u, p: None)
+    job = _post(route, stereo=True, board="dotboard", interpolator=None).get_json()
+    assert "job_id" in job, job
+    assert _wait(route, job["job_id"])["status"] == "completed"
+    assert seen["interpolator"] == "cubic"
 
 
 # ---------------------------------------------------------------------------

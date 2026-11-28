@@ -17,7 +17,7 @@ from numpy.lib.stride_tricks import sliding_window_view
 from scipy import ndimage as ndi
 from scipy.signal import convolve2d
 
-from pivtools_core.config import OUTLIER_METHODS
+from pivtools_core.config_schema.spec import OUTLIER_METHODS
 
 # Border/hole guard of median_outlier_detection. The guard window is the
 # immediate 3x3 around a node (the node itself included) and is deliberately
@@ -402,7 +402,9 @@ def apply_outlier_detection(
     uy : np.ndarray
         Vertical velocity component (2D).
     methods : list
-        List of method dictionaries from config, each with 'type' and parameters.
+        Outlier test entries as config.yaml holds them, each with ``type`` and
+        every parameter of that test (the schema requires them all, so no
+        parameter has a default here).
     peak_mag : np.ndarray, optional
         Peak magnitude array (required for 'peak_mag' method).
     combine : {"norm", "per_component"}, optional
@@ -438,6 +440,8 @@ def apply_outlier_detection(
 
     Raises
     ------
+    KeyError
+        If an entry lacks its ``type`` or a parameter of its test, naming it.
     ValueError
         If a method is unknown, ``peak_mag`` is required but missing, or
         ``masked`` does not match the shape of ``ux``.
@@ -450,21 +454,21 @@ def apply_outlier_detection(
     combined_mask = np.zeros(ux.shape, dtype=bool)
 
     for method_cfg in methods:
-        method_type = method_cfg.get("type", "")
+        method_type = method_cfg["type"]
 
         if method_type == "peak_mag":
             if peak_mag is None:
                 raise ValueError(
                     "peak_mag array required for 'peak_mag' outlier detection"
                 )
-            threshold = method_cfg.get("threshold", 0.5)
+            threshold = method_cfg["threshold"]
             mask = peak_magnitude_detection(peak_mag, threshold=threshold)
             combined_mask |= mask
 
         elif method_type == "median_2d":
-            epsilon = method_cfg.get("epsilon", 0.1)
-            threshold = method_cfg.get("threshold", 2.0)
-            size = method_cfg.get("size", 5)
+            epsilon = method_cfg["epsilon"]
+            threshold = method_cfg["threshold"]
+            size = method_cfg["size"]
             mask = median_outlier_detection(
                 ux,
                 uy,
@@ -477,15 +481,15 @@ def apply_outlier_detection(
             combined_mask |= mask
 
         elif method_type == "sigma":
-            sigma_threshold = method_cfg.get("sigma_threshold", 2.0)
+            sigma_threshold = method_cfg["sigma_threshold"]
             mask = sigma_outlier_detection(
                 ux, uy, sigma_threshold=sigma_threshold, combine=combine
             )
             combined_mask |= mask
 
         elif method_type == "div_vort":
-            div_thresh = method_cfg.get("div_thresh", None)
-            vort_thresh = method_cfg.get("vort_thresh", None)
+            div_thresh = method_cfg["div_thresh"]
+            vort_thresh = method_cfg["vort_thresh"]
             mask = div_vort_outliers(
                 ux, uy, div_thresh=div_thresh, vort_thresh=vort_thresh
             )

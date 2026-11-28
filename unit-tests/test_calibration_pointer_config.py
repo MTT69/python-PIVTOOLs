@@ -1,12 +1,11 @@
-"""YAML calibration block = pointer only — save-time strip + generate dt contract.
+"""YAML calibration block = pointer only — read-time refusal + generate dt contract.
 
-The sidecar migration leaves exactly four calibration keys in config.yaml
-(calibration_sources, source, source_idx, active); everything else lives in the
-per-source settings sidecar. These tests pin the two write paths that enforce
-that (``Config.save()`` directly, and ``POST /backend/update_config`` which
-persists through ``cfg.save()``), the generate-time dt resolution on both the
-route and CLI paths (request/--dt > sidecar rig.dt > loud error, never a
-default), and the stereo self-cal leg of the apply z/tilt precedence
+config.yaml holds only the calibration pointer (calibration_sources, source,
+source_idx, active); everything else lives in the per-source settings sidecar.
+These tests pin that a config still carrying a pre-sidecar calibration key, or
+no calibration section at all, is refused when it is read, the generate-time dt
+resolution on both the route and CLI paths (request/--dt > sidecar rig.dt > loud
+error, never a default), and the stereo self-cal leg of the apply z/tilt precedence
 (``StereoRecord.sc_*`` returns the stored self-cal, 0.0 when absent — the
 request-override leg is a plain ``if key in request`` branch in the route/CLI).
 
@@ -21,55 +20,34 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
-from flask import Flask
+from fixtures.configs import (
+    Whole,
+    make_refused_test_config,
+    make_test_config,
+)
+from fixtures.refusals import issues_at_read, write_without
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_core.calibration_settings as cs
-import pivtools_gui.app as A
 from pivtools_cli.calibration_cli import _generate_dt_cli
 from pivtools_core.config import Config
+from pivtools_core.config_schema import template_document
 from pivtools_gui.calibration.app.views import _generate_dt
 from pivtools_gui.calibration.record import StereoRecord
 
-POINTER_KEYS = {"calibration_sources", "source", "source_idx", "active"}
+# The source and output folders the config points at; nothing here reads them.
+_PATHS = {"base_paths": ["/tmp/results"], "source_paths": ["/tmp/source"]}
 
 
-def _write_yaml(path: Path, calibration: dict) -> None:
-    """Minimal config.yaml with the paths/images keys Config needs plus a
-    calibration block under test."""
-    cfg = {
-        "paths": {
-            "base_paths": ["/tmp/results"],
-            "source_paths": ["/tmp/source"],
-            "camera_count": 1,
-            "camera_numbers": [1],
-            "camera_subfolders": [],
-        },
-        "images": {
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "vector_format": ["%05d.mat"],
-            "image_type": "standard",
-            "num_images": 100,
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "num_loops": 1,
-        },
-        "calibration": calibration,
-    }
-    with open(path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
+def _write_yaml(directory: Path, calibration: dict) -> Path:
+    """The template config.yaml in ``directory`` with ``calibration`` merged into
+    its calibration block."""
+    return make_test_config(directory, {"paths": _PATHS, "calibration": calibration})
 
 
-_STALE_BLOCK = {
-    # pointer keys — must survive
-    "calibration_sources": ["/data/calib_a", "/data/calib_b"],
-    "source": "",
-    "source_idx": 1,
-    "active": "dotboard",
-    # pre-sidecar keys — must be stripped on save
+_STALE_KEYS = {
+    # pre-sidecar keys — each refused at read
     "image_format": "calib%05d.tif",
     "image_type": "standard",
     "n_views": 10,
@@ -81,22 +59,32 @@ _STALE_BLOCK = {
 
 
 # ---------------------------------------------------------------------------
-# Config.save() strips non-pointer keys
+# The calibration block is read as a pointer only
 # ---------------------------------------------------------------------------
 
 
-def test_config_save_strips_non_pointer_keys(tmp_path):
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(yaml_path, dict(_STALE_BLOCK))
-
-    Config(path=str(yaml_path)).save()
-
-    with open(yaml_path) as f:
-        cal = yaml.safe_load(f)["calibration"]
-    assert set(cal) == POINTER_KEYS
-    assert cal["calibration_sources"] == ["/data/calib_a", "/data/calib_b"]
-    assert cal["source_idx"] == 1
-    assert cal["active"] == "dotboard"
+def test_stale_calibration_keys_are_refused_at_read(tmp_path):
+    """Each pre-sidecar key is its own issue, pointing at the settings sidecar."""
+    path = make_refused_test_config(
+        tmp_path,
+        {
+            "paths": _PATHS,
+            "calibration": {
+                "calibration_sources": ["/data/calib_a", "/data/calib_b"],
+                "source": "",
+                "source_idx": 1,
+                "active": "dotboard",
+            },
+        },
+        # Whole: a stale key whose value is a mapping (``dotboard``) is refused as
+        # one unknown key, not key by key.
+        {"calibration": {key: Whole(value) for key, value in _STALE_KEYS.items()}},
+    )
+    issues = issues_at_read(path)
+    assert [issue.path for issue in issues] == [
+        f"calibration.{key}" for key in _STALE_KEYS
+    ]
+    assert all("settings.yaml" in issue.hint for issue in issues)
 
 
 def test_calibration_source_path_is_stripped(tmp_path):
@@ -106,9 +94,8 @@ def test_calibration_source_path_is_stripped(tmp_path):
     ``save_settings`` as ``' C:\...\calibration'`` and ``mkdir`` raised
     WinError 123 (a name starting with a space) on every settings autosave.
     """
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(
-        yaml_path,
+    yaml_path = _write_yaml(
+        tmp_path,
         {"calibration_sources": ["  /data/calib_a 	"], "active": "charuco"},
     )
     cfg = Config(path=str(yaml_path))
@@ -124,9 +111,8 @@ def test_blank_calibration_source_is_rejected(tmp_path, blank):
     ``['']``. Resolving that to ``.`` would let a generate route write its model
     under the server's working directory and report success.
     """
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(
-        yaml_path,
+    yaml_path = _write_yaml(
+        tmp_path,
         {"calibration_sources": ["/data/calib_a", blank], "active": "charuco"},
     )
     cfg = Config(path=str(yaml_path))
@@ -142,8 +128,8 @@ _SOURCE_PURPOSE = (
 
 
 def test_unset_calibration_source_explains_the_folder(tmp_path):
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(yaml_path, {"active": "scale_factor"})
+    # The template's empty calibration_sources is the unset state.
+    yaml_path = _write_yaml(tmp_path, {"active": "scale_factor"})
     cfg = Config(path=str(yaml_path))
     with pytest.raises(ValueError) as exc:
         cfg.get_calibration_source(0)
@@ -154,80 +140,32 @@ def test_unset_calibration_source_explains_the_folder(tmp_path):
 
 
 def test_blank_calibration_source_explains_the_folder(tmp_path):
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(yaml_path, {"calibration_sources": [""], "active": "scale_factor"})
+    yaml_path = _write_yaml(
+        tmp_path, {"calibration_sources": [""], "active": "scale_factor"}
+    )
     cfg = Config(path=str(yaml_path))
     with pytest.raises(ValueError) as exc:
         cfg.get_calibration_source(0)
     assert str(exc.value) == (f"Calibration source 1 is empty. {_SOURCE_PURPOSE}")
 
 
-def test_image_format_default_is_tif(tmp_path):
-    """The property default matches the CLI template (B%05d_A.tif), not .tiff."""
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(yaml_path, {"active": "scale_factor"})
-    cfg = Config(path=str(yaml_path))
-    cfg.data["images"] = {"image_format": None}
-    assert all(f.endswith(".tif") for f in cfg.image_format)
-    cfg.data["images"] = {"image_format": []}
-    assert all(f.endswith(".tif") for f in cfg.image_format)
+def test_template_image_format_is_tif():
+    """A fresh config's image pattern is .tif (B%05d_A.tif), not .tiff."""
+    formats = template_document()["images"]["image_format"]
+    assert formats and all(f.endswith(".tif") for f in formats)
 
 
-def test_config_save_without_calibration_block(tmp_path):
-    """No calibration block: save must neither crash nor invent one."""
-    yaml_path = tmp_path / "config.yaml"
-    _write_yaml(yaml_path, {})
-    with open(yaml_path) as f:
-        raw = yaml.safe_load(f)
-    del raw["calibration"]
-    with open(yaml_path, "w") as f:
-        yaml.dump(raw, f)
-
-    Config(path=str(yaml_path)).save()
-
-    with open(yaml_path) as f:
-        assert "calibration" not in yaml.safe_load(f)
-
-
-# ---------------------------------------------------------------------------
-# POST /backend/update_config persists through cfg.save() -> same strip
-# ---------------------------------------------------------------------------
-
-
-@pytest.fixture
-def route_env(tmp_path, monkeypatch):
-    """Flask test client for api_bp with a per-call fresh Config on tmp yaml."""
-    yaml_path = tmp_path / "config.yaml"
-    monkeypatch.setattr(A, "get_config", lambda: Config(path=str(yaml_path)))
-    monkeypatch.setattr(A, "reload_config", lambda: None)
-    app = Flask(__name__)
-    app.register_blueprint(A.api_bp)
-    return app.test_client(), yaml_path
-
-
-def test_update_config_route_strips_calibration_keys(route_env):
-    """A stale full calibration block on disk is reduced to the pointer on the
-    next GUI-driven persist, even when the request itself re-sends stale keys."""
-    client, yaml_path = route_env
-    _write_yaml(yaml_path, dict(_STALE_BLOCK))
-
-    r = client.post(
-        "/backend/update_config",
-        json={"calibration": {"active": "charuco", "image_format": "x%03d.png"}},
+@pytest.mark.parametrize("value", [None, []], ids=["null", "empty list"])
+def test_a_blank_image_format_is_refused_at_read(tmp_path, value):
+    path = make_refused_test_config(
+        tmp_path, {"paths": _PATHS}, {"images": {"image_format": value}}
     )
-    assert r.status_code == 200
+    assert [issue.path for issue in issues_at_read(path)] == ["images.image_format"]
 
-    with open(yaml_path) as f:
-        cal = yaml.safe_load(f)["calibration"]
-    assert set(cal) == POINTER_KEYS
-    assert cal["active"] == "charuco"
-    assert cal["calibration_sources"] == ["/data/calib_a", "/data/calib_b"]
 
-    # The response echoes the PERSISTED block, not the request — a stripped key
-    # must not be reported back as updated.
-    echoed = r.get_json()["updated"]["calibration"]
-    assert set(echoed) == POINTER_KEYS
-    assert "image_format" not in echoed
+def test_config_without_calibration_block_is_refused_at_read(tmp_path):
+    issues = issues_at_read(write_without(tmp_path, ["calibration"], {"paths": _PATHS}))
+    assert [issue.path for issue in issues] == ["calibration"]
 
 
 # ---------------------------------------------------------------------------

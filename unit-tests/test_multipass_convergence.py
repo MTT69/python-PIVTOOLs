@@ -35,12 +35,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 
 # Ensure production code is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from accuracy_fields import load_centres
+from fixtures.configs import make_test_config
 
 from pivtools_cli.piv.save_results import (
     get_ensemble_output_path,
@@ -48,7 +48,7 @@ from pivtools_cli.piv.save_results import (
     load_ensemble_result,
 )
 from pivtools_cli.piv_cluster.cluster import LOOPBACK_ANY_PORT
-from pivtools_core.config import Config, reload_config
+from pivtools_core.config import Config
 from pivtools_core.instantaneous import run_instantaneous_piv
 from pivtools_core.vector_loading import read_mat_contents
 
@@ -135,7 +135,7 @@ def _run_ensemble_piv(fit_method):
             name = f"B{idx:05d}{suffix}"
             shutil.copy2(ENSEMBLE_DATA_DIR / name, source_dir / name)
 
-    # Config: 3-pass ensemble — 32 std, 16 single, 16 single
+    # Overrides of the config template: 3-pass ensemble — 32 std, 16 single, 16 single
     config_dict = {
         # Required by Config (no default method); these planar runs are uncalibrated.
         "calibration": {"active": "scale_factor"},
@@ -161,7 +161,7 @@ def _run_ensemble_piv(fit_method):
             "dask_memory_limit": "4GB",
             "dask_max_in_flight_per_worker": 3,
         },
-        "batches": {"batch_size": 10},
+        "batches": {"size": 10},
         "ensemble_piv": {
             "window_size": [[32, 32], [16, 16], [16, 16]],
             "overlap": [50, 50, 50],
@@ -170,14 +170,15 @@ def _run_ensemble_piv(fit_method):
             "sum_fitting_window": [16, 16],
             "sum_fitting_window_enabled": True,
             "runs": [2, 3],  # save the two 16×16 single passes (1-based)
-            "peak_finder": "gaussian",
             "fit_method": fit_method,
             "gradient_correction": True,
             "predictor_smoothing": False,
         },
         "outlier_detection": {
             "enabled": True,
-            "methods": [{"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}],
+            "methods": [
+                {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1, "size": 5}
+            ],
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
@@ -185,7 +186,9 @@ def _run_ensemble_piv(fit_method):
         },
         "ensemble_outlier_detection": {
             "enabled": True,
-            "methods": [{"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}],
+            "methods": [
+                {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1, "size": 5}
+            ],
         },
         "ensemble_infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
@@ -195,11 +198,7 @@ def _run_ensemble_piv(fit_method):
         "masking": {"enabled": False},
     }
 
-    config_path = workspace / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(config_dict, f, default_flow_style=False)
-
-    reload_config()
+    config_path = make_test_config(workspace, config_dict)
     config = Config(path=str(config_path))
 
     output_path = get_ensemble_output_path(config, camera=1, use_uncalibrated=True)
@@ -541,6 +540,7 @@ UNFILLED_EDGE_RATIO = 2.0
 
 
 def _masked_config(src, out, n_pairs, fill, *, ensemble):
+    """Overrides of the config template for a run with the left strip masked."""
     params = _load_params()
     left = int(params["image_shape"][1] * MASK_LEFT_FRACTION)
     cfg = {
@@ -568,10 +568,12 @@ def _masked_config(src, out, n_pairs, fill, *, ensemble):
             "dask_memory_limit": "2GB",
             "dask_max_in_flight_per_worker": 3,
         },
-        "batches": {"batch_size": n_pairs},
+        "batches": {"size": n_pairs},
         "outlier_detection": {
             "enabled": True,
-            "methods": [{"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}],
+            "methods": [
+                {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1, "size": 5}
+            ],
         },
         "infilling": {
             "mid_pass": {"method": "nearest", "parameters": {}},
@@ -591,6 +593,8 @@ def _masked_config(src, out, n_pairs, fill, *, ensemble):
             "overlap": [50, 50],
             "type": ["std", "std"],
             "sum_window": [16, 16],
+            # Config fits the whole sum window when this is absent.
+            "sum_fitting_window": [16, 16],
             "runs": [1, 2],
             "predictor_smoothing": False,
         }
@@ -645,14 +649,9 @@ def _run_masked(fill, *, ensemble, n_pairs):
         for suffix in ("_A.tif", "_B.tif"):
             name = f"B{idx:05d}{suffix}"
             shutil.copy2(ENSEMBLE_DATA_DIR / name, src / name)
-    cfg_path = ws / "config.yaml"
-    with open(cfg_path, "w") as f:
-        yaml.dump(
-            _masked_config(src, out, n_pairs, fill, ensemble=ensemble),
-            f,
-            default_flow_style=False,
-        )
-    reload_config()
+    cfg_path = make_test_config(
+        ws, _masked_config(src, out, n_pairs, fill, ensemble=ensemble)
+    )
     config = Config(path=str(cfg_path))
     pixel_mask = load_mask_for_camera(1, config)
     vector_masks = compute_vector_mask(pixel_mask, config, 1, ensemble=ensemble)

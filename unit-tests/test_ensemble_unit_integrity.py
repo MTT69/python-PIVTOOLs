@@ -61,7 +61,7 @@ def test_a_save_that_dies_midway_leaves_the_previous_result_whole(
 
 @pytest.fixture
 def ensemble_unit(tmp_path, monkeypatch):
-    """ensemble's module config replaced by a two-pass rig; a running unit folder."""
+    """A two-pass rig's config and a running unit folder of it."""
     import importlib
 
     from test_failed_runs_fail import _make_config
@@ -71,7 +71,6 @@ def ensemble_unit(tmp_path, monkeypatch):
     cfg = _make_config(tmp_path)
     monkeypatch.chdir(tmp_path)
     module = importlib.import_module("pivtools_core.ensemble")
-    monkeypatch.setattr(module, "config", cfg)
     unit = plan_run_units(cfg, "ensemble")[0]
     start_unit(
         unit,
@@ -83,27 +82,28 @@ def ensemble_unit(tmp_path, monkeypatch):
         resume_from_pass=0,
         code=code_identity(),
     )
-    return module, unit.output_path, cfg.ensemble_num_passes
+    return module, unit.output_path, cfg
 
 
 def test_an_ensemble_unit_with_every_pass_and_file_is_complete(ensemble_unit):
     from pivtools_core.run_manifest import record_pass_saved
 
-    module, out, passes = ensemble_unit
-    record_pass_saved(out, passes)
+    module, out, cfg = ensemble_unit
+    record_pass_saved(out, cfg.ensemble_num_passes)
     for name in ("ensemble_result.mat", "coordinates.mat"):
         (out / name).write_bytes(b"x")
-    module._require_complete_ensemble(out)
+    module._require_complete_ensemble(out, cfg)
 
 
 def test_an_ensemble_unit_short_of_a_pass_or_a_file_is_not_complete(ensemble_unit):
     from pivtools_core.run_manifest import record_pass_saved
 
-    module, out, passes = ensemble_unit
+    module, out, cfg = ensemble_unit
+    passes = cfg.ensemble_num_passes
     record_pass_saved(out, passes - 1)
     (out / "ensemble_result.mat").write_bytes(b"x")
     with pytest.raises(RuntimeError) as excinfo:
-        module._require_complete_ensemble(out)
+        module._require_complete_ensemble(out, cfg)
     message = str(excinfo.value)
     assert f"{passes - 1} of {passes} passes saved" in message
     assert "coordinates.mat missing" in message

@@ -1604,9 +1604,7 @@ class SinglePassAccumulator:
                 STRESS_APPLICABLE_METHODS = {"median_2d", "sigma"}
                 outlier_methods = self.config.ensemble_outlier_detection_methods
                 stress_methods = [
-                    m
-                    for m in outlier_methods
-                    if m.get("type", "") in STRESS_APPLICABLE_METHODS
+                    m for m in outlier_methods if m["type"] in STRESS_APPLICABLE_METHODS
                 ]
 
                 stress_outlier_mask = np.zeros((n_win_y, n_win_x), dtype=bool)

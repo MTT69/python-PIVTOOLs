@@ -94,7 +94,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "_cfg", lambda: {"active": "scale_factor"})
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
 
-    def _units(data, full_cfg, source, board, stereo, type_name):
+    def _units(data, full_cfg, source, board, stereo, stored):
         return [
             {
                 "stereo": False,

@@ -11,12 +11,12 @@ from __future__ import annotations
 from types import SimpleNamespace
 
 import pytest
-import yaml
+from fixtures.configs import make_test_config
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_cli import calibration_cli as c2
-from pivtools_core.config import Config
+from pivtools_core.config import CalibrationSourceError, Config
 from pivtools_gui.calibration.runio import active_method_name, parse_active_method
 from pivtools_gui.errors import register_json_error_handlers
 
@@ -62,6 +62,9 @@ class _NoActiveConfig:
     calibration: dict = {"calibration_sources": []}
     camera_count = 1
 
+    def get_calibration_source(self, idx):
+        raise CalibrationSourceError("No calibration source set yet.")
+
 
 def _backend_client():
     app = Flask(__name__)
@@ -80,9 +83,9 @@ def test_model_route_without_board_or_active_reports_error(monkeypatch):
 
 def test_joint_model_route_empty_source_is_a_plain_400(monkeypatch, tmp_path):
     """A blank calibration source is a configuration error: 400, no class name."""
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(
-        yaml.dump({"calibration": {"calibration_sources": [""], "active": "dotboard"}})
+    config_path = make_test_config(
+        tmp_path,
+        {"calibration": {"calibration_sources": [""], "active": "dotboard"}},
     )
     config = Config(path=str(config_path))
     monkeypatch.setattr(V, "get_config", lambda: config)

@@ -8,11 +8,12 @@ import struct
 
 import numpy as np
 import pytest
-import yaml
 
 from pivtools_core.config import Config
 from pivtools_core.image_handling.readers import davis_attr
 from pivtools_core.image_handling.readers.set_reader import clear_set_info_cache
+
+from .configs import OUTPUT_FOLDER, make_test_config
 
 # Index layout as DaVis writes it (container-unknowns REPORT §1, measured on 20
 # real stream files): a 1024-byte header, then 20-byte entries.
@@ -393,20 +394,26 @@ def build_labelled_set(
 
 
 def make_set_config(tmp_path, set_file, camera_count, camera_numbers, frame_stride=1):
-    """Write a minimal lavision_set config.yaml and load it as a Config."""
-    cfg = {
-        "paths": {
-            "source_paths": [str(set_file)],
-            "camera_count": camera_count,
-            "camera_numbers": list(camera_numbers),
+    """Write ``tmp_path/config.yaml`` reading ``set_file`` and load it as a Config.
+
+    The template supplies every key the recording does not set; output goes under
+    ``tmp_path/out``. Raises ``ConfigRefused`` when the config fails the schema.
+    """
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "source_paths": [str(set_file)],
+                "base_paths": [str(tmp_path / OUTPUT_FOLDER)],
+                "camera_count": camera_count,
+                "camera_numbers": list(camera_numbers),
+            },
+            "images": {
+                "image_format": [set_file.name],
+                "image_type": "lavision_set",
+                "frame_stride": frame_stride,
+                "start_index": 1,
+            },
         },
-        "images": {
-            "image_format": [set_file.name],
-            "image_type": "lavision_set",
-            "frame_stride": frame_stride,
-            "start_index": 1,
-        },
-    }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+    )
+    return Config(path=str(path))

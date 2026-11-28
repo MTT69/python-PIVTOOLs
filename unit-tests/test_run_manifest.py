@@ -30,9 +30,11 @@ from pathlib import Path
 
 import psutil
 import pytest
+import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+import pivtools_core.atomic_write as atomic_write
 import pivtools_core.run_manifest as run_manifest
 from pivtools_core import UNKNOWN_VERSION
 from pivtools_core.run_errors import CodeVersionChanged, RunFailed, RunRefused
@@ -70,6 +72,7 @@ def _payload(**over) -> dict:
         "instantaneous_piv": {"overlap": [50, 50]},
         "unit.camera": 1,
         "unit.source_path": "s",
+        "settings_format": run_manifest.SETTINGS_FORMAT,
     }
     payload.update(over)
     return payload
@@ -539,6 +542,247 @@ def test_a_manifest_without_the_code_commit_is_refused_as_stale(
         _check(out, "ensemble", 2)
 
 
+@pytest.mark.parametrize(
+    ("hashed", "named"),
+    [(["overlap"], "list"), ("settings", "str"), (None, "NoneType")],
+    ids=["list", "string", "null"],
+)
+def test_a_manifest_whose_hashed_settings_are_not_an_object_is_refused_by_name(
+    tmp_path, hashed, named
+):
+    """A damaged manifest is refused naming the field, never met as a traceback
+    when a run compares its settings."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _payload(), passes=2)
+    data = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+    data["hashed_config"] = hashed
+    write_manifest(out, data)
+
+    expected = (
+        rf"hashed_config is a {named}, not a JSON object: the manifest is damaged"
+        r".*--overwrite"
+    )
+    with pytest.raises(ManifestError, match=expected):
+        read_manifest(out / MANIFEST_NAME)
+    with pytest.raises(ManifestError, match=expected):
+        _check(out, "ensemble", 2)
+
+
+SETTINGS_FORMAT_CHANGED = "settings format changed in this version; start the run again"
+
+
+def _older_format_payload() -> dict:
+    """A unit's hashed settings as a version before the format stamp wrote them."""
+    payload = _payload()
+    del payload["settings_format"]
+    return payload
+
+
+@pytest.mark.parametrize(
+    ("status", "mode", "resume"),
+    [
+        ("failed", "ensemble", 2),
+        ("running", "ensemble", 2),
+        ("failed", "ensemble", 0),
+        ("complete", "instantaneous", 0),
+    ],
+    ids=["resume-failed", "resume-running", "rerun-failed", "rerun-complete"],
+)
+def test_a_folder_from_an_older_settings_format_is_refused_with_the_reason(
+    tmp_path, status, mode, resume
+):
+    """Its hash was taken over settings read another way, so nothing can say
+    whether they match this run's: the run is started again, never joined."""
+    out = _unit_dir(tmp_path, mode)
+    out.mkdir(parents=True)
+    _manifest(out, status, _older_format_payload(), passes=1)
+
+    with pytest.raises(RunRefused) as caught:
+        _check(out, mode, resume)
+
+    assert SETTINGS_FORMAT_CHANGED in str(caught.value)
+    assert "--overwrite" in str(caught.value)
+    assert str(out) in str(caught.value)
+
+
+def test_a_folder_from_another_settings_format_number_is_refused(tmp_path):
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(
+        out,
+        "failed",
+        _payload(settings_format=run_manifest.SETTINGS_FORMAT - 1),
+        passes=1,
+    )
+
+    with pytest.raises(RunRefused, match=SETTINGS_FORMAT_CHANGED):
+        _check(out, "ensemble", 2)
+
+
+def test_a_finished_folder_from_an_older_settings_format_is_still_read(tmp_path):
+    """Only a run joining the folder needs its settings; its results stay readable."""
+    _manifest(tmp_path, "complete", _older_format_payload(), passes=NUM_PASSES)
+
+    require_finished_run(tmp_path)
+
+
+def test_an_older_settings_format_folder_can_be_overwritten(tmp_path):
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "failed", _older_format_payload(), passes=1)
+    unit = _unit(out)
+
+    decisions = preflight(
+        [unit],
+        mode="ensemble",
+        resume_from_pass=0,
+        overwrite=True,
+        num_passes=NUM_PASSES,
+        code=CODE,
+    )
+
+    assert decisions == {out: "run"}
+    assert list(out.iterdir()) == []
+
+
+def _stale_manifest(out: Path, damage: str, live: bool = False) -> None:
+    """A manifest ``read_manifest`` refuses, whose message names ``--overwrite``."""
+    _manifest(out, "running" if live else "failed", _payload(), passes=1, live=live)
+    data = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+    if damage == "previous-schema":
+        data["schema"] = 3
+        del data["pivtools_commit"]
+    elif damage == "field-missing":
+        del data["config_snapshot"]
+    else:
+        data["hashed_config"] = ["overlap"]
+    write_manifest(out, data)
+    with pytest.raises(ManifestError, match="--overwrite"):
+        read_manifest(out / MANIFEST_NAME)
+
+
+STALE_MANIFESTS = ["previous-schema", "field-missing", "damaged-settings"]
+
+
+@pytest.mark.parametrize("damage", STALE_MANIFESTS)
+def test_overwrite_clears_a_folder_whose_manifest_is_refused_naming_overwrite(
+    tmp_path, damage
+):
+    """The refusal's own remedy works: --overwrite replaces a manifest of any
+    schema, and the GUI dialog's clear does the same."""
+    out, cleared = _unit_dir(tmp_path, camera=1), _unit_dir(tmp_path, camera=2)
+    for folder in (out, cleared):
+        folder.mkdir(parents=True)
+        _stale_manifest(folder, damage)
+
+    decisions = preflight(
+        [_unit(out)],
+        mode="ensemble",
+        resume_from_pass=0,
+        overwrite=True,
+        num_passes=NUM_PASSES,
+        code=CODE,
+    )
+
+    assert decisions == {out: "run"}
+    assert list(out.iterdir()) == []
+    assert clear_run_output(cleared) is True
+    assert list(cleared.iterdir()) == []
+
+
+@pytest.mark.parametrize("damage", STALE_MANIFESTS)
+def test_a_live_run_with_a_stale_manifest_is_still_not_cleared(tmp_path, damage):
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _stale_manifest(out, damage, live=True)
+
+    with pytest.raises(RunRefused, match="cannot be cleared"):
+        preflight(
+            [_unit(out)],
+            mode="ensemble",
+            resume_from_pass=0,
+            overwrite=True,
+            num_passes=NUM_PASSES,
+            code=CODE,
+        )
+    with pytest.raises(RunRefused, match="cannot be cleared"):
+        clear_run_output(out)
+    assert (out / MANIFEST_NAME).exists()
+
+
+def test_a_running_manifest_that_names_no_process_is_not_cleared(tmp_path):
+    """Nothing can say whether a run is writing it, so it is left for a person."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "running", _payload(), passes=1)
+    data = json.loads((out / MANIFEST_NAME).read_text(encoding="utf-8"))
+    del data["pid"]
+    write_manifest(out, data)
+
+    with pytest.raises(ManifestError, match=r"names no process.*by hand"):
+        clear_run_output(out)
+    assert (out / MANIFEST_NAME).exists()
+
+
+@pytest.mark.parametrize("text", ["{not json", "[1, 2]"])
+def test_an_unreadable_manifest_under_overwrite_names_the_next_step(tmp_path, text):
+    """A manifest that is not a JSON object cannot say whether a run is writing the
+    folder, so it is not cleared, and the refusal says what to do instead."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    path = out / MANIFEST_NAME
+    path.write_text(text, encoding="utf-8")
+
+    with pytest.raises(RunRefused) as info:
+        preflight(
+            [_unit(out)],
+            mode="ensemble",
+            resume_from_pass=0,
+            overwrite=True,
+            num_passes=NUM_PASSES,
+            code=CODE,
+        )
+    assert (
+        f"so nothing can say whether a run is still writing {out}. Open {path} to "
+        "see what it holds; if no PIV run is writing the folder, delete the folder "
+        "by hand." in str(info.value)
+    )
+    with pytest.raises(ManifestError, match=r"delete the folder by hand\.$"):
+        clear_run_output(out)
+    assert path.read_text(encoding="utf-8") == text
+
+
+@pytest.mark.parametrize(
+    "overwrite, nothing", [(True, "written or cleared"), (False, "written")]
+)
+def test_an_unreadable_manifest_is_reported_as_unreadable_not_as_results(
+    tmp_path, overwrite, nothing
+):
+    """The refusal's opening line says only that the folder was refused and what was
+    left alone; the folder's own line says why (here: a manifest that cannot be read,
+    which holds no results anyone could mix)."""
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    (out / MANIFEST_NAME).write_text("{not json", encoding="utf-8")
+
+    with pytest.raises(RunRefused) as info:
+        preflight(
+            [_unit(out)],
+            mode="ensemble",
+            resume_from_pass=0,
+            overwrite=overwrite,
+            num_passes=NUM_PASSES,
+            code=CODE,
+        )
+    headline, item = str(info.value).split("\n  - ")
+    assert headline == (
+        f"Refusing to start: 1 of 1 output folder(s) refused, each for the reason "
+        f"below. Nothing was {nothing}."
+    )
+    assert str(out / MANIFEST_NAME) in item
+
+
 # ---------------------------------------------------------------- live runs
 
 
@@ -707,6 +951,34 @@ def test_which_keys_decide_the_config_hash(mode, key, value, hashed):
     assert (before != after) is hashed
 
 
+def test_the_hashed_settings_carry_the_settings_format():
+    payload = hashed_config(_config_data(), "ensemble", camera=1, source_path="s")
+
+    assert payload["settings_format"] == run_manifest.SETTINGS_FORMAT
+
+
+def test_the_hash_is_of_the_checked_config_not_the_file_text(tmp_path, monkeypatch):
+    """Two files that differ only in how an option name is cased are one setting."""
+    from fixtures.configs import config_document
+
+    from pivtools_core.config import Config
+
+    monkeypatch.chdir(tmp_path)
+    doc = config_document()
+    shouted = config_document()
+    shouted["instantaneous_piv"]["window_type"] = "GAUSSIAN"
+    hashes = []
+    for name, document in (("lower.yaml", doc), ("upper.yaml", shouted)):
+        path = tmp_path / name
+        path.write_text(yaml.safe_dump(document, sort_keys=False), encoding="utf-8")
+        data = Config(str(path)).data
+        hashes.append(
+            config_hash(hashed_config(data, "instantaneous", camera=1, source_path="s"))
+        )
+
+    assert hashes[0] == hashes[1]
+
+
 def test_the_camera_and_source_are_part_of_the_hash():
     data = _config_data()
     one = config_hash(hashed_config(data, "instantaneous", camera=1, source_path="s"))
@@ -778,6 +1050,116 @@ def test_a_clear_that_cannot_move_the_folder_changes_nothing(tmp_path, monkeypat
     with pytest.raises(PermissionError):
         clear_run_output(out)
     assert sorted(p.name for p in out.iterdir()) == before
+
+
+def _complete_unit(tmp_path: Path) -> Path:
+    out = _unit_dir(tmp_path)
+    out.mkdir(parents=True)
+    _manifest(out, "complete", _payload())
+    return out
+
+
+def _refuse_first(monkeypatch, module, name: str, times: int, path: Path) -> list:
+    """Make ``module.name`` raise PermissionError on its first ``times`` calls on
+    ``path``, as Windows does while another process briefly holds a file inside
+    it; returns the list of calls on ``path``."""
+    real = getattr(module, name)
+    calls = []
+
+    def flaky(src, *args, **kwargs):
+        if Path(src) == path:
+            calls.append(src)
+            if len(calls) <= times:
+                raise PermissionError(13, "Access is denied", str(src))
+        return real(src, *args, **kwargs)
+
+    monkeypatch.setattr(module, name, flaky)
+    return calls
+
+
+def test_a_clear_retries_a_rename_another_process_briefly_refuses(
+    tmp_path, monkeypatch
+):
+    out = _complete_unit(tmp_path)
+    calls = _refuse_first(monkeypatch, run_manifest.os, "replace", 2, out)
+
+    assert clear_run_output(out) is True
+
+    assert len(calls) == 3
+    assert list(out.iterdir()) == []
+    assert [p.name for p in out.parent.iterdir()] == [out.name]
+
+
+def test_a_clear_retries_a_delete_another_process_briefly_refuses(
+    tmp_path, monkeypatch
+):
+    """The renamed-away contents are still deleted, so no hidden leftover stays."""
+    out = _complete_unit(tmp_path)
+    real_replace = os.replace
+    moved = []
+
+    def remember(src, dst):
+        if Path(src) == out:
+            moved.append(Path(dst))
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(run_manifest.os, "replace", remember)
+    rmtree = run_manifest.shutil.rmtree
+
+    def flaky_rmtree(path, *args, **kwargs):
+        if len(moved) == 1 and Path(path) == moved[0] and not flaky_rmtree.refused:
+            flaky_rmtree.refused = True
+            raise PermissionError(13, "Access is denied", str(path))
+        return rmtree(path, *args, **kwargs)
+
+    flaky_rmtree.refused = False
+    monkeypatch.setattr(run_manifest.shutil, "rmtree", flaky_rmtree)
+
+    assert clear_run_output(out) is True
+
+    assert flaky_rmtree.refused
+    assert list(out.iterdir()) == []
+    assert [p.name for p in out.parent.iterdir()] == [out.name]
+
+
+def test_a_hold_outlasting_the_retry_window_is_raised_and_changes_nothing(
+    tmp_path, monkeypatch
+):
+    out = _complete_unit(tmp_path)
+    before = sorted(p.name for p in out.iterdir())
+    monkeypatch.setattr(atomic_write, "REPLACE_RETRY_WAIT_S", 0.0)
+    _refuse_first(monkeypatch, run_manifest.os, "replace", 10**6, out)
+
+    with pytest.raises(PermissionError, match="Access is denied"):
+        clear_run_output(out)
+
+    assert sorted(p.name for p in out.iterdir()) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="POSIX renames a folder with files open")
+def test_a_clear_rides_out_a_real_brief_hold_on_a_file_in_the_folder(tmp_path):
+    """An antivirus scan or a sync client opening a just-written result file must
+    not fail the overwrite: Windows refuses the folder rename while it is open."""
+    out = _complete_unit(tmp_path)
+    opened = threading.Event()
+
+    def hold() -> None:
+        with open(out / "00001.mat", "rb"):
+            opened.set()
+            threading.Event().wait(BRIEF_HOLD_S)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    opened.wait()
+    try:
+        assert clear_run_output(out) is True
+    finally:
+        holder.join()
+    assert list(out.iterdir()) == []
+
+
+# Shorter than the one-second retry window the clear shares with the atomic writer.
+BRIEF_HOLD_S = 0.2
 
 
 @pytest.mark.parametrize(

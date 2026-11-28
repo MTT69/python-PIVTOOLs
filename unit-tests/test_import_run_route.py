@@ -163,7 +163,8 @@ def test_a_settings_write_failure_answers_500_naming_the_file(gui, monkeypatch):
     assert reloads == []
 
 
-def test_malformed_calibration_settings_answer_400_naming_the_file(gui):
+def test_refused_calibration_settings_answer_config_refused_naming_the_file(gui):
+    """A settings.yaml the sidecar schema refuses is the refused-sidecar answer."""
     client, config_path, project, reloads = gui
     run = copy_case(project, "df_2cam_clean")
     path = cs.settings_path(project / "calibration")
@@ -171,8 +172,12 @@ def test_malformed_calibration_settings_answer_400_naming_the_file(gui):
     path.write_text("- a\n- b\n", encoding="utf-8")
     before = config_path.read_text()
     r = _post(client, run_dir=str(run), force=True)
-    assert r.status_code == 400
-    assert str(path) in r.get_json()["error"]
+    assert r.status_code == 422
+    body = r.get_json()
+    assert body["status"] == "CONFIG_REFUSED"
+    assert body["settings_file"] == str(path)
+    assert [issue["path"] for issue in body["issues"]] == ["<root>"]
+    assert str(path) in body["text"]
     assert config_path.read_text() == before
     assert reloads == []
 
@@ -186,3 +191,23 @@ def test_force_replaces_a_different_rig_dt(gui):
     assert r.status_code == 200
     stored = yaml.safe_load(cs.settings_path(source).read_text(encoding="utf-8"))
     assert stored["rig"]["dt"] == 2e-4
+
+
+def test_a_refused_config_on_disk_answers_config_refused_and_imports_nothing(gui):
+    """The GUI's own config.yaml failing the schema is the refused-file answer, not
+    an import failure: the GUI shows the config's error lines."""
+    client, config_path, project, reloads = gui
+    run = copy_case(project, "df_2cam_clean")
+    doc = yaml.safe_load(config_path.read_text())
+    doc["images"]["treshold"] = 0.2
+    config_path.write_text(yaml.safe_dump(doc, sort_keys=False))
+    before = config_path.read_bytes()
+
+    r = _post(client, run_dir=str(run), force=True)
+
+    assert r.status_code == 503
+    body = r.get_json()
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["images.treshold"]
+    assert config_path.read_bytes() == before
+    assert reloads == []

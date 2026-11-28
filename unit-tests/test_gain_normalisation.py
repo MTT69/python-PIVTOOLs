@@ -14,6 +14,7 @@ import logging
 import dask.array as da
 import numpy as np
 import pytest
+from fixtures.refusals import issues_at_read, write_without
 
 from pivtools_cli.preprocessing.gain_normalisation import compute_frame_gains
 from pivtools_cli.processing.dask_pipeline import (
@@ -21,6 +22,7 @@ from pivtools_cli.processing.dask_pipeline import (
     create_filter_pipeline,
 )
 from pivtools_core.config import Config
+from pivtools_core.config_schema import template_document
 
 
 # ---------------------------------------------------------------------------
@@ -63,8 +65,13 @@ def _as_dask(frames: np.ndarray, chunks=(4,)) -> da.Array:
 # ---------------------------------------------------------------------------
 class TestGainNormalisationConfig:
     def test_default_is_off(self):
-        assert _cfg().gain_normalisation is False
-        assert _cfg(preprocessing={}).gain_normalisation is False
+        assert template_document()["preprocessing"]["gain_normalisation"] is False
+
+    def test_missing_key_is_refused_at_read(self, tmp_path):
+        path = write_without(tmp_path, ("preprocessing", "gain_normalisation"))
+        assert [issue.path for issue in issues_at_read(path)] == [
+            "preprocessing.gain_normalisation"
+        ]
 
     def test_explicit_values(self):
         on = _cfg(preprocessing={"gain_normalisation": True})
@@ -229,7 +236,7 @@ class TestPipelineApplication:
         # Nothing configured: the pipeline must hand back the array unchanged
         assert create_filter_pipeline(images, _cfg(filters=[]), None) is images
         # frame_gains=None leaves the existing filter path bit-identical
-        specs = [{"type": "gaussian", "sigma": 1.0}]
+        specs = [{"type": "gaussian", "sigma": 1.0, "size": [7, 7]}]
         a = apply_all_filters_slim(frames.astype(np.float32).copy(), filter_specs=specs)
         b = apply_all_filters_slim(frames.astype(np.float32).copy(), filter_specs=specs)
         np.testing.assert_array_equal(a, b)

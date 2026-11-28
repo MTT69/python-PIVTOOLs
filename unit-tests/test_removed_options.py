@@ -1,12 +1,13 @@
 """Removed options fail loudly when the config is read.
 
 * ``biharmonic`` infill is removed. Harmonic is the final-pass default in both
-  pipelines. A config naming ``biharmonic`` raises, naming the key and the allowed
-  values (the template default was ``biharmonic``, so every older config names it).
-* The ``blackman`` and ``gaussiantop`` tapers are removed. ``window_type`` is checked
-  when it is read, in both pipelines.
-* ``predictor_boundary_conditions`` is deleted. The key in an old config is not read
-  anywhere, so the vectors are the same with or without it.
+  pipelines. A config naming ``biharmonic`` is refused when it is read, naming the
+  key and the allowed values (the template default was ``biharmonic``, so every
+  older config names it), so no correlator is ever handed it.
+* The ``blackman`` and ``gaussiantop`` tapers are removed. ``window_type`` is
+  refused at read in both pipelines.
+* ``predictor_boundary_conditions`` is deleted. The key in an old config is an
+  unknown key, refused when the config is read.
 """
 
 from pathlib import Path
@@ -14,12 +15,21 @@ from pathlib import Path
 import numpy as np
 import pytest
 import yaml
-from accuracy_fields import render_particles_integrated, seed_for
-from corrplane_debug_utils import make_config, run_correlator
+from fixtures.configs import make_refused_test_config, make_test_config
+from fixtures.refusals import issues_at_read, write_without
 
 from pivtools_cli.cli import create_default_config
 from pivtools_cli.piv.piv_backend.infilling import apply_infilling
-from pivtools_core.config import INFILL_METHODS, WINDOW_TYPES, Config
+from pivtools_core.config import Config
+from pivtools_core.config_schema import Issue, defaults_for, template_document
+from pivtools_core.config_schema.spec import (
+    INFILL_METHODS,
+    INFILL_METHODS_REMOVED,
+    WARP_KERNELS,
+    WARP_KERNELS_REMOVED,
+    WINDOW_TYPES,
+    WINDOW_TYPES_REMOVED,
+)
 
 # (config section, pass key, Config property) for every infill pass block.
 INFILL_PASSES = (
@@ -36,14 +46,16 @@ WINDOW_TYPE_KEYS = (
     ("instantaneous_piv", "window_type"),
     ("ensemble_piv", "ensemble_window_type"),
 )
+WARP_KERNEL_KEYS = (
+    ("instantaneous_piv", "instantaneous_image_warp_interpolation"),
+    ("ensemble_piv", "ensemble_image_warp_interpolation"),
+)
 
 
 @pytest.fixture
-def empty_config(tmp_path: Path) -> Config:
-    """A Config built from an empty YAML file (every key falls to its default)."""
-    path = tmp_path / "empty.yaml"
-    path.write_text("", encoding="utf-8")
-    return Config(str(path))
+def template_config(tmp_path: Path) -> Config:
+    """A Config of the template: each test sets the one value it is about."""
+    return Config(str(make_test_config(tmp_path)))
 
 
 @pytest.fixture
@@ -54,15 +66,25 @@ def template_path(tmp_path: Path) -> Path:
     return path
 
 
+def _refused(tmp_path: Path, keys: tuple, value: str) -> Issue:
+    """The one issue of the template config with ``value`` at ``keys``, read."""
+    refused: object = value
+    for key in reversed(keys):
+        refused = {key: refused}
+    issues = issues_at_read(make_refused_test_config(tmp_path, None, refused))
+    assert [issue.path for issue in issues] == [".".join(keys)]
+    return issues[0]
+
+
+INFILL_PASS_KEYS = [p[:2] for p in INFILL_PASSES]
+WINDOW_TYPE_SECTIONS = [section for section, _ in WINDOW_TYPE_KEYS]
+WARP_KERNEL_SECTIONS = [section for section, _ in WARP_KERNEL_KEYS]
+
+
 # ------------------------------------------------------------------ infilling
 def test_allowed_infill_methods_exclude_biharmonic():
     assert "biharmonic" not in INFILL_METHODS
     assert {"nearest", "harmonic"} <= set(INFILL_METHODS)
-
-
-@pytest.mark.parametrize(("section", "prop"), FINAL_PASSES)
-def test_final_pass_default_is_harmonic(empty_config, section, prop):
-    assert getattr(empty_config, prop)["method"] == "harmonic"
 
 
 @pytest.mark.parametrize(("section", "prop"), FINAL_PASSES)
@@ -72,106 +94,48 @@ def test_template_final_pass_is_harmonic(template_path, section, prop):
     assert getattr(Config(str(template_path)), prop)["method"] == "harmonic"
 
 
-@pytest.mark.parametrize(("section", "pass_key", "prop"), INFILL_PASSES)
-def test_biharmonic_raises_naming_key_and_allowed(
-    empty_config, section, pass_key, prop
+@pytest.mark.parametrize(("section", "pass_key"), INFILL_PASS_KEYS)
+def test_biharmonic_is_refused_at_read_naming_key_and_allowed(
+    tmp_path, section, pass_key
 ):
-    empty_config.data[section] = {pass_key: {"method": "biharmonic"}}
-    with pytest.raises(ValueError) as info:
-        getattr(empty_config, prop)
-    msg = str(info.value)
-    assert f"{section}.{pass_key}.method" in msg
-    assert "biharmonic" in msg
+    issue = _refused(tmp_path, (section, pass_key, "method"), "biharmonic")
+    assert "biharmonic" in issue.message
     for allowed in INFILL_METHODS:
-        assert allowed in msg
+        assert allowed in issue.message
+
+
+@pytest.mark.parametrize(("section", "pass_key"), INFILL_PASS_KEYS)
+@pytest.mark.parametrize("method", INFILL_METHODS_REMOVED)
+def test_a_removed_infill_method_is_refused_with_the_schema_reason(
+    tmp_path, section, pass_key, method
+):
+    issue = _refused(tmp_path, (section, pass_key, "method"), method)
+    assert issue.hint == INFILL_METHODS_REMOVED[method]
+
+
+@pytest.mark.parametrize(("section", "pass_key"), INFILL_PASS_KEYS)
+def test_an_unknown_infill_method_names_no_removed_method(tmp_path, section, pass_key):
+    issue = _refused(tmp_path, (section, pass_key, "method"), "nonsense")
+    for removed in INFILL_METHODS_REMOVED:
+        assert removed not in str(issue)
 
 
 @pytest.mark.parametrize(("section", "pass_key", "prop"), INFILL_PASSES)
 @pytest.mark.parametrize("method", INFILL_METHODS)
 def test_allowed_infill_methods_are_returned(
-    empty_config, section, pass_key, prop, method
+    template_config, section, pass_key, prop, method
 ):
-    block = {"method": method, "parameters": {}}
-    empty_config.data[section] = {pass_key: block}
     enabled = {"enabled": True} if pass_key == "final_pass" else {}
-    assert getattr(empty_config, prop) == {**enabled, **block}
+    block = {**enabled, **defaults_for("infill", method)}
+    template_config.data[section][pass_key] = block
+    assert getattr(template_config, prop) == block
 
 
-@pytest.mark.parametrize(("section", "pass_key", "prop"), INFILL_PASSES)
-def test_missing_method_gets_the_pass_default(empty_config, section, pass_key, prop):
-    """A block without ``method`` takes the same default as an absent block."""
-    empty_config.data[section] = {pass_key: {"enabled": True, "parameters": {}}}
-    expected = "harmonic" if pass_key == "final_pass" else "nearest"
-    block = getattr(empty_config, prop)
-    assert block["method"] == expected
-    assert block["enabled"] is True
-    assert "method" not in empty_config.data[section][pass_key]  # config data untouched
-
-
-@pytest.mark.parametrize("ensemble", [False, True])
-def test_validate_infilling_names_the_bad_pass(empty_config, ensemble):
-    section = "ensemble_infilling" if ensemble else "infilling"
-    empty_config.validate_infilling(ensemble=ensemble)
-    empty_config.data[section] = {"final_pass": {"method": "biharmonic"}}
-    with pytest.raises(ValueError, match=f"{section}.final_pass.method"):
-        empty_config.validate_infilling(ensemble=ensemble)
-
-
-# Particle pair with a known uniform shift (px, x then y): enough valid vectors in every
-# pass that "same vectors with and without a key" compares real measurements.
-PAIR_SIZE_PX = 128
-PAIR_SHIFT_PX = (2.3, -1.4)
-PARTICLES_PER_PIXEL = 0.05
-PARTICLE_SIGMA_PX = 0.75  # 3 px e^-2 diameter
-PARTICLE_PEAK = 1000.0
-PAIR_MARGIN_PX = 8.0  # particles seeded beyond the frame so none appear or vanish
-# Interior final-pass vectors must recover the shift to this; a uniform shift on clean
-# particles is measured to a few hundredths of a pixel.
-SHIFT_TOL_PX = 0.1
-
-
-def _pair(size: int = PAIR_SIZE_PX) -> np.ndarray:
-    """(2, H, W) float32 particle pair moved by ``PAIR_SHIFT_PX``, A and B half each way."""
-    rng = np.random.default_rng(seed_for(3))
-    n = int(PARTICLES_PER_PIXEL * (size + 2 * PAIR_MARGIN_PX) ** 2)
-    x = rng.uniform(-PAIR_MARGIN_PX, size + PAIR_MARGIN_PX, n)
-    y = rng.uniform(-PAIR_MARGIN_PX, size + PAIR_MARGIN_PX, n)
-    amp = rng.uniform(0.75 * PARTICLE_PEAK, PARTICLE_PEAK, n)
-    dx, dy = PAIR_SHIFT_PX
-    a = render_particles_integrated(
-        (size, size), x - dx / 2, y - dy / 2, amp, PARTICLE_SIGMA_PX
-    )
-    b = render_particles_integrated(
-        (size, size), x + dx / 2, y + dy / 2, amp, PARTICLE_SIGMA_PX
-    )
-    return np.stack([a, b]).astype(np.float32)
-
-
-@pytest.mark.parametrize("pass_key", ["mid_pass", "final_pass"])
-def test_instantaneous_correlator_refuses_biharmonic_before_correlating(
-    tmp_path, pass_key
-):
-    from pivtools_cli.piv.piv_backend.cpu_instantaneous import (
-        InstantaneousCorrelatorCPU,
-    )
-
-    config = make_config(tmp_path, _pair())
-    config.data["infilling"][pass_key] = {"method": "biharmonic"}
-    with pytest.raises(ValueError, match=f"infilling.{pass_key}.method"):
-        InstantaneousCorrelatorCPU(config, camera=1)
-
-
-@pytest.mark.parametrize("pass_key", ["mid_pass", "final_pass"])
-def test_ensemble_correlator_refuses_biharmonic_before_correlating(tmp_path, pass_key):
-    """The ensemble reads its final-pass infill only at finalize, after every pair
-    has accumulated; the correlator must refuse the removed method up front."""
-    from pivtools_cli.piv.piv_backend.cpu_ensemble import EnsembleCorrelatorCPU
-
-    config = make_config(tmp_path, _pair())
-    config.data["ensemble_piv"] = {"window_size": [[32, 32]], "overlap": [50]}
-    config.data["ensemble_infilling"] = {pass_key: {"method": "biharmonic"}}
-    with pytest.raises(ValueError, match=f"ensemble_infilling.{pass_key}.method"):
-        EnsembleCorrelatorCPU(config, camera=1)
+@pytest.mark.parametrize(("section", "pass_key"), [p[:2] for p in INFILL_PASSES])
+def test_missing_method_is_refused_at_read(tmp_path, section, pass_key):
+    """A pass without ``method`` is refused: no pass default is filled in."""
+    issues = issues_at_read(write_without(tmp_path, (section, pass_key, "method")))
+    assert f"{section}.{pass_key}.method" in [issue.path for issue in issues]
 
 
 @pytest.mark.parametrize("method", ["biharmonic", "Harmonic", "NEAREST"])
@@ -198,29 +162,61 @@ def test_window_types_are_square_and_gaussian():
     assert WINDOW_TYPES == ("square", "gaussian")
 
 
-@pytest.mark.parametrize(("section", "prop"), WINDOW_TYPE_KEYS)
+@pytest.mark.parametrize("section", WINDOW_TYPE_SECTIONS)
 @pytest.mark.parametrize("name", ["blackman", "gaussiantop", "nonsense"])
-def test_removed_window_type_raises_naming_allowed(empty_config, section, prop, name):
-    empty_config.data[section] = {"window_type": name}
-    with pytest.raises(ValueError) as info:
-        getattr(empty_config, prop)
-    msg = str(info.value)
-    assert f"{section}.window_type" in msg
-    assert name in msg
+def test_removed_window_type_is_refused_at_read_naming_allowed(tmp_path, section, name):
+    issue = _refused(tmp_path, (section, "window_type"), name)
+    assert name in issue.message
     for allowed in WINDOW_TYPES:
-        assert allowed in msg
+        assert allowed in issue.message
 
 
-def test_window_type_defaults(empty_config):
-    assert empty_config.window_type == "gaussian"
-    assert empty_config.ensemble_window_type == "square"
+@pytest.mark.parametrize("section", WINDOW_TYPE_SECTIONS)
+@pytest.mark.parametrize("name", WINDOW_TYPES_REMOVED)
+def test_a_removed_window_type_is_refused_with_the_schema_reason(
+    tmp_path, section, name
+):
+    issue = _refused(tmp_path, (section, "window_type"), name)
+    assert issue.hint == WINDOW_TYPES_REMOVED[name]
+
+
+@pytest.mark.parametrize("section", WINDOW_TYPE_SECTIONS)
+def test_an_unknown_window_type_names_no_removed_taper(tmp_path, section):
+    issue = _refused(tmp_path, (section, "window_type"), "nonsense")
+    for removed in WINDOW_TYPES_REMOVED:
+        assert removed not in str(issue)
+
+
+@pytest.mark.parametrize("section", WARP_KERNEL_SECTIONS)
+@pytest.mark.parametrize("name", WARP_KERNELS_REMOVED)
+def test_a_removed_warp_kernel_is_refused_with_the_schema_reason(
+    tmp_path, section, name
+):
+    issue = _refused(tmp_path, (section, "image_warp_interpolation"), name)
+    assert issue.hint == WARP_KERNELS_REMOVED[name]
+    for allowed in WARP_KERNELS:
+        assert allowed in issue.message
+
+
+@pytest.mark.parametrize(
+    ("section", "expected"),
+    [("instantaneous_piv", "gaussian"), ("ensemble_piv", "square")],
+)
+def test_window_type_defaults(section, expected):
+    assert template_document()[section]["window_type"] == expected
+
+
+@pytest.mark.parametrize("section", [section for section, _ in WINDOW_TYPE_KEYS])
+def test_a_missing_window_type_is_refused_at_read(tmp_path, section):
+    issues = issues_at_read(write_without(tmp_path, (section, "window_type")))
+    assert [issue.path for issue in issues] == [f"{section}.window_type"]
 
 
 @pytest.mark.parametrize(("section", "prop"), WINDOW_TYPE_KEYS)
 @pytest.mark.parametrize("name", WINDOW_TYPES)
-def test_allowed_window_types_are_returned(empty_config, section, prop, name):
-    empty_config.data[section] = {"window_type": name}
-    assert getattr(empty_config, prop) == name
+def test_allowed_window_types_are_returned(template_config, section, prop, name):
+    template_config.data[section]["window_type"] = name
+    assert getattr(template_config, prop) == name
 
 
 # ------------------------------------------- predictor_boundary_conditions
@@ -230,23 +226,15 @@ def test_template_has_no_predictor_boundary_conditions(template_path):
     assert "predictor_boundary_conditions" not in raw["ensemble_piv"]
 
 
-def test_old_predictor_boundary_conditions_key_is_ignored(tmp_path):
-    """An old config's BC list changes nothing: same vectors as without the key."""
-    images = _pair()
-    two_pass = {"window_size": [[32, 32], [16, 16]], "overlap": [50, 50], "runs": [2]}
+@pytest.mark.parametrize("section", ["instantaneous_piv", "ensemble_piv"])
+def test_old_predictor_boundary_conditions_key_is_refused(tmp_path, section):
+    """An old config's BC list is an unknown key, refused when the config is read."""
     bcs = [{"y_position": 3, "ux": 0.0, "uy": 0.0, "edge": "bottom"}]
-    plain = run_correlator(make_config(tmp_path / "plain", images, two_pass), images)
-    with_key = run_correlator(
-        make_config(
-            tmp_path / "old", images, {**two_pass, "predictor_boundary_conditions": bcs}
-        ),
-        images,
+    path = make_refused_test_config(
+        tmp_path, None, {section: {"predictor_boundary_conditions": bcs}}
     )
-    for a, b in zip(plain.passes, with_key.passes, strict=True):
-        assert np.array_equal(a.ux_mat, b.ux_mat, equal_nan=True)
-        assert np.array_equal(a.uy_mat, b.uy_mat, equal_nan=True)
-    # The compared vectors are real measurements of the shift, not two equal failures.
-    last = plain.passes[-1]
-    inner = (slice(2, -2), slice(2, -2))
-    assert np.nanmax(np.abs(last.ux_mat[inner] - PAIR_SHIFT_PX[0])) < SHIFT_TOL_PX
-    assert np.nanmax(np.abs(last.uy_mat[inner] - PAIR_SHIFT_PX[1])) < SHIFT_TOL_PX
+    issues = issues_at_read(path)
+    assert [issue.path for issue in issues] == [
+        f"{section}.predictor_boundary_conditions"
+    ]
+    assert issues[0].message == "unknown key"

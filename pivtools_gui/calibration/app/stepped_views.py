@@ -15,6 +15,13 @@ model load, figure serving, and apply — is the SAME board-agnostic
 ``/calibration/*`` route in ``views.py`` driven with ``board="stepped"``; only the
 sequence detect + per-pose level labelling + the stepped fit live here.
 
+A settings.yaml the sidecar schema refuses (``CalibrationSettingsRefused``, a
+``ValueError``) is never answered with a route's own error: each route re-raises it
+past its ``except ValueError``, so the app's handler answers the refused-file body
+naming the file. The settings gate has checked the request's source before the
+route runs; a sequence's own source, or a file edited while the route runs, is read
+by the route itself.
+
 Routes (prefix ``/calibration/stepped`` under the app's ``/backend``):
 - POST /detect_sequence              -> detect N poses for 1 (mono) or 2 (stereo) cameras (job)
 - GET  /detect_sequence/status/<id>  -> poll the detection job
@@ -40,6 +47,7 @@ from flask import Blueprint, jsonify, request
 from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
+from pivtools_core.config_schema.calibration_sidecar import STEPPED_STEREO_MODEL_TYPES
 from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
     read_calibration_image,
@@ -54,13 +62,27 @@ from pivtools_gui.calibration.inputs_store import (
     try_load_inputs,
     update_inputs,
 )
+from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
     calibrate_stepped_stereo,
 )
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 from pivtools_gui.services.job_manager import job_manager
 
 calibration_stepped_bp = Blueprint("calibration_stepped", __name__)
+
+
+gate_blueprint(calibration_stepped_bp, lambda: get_config())
+gate_settings(
+    calibration_stepped_bp,
+    lambda params: get_config().get_calibration_source(_source_idx(params)),
+)
+
+
 logger = logging.getLogger(__name__)
 
 _MODEL = DistortionModel.STANDARD
@@ -527,7 +549,18 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
 
 
 def _reread_images(entry: dict) -> None:
-    """Fill ``entry['images']`` from the source (a sidecar restore stores no pixels)."""
+    """Fill ``entry['images']`` from the source (a sidecar restore stores no pixels).
+
+    A frame whose image cannot be read now (its file gone or unreadable since
+    detection: an ``OSError``, or the frame reader's ``ValueError``) is left
+    None with a warning, so its figure shows a placeholder: the fit needs no pixels.
+
+    Raises:
+        CalibrationSettingsRefused: The source's settings.yaml is refused.
+        CalibrationSettingsMissing: The source has no settings.yaml and the
+            sequence names no image format.
+        CalibrationSettingsError: Its image format or type is not set yet.
+    """
     for camera in entry["cameras"]:
         imgs: List[Optional[np.ndarray]] = []
         for fi in entry["frame_indices"]:
@@ -541,7 +574,13 @@ def _reread_images(entry: dict) -> None:
                         entry["image_type"],
                     )
                 )
-            except Exception as exc:
+            except (
+                cs.CalibrationSettingsRefused,
+                cs.CalibrationSettingsMissing,
+                cs.CalibrationSettingsError,
+            ):
+                raise  # the source's settings, not an unreadable frame
+            except (OSError, ValueError) as exc:
                 logger.warning(
                     "stepped figure image reload cam%s frame%s failed: %s",
                     camera,
@@ -605,6 +644,8 @@ def detect_sequence():
     data = request.get_json() or {}
     try:
         cameras = _resolve_cameras(data)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(data)
@@ -624,6 +665,8 @@ def detect_sequence():
             counts[camera] = get_calibration_frame_count(
                 camera, get_config(), source_idx
             ).n
+        except cs.CalibrationSettingsRefused:
+            raise  # answered as the refused file: see the module docstring
         except Exception as exc:
             return (
                 jsonify(
@@ -801,6 +844,7 @@ def detect_sequence():
 @calibration_stepped_bp.route(
     "/calibration/stepped/detect_sequence/status/<job_id>", methods=["GET"]
 )
+@answers_on_a_refused_config
 def detect_sequence_status(job_id: str):
     """Poll a stepped sequence-detection job."""
     from .views import _job_status_response  # local: views imports this module first
@@ -1257,6 +1301,21 @@ def _aligned(entry: dict, camera: int, pose_levels: dict):
     return dets, imgs, levels
 
 
+def _model_type_problem(model_type: str, stereo: bool) -> Optional[str]:
+    """Why the stepped fit cannot use ``model_type``, or None when it can."""
+    if model_type not in STEPPED_STEREO_MODEL_TYPES:
+        allowed = " or ".join(repr(t) for t in STEPPED_STEREO_MODEL_TYPES)
+        return f"model_type must be {allowed}, got {model_type!r}"
+    # Stereo polynomial3d is temporarily disabled: it builds no stereo pose. Reject
+    # loudly (the UI also hides it); mono stepped polynomial3d remains available.
+    if stereo and model_type == "polynomial3d":
+        return (
+            "stereo polynomial3d calibration is temporarily disabled — "
+            "use pinhole for stereo"
+        )
+    return None
+
+
 @calibration_stepped_bp.route("/calibration/stepped/generate_model", methods=["POST"])
 def generate_model():
     """Run the stepped fit (mono or stereo) from a detected sequence, save + figures.
@@ -1267,35 +1326,34 @@ def generate_model():
     mono); the spec falls back to the sidecar clicks when the body omits it. Stereo
     also takes ``stereo_config`` ('auto'|'same_side'|'transmission') and an optional
     ``assumed_poses`` map ``{"<cam>": [frame_idx, ...]}`` of poses whose level was
-    assumed (datum) rather than user-verified. Returns ``{job_id}``; poll for the result.
+    assumed (datum) rather than user-verified. ``model_type`` ('pinhole' or
+    'polynomial3d') is the request's, else for stereo the sequence's source file's
+    ``methods.stepped_stereo.model_type``; the file keeps none for the mono fit, so a
+    mono request must name it. Returns ``{job_id}``; poll for the result.
     """
     data = request.get_json() or {}
     stereo = bool(data.get("stereo", False))
-    model_type = str(data.get("model_type", "pinhole"))
-    if model_type not in ("pinhole", "polynomial3d"):
+    model_type = data.get("model_type")
+    if model_type is not None:
+        model_type = str(model_type)
+        problem = _model_type_problem(model_type, stereo)
+        if problem is not None:
+            return jsonify({"error": problem}), 400
+    elif not stereo:
         return (
             jsonify(
                 {
-                    "error": f"model_type must be 'pinhole' or 'polynomial3d', "
-                    f"got {model_type!r}"
-                }
-            ),
-            400,
-        )
-    # Stereo polynomial3d is temporarily disabled — it builds no stereo pose. Reject loudly
-    # (the UI also hides it); mono stepped polynomial3d remains available.
-    if stereo and model_type == "polynomial3d":
-        return (
-            jsonify(
-                {
-                    "error": "stereo polynomial3d calibration is temporarily disabled — "
-                    "use pinhole for stereo"
+                    "error": "model_type is required for a mono stepped fit (pinhole "
+                    "or polynomial3d): the settings file keeps a stepped model type "
+                    "for the stereo fit only"
                 }
             ),
             400,
         )
     try:
         cameras_req = _resolve_cameras(data)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1347,6 +1405,18 @@ def generate_model():
         source = get_config().get_calibration_source(int(entry["source_idx"]))
     except (ValueError, IndexError) as exc:
         return jsonify({"error": f"calibration source not configured ({exc})"}), 400
+    if model_type is None:
+        # A stereo request with no model type: the sequence's own source file's,
+        # refused when the file is absent (the settings gate checks the request's
+        # source, so a refused file here is re-raised to be answered as one).
+        try:
+            stored = cs.require_stored_settings(source)
+        except cs.CalibrationSettingsMissing as exc:
+            return jsonify({"error": str(exc)}), 400
+        model_type = str(stored["methods"]["stepped_stereo"]["model_type"])
+        problem = _model_type_problem(model_type, stereo)
+        if problem is not None:
+            return jsonify({"error": problem}), 400
     # A live sequence whose detections were saved must still BE the saved set: if another
     # tab or session re-detected this camera set meanwhile, the clicks merged below would be
     # attached to detections this solve did not use. (A sequence that was never saved --
@@ -1369,6 +1439,10 @@ def generate_model():
 
     try:
         gen_dt = _generate_dt(data.get, source)
+    except cs.CalibrationSettingsRefused:
+        # The sequence's own source, which the settings gate (it checks the
+        # request's source) has not read: answered as the refused file.
+        raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     if model_dir is None:
@@ -1415,7 +1489,12 @@ def generate_model():
     # reload on whether images are actually missing — not on how the entry was sourced — so
     # every restore path is covered.
     if make_figs and _images_missing(entry):
-        _reread_images(entry)
+        try:
+            _reread_images(entry)
+        except (cs.CalibrationSettingsMissing, cs.CalibrationSettingsError) as exc:
+            # The sequence's own source has no settings file to read its frames
+            # with (a refused one reaches the app's handler, see the docstring).
+            return jsonify({"error": str(exc)}), 400
 
     # Poses whose level was assumed (datum) rather than user-verified, recorded for
     # honesty in the saved model (the GUI gates + warns; here we only stamp what it
@@ -1599,6 +1678,7 @@ def generate_model():
 @calibration_stepped_bp.route(
     "/calibration/stepped/generate_model/status/<job_id>", methods=["GET"]
 )
+@answers_on_a_refused_config
 def generate_model_status(job_id: str):
     """Poll a stepped model-generation job."""
     from .views import _job_status_response  # local: views imports this module first

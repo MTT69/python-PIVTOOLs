@@ -1,4 +1,4 @@
-from pivtools_core.config import TEMPORAL_FILTER_TYPES
+from pivtools_core.config_schema.spec import TEMPORAL_FILTER_TYPES
 
 
 def requires_batch(filter_type: str) -> bool:

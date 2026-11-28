@@ -24,7 +24,12 @@ import scipy.io
 import yaml
 
 from pivtools_core.atomic_write import write_atomically
-from pivtools_core.config import CALIBRATION_ACTIVE_METHODS, Config
+from pivtools_core.calibration_settings import (
+    read_stored_settings,
+    require_stored_settings,
+)
+from pivtools_core.config import Config
+from pivtools_core.config_schema.spec import CALIBRATION_ACTIVE_METHODS
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
 from pivtools_gui.utils.worker_pool import (
@@ -50,6 +55,9 @@ logger = logging.getLogger(__name__)
 ENSEMBLE_FILE = "ensemble_result.mat"
 # How a refusal names the datasets an apply was asked to calibrate.
 APPLY_SELECTION = "the calibration apply dataset selection"
+# The one board whose mono model can be made without calibration images, so whose
+# source may have no settings file (apply_settings).
+IMAGELESS_BOARD = "scale_factor"
 
 
 class ApplyCancelled(Exception):
@@ -129,6 +137,56 @@ def resolve_dt(explicit_dt, model_dt) -> float:
     )
 
 
+def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, object]]:
+    """The source's settings file as an apply reads it, shared by the CLI and the GUI.
+
+    Read as stored (:func:`calibration_settings.read_stored_settings`): an apply
+    calibrates vectors, not calibration images, so an unset image format or type
+    does not stop this read (the planner's calibration frame check then refuses it,
+    as it needs the calibration images the file names). The file gives the values a
+    request or flag leaves out (model type, camera, stereo pair and kernel), so it
+    is required: with none they would come from the defaults template. The one
+    exception is a mono scale-factor apply, which may have no file: a scale factor
+    typed in without calibration images has none, which is how the frame check tells
+    it apart (``frame_match.IMAGELESS``), and its apply reads no value from the file.
+
+    Returns:
+        The checked document, or None for a mono scale-factor source with no file.
+
+    Raises:
+        CalibrationSettingsMissing: The file does not exist (any other apply).
+        OSError: The file exists but cannot be read.
+        CalibrationSettingsRefused: The schema refuses it.
+    """
+    if not stereo and board == IMAGELESS_BOARD:
+        return read_stored_settings(source)
+    return require_stored_settings(source)
+
+
+def apply_type_name(requested, stored: Optional[Dict[str, object]]) -> Optional[str]:
+    """The PIV result type an apply calibrates, shared by the CLI and the GUI.
+
+    The request's or flag's, else the settings file's ``rig.piv_type`` (what the
+    GUI's apply type selector saves). None when neither names one (a scale factor
+    with no file): only a config-derived apply needs it, to find the vectors; the
+    caller refuses it there.
+    """
+    if requested:
+        return str(requested)
+    return None if stored is None else str(stored["rig"]["piv_type"])
+
+
+def apply_camera(requested, stored: Optional[Dict[str, object]]) -> Optional[int]:
+    """The camera an explicit mono apply applies, shared by the CLI and the GUI.
+
+    The request's or flag's, else the settings file's ``rig.camera``. None when
+    neither names one (a scale factor with no file); the caller refuses it.
+    """
+    if requested is not None:
+        return int(requested)
+    return None if stored is None else int(stored["rig"]["camera"])
+
+
 def plan_apply_units(
     full_cfg,
     source,
@@ -159,7 +217,7 @@ def plan_apply_units(
     ``active_paths`` is a list of indices into ``full_cfg.base_paths``; None or an empty list
     means every configured base path, and a scalar raises (``0`` would otherwise read as
     "all"). ``camera_pair`` is ``(cam1, cam2)``, required for stereo. ``camera`` is the mono
-    camera for an explicit single-unit run (defaults ``full_cfg.camera_numbers[0]``). ``explicit``
+    camera for an explicit single-unit run (required there: :func:`apply_camera`). ``explicit``
     forces ONE ad-hoc unit, bypassing config derivation — ``{"uncal", "out"}`` (mono) or
     ``{"uncal1", "uncal2", "out"}`` (stereo). ``model_type`` picks the record when several
     types coexist in the model dir (None -> the single one present, ambiguity raises).
@@ -188,6 +246,11 @@ def plan_apply_units(
     where the downstream readers look for it; the 3C field it holds is in the shared
     world frame, so the pair's order does not change its content.
     """
+    if explicit is None and not type_name:
+        raise ValueError(
+            "a config-derived apply needs the PIV result type whose vectors it "
+            "calibrates (type_name: instantaneous or ensemble)"
+        )
     base_paths = full_cfg.base_paths
     nfp = full_cfg.num_frame_pairs
     if active_paths is not None and not isinstance(active_paths, (list, tuple)):
@@ -264,7 +327,11 @@ def plan_apply_units(
             )
     else:
         if explicit:
-            cam = int(camera) if camera is not None else int(full_cfg.camera_numbers[0])
+            if camera is None:
+                raise ValueError(
+                    "an explicit mono apply needs the camera whose model it applies"
+                )
+            cam = int(camera)
             record = rec.mono_record_for_camera(
                 rec.mono_model_dir_for_source(source, cam, board),
                 cam,

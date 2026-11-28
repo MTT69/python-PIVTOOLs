@@ -27,6 +27,7 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import numpy as np
 
 from ..calibration_settings import (
+    CalibrationSettingsMissing,
     default_settings,
     refuse_non_calibration_type,
     try_load_settings,
@@ -301,9 +302,7 @@ def _resolve_image_settings(
     settings = try_load_settings(source)
     if settings is None:
         if not image_format:
-            from ..calibration_settings import _missing_message, settings_path
-
-            raise FileNotFoundError(_missing_message(source, settings_path(source)))
+            raise CalibrationSettingsMissing(source)
         image = default_settings()["image"]
     else:
         image = dict(settings["image"])
@@ -632,7 +631,8 @@ def validate_calibration_images(
         - first_image_preview: str - Base64 PNG of first image (if valid)
         - image_size: tuple - (width, height) of images
         - sample_files: list - Sample of matching filenames
-        - format_detected: str - Detected file format
+        - format_detected: str - Image family read, one of the
+          ``path_utils.FAMILY_*`` names
         - error: str or None - Error message if validation failed
         - found: str - What is on disk (or what loaded), one plain sentence
         - suggestions: list - Ranked one-click fixes for the calibration stores

@@ -967,11 +967,11 @@ def get_output_path(
     else:
         camera_num = camera
 
-    # Get PIV type - default to instantaneous if not specified
+    # Get PIV type from the config's pipeline switch when the caller names none
     if piv_type is None:
         piv_type = (
             "instantaneous"
-            if config.data.get("processing", {}).get("instantaneous", True)
+            if config.data["processing"]["instantaneous"]
             else "ensemble"
         )
 

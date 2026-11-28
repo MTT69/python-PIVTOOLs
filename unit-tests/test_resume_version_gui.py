@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.configs import config_document
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -64,11 +65,19 @@ def routes(tmp_path: Path, monkeypatch: Any):
 
     monkeypatch.delenv(ACTIVE_PATHS_ENV, raising=False)
     cfg = _make_config(tmp_path, {"enabled": False, "mode": "file"})
-    cfg.data["ensemble_piv"] = {
-        "window_size": [[32, 32], [32, 32]],
-        "overlap": [50, 50],
-        "resume_from_pass": RESUME_FROM,
-    }
+    # Two passes, resuming from the second; the type and saved pass are the ones
+    # Config assumes when they are absent (standard ensemble, save the last pass).
+    cfg.data["ensemble_piv"] = config_document(
+        {
+            "ensemble_piv": {
+                "window_size": [[32, 32], [32, 32]],
+                "overlap": [50, 50],
+                "type": ["std", "std"],
+                "runs": [2],
+                "resume_from_pass": RESUME_FROM,
+            }
+        }
+    )["ensemble_piv"]
     runner = RecordingRunner()
     monkeypatch.setattr(gui_app, "get_config", lambda *a, **k: cfg)
     monkeypatch.setattr(gui_app, "get_runner", lambda *a, **k: runner)

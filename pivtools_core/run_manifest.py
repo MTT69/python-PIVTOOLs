@@ -23,6 +23,8 @@ Folder                                    Decision
 ========================================  ============================================
 empty or absent                           run
 files, no manifest                        refuse, name ``--overwrite``
+manifest of another settings format       refuse, "settings format changed in this
+                                          version; start the run again"
 manifest with a different config hash     refuse, name the differing keys
 manifest complete, same hash              refuse, name ``--overwrite``
 manifest running/failed, same hash        ensemble with resume_from_pass: resume when
@@ -32,9 +34,18 @@ manifest running/failed, same hash        ensemble with resume_from_pass: resume
                                           otherwise refuse, name ``--overwrite``
 ========================================  ============================================
 
-The hash covers the processing sections of the config as written, the unit's camera
-and source, and each mask file's bytes. A default the code fills in for an absent key
-changes only with the code, so a resume also compares the code identity
+With ``--overwrite`` (or the GUI's overwrite dialog) every folder is cleared, whatever
+its manifest's schema or settings format, unless a live run owns it: the owning
+process is read from a manifest of any schema (:func:`_running_owner_record`).
+
+The hash covers the processing sections of the config as ``Config`` holds it (checked
+against the schema, option names case-folded, optional keys filled), the unit's camera
+and source, each mask file's bytes, and the format those settings are recorded in
+(:data:`SETTINGS_FORMAT`). A folder whose manifest records another format, or none (a
+version before the format was recorded), is refused for any run or resume: "settings
+format changed in this version; start the run again". Its results stay readable. A
+default the code fills in changes only with the code, so a resume also compares the
+code identity
 (:func:`code_identity`): the package version, and the git commit when the package
 is imported from a git checkout (an editable install or a worktree). An installed
 package has no checkout and is compared by version alone, which changes only at a
@@ -82,6 +93,14 @@ logger = logging.getLogger(__name__)
 
 MANIFEST_NAME = "run_manifest.json"
 MANIFEST_SCHEMA = 4
+# How the settings a manifest hashes were read. Format 2: the schema-checked
+# document Config holds (option names case-folded, optional keys filled), where
+# earlier versions hashed the file as written and recorded no format. A run never
+# joins a folder whose settings were hashed in another format, since equal
+# settings need not have equal hashes across formats. Raise it whenever what
+# ``hashed_config`` records changes meaning.
+SETTINGS_FORMAT = 2
+SETTINGS_FORMAT_KEY = "settings_format"
 STATUS_RUNNING = "running"
 STATUS_COMPLETE = "complete"
 STATUS_FAILED = "failed"
@@ -159,6 +178,16 @@ UNHASHED_KEYS = {
         "ensemble_piv.resume_from_pass",
         "ensemble_piv.persist_images",
     ),
+}
+
+# The fields naming the process that set a manifest running, with their JSON types.
+# Every manifest schema has carried them, so the live-owner check before a clear
+# reads a manifest of any schema. ``bool`` is excluded from ``int`` separately.
+_OWNER_FIELDS = {
+    "run_id": str,
+    "pid": int,
+    "hostname": str,
+    "process_started": (int, float),
 }
 
 # psutil create times of one process agree to the clock tick; a different process
@@ -381,8 +410,9 @@ def hashed_config(
     """The processing sections of the config for one run unit, as plain JSON data.
 
     Keys are the dotted names of :data:`HASHED_KEYS`, minus :data:`UNHASHED_KEYS`,
-    plus ``unit.camera`` and ``unit.source_path``. A key absent from the config is
-    stored as None.
+    plus ``unit.camera``, ``unit.source_path`` and :data:`SETTINGS_FORMAT_KEY`.
+    ``config_data`` is ``Config.data``, the schema-checked document. A key absent
+    from it is stored as None.
 
     Raises:
         ValueError: ``mode`` is not ``instantaneous`` or ``ensemble``.
@@ -408,6 +438,7 @@ def hashed_config(
             node.pop(leaf, None)
     payload["unit.camera"] = int(camera)
     payload["unit.source_path"] = str(source_path)
+    payload[SETTINGS_FORMAT_KEY] = SETTINGS_FORMAT
     return payload
 
 
@@ -445,18 +476,15 @@ def _load_json(path: Path) -> Any:
         return json.load(fh)
 
 
-def read_manifest(path: Path) -> Dict[str, Any]:
-    """Load a manifest and require the current schema, its fields and a known status.
+def _load_manifest_object(path: Path) -> Dict[str, Any]:
+    """Load a manifest file as a JSON object, of any schema.
 
     A file held open by a writer, or caught between its exclusive creation and its
     content, is retried for up to one second (``atomic_write.retry_transient``).
 
     Raises:
-        ManifestError: the file cannot be read or parsed, or is not of the
-            current schema (an older one is refused, not migrated). The message
-            names the file.
+        ManifestError: the file cannot be read or parsed, or is not a JSON object.
     """
-    path = Path(path)
     try:
         data = retry_transient(
             lambda: _load_json(path), (PermissionError, json.JSONDecodeError)
@@ -465,6 +493,21 @@ def read_manifest(path: Path) -> Dict[str, Any]:
         raise ManifestError(f"cannot read run manifest {path}: {exc}") from exc
     if not isinstance(data, dict):
         raise ManifestError(f"{path} is not a run manifest (not a JSON object)")
+    return data
+
+
+def read_manifest(path: Path) -> Dict[str, Any]:
+    """Load a manifest and require the current schema, its fields, a known status
+    and its hashed settings (``hashed_config``) as an object.
+
+    Raises:
+        ManifestError: the file cannot be read or parsed, or is not of the
+            current schema (an older one is refused, not migrated), or its
+            ``hashed_config`` is not an object (a damaged file). The message
+            names the file.
+    """
+    path = Path(path)
+    data = _load_manifest_object(path)
     missing = [f for f in MANIFEST_FIELDS if f not in data]
     if missing or data["schema"] != MANIFEST_SCHEMA:
         raise ManifestError(
@@ -475,6 +518,12 @@ def read_manifest(path: Path) -> Dict[str, Any]:
     if data["status"] not in STATUSES:
         raise ManifestError(
             f"{path}: status {data['status']!r} is not one of {STATUSES}"
+        )
+    if not isinstance(data["hashed_config"], dict):
+        raise ManifestError(
+            f"{path}: hashed_config is a {type(data['hashed_config']).__name__}, "
+            "not a JSON object: the manifest is damaged. Re-run into the folder "
+            f"with {_OVERWRITE_HINT} to replace it."
         )
     return data
 
@@ -913,6 +962,13 @@ def clear_run_output(data_dir: Path) -> bool:
     The one implementation behind the CLI ``--overwrite`` flag and the GUI's
     overwrite dialog (``/backend/clear_output``).
 
+    On Windows a folder cannot be renamed, nor a file deleted, while another
+    process holds a file in it open (an antivirus scan or a sync client reading a
+    just-written result does, for a fraction of a second), so the rename and the
+    delete are each retried on ``PermissionError`` for the atomic writer's
+    one-second window (``atomic_write.retry_transient``); a hold that outlasts it
+    is raised.
+
     Raises:
         ValueError: ``data_dir`` is not a PIV output folder.
         RunRefused: a run that is still alive is writing the folder.
@@ -926,10 +982,10 @@ def clear_run_output(data_dir: Path) -> bool:
         return False
     _refuse_live_owner(data_dir, "cleared")
     tombstone = data_dir.with_name("." + uuid.uuid4().hex[: len(data_dir.name) - 1])
-    os.replace(data_dir, tombstone)
+    retry_transient(lambda: os.replace(data_dir, tombstone), (PermissionError,))
     data_dir.mkdir()
     try:
-        shutil.rmtree(tombstone)
+        retry_transient(lambda: shutil.rmtree(tombstone), (PermissionError,))
     except OSError as exc:
         raise OSError(
             f"{data_dir} was emptied, but its old contents, moved to {tombstone}, "
@@ -938,15 +994,50 @@ def clear_run_output(data_dir: Path) -> bool:
     return True
 
 
+def _running_owner_record(path: Path) -> Optional[Dict[str, Any]]:
+    """The owner fields of a manifest of any schema that says ``running``, or None.
+
+    A clear replaces a manifest :func:`read_manifest` refuses (another schema, a
+    missing field, damaged settings), so only what the live-owner check needs is
+    read here.
+
+    Raises:
+        ManifestError: the file cannot be read as a JSON object, or it says
+            ``running`` but does not name its process, so nothing can say whether
+            a run is still writing the folder; the message names what to do.
+    """
+    try:
+        data = _load_manifest_object(path)
+    except ManifestError as exc:
+        raise ManifestError(
+            f"{exc}, so nothing can say whether a run is still writing "
+            f"{path.parent}. Open {path} to see what it holds; if no PIV run is "
+            "writing the folder, delete the folder by hand."
+        ) from exc
+    if data.get("status") != STATUS_RUNNING:
+        return None
+    unnamed = [
+        field
+        for field, kind in _OWNER_FIELDS.items()
+        if not isinstance(data.get(field), kind) or isinstance(data.get(field), bool)
+    ]
+    if unnamed:
+        raise ManifestError(
+            f"{path} says {STATUS_RUNNING!r} but names no process "
+            f"({', '.join(unnamed)} missing or malformed), so nothing can say "
+            f"whether a run is still writing {path.parent}. Stop any PIV run "
+            "writing it, then delete the folder by hand."
+        )
+    return data
+
+
 def _live_owner(manifest: Dict[str, Any]) -> Optional[str]:
     """Describe the live process that owns a ``running`` manifest, or None.
 
-    Only processes on this host can be checked; a run on another host is not
-    treated as live. The process start time is compared, so a reused pid is not
-    mistaken for the run.
+    ``manifest`` is a :func:`_running_owner_record`. Only processes on this host
+    can be checked; a run on another host is not treated as live. The process
+    start time is compared, so a reused pid is not mistaken for the run.
     """
-    if manifest["status"] != STATUS_RUNNING:
-        return None
     if manifest["hostname"] != socket.gethostname():
         return None
     pid = manifest["pid"]
@@ -988,8 +1079,10 @@ def preflight(
             passes came from other code; the refusal names the old code (each
             distinct one, when the folders differ), the new code and every
             folder. Nothing was written.
-        RunRefused: one or more folders hold results the run must not be mixed
-            with, or a live run owns them. Nothing was written or cleared.
+        RunRefused: one or more folders are refused: they hold results the run
+            must not be mixed with, a live run owns them, their manifest cannot be
+            read, or they hold nothing to resume. Every folder is listed with its
+            own reason. Nothing was written or cleared.
     """
     if overwrite and resume_from_pass > 0:
         raise RunRefused(
@@ -1026,9 +1119,12 @@ def preflight(
             [str(unit.output_path) for unit in refused_units],
         )
     if refusals:
+        # The reasons differ (results not to be mixed, a live run, a manifest that
+        # cannot be read, nothing to resume), so the opening line names none of them.
+        untouched = "written or cleared" if overwrite else "written"
         raise RunRefused(
             f"Refusing to start: {len(refusals)} of {len(units)} output folder(s) "
-            "hold results this run must not be mixed with. Nothing was written.\n  - "
+            f"refused, each for the reason below. Nothing was {untouched}.\n  - "
             + "\n  - ".join(str(exc) for exc in refusals)
         )
     if overwrite:
@@ -1038,11 +1134,15 @@ def preflight(
 
 
 def _refuse_live_owner(output_dir: Path, action: str) -> None:
-    """Refuse to touch a folder a live run is writing; ``action`` names the act."""
+    """Refuse to touch a folder a live run is writing; ``action`` names the act.
+
+    The manifest may be of any schema (:func:`_running_owner_record`).
+    """
     manifest_path = Path(output_dir) / MANIFEST_NAME
     if not manifest_path.exists():
         return
-    owner = _live_owner(read_manifest(manifest_path))
+    record = _running_owner_record(manifest_path)
+    owner = None if record is None else _live_owner(record)
     if owner is not None:
         raise RunRefused(
             f"{output_dir} is being written by a run that is still alive "
@@ -1070,8 +1170,10 @@ def check_output_dir(
         CodeVersionChanged: the folder could be resumed, but its saved passes came
             from other code and ``allow_code_change`` is False. The refusal names
             the old and the new code.
-        RunRefused: the folder holds results a new run must not be mixed with. The
-            message names the folder, the reason and what resolves it.
+        RunRefused: the folder holds results a new run must not be mixed with,
+            including any run whose settings were recorded in another
+            :data:`SETTINGS_FORMAT`. The message names the folder, the reason and
+            what resolves it.
         ManifestError: the folder's manifest is damaged or of another schema.
     """
     output_dir = Path(output_dir)
@@ -1097,6 +1199,21 @@ def check_output_dir(
         )
     old = read_manifest(manifest_path)
     status = old["status"]
+    recorded = old["hashed_config"].get(SETTINGS_FORMAT_KEY)
+    if recorded != SETTINGS_FORMAT:
+        written_by = (
+            "an earlier version, which recorded no settings format"
+            if recorded is None
+            else f"settings format {recorded!r}, where this version uses "
+            f"{SETTINGS_FORMAT}"
+        )
+        raise RunRefused(
+            f"{output_dir} holds a {status} run recorded by {written_by}: settings "
+            "format changed in this version; start the run again. Its settings "
+            "cannot be compared with this run's, so it is neither resumed nor "
+            f"joined. Re-run with {_OVERWRITE_HINT} to replace it, or point "
+            "base_paths elsewhere."
+        )
     if old["config_hash"] != config_hash(payload):
         diffs = differing_keys(old["hashed_config"], payload)
         shown = "; ".join(diffs[:_MAX_KEYS_SHOWN])

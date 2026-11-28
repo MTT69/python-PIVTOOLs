@@ -23,15 +23,25 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fixtures.configs import CONFIG_FILE_NAME, config_document, make_refused_test_config
+from fixtures.refusals import issues_at_read
+
 from pivtools_core.config import Config
 from pivtools_core.image_handling.load_images import MaskError, load_mask_for_camera
 from pivtools_core.vector_loading import save_mask_to_mat
 
 CAM_SHAPES = {1: (64, 96), 2: (96, 64)}
 
+# One 32 px pass at 50 % overlap in both pipelines: the window fits both cameras.
+ONE_PASS = {"window_size": [[32, 32]], "overlap": [50], "runs": [1]}
 
-def _make_config(tmp_path: Path, masking: dict) -> Config:
-    """Two-camera standard TIFF rig, one pair per camera, with ``masking``."""
+
+def _rig_document(tmp_path: Path, masking: dict) -> dict:
+    """Write the rig's images and return its config document, with ``masking``.
+
+    Two cameras of standard TIFFs, one pair each. Every dataset is active
+    (``active_paths`` null), so a test that adds a second dataset runs it too.
+    """
     source = tmp_path / "source"
     base = tmp_path / "output"
     base.mkdir()
@@ -42,29 +52,45 @@ def _make_config(tmp_path: Path, masking: dict) -> Config:
             tifffile.imwrite(
                 folder / f"B00001_{frame}.tif", np.zeros((h, w), np.uint16)
             )
-    cfg = {
-        "paths": {
-            "source_paths": [str(source)],
-            "base_paths": [str(base)],
-            "camera_count": 2,
-            "camera_numbers": [1, 2],
-        },
-        "images": {
-            "num_images": 1,
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "image_type": "standard",
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "pairing_preset": "ab_format",
-            "vector_format": ["B%05d.mat"],
-        },
-        "instantaneous_piv": {"window_size": [[32, 32]], "overlap": [50]},
-        "masking": masking,
-    }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
+    return config_document(
+        {
+            "paths": {
+                "source_paths": [str(source)],
+                "base_paths": [str(base)],
+                "active_paths": None,
+                "camera_count": 2,
+                "camera_numbers": [1, 2],
+            },
+            "images": {
+                "num_images": 1,
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "image_type": "standard",
+                "start_index": 1,
+                "frame_stride": 0,
+                "pair_stride": 1,
+                "pairing_preset": "ab_format",
+                "vector_format": ["B%05d.mat"],
+            },
+            "instantaneous_piv": ONE_PASS,
+            "ensemble_piv": {**ONE_PASS, "type": ["std"]},
+            "masking": masking,
+        }
+    )
+
+
+def _config_from(tmp_path: Path, doc: dict) -> Config:
+    """Write ``doc`` as the rig's config.yaml, unchecked, and read it."""
+    config_path = tmp_path / CONFIG_FILE_NAME
+    config_path.write_text(
+        yaml.safe_dump(doc, default_flow_style=False, sort_keys=False),
+        encoding="utf-8",
+    )
     return Config(path=str(config_path))
+
+
+def _make_config(tmp_path: Path, masking: dict) -> Config:
+    """The two-camera standard TIFF rig, one pair per camera, with ``masking``."""
+    return _config_from(tmp_path, _rig_document(tmp_path, masking))
 
 
 def _save_mask(cfg: Config, camera: int, shape: tuple) -> Path:
@@ -198,26 +224,25 @@ def test_mask_log_lines_render(tmp_path, caplog):
 
 
 def test_an_unknown_masking_mode_is_refused(tmp_path):
-    cfg = _make_config(tmp_path, {"enabled": True, "mode": "polygon"})
-    with pytest.raises(
-        MaskError, match=r"masking\.mode 'polygon'.*'file', 'rectangular'"
-    ):
-        load_mask_for_camera(1, cfg)
+    """Refused when the config is read, naming the modes there are."""
+    path = make_refused_test_config(
+        tmp_path, {"masking": FILE_MASKING}, {"masking": {"mode": "polygon"}}
+    )
+    issues = issues_at_read(path)
+    assert [issue.path for issue in issues] == ["masking.mode"]
+    assert "'polygon' is not one of file, rectangular" in issues[0].message
 
 
 def test_the_removed_mask_threshold_key_is_refused(tmp_path):
-    """masking.mask_threshold was removed: a config naming it is refused at the
-    option checks a run makes first, and by the vector-mask build."""
-    from pivtools_core.image_handling.load_images import compute_vector_mask
-    from pivtools_core.validation import processing_option_findings
-
-    cfg = _make_config(tmp_path, {**FILE_MASKING, "mask_threshold": 0.01})
-    with pytest.raises(ValueError, match=r"masking\.mask_threshold was removed"):
-        cfg.validate_masking()
-    findings = processing_option_findings(cfg, ["instantaneous", "ensemble"])
-    assert sum("mask_threshold" in f for f in findings) == 2, findings
-    with pytest.raises(ValueError, match="mask_threshold"):
-        compute_vector_mask(np.zeros(CAM_SHAPES[1], bool), cfg, 1, ensemble=False)
+    """masking.mask_threshold was removed: a config naming it is refused when it is
+    read, saying how masking decides now."""
+    path = make_refused_test_config(
+        tmp_path, {"masking": FILE_MASKING}, {"masking": {"mask_threshold": 0.01}}
+    )
+    issues = issues_at_read(path)
+    assert [issue.path for issue in issues] == ["masking.mask_threshold"]
+    assert issues[0].message == "was removed"
+    assert "window centre" in issues[0].hint
 
 
 def test_a_vector_is_masked_only_when_its_window_centre_is_under_the_mask(tmp_path):
@@ -241,12 +266,13 @@ def test_single_mode_vector_mask_uses_image_coordinates(tmp_path):
     from pivtools_core.window_utils import compute_window_centers_single_mode
 
     cfg = _make_config(tmp_path, FILE_MASKING)
-    cfg.data["ensemble_piv"] = {
-        "window_size": [[8, 8]],
-        "overlap": [50],
-        "type": ["single"],
-        "sum_window": [16, 16],
-    }
+    cfg.data["ensemble_piv"].update(
+        window_size=[[8, 8]],
+        overlap=[50],
+        type=["single"],
+        sum_window=[16, 16],
+        sum_fitting_window=[16, 16],
+    )
     mask = np.zeros(CAM_SHAPES[1], bool)
     mask[:, :9] = True
     (vm,) = compute_vector_mask(mask, cfg, 1, ensemble=True)

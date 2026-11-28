@@ -27,6 +27,14 @@ from typing import (
 import numpy as np
 
 from ..calibration_settings import CALIBRATION_DIRNAME, SETTINGS_FILENAME
+from ..config_schema.spec import (
+    IMAGE_TYPE_CINE,
+    IMAGE_TYPE_LAVISION_IM7,
+    IMAGE_TYPE_LAVISION_SET,
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
+    PAIRING_AB_FORMAT,
+)
 
 if TYPE_CHECKING:
     from ..config import Config
@@ -37,7 +45,18 @@ if TYPE_CHECKING:
 # subfolder, an entry count instead of a file listing. Every other type
 # (standard rasters, .im7) is one file per frame or per instant, named per pair
 # by load_images.pair_file_names.
-CONTAINER_IMAGE_TYPES = ("lavision_set", "cine", "pivraw")
+CONTAINER_IMAGE_TYPES = (IMAGE_TYPE_LAVISION_SET, IMAGE_TYPE_CINE, IMAGE_TYPE_PIVRAW)
+
+# Image families: the kinds of image file told apart by extension
+# (``source_diagnosis.FAMILY_EXTS``), and the format a validation result says it
+# read (``format_detected``). A single-file container's family is named after
+# its image type.
+FAMILY_RASTER = "raster"
+FAMILY_SET = "set"
+FAMILY_IMS = "ims"
+FAMILY_IM7 = "im7"
+FAMILY_CINE = IMAGE_TYPE_CINE
+FAMILY_PIVRAW = IMAGE_TYPE_PIVRAW
 
 
 def format_to_glob(fmt: str) -> str:
@@ -46,6 +65,31 @@ def format_to_glob(fmt: str) -> str:
     Replaces any %Nd format specifier (%d, %02d, %03d, %05d, etc.) with *.
     """
     return re.sub(r"%\d*d", "*", fmt)
+
+
+def is_fixed_pattern(pattern: str) -> bool:
+    """True when a standard raster pattern names one fixed file: no ``%`` field.
+
+    Such a file is read as its frame (A or B) of every pair, as the reference
+    image of background-oriented schlieren is. A blank pattern names no file.
+    """
+    return bool(pattern.strip()) and "%" not in pattern
+
+
+def numbered_pattern(image_type: str, formats: Sequence[str]) -> str:
+    """The numbered pattern: the ``images.image_format`` pattern that numbers the images.
+
+    Frame A's pattern, unless a standard A/B pair holds frame A fixed
+    (:func:`is_fixed_pattern`), when it is frame B's. The images are counted,
+    and their start index read, with it.
+    """
+    if (
+        image_type == IMAGE_TYPE_STANDARD
+        and len(formats) == 2
+        and is_fixed_pattern(formats[0])
+    ):
+        return formats[1]
+    return formats[0]
 
 
 # Quote characters a pasted path may be wrapped in (one matching pair is removed).
@@ -69,21 +113,21 @@ def normalise_source_path(raw: str) -> str:
 def infer_image_type(image_format: str) -> str:
     """Infer the image type from a format string's extension.
 
-    Standalone twin of ``Config._detect_image_type`` for callers that hold a format
-    string but not a ``Config`` (e.g. the calibration CLI, which takes ``--source`` /
-    ``--image-format`` directly). Returns one of ``standard``, ``cine``,
+    For callers that hold a format string but not a ``Config`` (e.g. the
+    calibration CLI, which takes ``--source`` / ``--image-format`` directly); a
+    config names its type in ``images.image_type``. Returns one of ``standard``, ``cine``,
     ``pivraw``, ``lavision_set``, ``lavision_im7``.
     """
     fmt = (image_format or "").lower()
     if ".cine" in fmt:
-        return "cine"
+        return IMAGE_TYPE_CINE
     if ".pivraw" in fmt:
-        return "pivraw"
+        return IMAGE_TYPE_PIVRAW
     if ".set" in fmt or ".ims" in fmt:
-        return "lavision_set"
+        return IMAGE_TYPE_LAVISION_SET
     if ".im7" in fmt:
-        return "lavision_im7"
-    return "standard"
+        return IMAGE_TYPE_LAVISION_IM7
+    return IMAGE_TYPE_STANDARD
 
 
 # Extensions of the "standard" raster image family. The single source of truth for
@@ -140,7 +184,7 @@ def camera_subfolder_name(
     """
     if image_type in CONTAINER_IMAGE_TYPES:
         return ""
-    if image_type == "lavision_im7" and not use_camera_subfolders:
+    if image_type == IMAGE_TYPE_LAVISION_IM7 and not use_camera_subfolders:
         return ""
     if camera_count == 1:
         return ""
@@ -279,18 +323,18 @@ def resolve_file_path(
     # Apply zero-based indexing if needed
     file_idx = frame_idx - 1 if zero_based_indexing else frame_idx
 
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # For .set files, camera_path IS the .set file - return directly
         # (format_pattern is ignored as source_path contains the full file path)
         return camera_path
 
-    elif image_type in ("cine", "pivraw"):
+    elif image_type in (IMAGE_TYPE_CINE, IMAGE_TYPE_PIVRAW):
         # .cine / .pivraw files: pattern uses camera number
         if "%" in format_pattern:
             return camera_path / (format_pattern % camera)
         return camera_path / format_pattern
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         # .im7 files: pattern uses frame index
         if "%" in format_pattern:
             return camera_path / (format_pattern % file_idx)
@@ -371,7 +415,7 @@ class PatternSuggestion(NamedTuple):
     reason: Optional[str]
 
 
-def _split_digit_runs(stem: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
+def split_digit_runs(stem: str) -> Tuple[Tuple[str, ...], Tuple[str, ...]]:
     """Split a filename stem into its non-digit skeleton and its digit runs.
 
     ``"run3_img0001_cam1"`` -> ``(("run", "_img", "_cam", ""), ("3", "0001", "1"))``.
@@ -393,7 +437,7 @@ def _run_placeholder(values: List[str]) -> str:
     return "%d"
 
 
-def _suggest_pattern(
+def suggest_pattern(
     sample_files: List[str], forced_ext: Optional[str] = None
 ) -> PatternSuggestion:
     """Suggest a filename pattern from a folder's sample filenames.
@@ -422,10 +466,10 @@ def _suggest_pattern(
         The pattern, or the reason no pattern could be suggested.
     """
     if not sample_files:
-        raise ValueError("_suggest_pattern needs at least one filename")
+        raise ValueError("suggest_pattern needs at least one filename")
     names = sorted(sample_files)
     first = Path(names[0])
-    skeleton, first_runs = _split_digit_runs(first.stem)
+    skeleton, first_runs = split_digit_runs(first.stem)
     ext = forced_ext or first.suffix.lstrip(".")
 
     if not first_runs:
@@ -434,7 +478,7 @@ def _suggest_pattern(
     group: List[Tuple[str, ...]] = []
     for name in names:
         path = Path(name)
-        name_skeleton, runs = _split_digit_runs(path.stem)
+        name_skeleton, runs = split_digit_runs(path.stem)
         if name_skeleton == skeleton and path.suffix == first.suffix:
             group.append(runs)
 
@@ -463,7 +507,7 @@ def _suggest_pattern(
     return PatternSuggestion(f"{''.join(pieces)}{suffix}", None)
 
 
-def _detect_ab_pair_pattern(
+def detect_ab_pair_pattern(
     sample_files: List[str], forced_ext: Optional[str] = None
 ) -> Optional[Dict[str, Any]]:
     """Detect if files follow A/B naming convention and suggest both patterns.
@@ -510,8 +554,8 @@ def _detect_ab_pair_pattern(
 
     # Suggest each role's pattern from that role's files; the _A/_B suffix is
     # non-digit skeleton text, so it is preserved.
-    pattern_a = _suggest_pattern(a_files, forced_ext).pattern
-    pattern_b = _suggest_pattern(b_files, forced_ext).pattern
+    pattern_a = suggest_pattern(a_files, forced_ext).pattern
+    pattern_b = suggest_pattern(b_files, forced_ext).pattern
     if pattern_a is None or pattern_b is None:
         # No frame index identifiable; the caller's single-pattern suggestion
         # reports why.
@@ -528,15 +572,15 @@ def _detect_ab_pair_pattern(
     return {
         "pattern_a": pattern_a,
         "pattern_b": pattern_b,
-        "mode": "ab_format",
+        "mode": PAIRING_AB_FORMAT,
     }
 
 
 _PRINTF_INT = re.compile(r"%(0?)(\d*)d")
 
 
-def _pattern_to_regex(pattern: str) -> Optional["re.Pattern[str]"]:
-    """Compile a single-placeholder printf pattern into a filename regex.
+def pattern_to_regex(pattern: str) -> Optional["re.Pattern[str]"]:
+    r"""Compile a single-placeholder printf pattern into a filename regex.
 
     ``"B%05d_A.tif"`` -> ``^B(\d{5,})_A\.tif$``; ``%d`` -> ``(\d+)``. A number
     wider than the pad width still formats wider, hence the open upper bound.
@@ -567,7 +611,7 @@ def detect_start_index(sample_files: List[str], pattern: str) -> Optional[int]:
 
     Returns None when the pattern has no single placeholder or nothing matches.
     """
-    regex = _pattern_to_regex(pattern)
+    regex = pattern_to_regex(pattern)
     if regex is None:
         return None
     indices = [int(m.group(1)) for m in map(regex.match, sample_files) if m]
@@ -809,7 +853,9 @@ def validate_images_generic(
         - first_image_preview: str - Base64 PNG of first image (if valid)
         - image_size: tuple - (width, height) of images
         - sample_files: list - Sample of matching filenames
-        - format_detected: str - Detected file format
+        - format_detected: str - The image family read (``FAMILY_SET``,
+          ``FAMILY_IM7``, ``FAMILY_CINE``, ``FAMILY_PIVRAW``), or a raster's
+          file extension without its dot
         - error: str or None - Error message if validation failed
         - read_error: str or None - Why a container file that EXISTS would not
           decode. Callers that build their own message must check this: a status
@@ -906,7 +952,7 @@ def _validate_core(
         "pivraw_alignment": None,
     }
 
-    if image_type == "pivraw" and not calibration and pair_strides is None:
+    if image_type == IMAGE_TYPE_PIVRAW and not calibration and pair_strides is None:
         raise ValueError(
             "pair_strides is required to validate a .pivraw source for PIV: the "
             "run is paired by trigger with the config's frame and pair strides"
@@ -925,7 +971,7 @@ def _validate_core(
         # Still provide suggestions from files in directory
         if camera_path.exists() and camera_path.is_dir():
             all_images = []
-            if image_type == "lavision_im7":
+            if image_type == IMAGE_TYPE_LAVISION_IM7:
                 all_images = glob_images(camera_path, "*.im7")
             else:
                 all_images.extend(_raster_images(camera_path))
@@ -936,7 +982,7 @@ def _validate_core(
         return result
 
     # Handle container formats
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # For .set files, camera_path IS the .set file itself
         set_file = camera_path
         if not set_file.exists():
@@ -953,7 +999,7 @@ def _validate_core(
             result["error"] = f"Expected .set file but got: {set_file}"
             return result
 
-        result["format_detected"] = "set"
+        result["format_detected"] = FAMILY_SET
         result["sample_files"] = [set_file.name]
 
         # Get entry count from .set file (opens file briefly, no pixel decode).
@@ -1005,7 +1051,7 @@ def _validate_core(
         result["error"] = f"Camera path does not exist: {camera_path}"
         return result
 
-    if image_type == "cine":
+    if image_type == IMAGE_TYPE_CINE:
         if "%" in image_format:
             cine_filename = image_format % camera
         else:
@@ -1029,7 +1075,7 @@ def _validate_core(
             result["read_error"] = mismatch
             return result
 
-        result["format_detected"] = "cine"
+        result["format_detected"] = FAMILY_CINE
         result["sample_files"] = [cine_filename]
 
         # A header whose frame count cannot be read fails validation visibly.
@@ -1058,7 +1104,7 @@ def _validate_core(
 
         return result
 
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         if "%" in image_format:
             pivraw_filename = image_format % camera
         else:
@@ -1080,7 +1126,7 @@ def _validate_core(
             result["read_error"] = mismatch
             return result
 
-        result["format_detected"] = "pivraw"
+        result["format_detected"] = FAMILY_PIVRAW
         result["sample_files"] = [pivraw_filename]
 
         # A sidecar whose frame count cannot be read (missing field, wrong
@@ -1148,7 +1194,7 @@ def _validate_core(
 
         return result
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         # Count .im7 files in directory
         pattern = format_to_glob(image_format)
         matching_files = sorted(glob_images(camera_path, pattern))
@@ -1173,7 +1219,7 @@ def _validate_core(
 
         result["found_count"] = len(matching_files)
         result["sample_files"] = [f.name for f in matching_files[:5]]
-        result["format_detected"] = "im7"
+        result["format_detected"] = FAMILY_IM7
 
         start_hint = (
             _validate_file_listing(
@@ -1328,7 +1374,7 @@ def _append_folder_contents(error_msg: str, folder_path: Path) -> str:
     return error_msg
 
 
-def _suggest_pattern_for_role(
+def suggest_pattern_for_role(
     sample_files: List[str],
     role: Optional[str] = None,
     forced_ext: Optional[str] = None,
@@ -1350,7 +1396,7 @@ def _suggest_pattern_for_role(
         The suggested pattern, or the reason none could be made.
     """
     if not sample_files:
-        raise ValueError("_suggest_pattern_for_role needs at least one filename")
+        raise ValueError("suggest_pattern_for_role needs at least one filename")
 
     candidates = sample_files
 
@@ -1373,7 +1419,7 @@ def _suggest_pattern_for_role(
 
         if opposite_files:
             # Generate pattern from opposite role, then transform A<->B
-            opposite = _suggest_pattern(opposite_files, forced_ext)
+            opposite = suggest_pattern(opposite_files, forced_ext)
             if opposite.pattern is None:
                 return opposite
             if role == "A":
@@ -1399,7 +1445,7 @@ def _suggest_pattern_for_role(
         # No A/B files at all - fall back to first file (non-A/B naming)
         candidates = sample_files
 
-    return _suggest_pattern(candidates, forced_ext)
+    return suggest_pattern(candidates, forced_ext)
 
 
 def _single_pattern_reason_or_suggestion(
@@ -1412,7 +1458,7 @@ def _single_pattern_reason_or_suggestion(
     """Offer the role-aware pattern for ``patterns[index]``, or fold why there is none."""
     from .source_diagnosis import role_pattern_suggestion
 
-    reason = _suggest_pattern_for_role(names, role).reason
+    reason = suggest_pattern_for_role(names, role).reason
     if reason is not None:
         _append_error(result, reason)
         return
@@ -1486,7 +1532,7 @@ def validate_single_pattern(
         # Still provide suggestions from files in directory
         if camera_path.exists() and camera_path.is_dir():
             all_images = []
-            if image_type == "lavision_im7":
+            if image_type == IMAGE_TYPE_LAVISION_IM7:
                 all_images = glob_images(camera_path, "*.im7")
             else:
                 all_images.extend(_raster_images(camera_path))
@@ -1529,7 +1575,7 @@ def validate_single_pattern(
 
     # Find all image files (for suggestions)
     all_images = []
-    if image_type == "lavision_im7":
+    if image_type == IMAGE_TYPE_LAVISION_IM7:
         all_images = glob_images(camera_path, "*.im7")
     else:
         all_images.extend(_raster_images(camera_path))

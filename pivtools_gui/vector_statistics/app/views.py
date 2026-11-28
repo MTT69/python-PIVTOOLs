@@ -13,13 +13,21 @@ from flask import Blueprint, jsonify, request
 from loguru import logger
 
 from pivtools_core.config import PairingStrideError, get_config, reload_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 
 from ...services.job_manager import job_manager
 from ..instantaneous_statistics import VectorStatisticsProcessor
 
 statistics_bp = Blueprint("statistics", __name__)
+
+
+gate_blueprint(statistics_bp, lambda: get_config())
 
 
 @statistics_bp.route("/statistics/constraints", methods=["GET"])
@@ -96,7 +104,9 @@ def calculate_statistics():
         requested_statistics: list of statistic names (optional, persisted to config)
 
     Returns:
-        JSON with parent_job_id, sub_jobs list, status
+        JSON with parent_job_id, sub_jobs list, status. 400 naming the allowed
+        names when requested_statistics is not a list or holds a name no
+        statistic has; nothing is saved then.
     """
     data = request.get_json() or {}
     logger.info(f"Received statistics calculation request: {data}")
@@ -105,6 +115,32 @@ def calculate_statistics():
     type_name = data.get("type_name", "instantaneous")
     requested_statistics = data.get("requested_statistics", None)
     source_endpoint = data.get("source_endpoint", "regular")
+
+    # A name the processor does not know would be computed by nothing; refused
+    # before anything is saved or started.
+    if requested_statistics is not None:
+        if not isinstance(requested_statistics, list):
+            return (
+                jsonify(
+                    {
+                        "error": "requested_statistics must be a list of statistic "
+                        f"names, got {requested_statistics!r}"
+                    }
+                ),
+                400,
+            )
+        known = tuple(VectorStatisticsProcessor.VALID_STATISTICS)
+        unknown = sorted({str(n) for n in requested_statistics if n not in known})
+        if unknown:
+            return (
+                jsonify(
+                    {
+                        "error": f"Unknown statistics: {', '.join(unknown)}. "
+                        f"Allowed: {', '.join(known)}"
+                    }
+                ),
+                400,
+            )
 
     # Uncalibrated runs compute the correlation-quality diagnostics and nothing
     # else — the quality channels exist in no other tree, and a flow statistic
@@ -159,7 +195,7 @@ def calculate_statistics():
             enabled_methods = {}
             for stat_name in known_stats:
                 enabled_methods[stat_name] = stat_name in requested_statistics
-            cfg.data.setdefault("statistics", {})["enabled_methods"] = enabled_methods
+            cfg.data["statistics"]["enabled_methods"] = enabled_methods
             cfg.save()
             reload_config()
             cfg = get_config()
@@ -387,6 +423,8 @@ def calculate_statistics():
         # A .pivraw run the reader refuses, or strides the image type cannot
         # be read with: the message names the cause and the fix.
         return jsonify({"error": str(e)}), 400
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.error(f"Error starting statistics calculation: {e}", exc_info=True)
         return jsonify({"error": str(e)}), 500
@@ -465,6 +503,7 @@ def _run_statistics_job(
 
 
 @statistics_bp.route("/statistics/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def get_statistics_status(job_id):
     """Get statistics calculation job status."""
     job_data = job_manager.get_job(job_id)

@@ -8,9 +8,19 @@ downstream sees the lower-case name. A removed name is refused whatever its case
 from pathlib import Path
 
 import pytest
-import yaml
+from fixtures.configs import make_refused_test_config, make_test_config
+from fixtures.refusals import issues_at_read
 
 from pivtools_core.config import Config
+from pivtools_core.config_schema import Issue, defaults_for
+
+
+def _entry(kind: str, name: str) -> dict:
+    """A complete new outlier, infill or filter entry whose name is written ``name``."""
+    entry = defaults_for(kind, name)
+    entry["method" if kind == "infill" else "type"] = name
+    return entry
+
 
 # Every enumerated option, written in mixed case, with the value its Config
 # property returns once read.
@@ -25,6 +35,7 @@ MIXED_CASE_CONFIG = {
     "ensemble_piv": {
         "window_size": [[32, 32], [16, 16]],
         "overlap": [50],
+        "runs": [1, 2],
         "window_type": "Square",
         "image_warp_interpolation": "Cubic",
         "background_subtraction_method": "Correlation+Window_Mean",
@@ -41,12 +52,12 @@ MIXED_CASE_CONFIG = {
         "final_pass": {"method": "Harmonic"},
     },
     "ensemble_infilling": {
-        "mid_pass": {"method": "KNN"},
-        "final_pass": {"method": "Griddata_Linear"},
+        "mid_pass": _entry("infill", "KNN"),
+        "final_pass": _entry("infill", "Griddata_Linear"),
     },
-    "filters": [{"type": "Gaussian", "size": [7, 7]}, {"type": "POD"}],
-    "outlier_detection": {"methods": [{"type": "Median_2D", "threshold": 2}]},
-    "ensemble_outlier_detection": {"methods": [{"type": "Sigma"}]},
+    "filters": [_entry("filter", "Gaussian"), _entry("filter", "POD")],
+    "outlier_detection": {"methods": [_entry("outlier", "Median_2D")]},
+    "ensemble_outlier_detection": {"methods": [_entry("outlier", "Sigma")]},
 }
 
 EXPECTED = {
@@ -70,10 +81,19 @@ EXPECTED = {
 }
 
 
-def _write(tmp_path: Path, data: dict) -> Config:
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(data), encoding="utf-8")
-    return Config(str(path))
+def _write(tmp_path: Path, overrides: dict) -> Config:
+    """The template config with ``overrides``, read back."""
+    return Config(str(make_test_config(tmp_path, overrides)))
+
+
+def _refused_at_read(tmp_path: Path, keys: tuple, value: str) -> Issue:
+    """The one issue of the template config with ``value`` at ``keys``, read."""
+    refused: dict = {keys[-1]: value}
+    for key in reversed(keys[:-1]):
+        refused = {key: refused}
+    issues = issues_at_read(make_refused_test_config(tmp_path, None, refused))
+    assert [issue.path for issue in issues] == [".".join(keys)]
+    return issues[0]
 
 
 @pytest.fixture
@@ -112,32 +132,26 @@ def test_free_text_values_keep_their_case(tmp_path):
     assert cfg.video_cmap == "RdBu_r"
 
 
+# The hint is the removal's own reason, so a match proves the mixed-case value was
+# recognised as the removed name rather than refused as an unknown word.
 @pytest.mark.parametrize(
-    ("section", "key", "value", "prop"),
+    ("section", "key", "value", "hint"),
     [
-        ("instantaneous_piv", "window_type", "Blackman", "window_type"),
-        ("ensemble_piv", "window_type", "GaussianTop", "ensemble_window_type"),
-        (
-            "instantaneous_piv",
-            "image_warp_interpolation",
-            "Lanczos",
-            "instantaneous_image_warp_interpolation",
-        ),
+        ("instantaneous_piv", "window_type", "Blackman", "removed:"),
+        ("ensemble_piv", "window_type", "GaussianTop", "removed:"),
+        ("instantaneous_piv", "image_warp_interpolation", "Lanczos", "'lanczos3'"),
     ],
 )
-def test_removed_name_is_refused_in_any_case(tmp_path, section, key, value, prop):
-    data = {section: {key: value}}
-    if section == "ensemble_piv":
-        data[section].update(window_size=[[32, 32]], overlap=[50])
-    cfg = _write(tmp_path, data)
-    with pytest.raises(ValueError, match=f"{section}.{key} '{value.lower()}'"):
-        getattr(cfg, prop)
+def test_removed_name_is_refused_in_any_case(tmp_path, section, key, value, hint):
+    issue = _refused_at_read(tmp_path, (section, key), value)
+    assert hint in issue.hint
 
 
 def test_removed_infill_name_is_refused_in_any_case(tmp_path):
-    cfg = _write(tmp_path, {"infilling": {"final_pass": {"method": "BiHarmonic"}}})
-    with pytest.raises(ValueError, match="infilling.final_pass.method 'biharmonic'"):
-        cfg.infilling_final_pass
+    issue = _refused_at_read(
+        tmp_path, ("infilling", "final_pass", "method"), "BiHarmonic"
+    )
+    assert "removed:" in issue.hint and "'harmonic'" in issue.hint
 
 
 @pytest.mark.parametrize(
@@ -147,11 +161,14 @@ def test_removed_infill_name_is_refused_in_any_case(tmp_path):
         ("LaVision_Set", "lavision_set", True),
         ("PIVRAW", "pivraw", True),
         ("Standard", "standard", False),
+        ("LaVision_IM7", "lavision_im7", False),
     ],
 )
 def test_image_type_reads_as_lower_case(tmp_path, written, read, container):
+    """The image type alone decides a container. An .im7 is one file per
+    timestamp, so not a container, whether or not its pattern holds a ``%``."""
     cfg = _write(
-        tmp_path, {"images": {"image_type": written, "image_format": ["run.x"]}}
+        tmp_path, {"images": {"image_type": written, "image_format": ["B%05d.x"]}}
     )
     assert cfg.image_type == read
     assert cfg.is_container_format is container

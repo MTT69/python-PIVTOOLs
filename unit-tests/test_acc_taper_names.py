@@ -15,6 +15,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import tifffile
+import yaml
 from accuracy_fields import template_config
 
 pytestmark = pytest.mark.accuracy
@@ -25,6 +26,11 @@ FRAME_SIDE_PX = 256
 
 
 def _config(tmp_path, section, name):
+    """A template config whose only problem is ``section.window_type = name``.
+
+    The template helper refuses a bad name, so the valid config is written first
+    and the name is set in the file after.
+    """
     from pivtools_core.config import Config
 
     src = tmp_path / "src"
@@ -32,7 +38,10 @@ def _config(tmp_path, section, name):
     blank = np.zeros((FRAME_SIDE_PX, FRAME_SIDE_PX), np.uint16)
     tifffile.imwrite(src / "B00001_A.tif", blank)
     tifffile.imwrite(src / "B00001_B.tif", blank)
-    path = template_config(tmp_path, src, 1, {section: {"window_type": name}})
+    path = template_config(tmp_path, src, 1)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc[section]["window_type"] = name
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     return Config(path=str(path))
 
 

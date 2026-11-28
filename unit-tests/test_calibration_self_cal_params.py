@@ -17,7 +17,17 @@ from test_calibration_self_cal import (  # noqa: E402  (sibling-test reuse, as e
 )
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core.config import CalibrationSourceError
 from pivtools_gui.calibration import self_cal as SC
+
+
+class _NoSourceConfig:
+    """A config with no calibration source: the routes take theirs from the request."""
+
+    calibration: dict = {}
+
+    def get_calibration_source(self, idx):
+        raise CalibrationSourceError("No calibration source set yet.")
 
 
 @pytest.fixture
@@ -29,7 +39,7 @@ def client(tmp_path, monkeypatch):
         lambda get: (tmp_path, 1, 2, "dotboard", tmp_path / "model", tmp_path / "fig"),
     )
     monkeypatch.setattr(V.rec, "load_stereo", lambda *a, **k: record)
-    monkeypatch.setattr(V, "get_config", lambda: None)
+    monkeypatch.setattr(V, "get_config", lambda: _NoSourceConfig())
     monkeypatch.setattr(V, "_model_type_arg", lambda *a, **k: None)
 
     def _no_job(*a, **k):

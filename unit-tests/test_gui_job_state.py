@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from fixtures.configs import config_document
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -150,10 +151,18 @@ def rig(tmp_path: Path, monkeypatch: Any):
 
     monkeypatch.delenv(ACTIVE_PATHS_ENV, raising=False)
     cfg = _two_dataset_rig(tmp_path, NO_MASKING)
-    cfg.data["ensemble_piv"] = {
-        "window_size": [[32, 32], [16, 16], [16, 16]],
-        "overlap": [50],
-    }
+    # Three passes; the type and saved pass are the ones Config assumes when they
+    # are absent (standard ensemble, save the last pass).
+    cfg.data["ensemble_piv"] = config_document(
+        {
+            "ensemble_piv": {
+                "window_size": [[32, 32], [16, 16], [16, 16]],
+                "overlap": [50],
+                "type": ["std", "std", "std"],
+                "runs": [3],
+            }
+        }
+    )["ensemble_piv"]
     monkeypatch.setattr(gui_app, "get_config", lambda *a, **k: cfg)
     gui_app._uncalibrated_count_cache.clear()
     app = Flask(__name__)

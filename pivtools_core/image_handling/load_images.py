@@ -9,10 +9,22 @@ import dask.array as da
 import numpy as np
 
 from ..config import Config
+from ..config_schema.spec import (
+    IMAGE_TYPE_CINE,
+    IMAGE_TYPE_LAVISION_IM7,
+    IMAGE_TYPE_LAVISION_SET,
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
+)
 from ..run_errors import BlankPairError
 from ..vector_loading import read_mask_from_mat
 from ..window_utils import compute_window_centers, compute_window_centers_single_mode
-from .path_utils import CONTAINER_IMAGE_TYPES, camera_path_for
+from .path_utils import (
+    CONTAINER_IMAGE_TYPES,
+    camera_path_for,
+    is_fixed_pattern,
+    numbered_pattern,
+)
 
 # Import all readers to register them
 from .readers import get_reader
@@ -99,7 +111,7 @@ def read_single_frame(
         if not file_path.exists():
             raise FileNotFoundError(f"Image file not found: {file_path}")
 
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # .set container: every camera's frame streams live in one container.
         # Which streams a camera owns comes from the shape-based split
         # (camera_streams), not from a positional stride; a single frame is the
@@ -116,7 +128,7 @@ def read_single_frame(
         stream_idx = camera_streams(file_path, camera, num_cameras, pair=False)[0]
         return read_set_frame(file_path, entry_no=frame_idx, frame_idx=stream_idx)
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         # .im7 file: may contain single frame or A+B pair
         img = read_image(
             str(file_path),
@@ -129,7 +141,7 @@ def read_single_frame(
             img = img[0]
         return img
 
-    elif image_type == "cine":
+    elif image_type == IMAGE_TYPE_CINE:
         # .cine video container: frames extracted by index. ``frame_idx`` is the
         # 1-based user-facing frame number and the reader translates it through
         # FirstImageNo; as with .set there are no filenames, so
@@ -138,7 +150,7 @@ def read_single_frame(
 
         return read_cine_single(str(file_path), idx=frame_idx)
 
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         # .pivraw run container: ``frame_idx`` is the 1-based frame number in
         # the file (A and B frames of a double-frame run counted separately).
         from .readers.pivraw_reader import read_pivraw_single
@@ -236,6 +248,110 @@ def is_colour_pair(pair: np.ndarray) -> bool:
     return pair.ndim == 4 and pair.shape[-1] in (3, 4)
 
 
+class ImageFormatError(ValueError):
+    """An ``images.image_format`` the per-frame naming rule cannot name files with.
+
+    The message names the key, the patterns and what to change.
+    """
+
+
+# The two frames of a pair, in the order of an A/B ``images.image_format``.
+_FRAME_ROLES = ("A", "B")
+
+
+def _numbered_name(pattern: str, index: int) -> str:
+    """``pattern`` filled with frame ``index``; refused unless it holds one field."""
+    try:
+        return pattern % index
+    except (TypeError, ValueError) as e:
+        # Python %-formatting refuses no field, two fields or a malformed one.
+        raise ImageFormatError(
+            f"images.image_format pattern {pattern!r} must hold exactly one "
+            f"frame-number field such as %05d to name the frame files ({e})."
+        ) from e
+
+
+def _standard_name(pattern: str, index: int) -> str:
+    """A standard raster's frame name: the fixed file itself, or ``pattern`` filled."""
+    return pattern if is_fixed_pattern(pattern) else _numbered_name(pattern, index)
+
+
+def _require_a_pair_to_form(formats: Tuple[str, ...]) -> None:
+    """Refuse standard patterns whose every pair would read one image twice or two fixed images."""
+    if len(formats) == 2 and all(is_fixed_pattern(p) for p in formats):
+        raise ImageFormatError(
+            f"images.image_format {list(formats)}: both frames name one fixed "
+            "file: every pair would be the same image. Give frame A or frame B "
+            "a frame-number field such as %05d."
+        )
+    if len(formats) == 1 and is_fixed_pattern(formats[0]):
+        raise ImageFormatError(
+            f"images.image_format {list(formats)} names one fixed file for both "
+            "frames, so there is no pair to form. Add a frame-number field such "
+            "as %05d, or give frame A and frame B a pattern each to hold one of "
+            "them fixed."
+        )
+
+
+def fixed_frame_files(config: Config) -> Tuple[Tuple[str, str], ...]:
+    """The fixed frames of a standard A/B config: ``(frame, file name)`` per fixed pattern.
+
+    A pattern with no ``%`` field names one file read as that frame (``"A"`` or
+    ``"B"``) of every pair, such as the reference image of background-oriented
+    schlieren. Empty for every other image type and for numbered patterns.
+
+    Raises:
+        ImageFormatError: Both patterns fixed, or a single pattern with no
+            field (:func:`pair_file_names` refuses the same).
+    """
+    if config.image_type != IMAGE_TYPE_STANDARD:
+        return ()
+    formats = config.image_format
+    _require_a_pair_to_form(formats)
+    if len(formats) != 2:
+        return ()
+    return tuple(
+        (role, pattern)
+        for role, pattern in zip(_FRAME_ROLES, formats, strict=True)
+        if is_fixed_pattern(pattern)
+    )
+
+
+def missing_fixed_frame_files(
+    config: Config, camera_path: Path
+) -> Tuple[Tuple[str, str], ...]:
+    """The fixed frames (:func:`fixed_frame_files`) whose file is not in ``camera_path``.
+
+    Every pair reads a fixed frame's file, so while one is missing no pair of
+    that folder can be read. Looked up with ``Path.is_file``, which follows the
+    filesystem's own case rule, as opening the file does.
+
+    Raises:
+        ImageFormatError: As :func:`fixed_frame_files`.
+    """
+    return tuple(
+        (frame, name)
+        for frame, name in fixed_frame_files(config)
+        if not (camera_path / name).is_file()
+    )
+
+
+def checked_numbered_pattern(config: Config) -> str:
+    """The config's numbered pattern (``path_utils.numbered_pattern``), once it can form a pair.
+
+    Standard patterns are first refused, as :func:`pair_file_names` refuses
+    them, when both frames are fixed or a single pattern is fixed: neither has
+    a numbered pattern to count the images with.
+
+    Raises:
+        ImageFormatError: Both patterns fixed, or a single pattern with no
+            field.
+    """
+    if config.image_type == IMAGE_TYPE_STANDARD:
+        _require_a_pair_to_form(config.image_format)
+    return numbered_pattern(config.image_type, config.image_format)
+
+
 def pair_file_names(
     config: Config, frame_a_idx: int, frame_b_idx: int
 ) -> Tuple[str, ...]:
@@ -246,10 +362,13 @@ def pair_file_names(
     before a run starts, so the two cannot disagree.
 
     - Standard rasters with two patterns (A/B): frame A's name from the A
-      pattern, frame B's from the B pattern.
+      pattern, frame B's from the B pattern. A pattern with no ``%`` field is
+      a fixed file, read as that frame of every pair (one of the two at most).
     - Standard rasters with one pattern: both frames from it.
     - ``.im7`` with ``frame_stride`` > 0: one file per frame, both named.
     - ``.im7`` pre-paired: one file holding A and B, named once.
+
+    Every numbered pattern holds exactly one frame-number field.
 
     Args:
         config: Configuration object (``image_type``, ``image_format``,
@@ -263,6 +382,8 @@ def pair_file_names(
     Raises:
         ValueError: For a container image type (``.set``, ``.cine``,
             ``.pivraw``), which has no per-frame files.
+        ImageFormatError: A numbered pattern without exactly one field, both
+            standard patterns fixed, or a single standard pattern fixed.
     """
     image_type = config.image_type
     formats = config.image_format
@@ -271,13 +392,17 @@ def pair_file_names(
             f"image type {image_type!r} is read from a container, not from "
             "per-frame files, so a pair has no file names."
         )
-    if image_type == "lavision_im7":
+    if image_type == IMAGE_TYPE_LAVISION_IM7:
+        name_a = _numbered_name(formats[0], frame_a_idx)
         if config.time_resolved:
-            return (formats[0] % frame_a_idx, formats[0] % frame_b_idx)
-        return (formats[0] % frame_a_idx,)
-    if len(formats) == 2:
-        return (formats[0] % frame_a_idx, formats[1] % frame_b_idx)
-    return (formats[0] % frame_a_idx, formats[0] % frame_b_idx)
+            return (name_a, _numbered_name(formats[0], frame_b_idx))
+        return (name_a,)
+    _require_a_pair_to_form(formats)
+    pattern_b = formats[1] if len(formats) == 2 else formats[0]
+    return (
+        _standard_name(formats[0], frame_a_idx),
+        _standard_name(pattern_b, frame_b_idx),
+    )
 
 
 def read_pair(
@@ -352,7 +477,7 @@ def read_pair(
     )
 
     # Handle container formats (single file contains multiple frames/cameras)
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # For .set files, camera_path IS the .set file itself
         # (source_path is the full path to the .set file)
         set_file_path = camera_path
@@ -402,7 +527,7 @@ def read_pair(
                 read_set_pair(set_file_path, streams, frame_a_idx, out=out), out
             )
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         from .readers.im7_reader import read_im7_camera
 
         # Check if single-camera or multi-camera IM7 files
@@ -454,7 +579,7 @@ def read_pair(
                     out,
                 )
 
-    elif image_type == "cine":
+    elif image_type == IMAGE_TYPE_CINE:
         from .readers.cine_reader import read_cine_pair
 
         # .cine: one video file per camera, frames A and B as the strides ask.
@@ -467,7 +592,7 @@ def read_pair(
             out,
         )
 
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         from .readers.pivraw_reader import read_pivraw_pair
 
         # .pivraw: one run container per camera. The pair's file frames on this
@@ -499,16 +624,18 @@ def read_pair(
         )
         frame_a = future_a.result()
         frame_b = future_b.result()
-        if out is None:
-            return np.stack([frame_a, frame_b], axis=0)
 
-        # Explicit shape checks before np.copyto: it broadcasts silently.
+        # Named before np.stack (whose message names no file) and np.copyto
+        # (which broadcasts silently). A fixed frame cropped unlike the
+        # recording fails here.
         what = f"read_pair camera {camera} pair {idx} ({file_a.name}, {file_b.name})"
         if frame_b.shape != frame_a.shape:
             raise ValueError(
                 f"{what}: frames A and B have different shapes {frame_a.shape} "
                 f"and {frame_b.shape}."
             )
+        if out is None:
+            return np.stack([frame_a, frame_b], axis=0)
         check_out(out, (2,) + tuple(frame_a.shape), what)
         np.copyto(out[0], frame_a)
         np.copyto(out[1], frame_b)
@@ -552,7 +679,7 @@ def _frame_location(
     """
     index = frame_indices[0] if frame == "A" else frame_indices[1]
     image_type = config.image_type
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         return f"{camera_path} entry {index}"
     if image_type in CONTAINER_IMAGE_TYPES:
         return f"{camera_path / (config.image_format[0] % camera)} frame {index}"
@@ -848,10 +975,6 @@ def create_rectangular_mask(config: Config, camera: int) -> np.ndarray:
 
     Raises
     ------
-    MaskingConfigError
-        ``masking.rectangular`` is missing, a side is missing, or a margin is
-        not a whole number of pixels, 0 or more
-        (``Config.mask_rectangular_settings``).
     MaskError
         The margins leave no pixel of this camera's images unmasked: top +
         bottom must be at most H - 1 and left + right at most W - 1.
@@ -938,9 +1061,6 @@ def load_mask_for_camera(
         shape is not the camera's image shape, the masking mode is unknown, or
         (rectangular mode) the margins leave no pixel of the camera's images
         unmasked. A camera is never run unmasked and a mask is never resampled.
-    MaskingConfigError
-        Rectangular mode: ``masking.rectangular`` is missing, lacks a side, or
-        holds a margin that is not a whole number of pixels, 0 or more.
     """
     if not config.masking_enabled:
         logging.debug("Masking is disabled in config")
@@ -1037,7 +1157,6 @@ def compute_vector_mask(
     """
     if pixel_mask is None:
         return []
-    config.validate_masking()
 
     # Use the camera's image shape for the window grid, so the vector mask grid
     # matches the correlator's.
@@ -1063,7 +1182,7 @@ def compute_vector_mask(
         else:
             win_y, win_x = config.window_sizes[pass_idx]
             overlap = config.overlap[pass_idx]
-            runtype = "standard"
+            runtype = "std"
 
         if runtype == "single":
             result = compute_window_centers_single_mode(

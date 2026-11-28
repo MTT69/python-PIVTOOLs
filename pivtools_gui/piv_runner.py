@@ -25,7 +25,7 @@ from pivtools_core.run_manifest import (
     preflight,
     refuse_overlong_output_paths,
 )
-from pivtools_core.validation import require_processing_options
+from pivtools_core.validation import PIPELINE_MODES, ProcessingOptionError
 
 # How refusals name the dataset checkboxes of the GUI's Run PIV tab.
 RUN_SELECTION = "the Run PIV dataset selection"
@@ -107,20 +107,17 @@ def require_piv_job_inputs(
     The one preflight a job start runs. Each check is the job's own, so a
     refusal here is the one the job would hit, with the same message:
 
-    1. The pair count over the datasets of :func:`job_paths`
+    1. ``mode`` is one of ``PIPELINE_MODES`` (``ProcessingOptionError``).
+       The processing options themselves were checked when config.yaml was
+       read.
+    2. The pair count over the datasets of :func:`job_paths`
        (:meth:`Config.require_frame_pairs`): a ``.pivraw`` run that cannot be
        paired by trigger (``PivrawError``), or strides another image type
        cannot be read with (``PairingStrideError``).
-    2. Every camera's mask on every dataset of :func:`job_units`
+    3. Every camera's mask on every dataset of :func:`job_units`
        (``load_mask_for_camera``): a wrong-size mask, masking on with no
        readable mask file, or rectangular margins that leave no pixel
-       (``MaskError``), or a margin that is not a whole number of pixels, 0 or
-       more (``MaskingConfigError``). With masking off it loads nothing.
-
-    3. The processing options of ``mode`` the correlators would refuse
-       (``require_processing_options``): a removed or misspelt taper, warp
-       kernel or infill method, or an unknown filter type
-       (``ProcessingOptionError``), or an unknown mode.
+       (``MaskError``). With masking off it loads nothing.
     4. On Windows with long paths off, the longest path the job would write in
        each output folder (``run_manifest.refuse_overlong_output_paths``):
        ``RunRefused`` naming every path over 259 characters.
@@ -135,7 +132,8 @@ def require_piv_job_inputs(
     (``pivtools_gui.errors.BAD_INPUT_ERRORS``), except ``CodeVersionChanged``,
     which the Run PIV route answers itself so the GUI can ask to continue.
     """
-    require_processing_options(cfg, (mode,))
+    if mode not in PIPELINE_MODES:
+        raise ProcessingOptionError(f"PIV mode {mode!r} is not one of {PIPELINE_MODES}")
     paths = job_paths(cfg, active_paths)
     cfg.require_frame_pairs(paths)
     for path_idx, camera in job_units(cfg, active_paths):

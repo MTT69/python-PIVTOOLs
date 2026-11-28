@@ -20,7 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
+from fixtures.configs import make_test_config
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -34,29 +34,29 @@ _SMALL_SHAPE = (64, 64)
 
 
 def _make_config(tmp_path, batch_size, memory_limit, cameras=(1,)):
-    cfg = {
-        "paths": {
-            "base_paths": [str(tmp_path / "out")],
-            "source_paths": [str(tmp_path / "src")],
-            "camera_count": len(cameras),
-            "camera_numbers": list(cameras),
-            "camera_subfolders": [],
+    config_path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "base_paths": [str(tmp_path / "out")],
+                "source_paths": [str(tmp_path / "src")],
+                "camera_count": len(cameras),
+                "camera_numbers": list(cameras),
+                "camera_subfolders": [],
+            },
+            "images": {
+                "image_type": "standard",
+                "image_format": ["B%05d.tif"],
+                "num_images": 100,  # batch_size is capped at per_loop_frame_pairs
+                "start_index": 1,
+                "pairing_preset": "pre_paired",
+                "num_loops": 1,
+                "use_camera_subfolders": False,
+            },
+            "batches": {"size": batch_size},
+            "processing": {"dask_memory_limit": memory_limit},
         },
-        "images": {
-            "image_type": "standard",
-            "image_format": ["B%05d.tif"],
-            "num_images": 100,  # batch_size is capped at per_loop_frame_pairs
-            "start_index": 1,
-            "pairing_preset": "pre_paired",
-            "num_loops": 1,
-            "use_camera_subfolders": False,
-        },
-        "batches": {"size": batch_size},
-        "processing": {"dask_memory_limit": memory_limit},
-    }
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
+    )
     return Config(path=str(config_path))
 
 

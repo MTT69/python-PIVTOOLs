@@ -18,6 +18,11 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from fixtures.configs import make_refused_test_config, make_test_config
+from fixtures.refusals import issues_at_read, write_without
+
+from pivtools_core.config import Config
+from pivtools_core.config_schema import template_document
 
 _LIB_DIR = Path(__file__).resolve().parent.parent / "pivtools_cli" / "lib"
 _LIB_EXT = ".dll" if platform.system() == "Windows" else ".so"
@@ -433,6 +438,41 @@ class TestFitterSelectionAndValidation:
             assert ok, (method, errors)
 
 
+def test_an_ensemble_overlap_above_95_is_refused_at_read_naming_the_pass(tmp_path):
+    path = make_refused_test_config(
+        tmp_path, None, {"ensemble_piv": {"overlap": [50, 96, 50]}}
+    )
+    [issue] = issues_at_read(path)
+    assert issue.path == "ensemble_piv.overlap[1]"
+    assert issue.message == "overlap 96% out of range (0-95%)"
+
+
+def test_an_ensemble_overlap_of_95_reads(tmp_path):
+    cfg = Config(str(make_test_config(tmp_path, {"ensemble_piv": {"overlap": [95]}})))
+    assert cfg.ensemble_overlaps == [95, 95, 95]
+
+
+def test_an_instantaneous_overlap_above_95_is_refused_like_an_ensemble_one(tmp_path):
+    """One overlap ceiling for both pipelines."""
+    path = make_refused_test_config(
+        tmp_path, None, {"instantaneous_piv": {"overlap": [50, 96, 50, 50]}}
+    )
+    [issue] = issues_at_read(path)
+    assert issue.path == "instantaneous_piv.overlap[1]"
+    assert issue.message == "overlap 96% out of range (0-95%)"
+
+
+def test_an_instantaneous_overlap_of_95_reads(tmp_path):
+    path = make_test_config(tmp_path, {"instantaneous_piv": {"overlap": [95]}})
+    assert Config(str(path)).data["instantaneous_piv"]["overlap"] == [95]
+
+
+def _refused_ensemble_key(tmp_path: Path, key: str, value: str) -> bool:
+    """Whether ``ensemble_piv.<key>: value`` is the one issue refused at read."""
+    path = make_refused_test_config(tmp_path, None, {"ensemble_piv": {key: value}})
+    return [issue.path for issue in issues_at_read(path)] == [f"ensemble_piv.{key}"]
+
+
 # ---------------------------------------------------------------------------
 # Combined background modes: config surface
 # ---------------------------------------------------------------------------
@@ -464,16 +504,17 @@ class TestCombinedModeConfig:
             assert cfg.ensemble_window_mean_in_correlator is in_corr
             assert cfg.ensemble_dc_zero is dc_zero
 
-    def test_invalid_value_rejected(self):
-        for bad in (
+    @pytest.mark.parametrize(
+        "bad",
+        [
             "window_mean+correlation",
             "dc_zero",
             "window_mean+dc_zero",
             "correlation+window_mean+dc_zero",
-        ):
-            cfg = _real_config(bad)
-            with pytest.raises(ValueError, match="background_subtraction_method"):
-                cfg.ensemble_background_subtraction_method
+        ],
+    )
+    def test_invalid_value_is_refused_at_read(self, tmp_path, bad):
+        assert _refused_ensemble_key(tmp_path, "background_subtraction_method", bad)
 
 
 class TestDcZeroPlaneMeans:
@@ -529,12 +570,16 @@ class TestKspaceShapeConfig:
             assert self._cfg(kspace_shape=shape).ensemble_kspace_shape == shape
 
     def test_default_is_gaussian(self):
-        assert self._cfg().ensemble_kspace_shape == "gaussian"
+        assert template_document()["ensemble_piv"]["kspace_shape"] == "gaussian"
 
-    def test_invalid_value_rejected(self):
-        cfg = self._cfg(kspace_shape="ky4+kx4")
-        with pytest.raises(ValueError, match="kspace_shape"):
-            cfg.ensemble_kspace_shape
+    def test_missing_key_is_refused_at_read(self, tmp_path):
+        path = write_without(tmp_path, ("ensemble_piv", "kspace_shape"))
+        assert [issue.path for issue in issues_at_read(path)] == [
+            "ensemble_piv.kspace_shape"
+        ]
+
+    def test_invalid_value_is_refused_at_read(self, tmp_path):
+        assert _refused_ensemble_key(tmp_path, "kspace_shape", "ky4+kx4")
 
 
 # ---------------------------------------------------------------------------
@@ -554,12 +599,17 @@ class TestKspaceFloorConfig:
             assert self._cfg(kspace_floor=floor).ensemble_kspace_floor == floor
 
     def test_default_is_coloured(self):
-        assert self._cfg().ensemble_kspace_floor == "coloured"
+        assert template_document()["ensemble_piv"]["kspace_floor"] == "coloured"
 
-    def test_invalid_value_rejected(self):
-        cfg = self._cfg(kspace_floor="colored")  # US spelling is not valid
-        with pytest.raises(ValueError, match="kspace_floor"):
-            cfg.ensemble_kspace_floor
+    def test_missing_key_is_refused_at_read(self, tmp_path):
+        path = write_without(tmp_path, ("ensemble_piv", "kspace_floor"))
+        assert [issue.path for issue in issues_at_read(path)] == [
+            "ensemble_piv.kspace_floor"
+        ]
+
+    def test_invalid_value_is_refused_at_read(self, tmp_path):
+        # The US spelling is not valid.
+        assert _refused_ensemble_key(tmp_path, "kspace_floor", "colored")
 
 
 # ---------------------------------------------------------------------------
@@ -575,7 +625,13 @@ class TestEnvelopeDivideConfig:
         return cfg
 
     def test_default_is_off(self):
-        assert self._cfg().ensemble_envelope_divide is False
+        assert template_document()["ensemble_piv"]["envelope_divide"] is False
+
+    def test_missing_key_is_refused_at_read(self, tmp_path):
+        path = write_without(tmp_path, ("ensemble_piv", "envelope_divide"))
+        assert [issue.path for issue in issues_at_read(path)] == [
+            "ensemble_piv.envelope_divide"
+        ]
 
     def test_explicit_values(self):
         assert self._cfg(envelope_divide=True).ensemble_envelope_divide is True

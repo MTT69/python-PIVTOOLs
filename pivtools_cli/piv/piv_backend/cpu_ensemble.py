@@ -103,7 +103,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         """
         super().__init__()
         self._require_one_shape_source(camera, precomputed_cache)
-        config.validate_infilling(ensemble=True)
         # Image-warp interp_mode; an unknown kernel name raises here, before any pair.
         self._fused_interp_mode = warp_kernel_mode(
             config.ensemble_image_warp_interpolation

@@ -9,15 +9,10 @@ Entry point for instantaneous PIV with true Dask patterns:
 
 Usage:
     python -m pivtools_core.instantaneous
+
+config.yaml is read by :func:`main`, not at import, so a refused file is reported
+by the run that needs it.
 """
-
-import os
-
-from pivtools_core.config import Config
-
-config = Config()
-omp_threads = str(config.omp_threads)
-os.environ["OMP_NUM_THREADS"] = omp_threads
 
 import gc
 import logging
@@ -365,7 +360,7 @@ def run_instantaneous_piv(
     return all_saved_paths
 
 
-def _require_all_vector_files(output_path: Path) -> None:
+def _require_all_vector_files(output_path: Path, config: Config) -> None:
     """The last check before a unit is marked complete: every pair has its file."""
     expected = [config.vector_format % i for i in range(1, config.num_frame_pairs + 1)]
     present = set(os.listdir(output_path))
@@ -385,8 +380,16 @@ def main(overwrite: bool = False):
     refused (``RunRefused``), unless ``overwrite`` clears them all first. A unit
     that fails is marked ``failed`` and the other units still run; the run then
     raises ``RunFailed`` naming every failed unit, so the process exits non-zero.
+
+    Raises:
+        ConfigRefused: config.yaml fails the schema (``ConfigSyntaxError`` when it
+            is not valid YAML); nothing was run.
     """
     start_time = time.time()
+    config = Config()
+    # This process's own OpenMP/BLAS pool; each worker pins its own when the
+    # cluster starts.
+    os.environ["OMP_NUM_THREADS"] = str(config.omp_threads)
 
     # Validate configuration
     # Before the output folders are checked or (with overwrite) cleared, so a
@@ -504,7 +507,7 @@ def main(overwrite: bool = False):
                     vector_masks=vector_masks,
                     pixel_mask=mask,
                 )
-            _require_all_vector_files(output_path)
+            _require_all_vector_files(output_path, config)
             logger.info("")
             logger.info("=" * 60)
             logger.info(f"INSTANTANEOUS PIV COMPLETE: {len(saved_paths)} results saved")

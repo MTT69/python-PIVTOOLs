@@ -10,17 +10,12 @@ Entry point for ensemble PIV with true Dask patterns:
 
 Usage:
     python -m pivtools_core.ensemble
+
+config.yaml is read by :func:`main`, not at import, so a refused file is reported
+by the run that needs it.
 """
 
 import argparse
-import os
-
-from pivtools_core.config import Config
-
-config = Config()
-omp_threads = str(config.omp_threads)
-os.environ["OMP_NUM_THREADS"] = omp_threads
-
 import gc
 import logging
 import os
@@ -58,6 +53,7 @@ from pivtools_cli.processing.dask_pipeline import (
     scatter_immutable_data,
 )
 from pivtools_cli.processing.unique_scatter import scatter_unique
+from pivtools_core.config import Config
 from pivtools_core.image_handling.load_images import (
     compute_vector_mask,
     load_images,
@@ -851,7 +847,7 @@ def run_ensemble_piv(
     return str(final_path)
 
 
-def _require_complete_ensemble(output_path: Path) -> None:
+def _require_complete_ensemble(output_path: Path, config: Config) -> None:
     """The last check before an ensemble unit is marked complete.
 
     Every pass must be recorded as saved, and the result and coordinates files
@@ -883,8 +879,16 @@ def main(overwrite: bool = False, allow_code_change: bool = False):
     ``RunRefused`` naming the old and new code). A unit that fails is marked ``failed`` and the other units still run; the run
     then raises ``RunFailed`` naming every failed unit, so the process exits
     non-zero.
+
+    Raises:
+        ConfigRefused: config.yaml fails the schema (``ConfigSyntaxError`` when it
+            is not valid YAML); nothing was run.
     """
     start_time = time.time()
+    config = Config()
+    # This process's own OpenMP/BLAS pool; each worker pins its own when the
+    # cluster starts.
+    os.environ["OMP_NUM_THREADS"] = str(config.omp_threads)
 
     # Validate configuration
     # Before the output folders are checked or (with overwrite) cleared, so a
@@ -1029,7 +1033,7 @@ def main(overwrite: bool = False, allow_code_change: bool = False):
                     # What a later ensemble_piv.resume_from_pass may resume from.
                     on_pass_saved=partial(record_pass_saved, output_path),
                 )
-            _require_complete_ensemble(output_path)
+            _require_complete_ensemble(output_path, config)
             logger.info("")
             logger.info("=" * 60)
             logger.info(f"ENSEMBLE PIV COMPLETE: {result_path}")

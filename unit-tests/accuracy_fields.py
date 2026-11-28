@@ -36,8 +36,10 @@ from typing import Any, NamedTuple
 import numpy as np
 import scipy.io
 import tifffile
-import yaml
+from fixtures.configs import make_test_config
 from scipy.special import erf
+
+from pivtools_core.config_schema import template_document
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 # Debug figures (``--make-figures``) land beside the other debug figures of the repo.
@@ -243,55 +245,38 @@ def write_uniform_pairs(
 def template_config(
     work: Path, source: Path, num_pairs: int, overrides: dict[str, Any] | None = None
 ) -> Path:
-    """Write ``work/config.yaml`` = the CLI default template + paths + ``overrides``.
+    """Write ``work/config.yaml`` = the config template + paths + ``overrides``.
 
-    Starting from ``create_default_config`` means the test exercises the defaults a user
-    gets from ``pivtools-cli init``, and no key the Config class ignores can sneak in.
-    ``overrides`` is ``{section: {key: value}}``; a section value that is not a dict
-    replaces the section (e.g. ``{"filters": []}``). A key the template does not carry
-    raises, because it is probably one Config ignores.
+    Starting from the template means the test exercises the defaults a user gets from
+    ``pivtools-cli init``. ``overrides`` is ``{section: {key: value}}``; a section value
+    that is not a dict replaces the section (e.g. ``{"filters": []}``). The result is
+    validated against the config schema, so a misspelt or unknown key, or a refused
+    value, raises ``ConfigRefused`` and nothing is written.
     """
-    from pivtools_cli.cli import create_default_config
-
     work.mkdir(parents=True, exist_ok=True)
     (work / "base").mkdir(exist_ok=True)
-    cfg_path = work / "config.yaml"
-    create_default_config(str(cfg_path))
-    cfg = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
-    cfg["paths"].update(
-        source_paths=[str(source)],
-        base_paths=[str(work / "base")],
-        camera_numbers=[1],
-        camera_count=1,
-    )
-    cfg["images"]["num_images"] = num_pairs
-    cfg["processing"]["omp_threads"] = 2
-    cfg["logging"]["file"] = str(work / "pypiv.log")
+    settings: dict[str, Any] = {
+        "paths": {
+            "source_paths": [str(source)],
+            "base_paths": [str(work / "base")],
+            "camera_numbers": [1],
+            "camera_count": 1,
+        },
+        "images": {"num_images": num_pairs},
+        "processing": {"omp_threads": 2},
+        "logging": {"file": str(work / "pypiv.log")},
+    }
     for section, values in (overrides or {}).items():
-        if isinstance(values, dict) and isinstance(cfg.get(section), dict):
-            unknown = set(values) - set(cfg[section])
-            if unknown:
-                raise KeyError(
-                    f"override {section}.{sorted(unknown)} is not in the CLI template; "
-                    "a key the template does not carry is probably one Config ignores"
-                )
-            cfg[section].update(values)
+        if isinstance(values, dict) and isinstance(settings.get(section), dict):
+            settings[section] = {**settings[section], **values}
         else:
-            cfg[section] = values
-    cfg_path.write_text(yaml.safe_dump(cfg, sort_keys=False), encoding="utf-8")
-    return cfg_path
+            settings[section] = values
+    return make_test_config(work, settings)
 
 
 def template_default(section: str, key: str) -> Any:
     """The value ``pivtools-cli init`` writes for ``section.key``."""
-    import tempfile
-
-    from pivtools_cli.cli import create_default_config
-
-    with tempfile.TemporaryDirectory() as tmp:
-        path = Path(tmp) / "config.yaml"
-        create_default_config(str(path))
-        return yaml.safe_load(path.read_text(encoding="utf-8"))[section][key]
+    return template_document()[section][key]
 
 
 class CliRun(NamedTuple):

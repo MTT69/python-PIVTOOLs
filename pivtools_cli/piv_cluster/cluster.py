@@ -174,8 +174,6 @@ def make_cluster(
         logging.info(f"Local Dask cluster started with {len(cluster.workers)} workers.")
         return cluster, client
     elif config.cluster_type == "slurm":
-        if not hasattr(config, "n_nodes"):
-            raise ValueError("config.n_nodes must be set for Slurm cluster")
         import socket
 
         import dask
@@ -202,14 +200,13 @@ def make_cluster(
             scheduler_options={"host": socket.gethostname()},
         )
 
-        if config.n_nodes is not None:
-            cluster.scale(jobs=config.n_nodes)
+        cluster.scale(jobs=config.n_nodes)
 
-            client = Client(cluster)
-            # With no worker running every task counts as unrunnable, so the
-            # no-workers timeout would expire while the jobs sit in the queue.
-            client.wait_for_workers(n_workers=1)
-            return cluster, client
+        client = Client(cluster)
+        # With no worker running every task counts as unrunnable, so the
+        # no-workers timeout would expire while the jobs sit in the queue.
+        client.wait_for_workers(n_workers=1)
+        return cluster, client
     else:
         raise ValueError(f"Unknown cluster_type: {config.cluster_type}")
 

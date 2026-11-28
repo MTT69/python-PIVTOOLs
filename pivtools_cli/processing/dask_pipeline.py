@@ -25,7 +25,9 @@ from scipy.ndimage import median_filter as scipy_median
 from pivtools_cli.piv.piv_backend.factory import make_correlator_backend
 from pivtools_cli.piv.piv_backend.no_data import pixel_validity_map
 from pivtools_cli.processing.unique_scatter import scatter_unique
-from pivtools_core.config import SPATIAL_FILTER_TYPES, TEMPORAL_FILTER_TYPES, Config
+from pivtools_core.config import Config
+from pivtools_core.config_schema.engine import odd_size_problem
+from pivtools_core.config_schema.spec import SPATIAL_FILTER_TYPES, TEMPORAL_FILTER_TYPES
 from pivtools_core.image_handling.load_images import MaskError
 
 logger = logging.getLogger(__name__)
@@ -275,13 +277,13 @@ def apply_all_filters_slim(
 
     # 3. Apply filters in user-defined order (spatial and temporal interleaved)
     for spec in filter_specs:
-        filter_type = spec.get("type")
+        filter_type = spec["type"]
 
         if filter_type in TEMPORAL_FILTER_TYPES:
             # Temporal filter (needs full batch)
             if filter_type == "pod":
-                eps_auto_psi = spec.get("eps_auto_psi", 0.01)
-                eps_auto_sigma = spec.get("eps_auto_sigma", 0.01)
+                eps_auto_psi = spec["eps_auto_psi"]
+                eps_auto_sigma = spec["eps_auto_sigma"]
                 block = pod_filter_batch(
                     block,
                     eps_auto_psi=eps_auto_psi,
@@ -302,20 +304,43 @@ def apply_all_filters_slim(
     return block
 
 
-def _normalize_kernel_size(size, default: Tuple[int, int] = (7, 7)) -> Tuple[int, int]:
-    """Normalize a filter kernel size to an odd-valued 2-tuple.
-
-    Handles all representations that may arrive from JSON, YAML, or config:
-    scalar int/float, list, or tuple.  Even values are bumped to the next odd.
-    """
-    if size is None:
-        size = default
+def _size_pair(size) -> Tuple[int, int]:
+    """A size as it arrives from JSON, YAML or config (one number, a list or a
+    tuple) as a pair of ints, in the order written (one number is used for both)."""
     if isinstance(size, (int, float)):
-        size = (int(size), int(size))
-    elif isinstance(size, list):
-        size = tuple(int(s) for s in size)
-    # Ensure odd
-    return tuple(s + (s + 1) % 2 for s in size)
+        return (int(size), int(size))
+    return tuple(int(s) for s in size)
+
+
+def _odd_kernel_pair(size) -> Tuple[int, int]:
+    """A filter kernel size as an odd (height, width) pair, raising on an even side.
+
+    The size is required: the schema puts one in every filter entry that has a
+    kernel, so there is no default here. The schema also refuses an even size
+    when config.yaml or a preview's filters are read; an even size reaching here
+    was handed in around the schema and is refused in the schema's words
+    (``odd_size_problem``), never rounded to odd.
+
+    Raises
+    ------
+    ValueError
+        When either side of the kernel is even.
+    """
+    pair = _size_pair(size)
+    problem = odd_size_problem(list(pair))
+    if problem:
+        raise ValueError(f"filter kernel size {problem}")
+    return pair
+
+
+def _clahe_tile_grid(tile_grid_size) -> Tuple[int, int]:
+    """OpenCV's ``createCLAHE`` ``tileGridSize`` for a config tile grid.
+
+    The config writes the grid [rows, columns], as every size in config.yaml is
+    [height, width]; OpenCV takes (columns, rows), so the pair is swapped. Counts
+    are used as written: a tile has no centre pixel, so an even count is legal."""
+    rows, columns = _size_pair(tile_grid_size)
+    return (columns, rows)
 
 
 def _gaussian_kernel_1d(size: int, sigma: float) -> np.ndarray:
@@ -430,13 +455,13 @@ def _apply_spatial_filters_numpy(
         block = block.astype(np.float32)
 
     for spec in filter_specs:
-        filter_type = spec.get("type")
+        filter_type = spec["type"]
 
         if filter_type == "gaussian":
             # FIR Gaussian kernel matching MATLAB fspecial('gaussian', size, sigma),
             # applied separably (the 2D kernel is an outer product by construction).
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            sigma = spec.get("sigma", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            sigma = spec["sigma"]
             ky = _gaussian_kernel_1d(size[0], sigma).astype(np.float32)
             kx = _gaussian_kernel_1d(size[1], sigma).astype(np.float32)
             for i in range(block.shape[0]):
@@ -450,14 +475,14 @@ def _apply_spatial_filters_numpy(
                     )
 
         elif filter_type == "median":
-            size = _normalize_kernel_size(spec.get("size"), default=(5, 5))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     block[i, j] = _median2d(block[i, j], size, mode="reflect")
 
         elif filter_type == "norm":
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             # Per-frame to avoid 3x block-size memory allocation
             for i in range(block.shape[0]):
@@ -476,8 +501,8 @@ def _apply_spatial_filters_numpy(
             # illumination gradients while preserving particle contrast.
             # Name kept as 'maxnorm' for config backward compatibility.
             # Matches MATLAB filter_maxnorm (minmaxfiltnd single-output = min).
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -493,8 +518,8 @@ def _apply_spatial_filters_numpy(
             # the min and max envelopes before subtracting/dividing. Gives a
             # more stable normalization that's less sensitive to single-pixel
             # noise spikes. Matches MATLAB filter_norm2.
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -513,7 +538,7 @@ def _apply_spatial_filters_numpy(
             # image first (removes noise), then extracts the local minimum
             # (background envelope), box-smooths it, and subtracts. Output
             # is clipped to >= 0. Matches MATLAB filter_ssmin.
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     frame = block[i, j]
@@ -542,7 +567,7 @@ def _apply_spatial_filters_numpy(
                     frame /= frame_mean
 
         elif filter_type == "lmax":
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     block[i, j] = _max2d(block[i, j], size, mode="reflect")
@@ -552,10 +577,8 @@ def _apply_spatial_filters_numpy(
             np.subtract(img_max, block, out=block)
 
         elif filter_type == "clahe":
-            clip_limit = spec.get("clip_limit", 2.0)
-            tile_size = _normalize_kernel_size(
-                spec.get("tile_grid_size"), default=(8, 8)
-            )
+            clip_limit = spec["clip_limit"]
+            tile_size = _clahe_tile_grid(spec["tile_grid_size"])
             clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_size)
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -614,7 +637,7 @@ def create_filter_pipeline(
     filter_specs = get_filter_specs(config)
 
     if filter_specs:
-        logger.debug(f"  Filters (in order): {[f.get('type') for f in filter_specs]}")
+        logger.debug(f"  Filters (in order): {[f['type'] for f in filter_specs]}")
     if pixel_mask is not None:
         logger.debug(f"  Pixel mask: {np.sum(pixel_mask)} masked pixels")
     if save_intermediate_base is not None:

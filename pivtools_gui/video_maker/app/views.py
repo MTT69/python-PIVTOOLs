@@ -7,6 +7,7 @@ from flask import Blueprint, jsonify, request, send_file
 from loguru import logger
 
 from pivtools_core.config import PairingStrideError, get_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import count_vector_files, get_data_paths, list_vector_files
 from pivtools_core.run_manifest import (
@@ -16,6 +17,10 @@ from pivtools_core.run_manifest import (
     unfinished_run_reason,
 )
 from pivtools_core.vector_loading import ResultFileError, get_plottable_vars
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.video_maker.video_maker import (
     VideoMaker,
@@ -24,9 +29,31 @@ from pivtools_gui.video_maker.video_maker import (
 
 video_maker_bp = Blueprint("video_maker", __name__)
 
+
+gate_blueprint(video_maker_bp, lambda: get_config())
+
+
 # Constants
 VIDEO_EXTENSIONS = (".mp4", ".avi", ".mov", ".mkv")
 MAX_DEPTH = 5  # For deep search
+
+# The ``video`` settings POST /config saves, each under its own name.
+VIDEO_SETTING_KEYS = (
+    "base_path_idx",
+    "camera",
+    "data_source",
+    "variable",
+    "run",
+    "piv_type",
+    "cmap",
+    "lower",
+    "upper",
+    "fps",
+    "crf",
+    "resolution",
+)
+# Colour limits, saved as text so '' can mean automatic.
+VIDEO_COLOUR_LIMIT_KEYS = ("lower", "upper")
 
 # Label formatting for special variables (matching VectorViewer)
 VARIABLE_LABELS = {
@@ -380,6 +407,8 @@ def list_videos():
                 "videos_meta": videos_meta,
             }
         )
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.exception(f"[VIDEO] Failed to list videos: {e}")
         return jsonify({"error": str(e), "videos": []}), 500
@@ -476,6 +505,8 @@ def check_data_sources():
             }
         )
 
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.exception(f"[VIDEO] Failed to check data sources: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -675,6 +706,8 @@ def available_variables():
         # unfinished; the message names the file or folder.
         logger.warning(f"[VIDEO] available_variables: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.exception(f"[VIDEO] Failed to get available variables: {e}")
         return jsonify({"success": False, "error": str(e)}), 500
@@ -704,6 +737,11 @@ def video_config():
 
     Returns:
         JSON with status, updated config values
+
+    Raises:
+        ConfigUpdateRefused: a posted value the config cannot hold (a whole
+            number given as 30.7 or as text, text given as a number); answered
+            400 CONFIG_REFUSED and nothing is saved.
     """
     data = request.get_json() or {}
     cfg = get_config()
@@ -712,41 +750,20 @@ def video_config():
     if "video" not in cfg.data:
         cfg.data["video"] = {}
 
-    # Field mapping: json_key -> (config_key, type_converter)
-    field_mapping = {
-        "base_path_idx": ("base_path_idx", int),
-        "camera": ("camera", int),
-        "data_source": ("data_source", str),
-        "variable": ("variable", str),
-        "run": ("run", int),
-        "piv_type": ("piv_type", str),
-        "cmap": ("cmap", str),
-        "lower": ("lower", str),
-        "upper": ("upper", str),
-        "fps": ("fps", int),
-        "crf": ("crf", int),
-        "resolution": ("resolution", str),
-    }
-
     updated = {}
-    for json_key, (config_key, type_fn) in field_mapping.items():
-        if json_key in data:
-            val = data[json_key]
-            # Handle special cases for lower/upper (keep as string for auto detection)
-            if json_key in ("lower", "upper"):
-                cfg.data["video"][config_key] = (
-                    str(val) if val not in (None, "") else ""
-                )
+    for key in VIDEO_SETTING_KEYS:
+        if key in data:
+            val = data[key]
+            if key in VIDEO_COLOUR_LIMIT_KEYS:
+                # Kept as text, '' meaning automatic.
+                cfg.data["video"][key] = str(val) if val not in (None, "") else ""
             else:
-                try:
-                    cfg.data["video"][config_key] = (
-                        type_fn(val) if val is not None else None
-                    )
-                except (ValueError, TypeError):
-                    cfg.data["video"][config_key] = val
-            updated[config_key] = cfg.data["video"][config_key]
+                cfg.data["video"][key] = val
+            updated[key] = cfg.data["video"][key]
 
-    # Save config to disk
+    # Each value is saved as posted: save() refuses one the config cannot hold
+    # (a frame rate of 30.7, a number given as text), answered 400 CONFIG_REFUSED
+    # with config.yaml unchanged.
     cfg.save()
     logger.info(f"[VIDEO] Updated config: {updated}")
 
@@ -754,7 +771,7 @@ def video_config():
         {
             "status": "ok",
             "updated": updated,
-            "video_config": cfg.data.get("video", {}),
+            "video_config": cfg.video,
         }
     )
 
@@ -1394,6 +1411,7 @@ def _run_video_job(
 
 
 @video_maker_bp.route("/batch_status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def get_video_batch_status(job_id):
     """Get batch video job status with aggregated sub-job info."""
     job_data = job_manager.get_job(job_id)
@@ -1439,6 +1457,7 @@ def get_video_batch_status(job_id):
 
 
 @video_maker_bp.route("/cancel_video", methods=["POST"])
+@answers_on_a_refused_config
 def cancel_video():
     """
     Cancel a video job.
@@ -1478,6 +1497,7 @@ def cancel_video():
 
 
 @video_maker_bp.route("/job/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def video_job_status(job_id: str):
     """
     Get video job status by ID (matches calibration pattern).
@@ -1494,6 +1514,7 @@ def video_job_status(job_id: str):
 
 
 @video_maker_bp.route("/video_status", methods=["GET"])
+@answers_on_a_refused_config
 def video_status():
     """
     Get status of video jobs.
@@ -1573,6 +1594,8 @@ def download_video():
         response.headers.add("Access-Control-Allow-Origin", "*")
         response.headers.add("Access-Control-Allow-Headers", "Range")
         return response
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.error(f"Error serving video file: {e}")
         return jsonify({"error": f"Error serving file: {str(e)}"}), 500
@@ -1612,6 +1635,8 @@ def delete_video():
         abs_path.unlink()
         logger.info(f"[VIDEO] Deleted video: {abs_path}")
         return jsonify({"success": True, "deleted": str(abs_path)})
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.error(f"Error deleting video: {e}")
         return jsonify({"error": str(e)}), 500
@@ -1807,6 +1832,8 @@ def check_runs():
     except (UnfinishedRunError, ManifestError) as e:
         logger.warning(f"[VIDEO] check_runs: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
+    except ConfigRefused:
+        raise  # the re-read meets a config.yaml refused since the read before the route
     except Exception as e:
         logger.exception(f"[VIDEO] Failed to check runs: {e}")
         return jsonify({"success": False, "error": str(e)}), 500

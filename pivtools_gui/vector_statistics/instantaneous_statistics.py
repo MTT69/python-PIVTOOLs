@@ -339,8 +339,9 @@ class VectorStatisticsProcessor:
     - Frame-level parallelism using ProcessPoolExecutor
     """
 
-    # Valid statistics that can be requested (maps to output fields)
-    # Note: Some have mean_ and inst_ variants from frontend
+    # Statistics that can be requested, each with the output fields it writes. The
+    # names are the config's ``statistics.enabled_methods`` keys exactly: the
+    # statistics route saves every one of them there.
     VALID_STATISTICS = {
         # Mean statistics
         "mean_velocity": ["ux", "uy"],
@@ -359,16 +360,6 @@ class VectorStatisticsProcessor:
         "inst_vorticity": ["vorticity"],
         "inst_divergence": ["divergence"],
         "inst_gamma": ["gamma1", "gamma2"],
-        # Legacy/config names (for backwards compatibility)
-        "reynolds_stress": ["uv"],  # Legacy - maps to mean_stresses
-        "normal_stress": ["uu", "vv"],  # Legacy - maps to mean_stresses
-        "inst_fluctuations": ["u_prime", "v_prime"],  # Legacy - maps to inst_stresses
-        "fluctuating_velocity": ["u_prime", "v_prime"],  # Legacy
-        "tke": ["tke"],
-        "vorticity": ["vorticity"],
-        "divergence": ["divergence"],
-        "gamma1": ["gamma1"],
-        "gamma2": ["gamma2"],
     }
 
     # Statistics computable from an UNCALIBRATED run. The quality channels
@@ -377,54 +368,6 @@ class VectorStatisticsProcessor:
     # the only statistics an uncalibrated target may request, and conversely
     # they cannot be computed from a calibrated one.
     DIAGNOSTIC_STATISTICS = {"correlation_quality"}
-
-    # Map frontend/config names to internal processing names
-    # Identity mappings for new frontend keys + legacy mappings for backward compat
-    STAT_NAME_MAPPING = {
-        # Mean/time-averaged (identity mappings - these ARE the canonical names now)
-        "mean_velocity": "mean_velocity",
-        "mean_vorticity": "mean_vorticity",
-        "mean_divergence": "mean_divergence",
-        "mean_tke": "mean_tke",
-        "mean_stresses": "mean_stresses",  # New canonical name for stress tensor
-        "correlation_quality": "correlation_quality",
-        # Instantaneous (identity mappings)
-        "inst_velocity": "inst_velocity",
-        "inst_stresses": "inst_stresses",  # New canonical name for per-frame stresses
-        "inst_vorticity": "inst_vorticity",
-        "inst_divergence": "inst_divergence",
-        "inst_gamma": "inst_gamma",
-        # Legacy/backward compat mappings (old config keys -> new canonical names)
-        "reynolds_stress": "mean_stresses",  # Legacy -> mean_stresses
-        "normal_stress": "mean_stresses",  # Legacy -> mean_stresses
-        "inst_fluctuations": "inst_stresses",  # Legacy -> inst_stresses
-        "fluctuating_velocity": "inst_stresses",  # Legacy -> inst_stresses
-        "tke": "mean_tke",
-        "vorticity": "mean_vorticity",
-        "divergence": "mean_divergence",
-        "gamma1": "gamma1",
-        "gamma2": "gamma2",
-    }
-
-    @classmethod
-    def normalize_stat_names(cls, requested: list) -> set:
-        """
-        Normalize frontend statistic names to internal names.
-
-        Args:
-            requested: List of statistic names from frontend or config
-
-        Returns:
-            Set of normalized internal statistic names
-        """
-        normalized = set()
-        for name in requested:
-            if name in cls.STAT_NAME_MAPPING:
-                normalized.add(cls.STAT_NAME_MAPPING[name])
-            else:
-                # Unknown name - keep as-is (will be validated later)
-                normalized.add(name)
-        return normalized
 
     def __init__(
         self,
@@ -540,7 +483,10 @@ class VectorStatisticsProcessor:
         Parameters
         ----------
         requested_statistics : list, optional
-            List of statistic names to compute. If None, compute all.
+            Statistic names to compute. None or empty computes those
+            ``statistics.enabled_methods`` enables in the config given at
+            construction; with no config, or none enabled, the run fails
+            naming that setting.
         save_figures : bool
             Whether to save visualization figures
         progress_callback : callable, optional
@@ -557,37 +503,27 @@ class VectorStatisticsProcessor:
         try:
             logger.info(f"[Statistics] Starting for {self.cam_folder}")
 
-            # Determine which statistics to compute
-            # Keep original requested names for logging, but also track normalized names
-            if requested_statistics is None or len(requested_statistics) == 0:
-                # Try config-based defaults first
-                if (
-                    self._config is not None
-                    and hasattr(self._config, "statistics_enabled_list")
-                    and self._config.statistics_enabled_list
-                ):
-                    requested_statistics = list(self._config.statistics_enabled_list)
-                    logger.info(
-                        f"[Statistics] Using config-based statistics: {requested_statistics}"
-                    )
-                else:
-                    # Hardcoded fallback when config is unavailable
-                    requested_statistics = [
-                        "mean_velocity",
-                        "mean_vorticity",
-                        "mean_divergence",
-                        "mean_stresses",
-                        "mean_tke",
-                    ]
+            # Determine which statistics to compute: the request, else the config.
+            if not requested_statistics:
+                if self._config is None:
+                    return {
+                        "success": False,
+                        "error": "no statistics requested and no config to read "
+                        "statistics.enabled_methods from",
+                    }
+                requested_statistics = list(self._config.statistics_enabled_list)
+                if not requested_statistics:
+                    return {
+                        "success": False,
+                        "error": "no statistics requested and none enabled in "
+                        "statistics.enabled_methods: enable at least one",
+                    }
+                logger.info(
+                    f"[Statistics] Using config-based statistics: {requested_statistics}"
+                )
 
-            # Keep original names for reference
-            original_stats = set(requested_statistics)
-
-            # Normalize to internal names for processing
-            active_stats = self.normalize_stat_names(requested_statistics)
-
-            logger.info(f"[Statistics] Requested statistics: {original_stats}")
-            logger.info(f"[Statistics] Normalized to: {active_stats}")
+            active_stats = set(requested_statistics)
+            logger.info(f"[Statistics] Requested statistics: {active_stats}")
 
             # Unrecognised names are matched by nothing downstream, so they
             # would otherwise be dropped in silence — a stale config key or a
@@ -766,39 +702,18 @@ class VectorStatisticsProcessor:
             return {"success": False, "error": str(e)}
 
     def _determine_calc_flags(self, active_stats: set) -> dict:
-        """Determine which calculations are needed based on requested statistics.
-
-        Supports both new canonical names (mean_tke, mean_stresses, etc.) and
-        legacy names (tke, reynolds_stress, normal_stress, etc.) for backward compatibility.
-        """
-        # Mean stresses - check for new name or legacy names
-        calc_stresses = (
-            "mean_stresses" in active_stats
-            or "reynolds_stress" in active_stats
-            or "normal_stress" in active_stats
-        )
-
-        # Mean TKE - check both new and legacy names
-        calc_mean_tke = "mean_tke" in active_stats or "tke" in active_stats
+        """Determine which calculations are needed based on requested statistics."""
+        calc_stresses = "mean_stresses" in active_stats
+        calc_mean_tke = "mean_tke" in active_stats
 
         # Second moments needed for stresses or tke
         calc_second_moments = calc_stresses or calc_mean_tke
 
-        # Mean vorticity/divergence - check both new and legacy names
-        calc_mean_vorticity = (
-            "mean_vorticity" in active_stats or "vorticity" in active_stats
-        )
-        calc_mean_divergence = (
-            "mean_divergence" in active_stats or "divergence" in active_stats
-        )
+        calc_mean_vorticity = "mean_vorticity" in active_stats
+        calc_mean_divergence = "mean_divergence" in active_stats
 
-        # Instantaneous statistics - check both new and legacy names
         save_inst_velocity = "inst_velocity" in active_stats
-        calc_inst_stresses = (
-            "inst_stresses" in active_stats
-            or "inst_fluctuations" in active_stats
-            or "fluctuating_velocity" in active_stats
-        )
+        calc_inst_stresses = "inst_stresses" in active_stats
         calc_inst_vorticity = "inst_vorticity" in active_stats
         calc_inst_divergence = "inst_divergence" in active_stats
         calc_inst_gamma = "inst_gamma" in active_stats
@@ -822,8 +737,8 @@ class VectorStatisticsProcessor:
             "calc_inst_stresses": calc_inst_stresses,
             "calc_inst_vorticity": calc_inst_vorticity,
             "calc_inst_divergence": calc_inst_divergence,
-            "calc_gamma1": calc_inst_gamma or "gamma1" in active_stats,
-            "calc_gamma2": calc_inst_gamma or "gamma2" in active_stats,
+            "calc_gamma1": calc_inst_gamma,
+            "calc_gamma2": calc_inst_gamma,
             "gamma_radius": self.gamma_radius,
             "calc_corr_quality": calc_corr_quality,
             # Granular save flags for separate mean vs inst control
@@ -837,17 +752,11 @@ class VectorStatisticsProcessor:
         """Check if any instantaneous (per-frame) statistics are requested."""
         # Statistics that require per-frame processing
         inst_stats = {
-            # New canonical names (frontend inst_* names)
             "inst_velocity",
             "inst_stresses",
             "inst_vorticity",
             "inst_divergence",
             "inst_gamma",
-            # Legacy/config names for backward compat
-            "inst_fluctuations",
-            "fluctuating_velocity",
-            "gamma1",
-            "gamma2",
         }
         return bool(active_stats & inst_stats)
 
@@ -1404,12 +1313,8 @@ class VectorStatisticsProcessor:
                     res["tke"], "Mean_TKE", "m^2/s^2", cmap="viridis", symmetric=False
                 )
 
-            # Full stress tensor - new combined option or legacy names
-            if (
-                "mean_stresses" in active_stats
-                or "reynolds_stress" in active_stats
-                or "normal_stress" in active_stats
-            ):
+            # Full stress tensor
+            if "mean_stresses" in active_stats:
                 # Normal stresses (diagonal)
                 if "uu" in res:
                     save_field(

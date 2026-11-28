@@ -39,7 +39,7 @@ from scipy.interpolate import RBFInterpolator, griddata
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import MatrixRankWarning, splu
 
-from pivtools_core.config import INFILL_METHODS, PREDICTOR_FILL_METHODS
+from pivtools_core.config_schema.spec import INFILL_METHODS, PREDICTOR_FILL_METHODS
 
 try:
     from sklearn.neighbors import KNeighborsRegressor
@@ -460,10 +460,15 @@ def infill_rbf_local(
     kernel : str, optional
         RBF kernel type, defaults to "thin_plate_spline".
         Options: "thin_plate_spline", "multiquadric", "inverse_multiquadric",
-        "cubic", "quintic", "linear", "gaussian".
+        "inverse_quadratic", "cubic", "quintic", "linear", "gaussian".
     epsilon : float, optional
-        Shape parameter in pixels (physical units). Auto-determined if None.
-        TPS ignores epsilon.
+        Shape parameter. SciPy multiplies the donor distance (in pixels) by it,
+        so its unit is 1/pixel. Required for "multiquadric",
+        "inverse_multiquadric", "inverse_quadratic" and "gaussian": SciPy raises
+        ValueError when it is None (the config schema refuses that combination
+        at read). For the scale-invariant kernels ("linear",
+        "thin_plate_spline", "cubic", "quintic") None means 1, and any value
+        only has the effect of rescaling ``smoothing``.
     smoothing : float, optional
         Regularization parameter, defaults to 0.0.
         Try 1e-3 to 1e-1 if data is noisy.
@@ -651,9 +656,9 @@ def apply_infilling(
     mask : np.ndarray
         Boolean mask where True indicates pixels to fill.
     method_cfg : dict
-        Infill pass block with 'method' (exact name, one of ``INFILL_METHODS``)
-        and optional 'parameters'. The method has no default here; the Config
-        infilling properties fill in each pass's default.
+        Infill pass block as config.yaml holds it: ``method`` (exact name, one of
+        ``INFILL_METHODS``) and ``parameters``, carrying every parameter of that
+        method. The schema requires them all, so nothing has a default here.
     spacing : tuple[float, float]
         Grid pitch (pitch_y, pitch_x) in pixels. Required: every caller must
         state the vector-grid geometry.
@@ -668,17 +673,19 @@ def apply_infilling(
 
     Raises
     ------
+    KeyError
+        If a method with parameters is given a block without ``parameters`` or
+        without one of its parameters, naming it.
     ValueError
         If the method is missing or unknown, or the input field is degenerate
         (insufficient valid donor points).
     """
     if "method" not in method_cfg:
         raise ValueError(
-            f"Infilling config {method_cfg!r} names no 'method'. Pass the block from "
-            "the Config infilling properties, which fill in the pass default."
+            f"Infilling config {method_cfg!r} names no 'method'. Every infill pass "
+            "in config.yaml names its method; pass the block Config reads."
         )
     method = method_cfg["method"]
-    params = method_cfg.get("parameters", {})
     mask = np.asarray(mask, dtype=bool)
     geo = {"spacing": spacing, "exclude": exclude}
 
@@ -689,9 +696,10 @@ def apply_infilling(
         ux_out, uy_out = infill_harmonic(ux, uy, mask, **geo)
 
     elif method == "knn":
-        n_neighbors = params.get("n_neighbors", 32)
-        weights = params.get("weights", "distance")
-        algorithm = params.get("algorithm", "kd_tree")
+        params = method_cfg["parameters"]
+        n_neighbors = params["n_neighbors"]
+        weights = params["weights"]
+        algorithm = params["algorithm"]
         ux_out, uy_out = infill_knn(
             ux,
             uy,
@@ -703,16 +711,17 @@ def apply_infilling(
         )
 
     elif method == "griddata_linear":
-        interp_method = params.get("method", "linear")
+        interp_method = method_cfg["parameters"]["method"]
         ux_out, uy_out = infill_griddata_linear(
             ux, uy, mask, method=interp_method, **geo
         )
 
     elif method == "rbf_local":
-        neighbors = params.get("neighbors", 64)
-        kernel = params.get("kernel", "thin_plate_spline")
-        epsilon = params.get("epsilon", None)
-        smoothing = params.get("smoothing", 0.0)
+        params = method_cfg["parameters"]
+        neighbors = params["neighbors"]
+        kernel = params["kernel"]
+        epsilon = params["epsilon"]
+        smoothing = params["smoothing"]
         ux_out, uy_out = infill_rbf_local(
             ux,
             uy,

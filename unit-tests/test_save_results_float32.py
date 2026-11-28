@@ -285,9 +285,9 @@ COORDS_IMAGE_SHAPE = (96, 128)
 def _coords_config(tmp_path: Path):
     """A one-pair config with two instantaneous and two ensemble passes."""
     import cv2
-    import yaml
+    from fixtures.configs import make_test_config
 
-    from pivtools_core.config import Config, reload_config
+    from pivtools_core.config import Config
 
     src = tmp_path / "source"
     src.mkdir()
@@ -296,35 +296,35 @@ def _coords_config(tmp_path: Path):
         if not cv2.imwrite(str(src / f"B00001_{side}.tif"), blank):
             raise OSError(f"cv2.imwrite failed for {src / f'B00001_{side}.tif'}")
     passes = {"window_size": [[32, 32], [16, 16]], "overlap": [50, 50], "runs": [2]}
-    cfg = {
-        "calibration": {"active": "scale_factor"},
-        "paths": {
-            "source_paths": [str(src)],
-            "base_paths": [str(tmp_path / "output")],
-            "camera_count": 1,
-            "camera_numbers": [1],
+    path = make_test_config(
+        tmp_path,
+        {
+            "calibration": {"active": "scale_factor"},
+            "paths": {
+                "source_paths": [str(src)],
+                "base_paths": [str(tmp_path / "output")],
+                "camera_count": 1,
+                "camera_numbers": [1],
+            },
+            "images": {
+                "num_images": 1,
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "image_type": "standard",
+                "start_index": 1,
+                "frame_stride": 0,
+                "pair_stride": 1,
+                "pairing_preset": "ab_format",
+                "vector_format": ["B%05d.mat"],
+            },
+            "processing": {"backend": "cpu", "omp_threads": 1},
+            "batches": {"size": 1},
+            "instantaneous_piv": {**passes, "peak_finder": "gauss3"},
+            "ensemble_piv": {**passes, "type": ["std", "std"], "fit_method": "kspace"},
+            "outlier_detection": {"enabled": False},
+            "filters": [],
+            "masking": {"enabled": False},
         },
-        "images": {
-            "num_images": 1,
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "image_type": "standard",
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "pairing_preset": "ab_format",
-            "vector_format": ["B%05d.mat"],
-        },
-        "processing": {"backend": "cpu", "omp_threads": 1},
-        "batches": {"size": 1},
-        "instantaneous_piv": {**passes, "peak_finder": "gauss3"},
-        "ensemble_piv": {**passes, "type": ["std", "std"], "fit_method": "kspace"},
-        "outlier_detection": {"enabled": False},
-        "filters": [],
-        "masking": {"enabled": False},
-    }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(cfg))
-    reload_config()
+    )
     return Config(path=str(path))
 
 
@@ -517,64 +517,63 @@ RESUME_FROM_PASS = 3  # 1-based, as in config ensemble_piv.resume_from_pass
 def _ensemble_config(src: Path, base: Path, num_pairs: int, resume: int):
     """A 4-pass ensemble run (32 std, then three 16 single), every pass saved,
     gradient correction on."""
-    import yaml
+    from fixtures.configs import make_test_config
 
-    from pivtools_core.config import Config, reload_config
+    from pivtools_core.config import Config
 
-    median = {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1}
+    median = {"type": "median_2d", "threshold": 3.0, "epsilon": 0.1, "size": 5}
     infill = {
         "mid_pass": {"method": "nearest", "parameters": {}},
         "final_pass": {"method": "nearest", "parameters": {}},
     }
-    cfg = {
-        "calibration": {"active": "scale_factor"},
-        "paths": {
-            "source_paths": [str(src)],
-            "base_paths": [str(base)],
-            "camera_count": 1,
-            "camera_numbers": [1],
+    path = make_test_config(
+        base.parent,
+        {
+            "calibration": {"active": "scale_factor"},
+            "paths": {
+                "source_paths": [str(src)],
+                "base_paths": [str(base)],
+                "camera_count": 1,
+                "camera_numbers": [1],
+            },
+            "images": {
+                "num_images": num_pairs,
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "image_type": "standard",
+                "start_index": 1,
+                "frame_stride": 0,
+                "pair_stride": 1,
+                "pairing_preset": "ab_format",
+            },
+            "processing": {
+                "backend": "cpu",
+                "omp_threads": 2,
+                "dask_workers_per_node": 2,
+                "dask_memory_limit": "4GB",
+                "dask_max_in_flight_per_worker": 3,
+            },
+            "batches": {"size": 10},
+            "ensemble_piv": {
+                "window_size": [[32, 32], [16, 16], [16, 16], [16, 16]],
+                "overlap": [50, 50, 50, 50],
+                "type": ["std", "single", "single", "single"],
+                "sum_window": [32, 32],
+                "sum_fitting_window": [16, 16],
+                "sum_fitting_window_enabled": True,
+                "runs": [1, 2, 3, 4],
+                "fit_method": "kspace",
+                "gradient_correction": True,
+                "predictor_smoothing": False,
+                "resume_from_pass": resume,
+            },
+            "outlier_detection": {"enabled": True, "methods": [median]},
+            "infilling": infill,
+            "ensemble_outlier_detection": {"enabled": True, "methods": [median]},
+            "ensemble_infilling": infill,
+            "filters": [],
+            "masking": {"enabled": False},
         },
-        "images": {
-            "num_images": num_pairs,
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "image_type": "standard",
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "pairing_preset": "ab_format",
-        },
-        "processing": {
-            "backend": "cpu",
-            "omp_threads": 2,
-            "dask_workers_per_node": 2,
-            "dask_memory_limit": "4GB",
-            "dask_max_in_flight_per_worker": 3,
-        },
-        "batches": {"batch_size": 10},
-        "ensemble_piv": {
-            "window_size": [[32, 32], [16, 16], [16, 16], [16, 16]],
-            "overlap": [50, 50, 50, 50],
-            "type": ["std", "single", "single", "single"],
-            "sum_window": [32, 32],
-            "sum_fitting_window": [16, 16],
-            "sum_fitting_window_enabled": True,
-            "runs": [1, 2, 3, 4],
-            "peak_finder": "gaussian",
-            "fit_method": "kspace",
-            "gradient_correction": True,
-            "predictor_smoothing": False,
-            "resume_from_pass": resume,
-        },
-        "outlier_detection": {"enabled": True, "methods": [median]},
-        "infilling": infill,
-        "ensemble_outlier_detection": {"enabled": True, "methods": [median]},
-        "ensemble_infilling": infill,
-        "filters": [],
-        "masking": {"enabled": False},
-    }
-    path = base.parent / f"config_resume{resume}.yaml"
-    path.write_text(yaml.dump(cfg))
-    reload_config()
+    )
     return Config(path=str(path))
 
 

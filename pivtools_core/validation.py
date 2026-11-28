@@ -9,13 +9,16 @@ import logging
 import os
 import re
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Sequence, Tuple
+from typing import List, NamedTuple, Optional, Sequence, Tuple
 
 from pivtools_core.config import (
     ActivePathsError,
     Config,
-    MaskingConfigError,
     PairingStrideError,
+)
+from pivtools_core.config_schema.spec import (
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
 )
 from pivtools_core.fft_sizes import (
     BUILT_FFT_SIZES,
@@ -23,19 +26,26 @@ from pivtools_core.fft_sizes import (
     SINGLE_MODE_WINDOW_SIZES,
 )
 from pivtools_core.image_handling.load_images import (
+    ImageFormatError,
     MaskError,
+    checked_numbered_pattern,
     create_piv_frame_reader,
     create_rectangular_mask,
+    fixed_frame_files,
+    missing_fixed_frame_files,
     pair_file_names,
     read_pair,
 )
 from pivtools_core.image_handling.path_utils import (
     CONTAINER_IMAGE_TYPES,
     camera_path_for,
-    format_to_glob,
+    start_index_hint_message,
     validate_images_generic,
 )
-from pivtools_core.image_handling.source_diagnosis import piv_diagnosis_context
+from pivtools_core.image_handling.source_diagnosis import (
+    DiagnosisContext,
+    piv_diagnosis_context,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +80,10 @@ def later_loop_findings(config: Config, base_source: Path, camera: int) -> List[
             findings.append(f"Loop {loop_idx} source not found: {loop_source.name}")
             continue
         camera_path = camera_path_for(config, loop_source, camera)
+        if missing_fixed_frame_files(config, camera_path):
+            # Every pair would fail on the missing fixed file, which
+            # validate_pair_files names for this loop.
+            continue
         for which, pair in (("first", 1), ("last", pairs_per_loop)):
             try:
                 read_pair(pair, camera_path, camera, config)
@@ -155,77 +169,112 @@ def _unit_label(config: Config, path_idx: int, camera: int) -> str:
     return f"Source path {path_idx + 1}, camera {camera}"
 
 
-def _check_source_images(
-    config: Config, path_idx: int, errors: List[str], warnings: List[str]
-) -> None:
-    """Validate every selected camera's images of one dataset, appending findings.
+class _ImageFindings(NamedTuple):
+    """Image findings of one camera folder or one dataset.
+
+    ``errors`` and ``warnings`` carry no camera label from
+    :func:`_camera_image_findings`, and are each led by their camera's label
+    from :func:`_source_image_findings`. ``recording_warnings`` are the source
+    diagnosis's warnings about the recording (DaVis's SetIsSuspicious flag),
+    the same for every camera of it, so the caller says each once.
+    """
+
+    errors: List[str]
+    warnings: List[str]
+    recording_warnings: List[str]
+
+
+def _source_image_findings(config: Config, path_idx: int) -> _ImageFindings:
+    """Every selected camera's image findings for one dataset.
 
     The canonical validator (``validate_images_generic``: .set, .cine, .pivraw,
     .im7, standard) counts the files or container entries and reads the first
     pair; looped recordings get their later loops read too
     (:func:`later_loop_findings`). The exact frame names are checked by
-    :func:`validate_pair_files`.
+    :func:`validate_pair_files`. The files are counted with the numbered
+    pattern (``load_images.checked_numbered_pattern``), so a fixed frame A file
+    is not counted as the recording. A camera folder missing a fixed frame's
+    file is neither counted nor read: every pair would fail on that file, and
+    :func:`validate_pair_files` names it once.
     """
     source_path = config.source_paths[path_idx]
-    image_type = config.image_type
-    format_str = config.image_format[0]
     diagnosis = piv_diagnosis_context(config, path_idx)
+    errors: List[str] = []
+    warnings: List[str] = []
+    recording_warnings: List[str] = []
 
     for camera_num in config.camera_numbers:
         label = _unit_label(config, path_idx, camera_num)
         camera_path = camera_path_for(config, source_path, camera_num)
-        read_frame = create_piv_frame_reader(camera_path, camera_num, config)
-
-        result = validate_images_generic(
-            camera_path,
-            camera_num,
-            format_str,
-            image_type,
-            config.num_images,
-            config.start_index == 0,
-            read_frame_fn=read_frame,
-            diagnosis=diagnosis,
-            pair_strides=(config.frame_stride, config.pair_stride),
-        )
-
-        warnings.extend(f"{label}: {note}" for note in result["notes"])
-        # The diagnosis warnings are about the recording (DaVis's SetIsSuspicious
-        # flag), the same for every camera of it: reported once.
-        warnings.extend(w for w in result["warnings"] if w not in warnings)
-        if result["error"]:
-            errors.append(f"{label}: {result['error']}")
-        elif result["valid"] and image_type != "pivraw":
-            # Check for processing subset (found > expected). A .pivraw run is
-            # paired by trigger, so its subset is counted in pairs, below.
-            found = result["found_count"]
-            if isinstance(found, int) and found > config.num_images:
-                warnings.append(
-                    f"{label}: Processing subset - using {config.num_images} of {found} available files"
-                )
-
+        if not missing_fixed_frame_files(config, camera_path):
+            found = _camera_image_findings(config, camera_path, camera_num, diagnosis)
+            errors.extend(f"{label}: {e}" for e in found.errors)
+            warnings.extend(f"{label}: {w}" for w in found.warnings)
+            recording_warnings.extend(
+                w for w in found.recording_warnings if w not in recording_warnings
+            )
         errors.extend(
             f"{label}: {finding}"
             for finding in later_loop_findings(config, source_path, camera_num)
         )
+    return _ImageFindings(errors, warnings, recording_warnings)
 
-        # Supplementary: indexing mismatch check (standard types only)
-        if image_type == "standard" and result["valid"] and camera_path.exists():
-            pattern = format_to_glob(format_str)
-            matching_files = list(camera_path.glob(pattern))
-            if matching_files:
-                indices = []
-                for f in matching_files:
-                    m = re.search(r"(\d+)", f.name)
-                    if m:
-                        indices.append(int(m.group(1)))
-                if indices:
-                    min_idx = min(indices)
-                    expected_min = config.start_index
-                    if min_idx != expected_min:
-                        warnings.append(
-                            f"{label}: File indexing mismatch - found files starting at {min_idx}, "
-                            f"but start_index is {expected_min}"
-                        )
+
+def _camera_image_findings(
+    config: Config,
+    camera_path: Path,
+    camera_num: int,
+    diagnosis: DiagnosisContext,
+) -> _ImageFindings:
+    """One camera folder's count, first-pair read and start index, as findings.
+
+    ``validate_images_generic`` with the numbered pattern
+    (``load_images.checked_numbered_pattern``).
+    """
+    image_type = config.image_type
+    format_str = checked_numbered_pattern(config)
+    read_frame = create_piv_frame_reader(camera_path, camera_num, config)
+
+    result = validate_images_generic(
+        camera_path,
+        camera_num,
+        format_str,
+        image_type,
+        config.num_images,
+        config.start_index == 0,
+        read_frame_fn=read_frame,
+        diagnosis=diagnosis,
+        pair_strides=(config.frame_stride, config.pair_stride),
+    )
+
+    errors: List[str] = []
+    warnings: List[str] = list(result["notes"])
+    if result["error"]:
+        errors.append(result["error"])
+    elif result["valid"] and image_type != IMAGE_TYPE_PIVRAW:
+        # Check for processing subset (found > expected). A .pivraw run is
+        # paired by trigger, so its subset is counted in pairs, below.
+        found = result["found_count"]
+        if isinstance(found, int) and found > config.num_images:
+            warnings.append(
+                f"Processing subset - using {config.num_images} of {found} "
+                "available files"
+            )
+
+    # The files' first index, parsed over the full listing with the pattern's
+    # own field (path_utils.detect_start_index), worded as the Setup check
+    # words it. Standard types only, and only when the images passed: a
+    # failure the start index explains is already a suggestion of the core
+    # validator.
+    detected_start = result["detected_start_index"]
+    if (
+        image_type == IMAGE_TYPE_STANDARD
+        and result["valid"]
+        and detected_start is not None
+        and detected_start != config.start_index
+    ):
+        warnings.append(start_index_hint_message(detected_start, config.start_index))
+    return _ImageFindings(errors, warnings, list(result["warnings"]))
 
 
 # Missing frame files named in one finding; the finding gives the full count.
@@ -252,6 +301,10 @@ def validate_pair_files(
     Windows and macOS, and macOS also normalises Unicode), so only the second
     lookup says what the reader will find.
 
+    A fixed frame (a standard A/B pattern with no ``%`` field,
+    ``load_images.fixed_frame_files``) is one file every pair reads: it is
+    looked up once per folder and a missing one is named once, as that frame.
+
     A config with no pair to process (too few images for the strides) is a
     finding for every image type except ``.pivraw``, whose pairs come from the
     trigger alignment (``_pivraw_pairing_findings``). Beyond that, per-frame
@@ -275,9 +328,10 @@ def validate_pair_files(
         that cannot be listed is a finding too. Strides the image type cannot
         be read with, no pair to process, and an ``images.image_format``
         pattern that cannot be filled with a frame number each give one
-        finding. Empty when every file exists.
+        finding, as does an ``images.image_format`` with both frames fixed or a
+        single pattern fixed. Empty when every file exists.
     """
-    if config.image_type == "pivraw":
+    if config.image_type == IMAGE_TYPE_PIVRAW:
         return []
     try:
         pairs_per_loop = config.per_loop_frame_pairs
@@ -297,17 +351,15 @@ def validate_pair_files(
             (pair, pair_file_names(config, *config.get_frame_pair_indices(pair)))
             for pair in range(1, pairs_per_loop + 1)
         ]
-    except PairingStrideError as e:
+    except (PairingStrideError, ImageFormatError) as e:
         return [str(e)]
-    except (TypeError, ValueError) as e:
-        # A pattern with no frame-number field, or more than one, cannot be
-        # filled with the pair's frame index (Python %-formatting refuses it).
-        return [
-            f"images.image_format {list(config.image_format)} cannot name the "
-            "frame files: each pattern must hold exactly one frame-number field "
-            f"such as %05d ({e})."
-        ]
-    expected = sum(len(names) for _, names in pair_names)
+    fixed_names = {name for _, name in fixed_frame_files(config)}
+    numbered_names = [
+        (pair, name)
+        for pair, names in pair_names
+        for name in names
+        if name not in fixed_names
+    ]
 
     findings: List[str] = []
     for path_idx in config.active_paths if paths is None else paths:
@@ -328,37 +380,69 @@ def validate_pair_files(
                 except OSError as e:
                     findings.append(f"{where}: cannot list {camera_path}: {e}")
                     continue
+                findings.extend(
+                    f"{where}: the fixed frame {frame} file {name} is missing in "
+                    f"{camera_path}"
+                    for frame, name in missing_fixed_frame_files(config, camera_path)
+                )
                 missing = [
                     f"pair {pair}: {name}"
-                    for pair, names in pair_names
-                    for name in names
+                    for pair, name in numbered_names
                     if name not in present and not (camera_path / name).is_file()
                 ]
                 if missing:
                     findings.append(
-                        f"{where}: {len(missing)} of {expected} frame files "
+                        f"{where}: {len(missing)} of {len(numbered_names)} frame files "
                         f"missing in {camera_path} (first: "
                         f"{'; '.join(missing[:_MISSING_FILES_NAMED])})"
                     )
     return findings
 
 
+def _frame_naming_error(config: Config) -> Optional[str]:
+    """Why ``images.image_format`` cannot name the frame files; None when it can.
+
+    The naming rule (``load_images.pair_file_names``) refuses a numbered
+    pattern without exactly one frame-number field, both standard frames
+    fixed, and a single standard pattern fixed. Containers name no frame files.
+    """
+    if config.image_type in CONTAINER_IMAGE_TYPES:
+        return None
+    try:
+        pair_file_names(config, config.start_index, config.start_index)
+    except ImageFormatError as e:
+        return str(e)
+    return None
+
+
+def fixed_frame_notes(config: Config) -> List[str]:
+    """One info line per fixed frame (``load_images.fixed_frame_files``).
+
+    A standard A/B pattern with no ``%`` field is read as that frame of every
+    pair, by design for a background-oriented schlieren reference image, and
+    also when a field was lost by a typo (``b00001.tif`` for ``b%05d.tif``).
+    Both the run's check and the Setup check say which file it is, without
+    failing, so the typo is seen before a run. Call it only for patterns that
+    can name the frame files (:func:`_frame_naming_error` is None).
+    """
+    return [
+        f"Frame {frame} is the fixed file {name}, read in every pair, because its "
+        "images.image_format pattern has no frame-number field such as %05d."
+        for frame, name in fixed_frame_files(config)
+    ]
+
+
 def _rectangular_mask_findings(config: Config, images_readable: bool) -> List[str]:
     """The rectangular mask's margins, checked as the run will build the mask.
 
     Only with masking on in ``rectangular`` mode, the only reader of
-    ``masking.rectangular``. The margins' values are checked always
-    (``Config.mask_rectangular_settings``); whether they leave a pixel of each
+    ``masking.rectangular``. Whether they leave a pixel of each
     selected camera's images unmasked needs the image size, so it is checked
     only when ``images_readable`` (no image finding so far). An image size
     that still cannot be read is a finding naming the camera.
     """
     if not (config.masking_enabled and config.mask_mode == "rectangular"):
         return []
-    try:
-        config.mask_rectangular_settings  # noqa: B018 evaluated for its MaskingConfigError
-    except MaskingConfigError as e:
-        return [str(e)]
     if not images_readable:
         return []
     findings = []
@@ -379,37 +463,13 @@ PIPELINE_MODES = ("instantaneous", "ensemble")
 
 
 class ProcessingOptionError(ValueError):
-    """A processing option a run cannot use: a removed or misspelt value.
+    """A PIV mode that is not one of :data:`PIPELINE_MODES`.
 
-    Raised before a run, or a clear for a run, can touch an output folder. The
-    message names each key and its allowed values.
+    Raised by :func:`validate_config` and the GUI's job preflight, before a run
+    touches an output folder. The message names the mode and the allowed modes.
+    The processing options themselves are checked when config.yaml is read
+    (``config_schema``), so a removed or misspelt value never reaches here.
     """
-
-
-# The option reads each pipeline makes when its correlator and filter pipeline are
-# built. Each raises ValueError naming the key and the allowed values (a removed
-# taper, warp kernel or infill method, an unknown filter type or outlier test, or
-# the removed masking.mask_threshold key, included).
-# Validation makes the same reads first, so a run is refused before its output
-# folders are checked, cleared or written.
-_OPTION_READS: Dict[str, Tuple[Callable[[Config], object], ...]] = {
-    "instantaneous": (
-        lambda c: c.window_type,
-        lambda c: c.instantaneous_image_warp_interpolation,
-        lambda c: c.validate_infilling(ensemble=False),
-        lambda c: c.filters,
-        lambda c: c.outlier_detection_methods,
-        lambda c: c.validate_masking(),
-    ),
-    "ensemble": (
-        lambda c: c.ensemble_window_type,
-        lambda c: c.ensemble_image_warp_interpolation,
-        lambda c: c.validate_infilling(ensemble=True),
-        lambda c: c.filters,
-        lambda c: c.ensemble_outlier_detection_methods,
-        lambda c: c.validate_masking(),
-    ),
-}
 
 
 def enabled_modes(config: Config) -> Tuple[str, ...]:
@@ -418,10 +478,10 @@ def enabled_modes(config: Config) -> Tuple[str, ...]:
     The default for a validation that is not told which pipeline will run; each
     entry point passes its own mode instead.
     """
-    processing = config.data.get("processing", {})
+    processing = config.data["processing"]
     flags = {
-        "instantaneous": processing.get("instantaneous", True),
-        "ensemble": processing.get("ensemble", False),
+        "instantaneous": processing["instantaneous"],
+        "ensemble": processing["ensemble"],
     }
     return tuple(mode for mode in PIPELINE_MODES if flags[mode])
 
@@ -437,33 +497,6 @@ def _checked_modes(config: Config, modes: Optional[Sequence[str]]) -> Tuple[str,
     return tuple(modes)
 
 
-def processing_option_findings(config: Config, modes: Sequence[str]) -> List[str]:
-    """Every option of ``modes`` the correlators would refuse, as findings.
-
-    Each finding is the property's own message: the key and its allowed values.
-    """
-    findings = []
-    for mode in modes:
-        for read in _OPTION_READS[mode]:
-            try:
-                read(config)
-            except ValueError as exc:
-                findings.append(str(exc))
-    return findings
-
-
-def require_processing_options(config: Config, modes: Sequence[str]) -> None:
-    """Refuse the options of ``modes`` the correlators would refuse.
-
-    Raises:
-        ProcessingOptionError: naming every offending key and its allowed values,
-            or an unknown mode.
-    """
-    findings = processing_option_findings(config, _checked_modes(config, modes))
-    if findings:
-        raise ProcessingOptionError("; ".join(findings))
-
-
 def validate_config(
     config: Config, modes: Optional[Sequence[str]] = None
 ) -> Tuple[bool, str, List[str]]:
@@ -475,11 +508,14 @@ def validate_config(
     - Active paths configuration
     - Source paths exist
     - Base paths exist (creates if missing)
+    - ``images.image_format`` can name the frame files (:func:`_frame_naming_error`);
+      when it cannot, that is the only image finding
+    - Each fixed frame, as a note naming its file (:func:`fixed_frame_notes`)
     - Image files for each camera of every active dataset
     - Every frame file each pair reads, by name (:func:`validate_pair_files`)
     - Rectangular mask margins (:func:`_rectangular_mask_findings`)
-    - Window sizes, and the processing options of ``modes`` the correlators would
-      refuse (removed or misspelt tapers, warp kernels, infill methods)
+    - ``modes`` names known pipelines (``ProcessingOptionError`` otherwise), and
+      their window sizes are sizes the FFT engine was built for
 
     Args:
         config: Configuration object
@@ -498,8 +534,9 @@ def validate_config(
     # Check source_paths and base_paths have the same length
     if len(config.source_paths) != len(config.base_paths):
         errors.append(
-            f"source_paths ({len(config.source_paths)}) and base_paths ({len(config.base_paths)}) "
-            "must have the same number of entries for paired processing"
+            f"source_paths ({len(config.source_paths)}) and base_paths "
+            f"({len(config.base_paths)}) must have the same number of entries for "
+            "paired processing"
         )
 
     # The dataset selection must name real datasets (an empty one is refused too)
@@ -526,12 +563,21 @@ def validate_config(
         return False, "\n".join(errors), warnings
 
     image_type = config.image_type  # lower-cased when the config was read
+    # Patterns that cannot name the frame files leave nothing to count or read.
+    naming_error = _frame_naming_error(config)
+    if naming_error is not None:
+        return False, naming_error, warnings
+    warnings.extend(fixed_frame_notes(config))
     for path_idx in config.active_paths:
-        _check_source_images(config, path_idx, errors, warnings)
+        found = _source_image_findings(config, path_idx)
+        errors.extend(found.errors)
+        warnings.extend(found.warnings)
+        # About a recording, the same for every camera of it: said once.
+        warnings.extend(w for w in found.recording_warnings if w not in warnings)
 
     errors.extend(validate_pair_files(config))
 
-    if image_type == "pivraw" and not errors:
+    if image_type == IMAGE_TYPE_PIVRAW and not errors:
         errors.extend(_pivraw_pairing_findings(config, warnings))
 
     errors.extend(_rectangular_mask_findings(config, images_readable=not errors))
@@ -544,7 +590,6 @@ def validate_config(
         errors.append(str(exc))
         return False, "\n".join(errors), warnings
     errors.extend(validate_window_sizes(config, run_modes))
-    errors.extend(processing_option_findings(config, run_modes))
 
     if errors:
         return False, "\n".join(errors), warnings
@@ -561,18 +606,7 @@ def validate_config(
     # over-committed product shows up as contention, not as an error.
     n_cores = os.cpu_count()
     if n_cores:
-        # omp_threads is a str property with no coercion, so a YAML value like
-        # "auto" would make int() raise here — and validate_config is contracted
-        # to RETURN (False, msg, warnings), never to raise.
-        try:
-            budget = int(config.dask_workers_per_node) * int(config.omp_threads)
-        except (TypeError, ValueError):
-            errors.append(
-                f"processing.omp_threads / dask_workers_per_node must be "
-                f"integers, got omp_threads={config.omp_threads!r} "
-                f"dask_workers_per_node={config.dask_workers_per_node!r}"
-            )
-            return False, "\n".join(errors), warnings
+        budget = int(config.dask_workers_per_node) * int(config.omp_threads)
         if budget > n_cores:
             warnings.append(
                 f"Thread budget {budget} exceeds {n_cores} cores "
@@ -582,7 +616,7 @@ def validate_config(
             )
 
     # Ensemble-specific validation (when ensemble processing is enabled)
-    if config.data.get("processing", {}).get("ensemble", False):
+    if config.data["processing"]["ensemble"]:
         ens_valid, ens_errors, ens_warnings = validate_ensemble_config(config)
         errors.extend(ens_errors)
         warnings.extend(ens_warnings)
@@ -689,20 +723,9 @@ def validate_window_sizes(
     errors = _check_built_sizes(config.window_sizes, "instantaneous_piv.window_size")
     if "ensemble" not in (enabled_modes(config) if modes is None else modes):
         return errors
-    try:
-        ensemble_sizes = config.ensemble_window_sizes
-    except ValueError as e:
-        errors.append(str(e))
-        return errors
-
-    # Use the property so the all-'std' default, the 'standard' alias and the
-    # length-vs-passes check live in config.py only. A malformed type list is
-    # collected as an error here rather than raising mid-validation.
-    try:
-        ensemble_types = config.ensemble_type
-    except ValueError as e:
-        errors.append(f"ensemble_piv.type: {e}")
-        return errors
+    ensemble_sizes = config.ensemble_window_sizes
+    # The property reads the 'standard' alias as 'std'.
+    ensemble_types = config.ensemble_type
 
     for pass_idx, (wh, pass_type) in enumerate(
         zip(ensemble_sizes, ensemble_types, strict=True)
@@ -723,8 +746,9 @@ def validate_window_sizes(
             )
 
     if "single" in ensemble_types:
-        # Read raw so a malformed sum_window is still a collected error here.
-        sum_window = config.data.get("ensemble_piv", {}).get("sum_window", [16, 16])
+        # Read raw, not through ensemble_sum_window, so a size that is not a built
+        # FFT size is a collected error here rather than a raise from the property.
+        sum_window = config.data["ensemble_piv"]["sum_window"]
         errors.extend(_check_built_sizes([sum_window], "ensemble_piv.sum_window"))
     return errors
 
@@ -733,8 +757,11 @@ def validate_ensemble_config(config: Config) -> Tuple[bool, List[str], List[str]
     """
     Validate ensemble PIV configuration before processing starts.
 
-    Catches ValueError from config properties (which validate internally)
-    and adds additional cross-field checks not covered by individual properties.
+    The schema has checked each value when config.yaml was read. These are the
+    cross-field checks it does not make: sum_window and sum_fitting_window
+    against the windows (their properties raise), per-pair
+    normalisation against the background method, and resume_from_pass against
+    the pass count. Increasing window sizes are a warning.
 
     Args:
         config: Configuration object
@@ -745,32 +772,10 @@ def validate_ensemble_config(config: Config) -> Tuple[bool, List[str], List[str]
     errors = []
     warnings = []
 
-    # 1. Validate ensemble_type list (length, valid values)
-    try:
-        ensemble_types = config.ensemble_type
-    except ValueError as e:
-        errors.append(f"Ensemble type: {e}")
-        return False, errors, warnings
+    ensemble_types = config.ensemble_type
+    window_sizes = config.ensemble_window_sizes
 
-    # 2. Validate window sizes and overlaps
-    try:
-        window_sizes = config.ensemble_window_sizes
-    except ValueError as e:
-        errors.append(f"Ensemble window sizes: {e}")
-        return False, errors, warnings
-
-    try:
-        overlaps = config.ensemble_overlaps
-    except ValueError as e:
-        errors.append(f"Ensemble overlaps: {e}")
-        return False, errors, warnings
-
-    # 3. Validate overlap values are in range
-    for i, ovlp in enumerate(overlaps):
-        if ovlp < 0 or ovlp > 95:
-            errors.append(f"Pass {i + 1}: overlap {ovlp}% out of range (0-95%)")
-
-    # 4. Window sizes should decrease or stay the same across passes
+    # 1. Window sizes should decrease or stay the same across passes
     for i in range(1, len(window_sizes)):
         prev = window_sizes[i - 1]
         curr = window_sizes[i]
@@ -780,63 +785,22 @@ def validate_ensemble_config(config: Config) -> Tuple[bool, List[str], List[str]
                 "Typically window sizes decrease across passes."
             )
 
-    # 5. Validate sum_window when single mode is used
+    # 2. Validate sum_window when single mode is used
     if "single" in ensemble_types:
         try:
             config.ensemble_sum_window  # noqa: B018 evaluated for its ValueError
         except ValueError as e:
             errors.append(f"Ensemble sum window: {e}")
 
-    # 6. Validate sum_fitting_window when enabled
+    # 3. Validate sum_fitting_window when enabled
     if config.ensemble_sum_fitting_window_enabled:
         try:
-            config.ensemble_sum_fitting_window  # noqa: B018 evaluated for its ValueError
+            config.ensemble_sum_fitting_window  # noqa: B018 for its ValueError
         except ValueError as e:
             errors.append(f"Ensemble sum fitting window: {e}")
 
-    # 7. Validate fit_method
-    fit_method = None
-    try:
-        fit_method = config.ensemble_fit_method
-    except ValueError as e:
-        errors.append(f"Ensemble fit method: {e}")
-
-    # 7b. Validate kspace_shape (quartic kurtosis terms are LM-fitter-only)
-    try:
-        kspace_shape = config.ensemble_kspace_shape
-        if (
-            kspace_shape != "gaussian"
-            and fit_method is not None
-            and fit_method != "kspace"
-        ):
-            errors.append(
-                f"ensemble_piv.kspace_shape '{kspace_shape}' requires "
-                f"fit_method 'kspace' (the '{fit_method}' fitter has no quartic "
-                "shape terms and would silently ignore it), got "
-                f"fit_method '{fit_method}'."
-            )
-    except ValueError as e:
-        errors.append(f"Ensemble kspace shape: {e}")
-
-    # 7c. Validate kspace_floor (coloured analytic floor is LM-fitter-only)
-    try:
-        kspace_floor = config.ensemble_kspace_floor
-        if kspace_floor != "flat" and fit_method is not None and fit_method != "kspace":
-            errors.append(
-                f"ensemble_piv.kspace_floor '{kspace_floor}' requires "
-                f"fit_method 'kspace' (only the LM fitter carries the "
-                "coloured-floor model and would otherwise silently ignore "
-                f"it), got fit_method '{fit_method}'."
-            )
-    except ValueError as e:
-        errors.append(f"Ensemble kspace floor: {e}")
-
-    # 8. Validate background subtraction / per-pair normalization consistency
-    try:
-        bg_method = config.ensemble_background_subtraction_method
-    except ValueError as e:
-        errors.append(f"Ensemble background subtraction: {e}")
-        bg_method = None
+    # 4. Validate background subtraction / per-pair normalization consistency
+    bg_method = config.ensemble_background_subtraction_method
     if config.ensemble_per_pair_normalization and bg_method != "window_mean":
         errors.append(
             "ensemble_piv.per_pair_normalization requires "
@@ -847,7 +811,7 @@ def validate_ensemble_config(config: Config) -> Tuple[bool, List[str], List[str]
             f"got '{bg_method}'."
         )
 
-    # 9. Validate resume_from_pass
+    # 5. Validate resume_from_pass
     resume = config.ensemble_resume_from_pass
     num_passes = config.ensemble_num_passes
     if resume != 0:
@@ -971,7 +935,7 @@ def validate_batch_size_for_pod(config: Config, batch_size: int) -> Tuple[bool, 
     """
     # Check if POD is configured
     filters = config.filters or []
-    has_pod = any(f.get("type") == "pod" for f in filters)
+    has_pod = any(f["type"] == "pod" for f in filters)
 
     if not has_pod:
         return True, ""
@@ -980,8 +944,9 @@ def validate_batch_size_for_pod(config: Config, batch_size: int) -> Tuple[bool, 
 
     if batch_size < MIN_POD_BATCH_SIZE:
         return False, (
-            f"POD filter requires batch_size >= {MIN_POD_BATCH_SIZE} for meaningful decomposition. "
-            f"Current batch_size: {batch_size}. Either increase batch_size or remove POD filter."
+            f"POD filter requires batch_size >= {MIN_POD_BATCH_SIZE} for meaningful "
+            f"decomposition. Current batch_size: {batch_size}. Either increase "
+            "batch_size or remove POD filter."
         )
 
     if batch_size < 20:

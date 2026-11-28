@@ -27,6 +27,7 @@ from pivtools_core.vector_loading import (
     get_plottable_vars,
     load_result_mat,
 )
+from pivtools_gui.config_gate import gate_blueprint
 from pivtools_gui.vector_statistics.correlation_quality import (
     load_timeseries_mat,
     plot_nan_reasons,
@@ -51,6 +52,9 @@ from .shared_utils import (
 )
 
 vector_plot_bp = Blueprint("vector_plot", __name__)
+
+
+gate_blueprint(vector_plot_bp, lambda: get_config())
 
 
 def _nan_safe(v):

@@ -14,10 +14,11 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 
 # Ensure production code is importable
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fixtures.configs import make_test_config
 
 from pivtools_core.config import Config
 
@@ -29,22 +30,22 @@ def _make_config(
     image_type: str = "standard",
     use_camera_subfolders: bool = False,
 ) -> Config:
-    """Write a minimal config.yaml and return a Config bound to it."""
-    cfg = {
-        "paths": {
-            "camera_count": camera_count,
-            "camera_numbers": list(range(1, camera_count + 1)),
-            "camera_subfolders": list(camera_subfolders),
+    """Write the template config with the camera layout under test, and load it."""
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "camera_count": camera_count,
+                "camera_numbers": list(range(1, camera_count + 1)),
+                "camera_subfolders": list(camera_subfolders),
+            },
+            "images": {
+                "image_type": image_type,
+                "use_camera_subfolders": use_camera_subfolders,
+            },
         },
-        "images": {
-            "image_type": image_type,
-            "use_camera_subfolders": use_camera_subfolders,
-        },
-    }
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
-    return Config(path=str(config_path))
+    )
+    return Config(path=str(path))
 
 
 def test_single_camera_ignores_stale_subfolders(tmp_path):

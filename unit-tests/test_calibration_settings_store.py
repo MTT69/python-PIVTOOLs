@@ -1,9 +1,10 @@
 """calibration_settings — the per-source settings sidecar store + record seeding.
 
 The store replaces the YAML config as the home of pre-model calibration state:
-these tests pin the contract (partial deep-merge saves, knob defaults applied
-only at load, required keys fail loudly, atomic write) and the GUI seed that
-recovers a template from the model records on disk.
+these tests pin the contract (partial deep-merge saves, knob defaults written
+from the template into every new file, required keys fail loudly, atomic write)
+and the GUI seed that recovers a template from the model records on disk. The
+schema checks are in test_calibration_settings_schema.py.
 """
 
 from __future__ import annotations
@@ -53,7 +54,7 @@ def test_round_trip_with_knob_defaults(tmp_path):
     loaded = cs.load_settings(src)
     assert loaded["image"]["image_format"] == "calib%05d.tif"
     assert loaded["rig"]["dt"] == 0.004
-    # knob defaults are layered in at load
+    # knob defaults are written from the template into the new file
     assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
     assert loaded["rig"]["interpolator"] == "lanczos"
     assert loaded["schema_version"] == cs.SCHEMA_VERSION
@@ -156,7 +157,7 @@ _SAVE_LOOP = """
 import sys
 from pivtools_core import calibration_settings as cs
 for i in range(int(sys.argv[2])):
-    cs.save_settings(sys.argv[1], {"rig": {"dt": float(i)}})
+    cs.save_settings(sys.argv[1], {"rig": {"dt": float(i + 1)}})
 """
 
 
@@ -185,7 +186,7 @@ def test_two_processes_saving_one_sidecar_do_not_collide(tmp_path):
     assert [code for code, _ in outcomes] == [0, 0], [err for _, err in outcomes]
     assert sorted(os.listdir(cs.root_for_source(src))) == [cs.SETTINGS_FILENAME]
     stored = yaml.safe_load(cs.settings_path(src).read_text(encoding="utf-8"))
-    assert stored["rig"]["dt"] == float(SAVES_PER_PROCESS - 1)
+    assert stored["rig"]["dt"] == float(SAVES_PER_PROCESS)
 
 
 # ---------------------------------------------------------------------------
@@ -252,24 +253,6 @@ def test_seed_camera_pair_from_stereo_dir_even_if_record_unreadable(tmp_path):
     (model_dir / "stereo_model_pinhole.mat").write_bytes(b"not a mat file")
     seeded = seed_settings(src)
     assert seeded["rig"]["camera_pair"] == [2, 3]
-
-
-def test_load_after_save_into_partial_file_layers_defaults(tmp_path):
-    """Regression: save_settings primed the cache with the raw file merge (no
-    defaults layered), so a save into a hand-edited partial file made every
-    subsequent cached load serve a structure with whole blocks missing."""
-    src = _source(tmp_path)
-    p = cs.settings_path(src)
-    p.parent.mkdir(parents=True)
-    p.write_text(
-        "schema_version: 1\nimage:\n  image_format: a%03d.tif\n  image_type: standard\n",
-        encoding="utf-8",
-    )
-    cs.save_settings(src, {"rig": {"dt": 0.5}})
-    loaded = cs.load_settings(src)
-    assert loaded["rig"]["dt"] == 0.5
-    assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
-    assert loaded["rig"]["interpolator"] == "lanczos"
 
 
 def test_seed_shared_rig_keys_come_from_newest_record(tmp_path):

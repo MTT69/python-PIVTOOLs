@@ -17,6 +17,8 @@ from typing import Any, Dict
 import numpy as np
 import yaml
 
+from .configs import OUTPUT_FOLDER, make_test_config
+
 CONTRACT_DIR = Path(__file__).resolve().parent / "pivraw_contract"
 # The recorder's .idx record (MANIFEST.json idx_record "<qQq"), spelled out here
 # so the helpers do not lean on the reader under test.
@@ -105,25 +107,30 @@ def write_piv_config(
     num_images: int,
     preset: str = "skip_frames",
 ) -> Path:
-    """A ``config.yaml`` pointing PIVTOOLs at ``run_dir`` the way a user would."""
+    """A ``config.yaml`` pointing PIVTOOLs at ``run_dir`` the way a user would.
+
+    The template supplies every key the run does not set; output goes under
+    ``tmp_path/out``. Raises ``ConfigRefused`` when the config fails the schema.
+    """
     strides = {"skip_frames": (1, 2), "time_resolved": (1, 1), "ab_format": (0, 1)}
     frame_stride, pair_stride = strides[preset]
-    cfg = {
-        "paths": {
-            "source_paths": [str(run_dir)],
-            "camera_count": camera_count,
-            "camera_numbers": list(range(1, camera_count + 1)),
+    return make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "source_paths": [str(run_dir)],
+                "base_paths": [str(tmp_path / OUTPUT_FOLDER)],
+                "camera_count": camera_count,
+                "camera_numbers": list(range(1, camera_count + 1)),
+            },
+            "images": {
+                "image_format": ["Camera%d.pivraw"],
+                "image_type": "pivraw",
+                "num_images": num_images,
+                "start_index": 1,
+                "pairing_preset": preset,
+                "frame_stride": frame_stride,
+                "pair_stride": pair_stride,
+            },
         },
-        "images": {
-            "image_format": ["Camera%d.pivraw"],
-            "image_type": "pivraw",
-            "num_images": num_images,
-            "start_index": 1,
-            "pairing_preset": preset,
-            "frame_stride": frame_stride,
-            "pair_stride": pair_stride,
-        },
-    }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return config_path
+    )

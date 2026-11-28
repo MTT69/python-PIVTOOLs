@@ -19,10 +19,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pivtools_cli.piv.piv_backend.outlier_detection import (
+    OUTLIER_METHODS,
     apply_outlier_detection,
     median_outlier_detection,
     sigma_outlier_detection,
 )
+from pivtools_core.config_schema import defaults_for
 
 
 def _shear_field(n=9, slope=2.0):
@@ -238,7 +240,7 @@ UNIFORM_UX = 10.0  # px; uniform streamwise displacement of the test field
 MASKED_STORED_VALUE = 0.0  # what the pipelines write at masked windows
 MEDIAN_METHOD = {"type": "median_2d", "epsilon": 0.1, "threshold": 2.0, "size": 5}
 SIGMA_METHOD = {"type": "sigma", "sigma_threshold": 2.0}
-DIV_VORT_METHOD = {"type": "div_vort"}
+DIV_VORT_METHOD = {"type": "div_vort", "div_thresh": None, "vort_thresh": None}
 
 
 def _masked_block_field(n=20):
@@ -453,3 +455,37 @@ def test_masked_exclusion_figure(make_figures, output_dir):
     )
     fig.savefig(output_dir / "test_outlier_masked_exclusion.png", dpi=150)
     plt.close(fig)
+
+
+# ------------------------------------------------ every parameter comes from the entry
+def _outlier_parameters():
+    """(test, parameter) for every parameter the schema requires in an outlier entry."""
+    return [
+        (method, key)
+        for method in OUTLIER_METHODS
+        for key in defaults_for("outlier", method)
+        if key != "type"
+    ]
+
+
+@pytest.mark.parametrize("method, key", _outlier_parameters())
+def test_an_outlier_test_lacking_a_parameter_raises_naming_it(method, key):
+    """No hidden default stands in for a parameter the entry does not carry.
+
+    The schema refuses such an entry when config.yaml is read; a caller handing
+    in a plain dict without it gets a KeyError naming the parameter, never a
+    run at a value nobody wrote (a misspelt threshold once ran at 0.5).
+    """
+    entry = defaults_for("outlier", method)
+    del entry[key]
+    ux = np.zeros((9, 9))
+    with pytest.raises(KeyError, match=key):
+        apply_outlier_detection(ux, ux, [entry], peak_mag=np.ones((9, 9)))
+
+
+def test_an_outlier_test_lacking_its_type_raises_naming_it():
+    entry = defaults_for("outlier", "peak_mag")
+    del entry["type"]
+    ux = np.zeros((9, 9))
+    with pytest.raises(KeyError, match="type"):
+        apply_outlier_detection(ux, ux, [entry], peak_mag=np.ones((9, 9)))

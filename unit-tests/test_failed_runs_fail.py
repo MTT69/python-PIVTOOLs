@@ -20,7 +20,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import tifffile
-import yaml
+from fixtures.configs import make_test_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -69,7 +69,7 @@ def _config_for(
     ``images`` updates the images section (pairing, patterns, loops)."""
     base = tmp_path / "output"
     base.mkdir()
-    cfg = {
+    overrides = {
         "calibration": {"active": "scale_factor"},
         "paths": {
             "source_paths": [str(source)],
@@ -109,13 +109,14 @@ def _config_for(
             "fit_method": "kspace",
         },
         "outlier_detection": {"enabled": False},
+        # No ensemble outlier test, as these runs had before the template: the
+        # template's median test would change what the ensemble passes keep.
+        "ensemble_outlier_detection": {"methods": []},
         "filters": [],
         "masking": {"enabled": False},
     }
-    cfg["images"].update(images or {})
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+    overrides["images"].update(images or {})
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 @pytest.fixture
@@ -813,16 +814,16 @@ class _FakeClient:
 
 
 def _entry_point(tmp_path: Path, monkeypatch, module_name: str, cfg: Config):
-    """``pivtools_core.<module_name>`` with its module-level config replaced.
+    """``pivtools_core.<module_name>`` whose ``main()`` reads ``cfg``.
 
-    The module reads ./config.yaml once, at its first import in the session, so
-    the test's config is patched in rather than relied on through the import.
+    ``main()`` reads its config through ``Config()``; the test hands it ``cfg``,
+    so values a test sets after the read reach the run.
     """
     import importlib
 
     monkeypatch.chdir(tmp_path)
     module = importlib.import_module(f"pivtools_core.{module_name}")
-    monkeypatch.setattr(module, "config", cfg)
+    monkeypatch.setattr(module, "Config", lambda: cfg)
     monkeypatch.setattr(module, "validate_config", lambda c, modes: (True, "", []))
     monkeypatch.setattr(module, "log_validation_result", lambda *a, **k: None)
     monkeypatch.setattr(module, "shutdown_cluster", lambda client, cluster: None)
