@@ -5,7 +5,9 @@ from pathlib import Path
 # Add parent directory to path so pivtools_gui can be imported
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import argparse
 import os
+import socket
 import threading
 import time
 import webbrowser
@@ -2678,8 +2680,46 @@ def ensure_config_exists():
     create_default_config(config_path)
 
 
-def main():
-    """Run the PIVTOOLs GUI"""
+# The GUI server's port, and where it listens. By default only this machine can
+# open the GUI: a listener on every interface raises the Windows Firewall prompt
+# and opens the GUI (no login, a folder picker over this machine's folders) to
+# the whole network. ``--network`` is for running the GUI on a laptop against a
+# processing machine; that machine then needs Python allowed through its firewall.
+GUI_PORT = 5000
+LOCAL_HOST = "127.0.0.1"
+NETWORK_HOST = "0.0.0.0"
+
+
+def _network_addresses() -> str:
+    """This machine's name and IPv4 addresses, for a laptop's browser to open."""
+    name = socket.gethostname()
+    try:
+        addresses = [
+            a for a in socket.gethostbyname_ex(name)[2] if not a.startswith("127.")
+        ]
+    except OSError as exc:
+        return f"http://{name}:{GUI_PORT} (its addresses could not be listed: {exc})"
+    urls = [f"http://{name}:{GUI_PORT}"] + [f"http://{a}:{GUI_PORT}" for a in addresses]
+    return " or ".join(urls)
+
+
+def main(argv: Optional[list] = None) -> None:
+    """Run the PIVTOOLs GUI: on this machine only, or with ``--network`` for others."""
+    parser = argparse.ArgumentParser(
+        prog="pivtools-gui", description="Run the PIVTOOLs GUI."
+    )
+    parser.add_argument(
+        "--network",
+        action="store_true",
+        help=(
+            "let other machines on the network open the GUI (for a laptop using "
+            "this machine for processing). Anyone who can reach this machine can "
+            "then use the GUI, and Windows asks once to allow Python through "
+            "its firewall."
+        ),
+    )
+    args = parser.parse_args(argv)
+
     # Suppress Werkzeug startup logs (uses standard logging, not loguru)
     import logging
 
@@ -2689,16 +2729,25 @@ def main():
     ensure_config_exists()
     configure_logging()
 
+    local_url = f"http://localhost:{GUI_PORT}"
     print("Starting PIVTOOLs GUI...")
-    print("Open your browser to http://localhost:5000")
+    print(f"Open your browser to {local_url}")
+    if args.network:
+        print(f"From another machine, open {_network_addresses()}")
+        print(
+            "The GUI has no login: anyone on this network who can reach this "
+            "machine can use it."
+        )
 
     # Automatically open browser after a short delay
     def open_browser():
-        webbrowser.open("http://localhost:5000")
+        webbrowser.open(local_url)
 
     threading.Thread(target=open_browser, daemon=True).start()
 
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(
+        host=NETWORK_HOST if args.network else LOCAL_HOST, port=GUI_PORT, debug=False
+    )
 
 
 if __name__ == "__main__":
