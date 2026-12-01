@@ -1,7 +1,6 @@
 config:
   daq:
-    host: 169.254.138.170
-    port: 8765
+    name: null
     timeout_s: 3.0
   cameras:
     model: cx25
@@ -25,16 +24,21 @@ config:
     auto_contrast: true
     contrast_method: particle
     crosshair: false
+    view: cameras
   record:
     project_dir: fixture
     run_name: df_2cam_dark
     n: 2
     mode: stream
+  mics:
+    chosen: []
+    labels: []
+    record_s: 10.0
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-11-17T19:36:06.481918+00:00'
-stopped_at: '2026-11-17T19:36:06.581530+00:00'
+started_at: '2026-12-01T14:26:21.795288+00:00'
+stopped_at: '2026-12-01T14:26:21.925488+00:00'
 trigger: daq
 simulated: true
 dark:

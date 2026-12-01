@@ -1,7 +1,6 @@
 config:
   daq:
-    host: 169.254.138.170
-    port: 8765
+    name: null
     timeout_s: 3.0
   cameras:
     model: jai_go
@@ -22,16 +21,21 @@ config:
     auto_contrast: true
     contrast_method: particle
     crosshair: false
+    view: cameras
   record:
     project_dir: fixture
     run_name: tr_bayer_clean
     n: 3
     mode: stream
+  mics:
+    chosen: []
+    labels: []
+    record_s: 10.0
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-11-17T19:36:02.344156+00:00'
-stopped_at: '2026-11-17T19:36:02.474600+00:00'
+started_at: '2026-12-01T14:26:17.703098+00:00'
+stopped_at: '2026-12-01T14:26:17.871962+00:00'
 trigger: daq
 simulated: true
 dark: null
