@@ -1,7 +1,8 @@
 """Synthetic views of a dot-board drawing for the dot detector's tests.
 
-A pinhole camera looks at the board's front side. Every level of the drawing is a plane: level 0 at depth 0, level
-1 `step_mm` further from the camera. Each mark is rendered by area supersampling: every pixel is split into
+A pinhole camera looks at one side of the board (the front by default). Every level of that side is a plane: level 0
+at depth 0, level 1 `step_mm` further from the camera. A camera behind the board sees the drawing mirrored, because
+the drawing indices are laid out as seen from the front. Each mark is rendered by area supersampling: every pixel is split into
 SUPERSAMPLE x SUPERSAMPLE sub-pixels, each sub-pixel centre is mapped back to its level's plane through that
 plane's homography, and the mark's coverage of the pixel is the fraction of sub-pixels inside it. Dots are discs,
 open-circle fiducials are annuli of the dot's outer diameter, and between-site fiducials are a triangle or a
@@ -9,6 +10,11 @@ rectangle centred on their drawing position. The image is then blurred by a Gaus
 quantised. The truth of a dot is the exact projection of its circle centre.
 
 Pixel convention: (0, 0) is the centre of the top-left pixel, x right, y down (the detector's).
+
+World frame of the returned pose: the DaVis board frame of the drawing. x = (off_x + i p) - ox p and
+y = oy p - (off_y + j p), with (ox, oy) the drawing's `origin_index` ((0, 0) when it has none); +z = x cross y points
+out of the front; the front near level is at z = 0, its far level at -step, the back near level at -thickness and the
+back far level at -(thickness - step).
 """
 
 from __future__ import annotations
@@ -52,6 +58,9 @@ class Render:
     index: np.ndarray  # (N, 2) drawing index
     lattice: np.ndarray  # (N,) "A" or "B"
     level: np.ndarray  # (N,) 0 near, 1 far
+    K: np.ndarray | None = None  # (3, 3) camera matrix, no distortion
+    R: np.ndarray | None = None  # (3, 3) board (DaVis) frame -> camera rotation
+    t: np.ndarray | None = None  # (3,) board (DaVis) frame -> camera translation, mm
 
 
 def _rotation(tilt_deg: tuple[float, float, float]) -> np.ndarray:
@@ -80,18 +89,22 @@ def render_board(
     dtype=np.uint16,
     blur_px: float = 1.0,
     seed: int = 0,
+    side: str = "front",
 ) -> Render:
-    """Render the front side of `board` (a board-drawing dict) into an image of `size` = (W, H).
+    """Render one side of `board` (a board-drawing dict) into an image of `size` = (W, H).
 
     extent: {lattice letter: (nx, ny)} for levels whose drawing has no size (custom boards). rings_as_dots draws the
     open-circle fiducials as plain dots (a view whose fiducials cannot be read). bright: dot polarity (default from
     the drawing, bright when it does not say). The board's level-0 extent spans `fill` of the shorter image side.
+    side: "front" or "back", the side the camera sees; the back needs the drawing's plate thickness.
     """
     W, H = size
     pitch = float(board["pitch_mm"])
     r_dot = 0.5 * float(board["mark"]["diameter_mm"])
     step = float(board.get("step_mm") or 0.0)
-    levels = board["sides"]["front"]["levels"]
+    levels = board["sides"][side]["levels"]
+    # a camera behind the board sees the drawing's x axis reversed
+    mirror = -1.0 if side == "back" else 1.0
     if bright is None:
         bright = (board["mark"].get("polarity") or "bright_on_dark") == "bright_on_dark"
     dims = []
@@ -103,7 +116,11 @@ def render_board(
     nx0, ny0 = dims[0]
     off0 = np.array(levels[0].get("offset_mm") or [0.0, 0.0], float)
     centre = np.array(
-        [off0[0] + (nx0 - 1) * pitch / 2, off0[1] + (ny0 - 1) * pitch / 2, 0.0]
+        [
+            mirror * (off0[0] + (nx0 - 1) * pitch / 2),
+            off0[1] + (ny0 - 1) * pitch / 2,
+            0.0,
+        ]
     )
     f = FOCAL_PER_WIDTH * W
     span = max(nx0 - 1, ny0 - 1) * pitch
@@ -114,7 +131,12 @@ def render_board(
 
     def plane_h(z: float) -> np.ndarray:
         """Board plane (X, Y) at depth z -> image."""
-        return K @ np.c_[R[:, 0], R[:, 1], R @ (np.array([0.0, 0.0, z]) - centre) + t]
+        return (
+            K
+            @ np.c_[
+                mirror * R[:, 0], R[:, 1], R @ (np.array([0.0, 0.0, z]) - centre) + t
+            ]
+        )
 
     marks = []  # (kind, level, lattice, index, centre (X, Y), extra)
     ring_sites = {}
@@ -217,10 +239,21 @@ def render_board(
     img = np.clip(np.rint(img + rng.normal(0.0, noise_sd, img.shape)), 0, full).astype(
         dtype
     )
+    # render frame (mirror x, y, depth from the camera) from the DaVis frame: Q = D P + c
+    ox, oy = (float(v) * pitch for v in board.get("origin_index") or (0, 0))
+    if side == "back":
+        D = np.diag([-1.0, -1.0, 1.0])
+        c = np.array([-ox, oy, float(board["plate"]["thickness_mm"])])
+    else:
+        D = np.diag([1.0, -1.0, -1.0])
+        c = np.array([ox, oy, 0.0])
     return Render(
         img,
         np.array(truth_px),
         np.array(truth_idx, int),
         np.array(truth_lat),
         np.array(truth_lev, int),
+        K=K,
+        R=R @ D,
+        t=R @ (c - centre) + t,
     )
