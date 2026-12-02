@@ -128,7 +128,7 @@ def test_single_frame_routes_carry_hint(monkeypatch, dict5x5_image):
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, override: (None, "charuco", CharucoParams(), detector),
+        lambda get: (None, "charuco", CharucoParams(), detector),
     )
     monkeypatch.setattr(V, "_load_one", lambda *a, **k: dict5x5_image)
     monkeypatch.setattr(V, "_frame_count_or_error", lambda *a, **k: (1, None))

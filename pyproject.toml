@@ -113,6 +113,7 @@ markers = [
     "slow: CLI subprocess or long-running test (deselect with '-m \"not slow\"')",
     "accuracy: numerical accuracy against a known synthetic truth (fast tier: -m 'accuracy and not slow'; CLI tier: -m 'accuracy and slow')",
     "real_data: reads the external calibration volume named by PIVTOOLS_CAL_DATA (skipped, and counted in the summary, when the variable is unset)",
+    "timing: asserts a single-thread wall-clock budget (skipped, and counted in the summary, under xdist with two or more workers, which share the CPU; run serially to measure)",
 ]
 
 [tool.ruff]

@@ -12,10 +12,12 @@ loading and the detector mocked) with one view whose board is not found.
 from __future__ import annotations
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
+import numpy as np
 import pytest
 import test_calibration_detect_views_routes as DVR
 from test_calibration_detect_views_routes import (
     FMT,
+    NO_BOARD,
     _FakeDetector,
     _tilt,
     env,  # noqa: F401  (pytest fixture)
@@ -23,6 +25,7 @@ from test_calibration_detect_views_routes import (
 from test_calibration_sidecar_resolve import _clicks_from_detection, _detection
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_gui.calibration.detection.base import DetectionResult
 
 # Four poses so the pinhole bundle still has the >= 3 successful views it needs after one
 # view fails detection. The failed frame is the last one, never the datum (frame 1).
@@ -32,16 +35,22 @@ FAILED_FRAME = 4
 
 
 class _MissLast(_FakeDetector):
-    """The fake detector, except camera ``miss_camera`` does not find the board on FAILED_FRAME."""
+    """The fake detector, except camera ``miss_camera`` refuses FAILED_FRAME: no board in view."""
 
     def __init__(self, miss_camera: int) -> None:
         self.miss_camera = miss_camera
 
     def detect(self, img):
-        d = super().detect(img)
         if int(img[0, 0]) == FAILED_FRAME and int(img[0, 1]) == self.miss_camera:
-            d.success = False
-        return d
+            return DetectionResult(
+                success=False,
+                board_type="dotboard",
+                image_points=np.empty((0, 2)),
+                board_local_points=np.empty((0, 3)),
+                status="refused",
+                reason=NO_BOARD,
+            )
+        return super().detect(img)
 
 
 @pytest.fixture
@@ -50,9 +59,7 @@ def one_view_fails(env, monkeypatch):
     client, base, params = env
     monkeypatch.setattr(DVR, "TILTS", TILTS_4)
     miss = _MissLast(miss_camera=1)
-    monkeypatch.setattr(
-        V, "_resolve_board", lambda get, overrides=None: ({}, "dotboard", params, miss)
-    )
+    monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
     # Detection runs through _detect_parallel (one detector per task), so the failing
     # detector is injected at that seam too.
     monkeypatch.setattr(
