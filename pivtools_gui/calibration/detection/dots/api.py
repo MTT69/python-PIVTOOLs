@@ -263,19 +263,33 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
             info,
         )
     # ---- a stepped board seen at a steep angle: the other level is its own lattice; merge it by its half-cell offset
+    # every candidate fitted as the second level is reported in info["merge"], in order, with its own fit drops
     if stepped and not union:
         s_med_cand = np.median([c.sigma[j] for j in best.sites.values()])
-        for other in lats[1:]:
+        info["merge"] = []
+        for other in lats:
             # the other level carries the same marks: same polarity, same scale
-            if other.polarity != pol or not scale_ok(
-                np.median([c.sigma[j] for j in other.sites.values()]), s_med_cand
+            if (
+                other is best
+                or other.polarity != pol
+                or not scale_ok(
+                    np.median([c.sigma[j] for j in other.sites.values()]), s_med_cand
+                )
             ):
                 continue
-            fits2 = fit_lattice(f, c, other, pol, stepped, why, timings)
+            why_other: dict = {}
+            fits2 = fit_lattice(f, c, other, pol, stepped, why_other, timings)
+            cand_report = {
+                "sites": len(other.sites),
+                "fitted": len(fits2),
+                "fit_dropped": why_other,
+            }
+            info["merge"].append(cand_report)
             if len(fits2) < MIN_LATTICE_SITES:
+                cand_report["result"] = "fewer than nine marks of this lattice fitted"
                 continue
             merged = merge_half_cell(fits, fits2)
-            info["merge"] = merged[1]
+            cand_report.update(merged[1])
             if merged[0] is not None:
                 fits = merged[0]
                 union = True
@@ -491,6 +505,8 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         )
     info["dropped_off_drawing"] = n_off
     all_marks = {k: m for k, m in all_marks.items() if k in labels_of}
+    # from here every labelled mark is returned or counted under one drop: partly hidden, no pole, consistency
+    info["n_labelled"] = len(all_marks)
 
     # ---- partly hidden far-level marks (stepped boards): every whole mark has the same diameter-to-pitch ratio and
     # parallel levels share the local Jacobian, so fitted area / local cell area is one number for every whole mark.
@@ -523,12 +539,14 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     same_plane = stepped and union
     centres = {k: m.params[:2] for k, m in all_marks.items()}
 
-    # ---- image of the physical centre: pole of the local vanishing line
+    # ---- image of the physical centre: pole of the local vanishing line; a mark with no pole, or a pole further
+    # than the median mark radius from its outline centre, is dropped
     corrected = {}
     for k, m in all_marks.items():
         pole = vanishing_pole(m.params, k, centres, plate, same_plane)
         if pole is not None and np.hypot(*(pole - m.params[:2])) < r_med:
             corrected[k] = pole
+    info["dropped_no_pole"] = len(all_marks) - len(corrected)
     # ---- self-consistency: drop marks a local projective map of their neighbours does not predict
     loo = {k: loo_residual(k, corrected, plate, same_plane) for k in corrected}
     vals = np.array([v for v in loo.values() if np.isfinite(v)])
@@ -552,6 +570,9 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         [np.sqrt(np.clip(np.diag(all_marks[k].cov_c), 0, None)) for k in keep]
     )
     info["n_marks"] = len(keep)
+    info["measured_without_arc_exclusion"] = sum(
+        not all_marks[k].arc_excluded for k in keep
+    )
     info["ring_indices"] = [labels_of[k][0] for k in ring_fits if k in labels_of]
     info["mark_radius_px_median"] = r_med
     info["blur_sigma_px_median"] = s_med
