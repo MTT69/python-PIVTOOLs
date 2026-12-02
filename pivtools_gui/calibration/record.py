@@ -420,17 +420,27 @@ def _check_contract(mat: dict, path: Path) -> int:
 
     Until 2026-08-26 the stamp was written and read but never compared, so the
     module's promise that a stale model can never be silently misread was not
-    implemented. A missing stamp or a different version raises: re-solve the model.
+    implemented. A missing stamp or an older version is an ``OutdatedRecordError``
+    (recalibrate); a newer version was written by a newer PIVTOOLs and says so.
     """
     if "contract_version" not in mat:
-        raise ValueError(f"{path} has no contract_version stamp -- re-solve the model")
+        raise _outdated(path)
     v = int(_scalar(mat["contract_version"]))
-    if v != CONTRACT_VERSION:
+    if v < CONTRACT_VERSION:
+        raise _outdated(path)
+    if v > CONTRACT_VERSION:
         raise ValueError(
-            f"{path} was written with contract_version {v}; this build reads "
-            f"{CONTRACT_VERSION} -- re-solve the model"
+            f"{path} was made by a newer PIVTOOLs (contract_version {v}; this build "
+            f"reads {CONTRACT_VERSION}), please update PIVTOOLs"
         )
     return v
+
+
+def _outdated(path: Path) -> OutdatedRecordError:
+    """The one refusal for a record made by an older PIVTOOLs."""
+    return OutdatedRecordError(
+        f"{path} was made by an older PIVTOOLs, please recalibrate"
+    )
 
 
 def _opencv_stamp(board_type: str) -> Dict[str, str]:
@@ -446,15 +456,14 @@ def _check_opencv_stamp(mat: dict, board_type: str, path: Path) -> None:
     """
     if board_type != "charuco":
         return
-    refusal = f"{path} was made by an older PIVTOOLs, please recalibrate"
     if "opencv_version" not in mat:
-        raise OutdatedRecordError(refusal)
+        raise _outdated(path)
     stamp = str(_scalar(mat["opencv_version"]))
     written_with = opencv_major_minor(stamp)
     if written_with is None:
         raise ValueError(f"{path}: unreadable opencv_version stamp {stamp!r}")
     if written_with < CHARUCO_MIN_OPENCV:
-        raise OutdatedRecordError(refusal)
+        raise _outdated(path)
 
 
 def _scalar(v):

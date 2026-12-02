@@ -13,7 +13,6 @@ from pathlib import Path
 
 import cv2
 import pytest
-from fixtures.stale import rewrite_mat
 from flask import Flask
 from test_charuco_record_opencv_stamp import (  # noqa: E402  (sibling-test reuse)
     OLD_OPENCV,
@@ -83,12 +82,16 @@ def test_joint_model_made_by_an_old_opencv_reports_the_refusal(
     assert REFUSAL in out["error"]
 
 
-def test_joint_model_refused_for_another_reason_reports_it(client, tmp_path):
+def test_joint_model_refused_for_another_reason_reports_it(
+    client, tmp_path, monkeypatch
+):
     model_dir = REC.joint_model_dir_for_source(tmp_path, "charuco")
-    rewrite_mat(_save_joint(model_dir, "charuco"), drop="contract_version")
+    _save_joint(model_dir, "charuco")
+    # Written under a newer coordinate contract than this build reads.
+    monkeypatch.setattr(REC, "CONTRACT_VERSION", REC.CONTRACT_VERSION - 1)
     out = _joint_model(client)
     assert out["exists"] is False
-    assert "contract_version" in out["error"]
+    assert "newer PIVTOOLs" in out["error"]
 
 
 def test_self_cal_result_with_no_record_is_absent_without_an_error(client):

@@ -91,7 +91,7 @@ def test_joint_record_rejects_foreign_contract_version(tmp_path):
     rec = _joint_record()
     rec.contract_version = 999  # save_joint stamps the record's value verbatim
     p = REC.save_joint(rec, tmp_path)
-    with pytest.raises(ValueError, match="contract_version 999"):
+    with pytest.raises(ValueError, match=r"newer PIVTOOLs \(contract_version 999"):
         REC.load_joint(p)
 
 
