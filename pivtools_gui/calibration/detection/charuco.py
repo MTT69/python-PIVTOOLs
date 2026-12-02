@@ -37,6 +37,15 @@ STRETCH_HIGH_PERCENTILE = 99.9
 # instead of dividing by zero; the detector then reports no board.
 STRETCH_MIN_SPAN = 1e-9
 
+# Bump when ChArUco detection returns different corners for the same image and
+# parameters. Folded into the detection cache key (``inputs_store.joint_det_key``) for
+# ChArUco boards, so corners cached by an older detection are re-detected instead of
+# reused by the next solve.
+#   1 -- OpenCV 4.14 stopped adding 0.5 px to every corner in x and y, and frames
+#        deeper than 8 bits are percentile-stretched to 8 bits (were divided by their
+#        maximum, which lost dim boards to a few hot pixels).
+CHARUCO_DETECTION_VERSION = 1
+
 
 @dataclass
 class CharucoParams:
