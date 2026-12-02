@@ -67,6 +67,14 @@ def chauvenet_k(n: int) -> float:
     return float(ndtri(1.0 - 1.0 / (4.0 * n)))
 
 
+def chauvenet_k_2d(n: int) -> float:
+    """Bound on the Mahalanobis norm m of a 2-D Gaussian vector with an expected count of one half beyond it in n
+    samples. m^2 is chi-square with two degrees of freedom, so P(m > k) = exp(-k^2 / 2); setting that to 1 / (2n)
+    gives k = sqrt(2 ln 2n)."""
+    n = max(int(n), 2)
+    return float(np.sqrt(2.0 * np.log(2.0 * n)))
+
+
 @njit(cache=True)
 def _nb_noise_hist(f, int_max, max_range):
     """Pass 1: min, max, and whether every value is an integer of magnitude <= int_max. Pass 2 (only then, and when

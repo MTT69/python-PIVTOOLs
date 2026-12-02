@@ -35,7 +35,13 @@ from .fiducials import (
     read_between_site_fiducials,
     site_classes,
 )
-from .find import MIN_IMAGE_SIDE_PX, find_candidates, pixel_noise, robust_sigma
+from .find import (
+    MIN_IMAGE_SIDE_PX,
+    chauvenet_k_2d,
+    find_candidates,
+    pixel_noise,
+    robust_sigma,
+)
 from .geometry import (
     LOCAL_NEIGHBOURS,
     UNION_BASIS,
@@ -547,17 +553,33 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         if pole is not None and np.hypot(*(pole - m.params[:2])) < r_med:
             corrected[k] = pole
     info["dropped_no_pole"] = len(all_marks) - len(corrected)
-    # ---- self-consistency: drop marks a local projective map of their neighbours does not predict
-    loo = {k: loo_residual(k, corrected, plate, same_plane) for k in corrected}
-    vals = np.array([v for v in loo.values() if np.isfinite(v)])
+    # ---- self-consistency: drop marks a local projective map of their neighbours does not predict. A mark goes when
+    # its residual (distance to the neighbours' prediction) is an outlier among the view's residuals (more than
+    # OUTLIER_Z robust sigmas above their median) AND its measurement uncertainty does not explain it. The second test
+    # takes the residual in its own propagated uncertainty: the mark's centre covariance plus the neighbours' carried
+    # through the local homography (geometry.loo_residual). For a good mark that Mahalanobis norm m has m^2
+    # chi-square with two degrees of freedom, so the bound is Chauvenet's for the n marks tested (an expected half
+    # good mark beyond it per view): k = sqrt(2 ln 2n). Without it, a view whose residuals are all tiny (a clean or
+    # noise-free image) has a tiny robust sigma, and the relative test alone drops good marks.
+    cov = {k: all_marks[k].cov_c for k in corrected}
+    loo = {k: loo_residual(k, corrected, plate, same_plane, cov) for k in corrected}
+    vals = np.array([v for v, _ in loo.values() if np.isfinite(v)])
     keep = []
+    within_uncertainty = 0
     if len(vals) >= MIN_LATTICE_SITES:
         med = np.median(vals)
         s = robust_sigma(vals)
-        for k, v in loo.items():
-            if np.isfinite(v) and (s == 0 or (v - med) / s <= OUTLIER_Z):
+        k_unc = chauvenet_k_2d(len(vals))
+        for k, (v, m) in loo.items():
+            if not np.isfinite(v):
+                continue
+            if s == 0 or (v - med) / s <= OUTLIER_Z:
                 keep.append(k)
+            elif m <= k_unc:
+                keep.append(k)
+                within_uncertainty += 1
     info["dropped_by_consistency"] = len(corrected) - len(keep)
+    info["kept_within_uncertainty"] = within_uncertainty
     if len(keep) < MIN_LATTICE_SITES:
         return _refuse("fewer than nine marks survived the consistency check", info)
 

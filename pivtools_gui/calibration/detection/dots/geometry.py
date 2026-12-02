@@ -41,6 +41,13 @@ HOMOGENEOUS_EPS = 1e-12
 MEAN_DISTANCE_FLOOR = 1e-12
 
 
+def _hartley(p: np.ndarray) -> np.ndarray:
+    """Hartley's similarity: centroid to the origin, mean distance from it sqrt(2)."""
+    m = p.mean(0)
+    s = np.sqrt(2) / max(np.mean(np.hypot(*(p - m).T)), MEAN_DISTANCE_FLOOR)
+    return np.array([[s, 0, -s * m[0]], [0, s, -s * m[1]], [0, 0, 1]])
+
+
 def homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
     """Normalised DLT homography src -> dst (Hartley normalisation), or None if degenerate.
 
@@ -49,13 +56,7 @@ def homography(src: np.ndarray, dst: np.ndarray) -> np.ndarray | None:
     """
     if len(src) < 4 or np.linalg.matrix_rank(np.c_[src, np.ones(len(src))]) < 3:
         return None
-
-    def norm(p):
-        m = p.mean(0)
-        s = np.sqrt(2) / max(np.mean(np.hypot(*(p - m).T)), MEAN_DISTANCE_FLOOR)
-        return np.array([[s, 0, -s * m[0]], [0, s, -s * m[1]], [0, 0, 1]])
-
-    Ts, Td = norm(src), norm(dst)
+    Ts, Td = _hartley(src), _hartley(dst)
     sh = (Ts @ np.c_[src, np.ones(len(src))].T).T
     dh = (Td @ np.c_[dst, np.ones(len(dst))].T).T
     rows = []
@@ -80,6 +81,40 @@ def apply_h(H: np.ndarray, p: np.ndarray) -> np.ndarray:
     """Map (n, 2) points through the homography H."""
     q = np.c_[p, np.ones(len(p))] @ H.T
     return q[:, :2] / q[:, 2:3]
+
+
+def _image_jacobian(H: np.ndarray, p: np.ndarray) -> np.ndarray:
+    """d(image of each point of p) / d(the eight entries of H other than H[2, 2] = 1): (2 len(p), 8), rows x0, y0,
+    x1, y1, ..."""
+    x, y = p[:, 0], p[:, 1]
+    w = H[2, 0] * x + H[2, 1] * y + H[2, 2]
+    u = (H[0, 0] * x + H[0, 1] * y + H[0, 2]) / w
+    v = (H[1, 0] * x + H[1, 1] * y + H[1, 2]) / w
+    one, zero = np.ones_like(x), np.zeros_like(x)
+    du = np.stack([x, y, one, zero, zero, zero, -u * x, -u * y], axis=1) / w[:, None]
+    dv = np.stack([zero, zero, zero, x, y, one, -v * x, -v * y], axis=1) / w[:, None]
+    return np.stack([du, dv], axis=1).reshape(2 * len(p), 8)
+
+
+def homography_prediction_jacobian(
+    H: np.ndarray, src: np.ndarray, p: np.ndarray
+) -> np.ndarray:
+    """First-order sensitivity of the image of plate point p to the image points the homography H was fitted to.
+
+    H maps the plate points `src` onto image points d. Returns J (2, 2 n), columns (x0, y0, x1, y1, ...): a
+    perturbation dd of the image points moves the image of p by J dd. With h the eight free entries of H and
+    G = d(image of src)/dh (2n x 8), the least-squares fit moves by dh = (G^T G)^-1 G^T dd (Gauss-Newton) and the
+    image of p by g dh, g = d(image of p)/dh. That is the sensitivity of the reprojection least-squares fit; the
+    normalised DLT of `homography` agrees with it to first order when the projective depth varies little over the
+    points, as it does over a 3 x 3 patch of marks. The sums run in Hartley-normalised coordinates for conditioning;
+    the fit is equivariant under a similarity of either side, so J is the same in pixels.
+    """
+    Ts, Td = _hartley(src), _hartley(apply_h(H, src))
+    Hn = Td @ H @ np.linalg.inv(Ts)
+    Hn = Hn / Hn[2, 2]
+    G = _image_jacobian(Hn, apply_h(Ts, src))
+    g = _image_jacobian(Hn, apply_h(Ts, np.asarray(p, float)[None]))
+    return g @ np.linalg.solve(G.T @ G, G.T)
 
 
 def local_affine(idx: np.ndarray, pos: np.ndarray):
@@ -191,11 +226,31 @@ def vanishing_pole(
     return pole[:2] / pole[2]
 
 
-def loo_residual(key: tuple, pts: dict, plate: dict, same_parity: bool) -> float:
-    """Distance from a mark to the position its eight nearest neighbours predict through a local homography."""
+def loo_residual(
+    key: tuple, pts: dict, plate: dict, same_parity: bool, cov: dict
+) -> tuple[float, float]:
+    """(distance, Mahalanobis norm) of a mark from the position its eight nearest neighbours predict through a local
+    homography; (nan, nan) when the neighbours fix no homography.
+
+    `cov` holds each mark's 2 x 2 centre covariance (px^2). The residual d = prediction - position has covariance
+    C = cov[key] + sum_q J_q cov[q] J_q^T over the neighbours q, J_q the 2 x 2 block of
+    `homography_prediction_jacobian` for neighbour q (the mark's own error and the neighbours' errors are
+    independent). The Mahalanobis norm is sqrt(d^T C^-1 d); it is infinite when C is singular (no measured
+    uncertainty explains any residual).
+    """
     nb = nearest_sites(list(pts), key, LOCAL_NEIGHBOURS, same_parity)
-    H = homography(np.array([plate[q] for q in nb]), np.array([pts[q] for q in nb]))
+    src = np.array([plate[q] for q in nb])
+    H = homography(src, np.array([pts[q] for q in nb]))
     if H is None:
-        return np.nan
+        return np.nan, np.nan
     pred = apply_h(H, np.array([plate[key]]))[0]
-    return float(np.hypot(*(pred - pts[key])))
+    d = pred - pts[key]
+    J = homography_prediction_jacobian(H, src, plate[key])
+    C = np.asarray(cov[key], float).copy()
+    for i, q in enumerate(nb):
+        Jq = J[:, 2 * i : 2 * i + 2]
+        C += Jq @ cov[q] @ Jq.T
+    distance = float(np.hypot(*d))
+    if not np.all(np.linalg.eigvalsh(C) > 0):
+        return distance, np.inf
+    return distance, float(np.sqrt(d @ np.linalg.solve(C, d)))
