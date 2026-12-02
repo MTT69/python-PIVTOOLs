@@ -141,13 +141,16 @@ def stepped_click_record(
 ) -> Dict[str, Any]:
     """The dot detector's click record from a camera's stored datum clicks.
 
-    The stored clicks name the origin, +X and +Y dots and the face the origin dot is
-    on (``clicked_level``, 'peak' or 'trough'). The detector also needs the face of the
-    board the camera sees: ``front`` when the clicked +X x +Y points toward the camera
-    (``z_toward_camera_from_clicks``), ``back`` otherwise, because the board frame's
-    +Z points out of the front face. Raises ``ValueError`` on near-collinear clicks.
+    The stored clicks name the origin dot, a dot along the drawing's +x (increasing
+    first index) and one along its +y (increasing second index, which runs down the
+    drawing seen from the front), as the detector reads them; and the face the origin
+    dot is on (``clicked_level``, 'peak' or 'trough'). The detector also needs the face
+    of the board the camera sees. Seen from the front, +x then +y turn clockwise on
+    the y-down screen (positive ``_click_chirality``); seen from the back the drawing
+    is mirrored and they turn counter-clockwise. Raises ``ValueError`` on
+    near-collinear clicks.
     """
-    side = FRONT_SIDE if z_toward_camera_from_clicks(fiducials) else BACK_SIDE
+    side = FRONT_SIDE if _click_chirality(fiducials) > 0.0 else BACK_SIDE
     return {
         "origin": [float(v) for v in fiducials["origin"]],
         "x_axis": [float(v) for v in fiducials["x_axis"]],
@@ -193,17 +196,6 @@ def _click_chirality(fiducials: Mapping[str, Sequence[float]]) -> float:
             "click +Y along the other grid line"
         )
     return 1.0 if cross > 0.0 else -1.0
-
-
-def z_toward_camera_from_clicks(fiducials: Mapping[str, Sequence[float]]) -> bool:
-    """Whether the clicked frame's +Z = +X x +Y points toward the camera that clicked.
-
-    Image pixels are y-down, so +X to the right and +Y clicked ABOVE the origin
-    (counter-clockwise on screen) give a negative 2D cross product and a +Z that comes
-    out of the board toward the camera; +Y clicked below gives +Z into the board.
-    Raises via ``_click_chirality`` on degenerate clicks.
-    """
-    return _click_chirality(fiducials) < 0.0
 
 
 # ---------------------------------------------------------------------------

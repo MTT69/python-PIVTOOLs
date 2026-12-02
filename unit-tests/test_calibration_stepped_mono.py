@@ -19,7 +19,11 @@ import stepped_scenes as S
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
 from pivtools_gui.calibration.record import load_mono, save_mono
-from pivtools_gui.calibration.stepped_calibrate import calibrate_stepped_mono
+from pivtools_gui.calibration.stepped_calibrate import (
+    calibrate_stepped_mono,
+    detect_stepped_view,
+    stepped_click_record,
+)
 
 # The renders carry 1 % noise and a 1 px blur, so the detector's centres sit within a few hundredths of a pixel of
 # the truth: a correct fit reprojects well inside this.
@@ -117,6 +121,72 @@ def test_a_back_view_puts_the_board_z_away_from_the_camera():
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
     _check_pose(cam, views[0].truth)
     assert record.board_meta["world_z_toward_camera"] == -1.0
+
+
+def _clicked(v, board):
+    """The view detected on `board` from three clicks: an A dot, its +i neighbour (+x) and its +j neighbour (+y).
+
+    The origin is the first A dot whose two neighbours are in the frame, placed on the drawing by ``origin_mm``.
+    """
+    t = v.truth
+    on_a = {
+        tuple(ij): p
+        for ij, p, lat in zip(t.index.tolist(), t.px, t.lattice, strict=True)
+        if lat == "A"
+    }
+    i, j = min(
+        ij for ij in on_a if (ij[0] + 1, ij[1]) in on_a and (ij[0], ij[1] + 1) in on_a
+    )
+    origin = (t.lattice == "A") & (t.index[:, 0] == i) & (t.index[:, 1] == j)
+    level = "peak" if t.level[origin][0] == 0 else "trough"
+    clicks = stepped_click_record(
+        {
+            "origin": on_a[(i, j)].tolist(),
+            "x_axis": on_a[(i + 1, j)].tolist(),
+            "y_axis": on_a[(i, j + 1)].tolist(),
+        },
+        level,
+    )
+    pitch = float(board["pitch_mm"])
+    clicks["origin_mm"] = [i * pitch, j * pitch]
+    return detect_stepped_view(v.image, board, clicks), clicks
+
+
+@pytest.mark.parametrize(
+    "side,tilts,seed0", [("front", S.FRONT_TILTS, 10), ("back", S.BACK_TILTS, 30)]
+)
+def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, seed0):
+    """A board without readable fiducials is labelled from three clicks; the face is read from their handedness."""
+    views = S.views(side, tilts, seed0)
+    board = S.board()
+    for s_ in board["sides"].values():
+        for lv in s_["levels"]:
+            lv["fiducials"] = []
+    assert detect_stepped_view(views[0].image, board).status == NEEDS_CLICKS
+    clicked = [_clicked(v, board) for v in views]
+    for (d, clicks), v in zip(clicked, views, strict=True):
+        assert clicks["side"] == side
+        assert d.status == "ok", d.reason
+        # every dot carries its drawing label
+        np.testing.assert_allclose(
+            d.board_local_points, _anchored_points(v, d.image_points), atol=1e-9
+        )
+    record = calibrate_stepped_mono(
+        detections=[d for d, _ in clicked],
+        board=board,
+        image_size=S.SIZE,
+        datum_clicks=clicked[0][1],
+    )
+    assert record.world_frame.mode == "clicks"
+    _check_intrinsics(record.camera_model, views[0].truth, FOCAL_REL_TOL)
+    _check_pose(record.camera_model, views[0].truth)
+
+
+def _anchored_points(v, image_points):
+    """The fiducial-anchored detection's board points of the dots at `image_points`."""
+    d = v.detection
+    k = [int(np.argmin(np.hypot(*(d.image_points - p).T))) for p in image_points]
+    return d.board_local_points[k]
 
 
 def test_polynomial3d_fits_the_datum_planes_in_the_board_frame():
