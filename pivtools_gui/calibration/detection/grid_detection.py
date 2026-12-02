@@ -289,10 +289,9 @@ def detect_dotboard_blobs(
 
     Works in float32 throughout to preserve the full sensor dynamic range.
     Runs every candidate closing window (:func:`_candidate_dot_diameters`) x both
-    polarities (dark-on-light and light-on-dark) and returns all of them, so
-    ``detect_grid_automatic`` can select by final grid quality. The returned
-    ``centers`` are the candidate with the most blobs (first on a tie), which is
-    what the stepped detector consumes directly.
+    polarities (dark-on-light and light-on-dark). The returned ``centers`` are the
+    candidate with the most blobs (first on a tie), which the stepped detector
+    consumes.
 
     Parameters
     ----------
@@ -312,9 +311,7 @@ def detect_dotboard_blobs(
     info : dict
         Diagnostic metadata of that candidate: ``flat_field``, ``thresh``,
         ``image_mode``, ``kernel_px`` (its dot-diameter estimate),
-        ``n_blobs_detected``, ``n_border_dropped``; plus ``_candidates``, the list of
-        every (kernel x polarity) result for grid-quality selection by
-        ``detect_grid_automatic``.
+        ``n_blobs_detected``, ``n_border_dropped``.
     """
     info: Dict[str, Any] = {}
 
@@ -342,7 +339,7 @@ def detect_dotboard_blobs(
                 }
             )
 
-    # Default selection: most blobs, first on a tie (overridden by detect_grid_automatic)
+    # Most blobs wins, first on a tie.
     best = max(candidates, key=lambda r: r["n_blobs"])
     centers = best["centers"]
     info["flat_field"] = best["flat_field"]
@@ -351,7 +348,6 @@ def detect_dotboard_blobs(
     info["kernel_px"] = best["kernel_px"]
     info["n_blobs_detected"] = len(centers)
     info["n_border_dropped"] = best["n_border_dropped"]
-    info["_candidates"] = candidates
 
     logger.debug(
         "Flat-field blob detection: "
@@ -625,24 +621,6 @@ def _bfs_grid_walk_dict(
 
 
 # ---------------------------------------------------------------------------
-# Deferred logging for candidate grading
-# ---------------------------------------------------------------------------
-
-# (loguru level name, message). detect_grid_automatic finishes a grid for every blob
-# candidate but uses one; the rescue / outlier-gate messages of the losers describe dots
-# that are never used, so they are collected here and only the winner's are emitted.
-LogNote = Tuple[str, str]
-
-
-def _log_or_defer(notes: Optional[List[LogNote]], level: str, message: str) -> None:
-    """Log ``message`` at ``level`` now, or append it to ``notes`` when grading a candidate."""
-    if notes is None:
-        logger.opt(depth=1).log(level, message)
-    else:
-        notes.append((level, message))
-
-
-# ---------------------------------------------------------------------------
 # Template-matching rescue for missing interior dots
 # ---------------------------------------------------------------------------
 
@@ -652,7 +630,6 @@ def _rescue_missing_dots(
     centers: np.ndarray,
     flat_field: np.ndarray,
     median_spacing: float,
-    notes: Optional[List[LogNote]] = None,
 ) -> Tuple[Dict[Tuple[int, int], int], list, list]:
     """Rescue missing interior dots via local homography + template matching.
 
@@ -671,9 +648,6 @@ def _rescue_missing_dots(
         Flat-field image for template matching.
     median_spacing : float
         Median dot spacing in pixels.
-    notes : list, optional
-        When given, the summary log line is appended here instead of logged
-        (see :func:`_log_or_defer`).
 
     Returns
     -------
@@ -787,11 +761,7 @@ def _rescue_missing_dots(
 
     n_rescued = len(rescued_nodes)
     if n_rescued > 0:
-        _log_or_defer(
-            notes,
-            "INFO",
-            f"Template rescue: {n_rescued} missing interior dot(s) recovered",
-        )
+        logger.info(f"Template rescue: {n_rescued} missing interior dot(s) recovered")
 
     return rescued_grid, rescued_centers, rescued_nodes
 
