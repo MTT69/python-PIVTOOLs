@@ -166,6 +166,33 @@ def test_world_clicks_on_the_back_face_put_every_dot_in_place(stepped_back):
     _assert_positions(det, r, board, "back", (9, 9), lattice="B")
 
 
+def test_the_stored_record_carries_the_label_of_each_clicked_dot(stepped_back):
+    """The labels come from the detector's click sites, so a clicked dot later dropped by a quality gate still has
+    its label."""
+    board, r = stepped_back
+    request = CR.check_click_request(
+        _request(r, (9, 9), (12, 9), (9, 6), lattice="B", level=0), True
+    )
+    det = CR.detect_clicked(r.image, board, request)
+    record = CR.clicked_record(request, det)
+    assert record == {
+        "origin": {**request["origin"], "index": [0, 0], "lattice": "B", "level": 0},
+        "x_axis": {**request["x_axis"], "index": [3, 0], "lattice": "B", "level": 0},
+        "y_axis": {**request["y_axis"], "index": [0, -3], "lattice": "B", "level": 0},
+        "origin_mm": None,
+    }
+
+
+def test_a_detection_the_clicks_did_not_label_has_no_click_record(custom_front):
+    board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 9), (8, 9), (3, 4)), False)
+    det = CR.detect_clicked(np.zeros((40, 40), np.uint8), board, request)
+    with pytest.raises(
+        CR.ClicksRefused, match=f"the clicks did not label this view: {det.reason}"
+    ):
+        CR.clicked_record(request, det)
+
+
 # ---------------------------------------------------------------------------
 # Mirrored click sets are refused
 # ---------------------------------------------------------------------------

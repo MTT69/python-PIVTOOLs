@@ -131,12 +131,12 @@ def click_side(request: Mapping[str, Any]) -> str:
 def clicked_board(board: Mapping[str, Any]) -> dict:
     """The drawing a clicked view is labelled on: its lattices with no extent.
 
-    Every level keeps its lattice and offset; its size, missing sites and fiducials, and
-    the drawing's ``origin_index``, are dropped, so the clicked origin is index (0, 0) of
-    its lattice and no dot falls off the drawing.
+    Every level keeps its lattice and offset, and the drawing its ``origin_index`` (so a
+    label means the same board-frame point on either drawing); each level's size, missing
+    sites and fiducials are dropped, so the clicked origin is index (0, 0) of its lattice
+    and no dot falls off the drawing.
     """
     out = copy.deepcopy(dict(board))
-    out.pop("origin_index", None)
     for side in out["sides"].values():
         for level in side["levels"]:
             level.update(nx=None, ny=None, missing=[], fiducials=[])
@@ -168,6 +168,25 @@ def detect_clicked(
     return DotBoardDetector(DotBoardParams(plain)).detect(
         image, detector_clicks(request, board)
     )
+
+
+def clicked_record(request: Mapping[str, Any], detection: DetectionResult) -> dict:
+    """The stored click record of a view labelled from ``request``: each click with its label.
+
+    The labels are the detector's of the clicked sites, read before any quality gate, so a
+    clicked dot the detection does not return keeps its label. A detection the clicks did
+    not label raises ``ClicksRefused`` with the detector's reason.
+    """
+    clicks = detection.diagnostics.get("clicks") or {}
+    labels = clicks.get("labels")
+    if not detection.success or labels is None:
+        raise ClicksRefused(f"the clicks did not label this view: {detection.reason}")
+    out = {
+        role: {**request[role], **label}
+        for role, label in zip(CLICK_ROLES, labels, strict=True)
+    }
+    out["origin_mm"] = request["origin_mm"]
+    return out
 
 
 def relabel_refusal(
