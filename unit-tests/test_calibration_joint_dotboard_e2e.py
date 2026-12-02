@@ -14,6 +14,7 @@ geometry and the click record are identical to what that test validates the reso
 
 from __future__ import annotations
 
+import cv2
 import numpy as np
 import pytest
 from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, as elsewhere)
@@ -44,11 +45,29 @@ _IMAGE_SIZE = (1280, 1024)
 _RMS_COMPARE_REL_TOL = 1e-2
 
 
+@pytest.fixture
+def single_opencv_thread():
+    """Run OpenCV on one thread for the test, then restore the previous thread count.
+
+    On this noise-free board the final RMS sits on a convergence floor (about 2.4e-4 px),
+    not on noise, and the parallel bundle sometimes undercuts it: 10 of 200 runs at 4
+    threads and 10 of 200 at 20 threads ended at 1.6e-5 px, below the alternation stage,
+    which breaks the stage-order check under any tolerance. Single-threaded the solve is
+    deterministic and that happened in 0 of 200 runs (OpenCV 4.14.0).
+    """
+    previous = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        yield
+    finally:
+        cv2.setNumThreads(previous)
+
+
 def _image_size_by_cam(detections) -> dict:
     return {c: _IMAGE_SIZE for c in detections}
 
 
-def test_dotboard_joint_pinhole_end_to_end(tmp_path):
+def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
     """A clicked dotboard spec -> one shared released board, jointly solved across 3 cameras.
 
     Noise-free synthetic projected with a pinhole (no distortion), so the joint solve must
