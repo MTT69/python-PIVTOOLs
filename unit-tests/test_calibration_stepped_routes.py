@@ -24,9 +24,10 @@ import time
 import cv2
 import numpy as np
 import pytest
-from flask import Flask
 
 # Reuse the S3 synthetic stepped scene (identical geometry to the calibrator tests).
+from fixtures.calibration_boards import stepped_board
+from flask import Flask
 from test_calibration_stepped_stereo import (  # noqa: E402
     POSE_RVECS,
     RVEC_EXTRA,
@@ -61,7 +62,7 @@ class _FakeConfig:
     """
 
     def __init__(self, source):
-        self.calibration = {"source_idx": 0}
+        self.calibration = {"source_idx": 0, "active": "stereo"}
         self._source = source
 
     def get_calibration_source(self, idx):
@@ -118,13 +119,9 @@ def client(scene, tmp_path, monkeypatch):
         {
             "image": {"image_format": "calib%05d.tif", "image_type": "standard"},
             "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
-            "methods": {
-                "stepped": {
-                    "dot_spacing_mm": SPACING_MM,
-                    "step_height_mm": STEP_MM,
-                    "board_thickness_mm": 14.8,
-                }
-            },
+            "board": stepped_board(
+                pitch_mm=SPACING_MM, step_mm=STEP_MM, thickness_mm=14.8
+            ),
         },
     )
 

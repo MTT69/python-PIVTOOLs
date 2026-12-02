@@ -25,6 +25,7 @@ from typing import List
 import numpy as np
 import pytest
 import scipy.io
+from fixtures.calibration_boards import dot_board
 from fixtures.vector_sets import (
     BASE_UX_PX,
     BASE_UY_PX,
@@ -124,7 +125,7 @@ def save_stereo_source(source: Path) -> None:
     REC.save_stereo(
         _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
     )
-    cs.save_settings(source, {"image": CALIBRATION_IMAGES})
+    cs.save_settings(source, {"image": CALIBRATION_IMAGES, "board": dot_board()})
 
 
 def _save_scale_factor_models(source: Path) -> None:
@@ -149,7 +150,7 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "scale_factor",
+            "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
         },
@@ -207,7 +208,7 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "scale_factor",
+            "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
         },
@@ -237,7 +238,7 @@ def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
     )
     resp = client.post(
         "/calibration/apply",
-        json={"board": "dotboard", "stereo": True, "dt": 1e-3},
+        json={"method": "stereo", "stereo": True, "dt": 1e-3},
     ).get_json()
     assert resp == {
         "success": False,
@@ -283,7 +284,7 @@ def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypat
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "dotboard",
+            "method": "stereo",
             "stereo": True,
             "camera_pair": [1, 2],
             "interpolator": "linear",

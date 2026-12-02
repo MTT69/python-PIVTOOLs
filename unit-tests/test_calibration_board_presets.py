@@ -168,3 +168,45 @@ def test_the_preset_files_are_package_data():
         assert any(fnmatch.fnmatch(name, g) for g in globs), name
     manifest = (REPO / "MANIFEST.in").read_text()
     assert "recursive-include pivtools_gui/calibration/boards *.yaml" in manifest
+
+
+# ---------------------------------------------------------------------------
+# GET /calibration/defaults: the template, the custom boards and the presets
+# ---------------------------------------------------------------------------
+
+
+def _defaults_client():
+    from flask import Flask
+
+    import pivtools_gui.calibration.app.views as V
+    from pivtools_gui.errors import register_json_error_handlers
+
+    app = Flask(__name__)
+    register_json_error_handlers(app)
+    app.register_blueprint(V.calibration_bp, url_prefix="/backend")
+    return app.test_client()
+
+
+def test_the_defaults_route_answers_the_template_the_boards_and_the_presets():
+    from pivtools_core import calibration_settings as cs
+
+    response = _defaults_client().get("/backend/calibration/defaults")
+    assert response.status_code == 200
+    body = response.get_json()
+    assert body["settings"] == cs.default_settings()
+    assert body["board_templates"] == cs.board_templates()
+    assert [p["id"] for p in body["presets"]] == list(boards.SHIPPED_PRESETS)
+    for entry in body["presets"]:
+        assert (entry["name"], entry["kind"]) == SHIPPED[entry["id"]]
+        assert entry["board"] == boards.preset_board(entry["id"])
+
+
+def test_a_preset_board_from_the_defaults_route_saves_and_round_trips(tmp_path):
+    """The block the GUI is given is the block a save accepts, geometry unchanged."""
+    from pivtools_core import calibration_settings as cs
+
+    body = _defaults_client().get("/backend/calibration/defaults").get_json()
+    for entry in body["presets"]:
+        cs.save_settings(tmp_path, {"board": entry["board"]})
+        stored = cs.read_stored_settings(tmp_path)
+        assert stored["board"]["geometry"] == boards.load_preset(entry["id"])

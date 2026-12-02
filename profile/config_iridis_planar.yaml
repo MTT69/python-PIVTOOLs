@@ -186,7 +186,7 @@ calibration:
   # Pointer only. The bench does not read it, but Config.active_calibration_method requires `active` for the GUI code paths.
   calibration_sources: []
   source_idx: 0
-  active: charuco
+  active: planar
 filters:
 - type: time
 preprocessing:

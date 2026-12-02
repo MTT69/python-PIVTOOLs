@@ -32,7 +32,10 @@ from flask import Flask, jsonify, request
 from loguru import logger
 from werkzeug.exceptions import HTTPException, InternalServerError
 
-from pivtools_core.calibration_settings import CalibrationSettingsRefused
+from pivtools_core.calibration_settings import (
+    CalibrationSettingsError,
+    CalibrationSettingsRefused,
+)
 from pivtools_core.config import (
     ActivePathsError,
     CalibrationSourceError,
@@ -52,6 +55,7 @@ API_PREFIX = "/backend/"
 # their own message (register_json_error_handlers).
 BAD_INPUT_ERRORS = (
     ActivePathsError,
+    CalibrationSettingsError,
     CalibrationSourceError,
     MaskError,
     ManifestError,
@@ -96,7 +100,9 @@ def register_json_error_handlers(app: Flask) -> None:
 
     ``HTTPException`` is registered first so ``abort()``, 404 and 405 keep their
     status code. An unset or blank calibration source is a configuration error the
-    user fixes, so it is a 400 with its plain message. So is a ``.pivraw`` run the
+    user fixes, so it is a 400 with its plain message. So is a calibration
+    settings.yaml missing a value its reader needs (``CalibrationSettingsError``:
+    no board chosen yet, an image format or type unset). So is a ``.pivraw`` run the
     reader refuses (a run that cannot be paired by trigger, or a pairing that does
     not suit it): the message names the camera and the reason. So are pairing
     strides the image type cannot be read with (``PairingStrideError``). So is

@@ -18,6 +18,7 @@ from __future__ import annotations
 import types
 
 import pytest
+from fixtures.calibration_boards import charuco_board
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
@@ -37,7 +38,7 @@ def client(tmp_path, monkeypatch):
     monkeypatch.setattr(
         V, "get_config", lambda: types.SimpleNamespace(vector_format="%05d.mat")
     )
-    monkeypatch.setattr(V, "_cfg", lambda: {"active": "charuco"})
+    monkeypatch.setattr(V, "_cfg", lambda: {"active": "planar"})
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
     app = Flask(__name__)
     app.testing = True
@@ -45,7 +46,7 @@ def client(tmp_path, monkeypatch):
     return app.test_client()
 
 
-def _loaded_model_type(client, monkeypatch, route, board) -> dict:
+def _loaded_model_type(client, monkeypatch, route, method) -> dict:
     """The model type the route loads each camera's record with."""
     seen = {}
 
@@ -54,7 +55,7 @@ def _loaded_model_type(client, monkeypatch, route, board) -> dict:
         raise FileNotFoundError("no record")
 
     monkeypatch.setattr(V.rec, "load_mono", load)
-    body = client.post(route, json={"board": board, "datum_pixel": [1.0, 2.0]})
+    body = client.post(route, json={"method": method, "datum_pixel": [1.0, 2.0]})
     assert "missing mono model" in body.get_json()["error"]
     return seen
 
@@ -68,7 +69,7 @@ def test_global_frame_without_settings_is_refused_naming_the_file(
     )
     body = client.post(
         route,
-        json={"board": "charuco", "datum_pixel": [1.0, 2.0], "model_type": "pinhole"},
+        json={"method": "planar", "datum_pixel": [1.0, 2.0], "model_type": "pinhole"},
     ).get_json()
     assert body == {"error": cs.missing_settings_message(tmp_path)}
     assert not cs.settings_path(tmp_path).exists()
@@ -78,9 +79,15 @@ def test_global_frame_without_settings_is_refused_naming_the_file(
 def test_global_frame_reads_the_model_type_from_a_file_with_the_image_unset(
     client, monkeypatch, tmp_path, route
 ):
-    cs.save_settings(tmp_path, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    cs.save_settings(
+        tmp_path,
+        {
+            "board": charuco_board(),
+            "methods": {"planar": {"model_type": "polynomial"}},
+        },
+    )
     assert cs.read_stored_settings(tmp_path)["image"]["image_format"] is None
-    seen = _loaded_model_type(client, monkeypatch, route, "charuco")
+    seen = _loaded_model_type(client, monkeypatch, route, "planar")
     assert seen == {"model_type": "polynomial"}
 
 
@@ -104,7 +111,7 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
 
     monkeypatch.setattr(V.c2runio, "apply_settings", refuse)
     with pytest.raises(cs.CalibrationSettingsRefused) as info:
-        client.post(ROUTES[0], json={"board": "charuco", "datum_pixel": [1.0, 2.0]})
+        client.post(ROUTES[0], json={"method": "planar", "datum_pixel": [1.0, 2.0]})
     assert info.value is refusal
 
 
@@ -126,6 +133,6 @@ def test_a_source_the_config_does_not_name_is_reported_as_that(
 
     monkeypatch.setattr(V, "_source_path", unresolved)
     body = client.post(
-        route, json={"board": "charuco", "datum_pixel": [1.0, 2.0]}
+        route, json={"method": "planar", "datum_pixel": [1.0, 2.0]}
     ).get_json()
     assert body == {"error": f"calibration source not configured ({error})"}

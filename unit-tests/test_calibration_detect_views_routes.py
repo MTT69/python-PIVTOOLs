@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from fixtures.calibration_boards import dot_board
 from flask import Flask
 from test_calibration_sidecar_resolve import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     SPACING_MM,
@@ -26,6 +27,7 @@ from test_calibration_sidecar_resolve import (  # noqa: E402  (sibling-test reus
 )
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_gui.calibration import inputs_store as INP
@@ -44,7 +46,7 @@ class _FakeConfig:
 
     def __init__(self, base):
         self._base = base
-        self.calibration = {}
+        self.calibration = {"active": "planar"}
 
     def get_calibration_source(self, idx):
         return self._base
@@ -78,6 +80,15 @@ class _FakeDetector:
 def env(tmp_path, monkeypatch):
     params = DotboardParams(dot_spacing_mm=SPACING_MM)
     detector = _FakeDetector()
+    # The source's board, and the pinhole fit the solves here are checked against.
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": dot_board(pitch_mm=SPACING_MM),
+            "methods": {"planar": {"model_type": "pinhole"}},
+        },
+    )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(
         V,
@@ -111,7 +122,6 @@ def env(tmp_path, monkeypatch):
 def _post_views(client, **extra):
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         **extra,
@@ -264,7 +274,6 @@ def test_generate_force_redetect_keeps_stored_clicks(env):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "camera": 1,
             "image_format": FMT,
             "frame_total": N_VIEWS,
@@ -310,7 +319,6 @@ def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "stereo": True,
             "camera_pair": [1, 2],
             "image_format": FMT,
@@ -478,7 +486,6 @@ def test_generate_stereo_count_mismatch_fails(env, monkeypatch):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "stereo": True,
             "camera_pair": [1, 2],
             "image_format": FMT,

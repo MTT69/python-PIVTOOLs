@@ -17,19 +17,26 @@ import pickle
 import threading
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 import scipy.io
 import yaml
 
+from pivtools_core import calibration_settings as cs
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.calibration_settings import (
     read_stored_settings,
     require_stored_settings,
 )
 from pivtools_core.config import Config
-from pivtools_core.config_schema.spec import CALIBRATION_ACTIVE_METHODS
+from pivtools_core.config_schema.spec import (
+    CALIBRATION_ACTIVE_METHODS,
+    OLD_CALIBRATION_ACTIVE_IDS,
+    PLANAR_CALIBRATION_METHOD,
+    SCALE_FACTOR_CALIBRATION_METHOD,
+    STEREO_CALIBRATION_METHOD,
+)
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
 from pivtools_gui.utils.worker_pool import (
@@ -137,15 +144,15 @@ def resolve_dt(explicit_dt, model_dt) -> float:
     )
 
 
-def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, object]]:
-    """The source's settings file as an apply reads it, shared by the CLI and the GUI.
+def apply_settings(source, method: str, stereo: bool) -> Optional[Dict[str, object]]:
+    """The source's settings file as an apply of ``method`` reads it, shared by the CLI and the GUI.
 
     Read as stored (:func:`calibration_settings.read_stored_settings`): an apply
     calibrates vectors, not calibration images, so an unset image format or type
     does not stop this read (the planner's calibration frame check then refuses it,
     as it needs the calibration images the file names). The file gives the values a
-    request or flag leaves out (model type, camera, stereo pair and kernel), so it
-    is required: with none they would come from the defaults template. The one
+    request or flag leaves out (board, model type, camera, stereo pair and kernel),
+    so it is required: with none they would come from the defaults template. The one
     exception is a mono scale-factor apply, which may have no file: a scale factor
     typed in without calibration images has none, which is how the frame check tells
     it apart (``frame_match.IMAGELESS``), and its apply reads no value from the file.
@@ -158,7 +165,7 @@ def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, objec
         OSError: The file exists but cannot be read.
         CalibrationSettingsRefused: The schema refuses it.
     """
-    if not stereo and board == IMAGELESS_BOARD:
+    if not stereo and method == SCALE_FACTOR_CALIBRATION_METHOD:
         return read_stored_settings(source)
     return require_stored_settings(source)
 
@@ -459,44 +466,65 @@ _YAML_DUMP_KWARGS = dict(default_flow_style=False, sort_keys=False)
 
 
 def active_method_name(board: str, stereo: bool) -> str:
-    """Config's ``calibration.active`` name for a board applied mono or stereo.
+    """Config's ``calibration.active`` method for a model applied by board and mode.
 
-    The apply paths carry the bare board ("charuco") plus a separate ``stereo`` flag,
-    but config stores the fused name ("stereo_charuco"). Callers may pass either form —
-    an already-prefixed board is returned unchanged rather than double-prefixed.
+    The apply paths carry the board (``charuco``, ``dotboard``, ``stepped``,
+    ``scale_factor``) and a ``stereo`` flag; config stores the method: the scale
+    factor's own, else ``stereo`` or ``planar``.
     """
-    if not stereo or board.startswith("stereo_"):
-        return board
-    return f"stereo_{board}"
+    if board == SCALE_FACTOR_CALIBRATION_METHOD:
+        return SCALE_FACTOR_CALIBRATION_METHOD
+    return STEREO_CALIBRATION_METHOD if stereo else PLANAR_CALIBRATION_METHOD
 
 
-def parse_active_method(active: Optional[str]) -> Tuple[str, bool]:
-    """Split a ``calibration.active`` id into ``(board, stereo)``.
+def parse_active_method(active: Optional[str]) -> str:
+    """The calibration method ``active`` names, checked: one of ``CALIBRATION_ACTIVE_METHODS``.
 
-    The inverse of ``active_method_name``: ``"stereo_charuco"`` -> ``("charuco", True)``,
-    ``"scale_factor"`` -> ``("scale_factor", False)``. Calibration routes and CLI commands
-    use it when the request / command line names no board, so an active id is never used
-    verbatim as a board name.
+    ``active`` is ``calibration.active`` or a request's ``method``. Calibration
+    routes and CLI commands use it to decide which model they act on.
 
     Raises
     ------
     ValueError
-        ``active`` is missing/blank, or not one of ``CALIBRATION_ACTIVE_METHODS``.
+        ``active`` is missing/blank, an id from before the board moved to the
+        settings sidecar (named with its replacement), or not a method.
     """
     allowed = ", ".join(CALIBRATION_ACTIVE_METHODS)
     if active is None or not str(active).strip():
         raise ValueError(
-            f"calibration.active is required in config.yaml (one of {allowed}) when "
-            "no board is given. Set it with the calibration tab's 'Set as Active' "
-            "button, or pass the board explicitly."
+            f"calibration.active is required in config.yaml (one of {allowed}). Set "
+            "it with the calibration tab's 'Set as Active' button."
+        )
+    if active in OLD_CALIBRATION_ACTIVE_IDS:
+        raise ValueError(
+            f"calibration.active {active!r} is not a calibration method (one of "
+            f"{allowed}): {OLD_CALIBRATION_ACTIVE_IDS[active]}"
         )
     if active not in CALIBRATION_ACTIVE_METHODS:
         raise ValueError(
             f"calibration.active {active!r} is not a calibration method (one of {allowed})"
         )
-    if active.startswith("stereo_"):
-        return active[len("stereo_") :], True
-    return active, False
+    return active
+
+
+def active_board(method: str, settings: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    """``(board, stereo)`` for a calibration ``method`` on a source's ``settings``.
+
+    The scale factor is its own board, and reads no settings (``settings`` may be
+    None for it). Planar and Stereo take the detection backend the settings'
+    ``board`` block picks (``cs.board_backend``), which also names the model folder.
+
+    Raises
+    ------
+    ValueError
+        ``method`` is not a calibration method (:func:`parse_active_method`).
+    CalibrationSettingsError
+        Planar or Stereo, and the settings have no board yet.
+    """
+    method = parse_active_method(method)
+    if method == SCALE_FACTOR_CALIBRATION_METHOD:
+        return SCALE_FACTOR_CALIBRATION_METHOD, False
+    return cs.board_backend(settings), method == STEREO_CALIBRATION_METHOD
 
 
 def build_applied_pointer(source, board: str, stereo: bool) -> Dict[str, object]:

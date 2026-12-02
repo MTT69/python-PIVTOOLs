@@ -185,15 +185,34 @@ MASK_MODES = ("file", "rectangular")
 MASK_RECTANGULAR_SIDES = ("top", "bottom", "left", "right")
 
 # Every calibration.active id: the GUI calibration tab ids its "Set as Active"
-# buttons write. The three stereo ids make a setup stereo.
+# buttons write. The board (and so the model folder) comes from the calibration
+# source's settings.yaml, not from this id.
+PLANAR_CALIBRATION_METHOD = "planar"
+STEREO_CALIBRATION_METHOD = "stereo"
+SCALE_FACTOR_CALIBRATION_METHOD = "scale_factor"
 CALIBRATION_ACTIVE_METHODS = (
-    "charuco",
-    "dotboard",
-    "scale_factor",
-    "stereo_charuco",
-    "stereo_dotboard",
-    "stereo_stepped",
+    PLANAR_CALIBRATION_METHOD,
+    STEREO_CALIBRATION_METHOD,
+    SCALE_FACTOR_CALIBRATION_METHOD,
 )
+
+
+def _old_active_hint(method: str) -> str:
+    return (
+        f"use '{method}': the active id now names the method only, and the board "
+        "is set in the calibration source's settings.yaml"
+    )
+
+
+OLD_CALIBRATION_ACTIVE_IDS = {
+    "charuco": _old_active_hint(PLANAR_CALIBRATION_METHOD),
+    "dotboard": _old_active_hint(PLANAR_CALIBRATION_METHOD),
+    "stereo_charuco": _old_active_hint(STEREO_CALIBRATION_METHOD),
+    "stereo_dotboard": _old_active_hint(STEREO_CALIBRATION_METHOD),
+    "stereo_stepped": _old_active_hint(STEREO_CALIBRATION_METHOD),
+}
+"""The ids calibration.active held before the board moved to the settings sidecar,
+each with the hint naming its replacement."""
 
 SOURCE_ENDPOINTS = ("regular", "merged", "stereo")
 MERGING_SOURCE_ENDPOINTS = ("regular",)  # only per-camera data can be merged
@@ -1090,13 +1109,13 @@ SCHEMA = Block(
                 ),
                 "active": _name(
                     CALIBRATION_ACTIVE_METHODS,
-                    "charuco",
+                    PLANAR_CALIBRATION_METHOD,
+                    removed=OLD_CALIBRATION_ACTIVE_IDS,
                     doc=(
-                        "Which saved model downstream code should use. Stored values are the GUI tab\n"
-                        "ids: charuco | dotboard | scale_factor | stereo_charuco | stereo_dotboard |\n"
-                        "stereo_stepped. The three stereo_* values make Config.is_stereo_setup true.\n"
-                        "Required: a missing or blank value raises. Calibration routes/commands reject\n"
-                        "an unknown id, and so does Config.is_stereo_setup."
+                        "Which saved model downstream code should use, by GUI calibration tab:\n"
+                        "planar | stereo | scale_factor. stereo makes Config.is_stereo_setup true.\n"
+                        "The board comes from the calibration source's settings.yaml.\n"
+                        "Required: a missing or blank value raises."
                     ),
                 ),
                 "source": Field(

@@ -376,7 +376,7 @@ class _RouteConfig:
 
     def __init__(self, source: Path):
         self._source = source
-        self.calibration = {"active": "dotboard", "source_idx": 0}
+        self.calibration = {"active": "planar", "source_idx": 0}
         self.camera_count = 1
         self.camera_numbers = [1]
         self.time_resolved = False
@@ -441,7 +441,7 @@ def _assert_refused_file_body(response, path: Path) -> None:
     "url",
     [
         "/backend/calibration/settings?source_path_idx=0",
-        "/backend/calibration/figures?camera=1&board=dotboard",
+        "/backend/calibration/figures?camera=1",
         "/backend/calibration/stepped/inputs?camera=1",
     ],
 )
@@ -832,7 +832,7 @@ def test_a_cli_calibration_command_prints_the_refusal_and_exits_1(
 
     src, path = _refused_source(tmp_path)
     config = _RouteConfig(src)
-    config.calibration["active"] = "charuco"
+    config.calibration["active"] = "planar"
     monkeypatch.setattr(calibration_cli, "get_config", lambda: config)
     monkeypatch.delenv("PIVTOOLS_DEBUG", raising=False)
     monkeypatch.setattr(sys, "argv", ["pivtools-cli", "detect-charuco"])
