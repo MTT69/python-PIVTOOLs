@@ -42,7 +42,7 @@ from .camera_model import (
     per_view_rms,
 )
 from .detection.base import DetectionResult
-from .detection.dots import OK, detect_dots
+from .detection.dots import OK, REFUSED, detect_dots
 from .record import MonoRecord, StereoRecord, WorldFrame
 from .stereo_model import camera_z_sign, compose_stereo
 
@@ -57,6 +57,9 @@ FAR_LEVEL = 1
 # the board frame's +Z points out of the front face.
 FRONT_SIDE = "front"
 BACK_SIDE = "back"
+# Why a back view is refused on a drawing with only a front side (a custom board): the far side's dots and levels
+# are not drawn, so they cannot be labelled.
+NO_BACK_SIDE_REASON = "a custom board has no drawn back side; use a preset, or put both cameras on the front"
 
 
 # ---------------------------------------------------------------------------
@@ -108,8 +111,15 @@ def detect_stepped_view(
     click record (``stepped_click_record``) for a view whose fiducials cannot anchor
     it. The result carries the detector's ``status`` and ``reason``, and for an ``ok``
     view each dot's drawing ``grid_indices``, ``lattice``, ``level`` and its
-    ``board_local_points``.
+    ``board_local_points``. Clicks seen from the back of a drawing that has no
+    back side are refused (``NO_BACK_SIDE_REASON``).
     """
+    if (
+        clicks is not None
+        and clicks["side"] == BACK_SIDE
+        and BACK_SIDE not in board["sides"]
+    ):
+        return _refused_view(board, NO_BACK_SIDE_REASON)
     d = detect_dots(
         np.asarray(image), dict(board), None if clicks is None else dict(clicks)
     )
@@ -136,6 +146,25 @@ def detect_stepped_view(
     return result
 
 
+def _refused_view(board: Mapping[str, Any], reason: str) -> DetectionResult:
+    """A view refused before detection: no dots, the detector's ``refused`` status and ``reason``."""
+    result = DetectionResult(
+        success=False,
+        board_type="stepped",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        grid_indices=np.empty((0, 2), dtype=np.int64),
+        spacing_mm=float(board["pitch_mm"]),
+        diagnostics={},
+    )
+    result.status = REFUSED
+    result.reason = reason
+    result.lattice = np.empty(0, dtype="<U1")
+    result.level = np.empty(0, dtype=np.int64)
+    result.anchored = False
+    return result
+
+
 def stepped_click_record(
     fiducials: Mapping[str, Sequence[float]], clicked_level: str
 ) -> Dict[str, Any]:
@@ -149,6 +178,11 @@ def stepped_click_record(
     the y-down screen (positive ``_click_chirality``); seen from the back the drawing
     is mirrored and they turn counter-clockwise. Raises ``ValueError`` on
     near-collinear clicks.
+
+    Interim convention: the stored +Y click is read as the drawing's +y, down the
+    board, which is world -Y. The clicks are not yet read in the world frame (origin,
+    +X, +Y with +Y up the front face and +Z = X x Y toward the camera), and a +Y click
+    up the board is not refused: it labels the view mirrored.
     """
     side = FRONT_SIDE if _click_chirality(fiducials) > 0.0 else BACK_SIDE
     return {

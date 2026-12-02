@@ -17,7 +17,7 @@ import pytest
 import stepped_scenes as S
 
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
-from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.record import load_mono, save_mono
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
@@ -180,6 +180,22 @@ def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, s
     assert record.world_frame.mode == "clicks"
     _check_intrinsics(record.camera_model, views[0].truth, FOCAL_REL_TOL)
     _check_pose(record.camera_model, views[0].truth)
+
+
+def test_a_back_view_of_a_board_drawn_on_the_front_only_is_refused_by_name():
+    """A custom board has no drawn back side: clicks seen from behind are refused with a reason, not an exception."""
+    v = S.view("back", S.BACK_TILTS[0], 30)
+    board = S.board()
+    del board["sides"]["back"]
+    for lv in board["sides"]["front"]["levels"]:
+        lv["fiducials"] = []
+    d, clicks = _clicked(v, board)
+    assert clicks["side"] == "back"
+    assert d.status == REFUSED
+    assert not d.success
+    assert d.reason == (
+        "a custom board has no drawn back side; use a preset, or put both cameras on the front"
+    )
 
 
 def _anchored_points(v, image_points):
