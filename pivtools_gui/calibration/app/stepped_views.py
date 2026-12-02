@@ -208,6 +208,33 @@ REQUEST_STEREO_CONFIG_REFUSED = (
     "the request names a stereo_config, and it is read from the calibration source's "
     "settings.yaml (methods.stereo.stereo_config)"
 )
+# Inputs of the old stepped flow, where the user labelled each pose's level by hand. The
+# dot detector reads every pose's levels from the board, so a request still carrying one
+# is refused by name rather than dropped unread.
+REMOVED_REQUEST_INPUTS = ("pose_levels", "assumed_poses")
+
+
+def removed_input_refusal(data: Any) -> Optional[str]:
+    """Why a stepped request is refused for a removed input, or None when it has none.
+
+    The input is looked for at the top level and in each camera's entry of ``cameras``.
+    """
+    entries = [("the request", data)]
+    cams = data.get("cameras") if isinstance(data, dict) else None
+    if isinstance(cams, dict):
+        entries += [(f"camera {c}", v) for c, v in cams.items()]
+    for where, entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in REMOVED_REQUEST_INPUTS:
+            if key in entry:
+                return (
+                    f"{where} carries {key}, which was removed: each pose's level is "
+                    "read from the board by the dot detector"
+                )
+    return None
+
+
 # Stereo polynomial3d builds no stereo pose; the UI hides it and a request naming it is
 # answered with this, not the generic refusal, so the reason is plain.
 STEREO_POLYNOMIAL3D_DISABLED = (
@@ -911,6 +938,9 @@ def stepped_inputs_save():
         cameras = [int(data.get("camera", 1))]
     if "stereo_config" in data:
         return jsonify({"saved": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+    removed = removed_input_refusal(data)
+    if removed is not None:
+        return jsonify({"saved": False, "error": removed}), 400
     try:
         source = get_config().get_calibration_source(_source_idx(data))
     except (ValueError, IndexError) as exc:
@@ -1292,9 +1322,10 @@ def generate_model():
     datum the fiducials labelled needs no clicks. The model is the sequence's source
     file's: ``methods.planar.model_type`` for mono (``cs.planar_model_type``), the
     pinhole for stereo; a stereo fit's configuration is its
-    ``methods.stereo.stereo_config`` and its ``fix_k2`` the file's ``fit.fix_k2``,
-    applied below ``cs.FEW_VIEW_LIMIT`` poses (``cs.fit_knobs``). A request naming
-    ``model_type`` or ``stereo_config`` is refused. Returns ``{job_id}``; poll for the
+    ``methods.stereo.stereo_config``. A pinhole fit's ``fix_k2``, mono or stereo, is
+    the file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
+    (``cs.fit_knobs``). A request naming ``model_type``, ``stereo_config`` or a removed
+    input (``REMOVED_REQUEST_INPUTS``) is refused. Returns ``{job_id}``; poll for the
     result, which reports each camera's ``datum_anchor`` (fiducials or clicks).
     """
     data = request.get_json() or {}
@@ -1305,6 +1336,9 @@ def generate_model():
         return jsonify({"error": REQUEST_MODEL_TYPE_REFUSED}), 400
     if "stereo_config" in data:
         return jsonify({"error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+    removed = removed_input_refusal(data)
+    if removed is not None:
+        return jsonify({"error": removed}), 400
     try:
         cameras_req = _resolve_cameras(data)
     except cs.CalibrationSettingsRefused:
@@ -1367,11 +1401,12 @@ def generate_model():
         stored = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"error": str(exc)}), 400
-    fix_k2 = False
+    # fix_k2 reaches a pinhole fit of fewer than cs.FEW_VIEW_LIMIT poses only, as on
+    # every other pinhole fit; the 3D polynomial has no k2.
+    fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
     if stereo:
         model_type = cs.STEREO_MODEL_TYPE
         stereo_config = str(stored["methods"]["stereo"]["stereo_config"])
-        fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
     else:
         model_type = cs.planar_model_type(stored)
     # A live sequence whose detections were saved must still BE the saved set: if another
@@ -1570,6 +1605,7 @@ def generate_model():
                     datum_index=datum_index,
                     distortion_model=_MODEL,
                     model_type=model_type,
+                    fix_k2=fix_k2,
                     datum_clicks=records[camera],
                     images=entry["images"][camera],
                     figure_dir=fig_dir,

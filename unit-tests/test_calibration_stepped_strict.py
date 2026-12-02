@@ -415,3 +415,76 @@ def test_stereo_fix_k2_is_off_at_the_few_view_limit(
     assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
     cs.save_settings(tmp_path, {"fit": {"fix_k2": True}})
     assert _stereo_fix_k2(client, scene, monkeypatch) is False
+
+
+# ---------------------------------------------------------------------------
+# The mono fit's fix_k2: the same few-view rule as every other pinhole fit
+# ---------------------------------------------------------------------------
+
+
+def _mono_fix_k2(client, monkeypatch) -> bool:
+    """The fix_k2 the stepped mono generate hands the fit."""
+    seen = {}
+
+    def _capture(*args, **kwargs):
+        seen["fix_k2"] = kwargs["fix_k2"]
+        raise _FitCaptured
+
+    monkeypatch.setattr(sv, "calibrate_stepped_mono", _capture)
+    sid, _ = _detect(client, [1])
+    r = _generate_cams(client, sid, (1,), False)
+    assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "failed", done
+    return seen["fix_k2"]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_mono_fix_k2_is_the_files_below_the_few_view_limit(
+    client, monkeypatch, tmp_path, stored
+):
+    monkeypatch.setattr(cs, "FEW_VIEW_LIMIT", len(FRAMES) + 1)
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
+    assert _mono_fix_k2(client, monkeypatch) is stored
+
+
+def test_mono_fix_k2_is_off_at_the_few_view_limit(client, monkeypatch, tmp_path):
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": True}})
+    assert _mono_fix_k2(client, monkeypatch) is False
+
+
+# ---------------------------------------------------------------------------
+# Inputs the stepped fit no longer takes are refused by name, never ignored
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["pose_levels", "assumed_poses"])
+@pytest.mark.parametrize("where", ["top", "camera"])
+def test_generate_refuses_a_removed_input_by_name(client, key, where):
+    sid, _ = _detect(client, [1])
+    extra = {key: {"2": "peak"}}
+    if where == "camera":
+        extra = {"cameras": {"1": {key: {"2": "peak"}}}}
+    r = _generate_cams(client, sid, (1,), False, **extra)
+    assert r.status_code == 400
+    assert key in r.get_json()["error"]
+    assert "each pose's level is read from the board" in r.get_json()["error"]
+
+
+@pytest.mark.parametrize("key", ["pose_levels", "assumed_poses"])
+def test_inputs_save_refuses_a_removed_input_by_name(client, key):
+    sid, done = _detect(client, [1])
+    r = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "detection_stamp": done["detection_stamp"],
+            "cameras": {"1": {key: {"2": "peak"}}},
+        },
+    )
+    assert r.status_code == 400
+    assert key in r.get_json()["error"]

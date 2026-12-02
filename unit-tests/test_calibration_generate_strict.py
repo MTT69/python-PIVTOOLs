@@ -13,8 +13,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   polynomial).
 - ``snap_fiducial`` requires the click, resolves the camera like ``detect_datum`` and
   refuses a datum detection made for another source/board/frame.
-- ``model_type`` absent means the settings sidecar's ``methods.planar.model_type``;
-  ``null`` is an error. ``camera_pair`` absent from request and rig is an error.
+- the model is the settings sidecar's ``methods.planar.model_type``; a request
+  naming a ``model_type`` is refused. ``camera_pair`` absent from request and rig is
+  an error.
 - The generate write-back merges coords under the sidecar lock: a pick committed while
   the model was solving is never overwritten with the stale read.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
@@ -410,14 +411,16 @@ def test_generate_model_type_absent_uses_settings(env):
     assert body["rms_units"] == "mm"
 
 
-def test_generate_model_type_null_is_an_error(env):
+@pytest.mark.parametrize("model_type", ["pinhole", "polynomial", None])
+def test_a_request_model_type_is_refused(env, model_type):
+    """The model is the settings sidecar's: the route reads no model_type of its own."""
     client, _base, _params = env
     c1, _c2 = _pair_clicks()
 
-    r = _gen(client, camera=1, clicks=c1, model_type=None)
+    r = _gen(client, camera=1, clicks=c1, model_type=model_type)
 
     assert r.status_code == 400
-    assert "model_type" in r.get_json()["error"]
+    assert r.get_json()["error"] == V.REQUEST_MODEL_TYPE_REFUSED
 
 
 # ---------------------------------------------------------------------------

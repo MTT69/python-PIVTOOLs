@@ -269,13 +269,6 @@ _DEFAULTS: Dict[str, Any] = {
         "fix_k2": True,
         "use_release_object": False,
         "self_cal_n_images": 20,
-        "world_frame": "default",
-        # Headless world-frame inputs for the CLI detect commands: a clicks-JSON
-        # path for cam2, and grid-index specs ({origin,x_axis,y_axis} by dot
-        # [col,row], or a path to such JSON). None = absent (GUI clicks flow).
-        "world_frame_cam2": None,
-        "world_frame_grid": None,
-        "world_frame_grid_cam2": None,
     },
     "global_coordinates": {
         "enabled": False,

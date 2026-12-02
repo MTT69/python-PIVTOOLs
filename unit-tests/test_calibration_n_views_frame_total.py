@@ -23,6 +23,7 @@ from test_calibration_detect_views_routes import (
 from test_calibration_sidecar_resolve import _clicks_from_detection, _detection
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 
 # Four poses so the pinhole bundle still has the >= 3 successful views it needs after one
 # view fails detection. The failed frame is the last one, never the datum (frame 1).
@@ -90,7 +91,7 @@ def _clicks(camera: int) -> dict:
 def test_mono_pinhole_n_views_is_frame_total(one_view_fails):
     client, _base, _params = one_view_fails
 
-    body = _gen(client, camera=1, clicks=_clicks(1), model_type="pinhole")
+    body = _gen(client, camera=1, clicks=_clicks(1))
 
     assert body["success"] is True, body
     # The fit really did drop the failed view ...
@@ -103,9 +104,10 @@ def test_mono_pinhole_n_views_is_frame_total(one_view_fails):
 
 def test_mono_polynomial_n_views_is_frame_total(one_view_fails):
     """The planar polynomial fits the datum view only; n_views is still the image count."""
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    cs.save_settings(base, {"methods": {"planar": {"model_type": "polynomial"}}})
 
-    body = _gen(client, camera=1, clicks=_clicks(1), model_type="polynomial")
+    body = _gen(client, camera=1, clicks=_clicks(1))
 
     assert body["success"] is True, body
     loaded = _load(client, camera=1, model_type="polynomial")

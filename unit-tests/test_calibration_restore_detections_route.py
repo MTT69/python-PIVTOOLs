@@ -312,7 +312,6 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
             "camera": 1,
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "model_type": "pinhole",
             "dt": 1.0,
             "clicks": _clicks_from_detection(_detection(TILTS[0])[0]),
         },

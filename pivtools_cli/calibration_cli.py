@@ -24,11 +24,12 @@ it is refused when the config is read, naming the key:
       source_idx: 0              # which of them the commands use (else --source)
       active: charuco            # which saved model downstream code should use
 
-Everything else — image format, board geometry, ``rig.dt``, world-frame clicks,
-global coordinates — lives in the per-source sidecar at
-``<source>/calibration/settings.yaml``. Seed one with ``pivtools-cli init-settings``
-or from the GUI calibration tab; see :mod:`pivtools_core.calibration_settings` for
-the schema and which fields are required at load versus at generate time.
+Everything else — image format, board geometry, ``rig.dt``, global coordinates —
+lives in the per-source sidecar at ``<source>/calibration/settings.yaml``. Seed one
+with ``pivtools-cli init-settings`` or from the GUI calibration tab; see
+:mod:`pivtools_core.calibration_settings` for the schema and which fields are
+required at load versus at generate time. The world-frame clicks are made in the GUI
+and stored with the model, in the ``inputs.mat`` beside it; the CLI reads them there.
 
 Board geometry is keyed by board under ``methods:`` in that sidecar (one block per
 physical board, shared by its mono and stereo flows), not under ``calibration:``.
@@ -37,7 +38,6 @@ physical board, shared by its mono and stereo flows), not under ``calibration:``
 from __future__ import annotations
 
 import argparse
-import json
 import logging
 from dataclasses import dataclass
 from pathlib import Path
@@ -483,43 +483,6 @@ def _spacing_mm(board: str, params) -> float:
     return _board_spec(board).spacing_mm(params)
 
 
-def _load_clicks(spec) -> Optional[Dict[str, object]]:
-    """World-frame clicks from a JSON path: origin/+X/+Y pixels, plus ``origin_mm`` if given.
-
-    ``origin_mm`` is the world (x, y) the origin dot sits at; the GUI persists it with the
-    clicks, so a clicks file carrying it must not lose it here. None for an absent spec.
-    """
-    if spec is None or spec == "default" or spec == "":
-        return None
-    p = Path(spec)
-    data = json.loads(p.read_text())
-    clicks: Dict[str, object] = {
-        "origin": np.asarray(data["origin"], dtype=float),
-        "x_axis": np.asarray(data["x_axis"], dtype=float),
-        "y_axis": np.asarray(data["y_axis"], dtype=float),
-    }
-    if data.get("origin_mm") is not None:
-        clicks["origin_mm"] = np.asarray(data["origin_mm"], dtype=float)
-    return clicks
-
-
-def _load_grid(spec) -> Optional[Dict[str, object]]:
-    """Headless world-frame spec by dot GRID indices instead of pixel clicks.
-
-    ``spec`` is a dict ``{origin: [col,row], x_axis: [col,row], y_axis: [col,row]}``
-    (or a path to such a JSON). Returns None when absent.
-    """
-    if spec is None or spec == "" or spec == "default":
-        return None
-    if isinstance(spec, (str, Path)):
-        spec = json.loads(Path(spec).read_text())
-    return {
-        "origin": [int(spec["origin"][0]), int(spec["origin"][1])],
-        "x_axis": [int(spec["x_axis"][0]), int(spec["x_axis"][1])],
-        "y_axis": [int(spec["y_axis"][0]), int(spec["y_axis"][1])],
-    }
-
-
 def _cam_dir(scfg: dict, source: Path, camera: int, num_cameras: int) -> Path:
     """Per-camera image directory: the CLI-resolved ``source`` + the loader's camera folder.
 
@@ -702,8 +665,6 @@ def detect_mono_command(args):
     datum_index = _resolve_datum_index(scfg)
     model_type = args.model_type or cs.planar_model_type(settings)
     knobs = _cli_fit_knobs(args, settings, n_views)
-    clicks = _load_clicks(args.world_frame or scfg.get("world_frame", "default"))
-    frame_grid = _load_grid(scfg.get("world_frame_grid"))
 
     # Always re-solve, as the GUI's generate route does: a model already on disk may have
     # been solved from other images, geometry or knobs, and nothing here can prove it was
@@ -743,7 +704,7 @@ def detect_mono_command(args):
     cached = (side.detections or {}).get(camera) if side else None
     cache_hit = side is not None and side.det_key == det_key and bool(cached)
     dets = list(cached) if cache_hit else [detector.detect(im) for im in images]
-    clicks_payload = clicks or (side.coords if side else None)
+    clicks_payload = side.coords if side else None
     origin_mm = (
         clicks_payload.get("origin_mm") if isinstance(clicks_payload, dict) else None
     )
@@ -761,7 +722,6 @@ def detect_mono_command(args):
         datum_index=datum_index,
         spacing_mm=_spacing_mm(board, params),
         figure_dir=fig_dir,
-        frame_grid=frame_grid,
         origin_mm=origin_mm,
         detections=dets,
     )
@@ -778,7 +738,6 @@ def detect_mono_command(args):
         image_size_by_cam={camera: (int(isz[0]), int(isz[1]))},
         det_key=det_key,
         board_params=rec.geometry_meta(board, params),
-        coords=clicks_payload,
     )
     figmsg = f" figures->{fig_dir}" if fig_dir else ""
     print(
@@ -789,54 +748,23 @@ def detect_mono_command(args):
 
 
 def _stereo_picks(
-    args, scfg: dict, model_dir: Path, board: str, cam1: int, cam2: int
-) -> Tuple[
-    Optional[dict], Optional[dict], Optional[Tuple[float, float]], Optional[dict]
-]:
-    """``(clicks1, clicks2, origin_mm, coords)`` for a stereo run, in the GUI's sidecar shape.
+    model_dir: Path, cam1: int, cam2: int
+) -> Tuple[Optional[dict], Optional[dict], Optional[Tuple[float, float]]]:
+    """``(clicks1, clicks2, origin_mm)`` for a stereo run, read from the model's inputs.mat.
 
-    Click files (``--world-frame`` / ``--world-frame-cam2``, else the sidecar's
-    ``fit.world_frame`` / ``fit.world_frame_cam2``) win; camera 2's picks are dotboard-only
-    (ChArUco labels camera 2 by corner id). Camera 1's file must carry ``origin_mm``, the
-    shared frame's world origin. Without click files the picks are read back from the model
-    dir's ``inputs.mat``, whose stereo ``coords`` are per camera
-    (``{"cameras": {"<cam>": {...}}, "origin_mm": [X, Y]}``); a flat stereo blob is stale
-    and raises. The same helpers as the GUI routes build and read that shape, so a sidecar
-    written here restores in the GUI and vice versa.
+    The clicks are made in the GUI and stored only in the model dir's ``inputs.mat``; the
+    CLI reads them with the same helpers as the GUI routes. None for a camera with none.
     """
-    from pivtools_gui.calibration.app.views import (
-        _stereo_clicks,
-        _stereo_coords,
-        _stereo_origin_mm,
-    )
+    from pivtools_gui.calibration.app.views import _stereo_clicks, _stereo_origin_mm
 
-    clicks1 = _load_clicks(args.world_frame or scfg.get("world_frame", "default"))
-    clicks2 = (
-        _load_clicks(
-            getattr(args, "world_frame_cam2", None)
-            or scfg.get("world_frame_cam2", "default")
-        )
-        if board == "dotboard"
-        else None
-    )
-    if clicks1 is not None or clicks2 is not None:
-        coords = _stereo_coords(cam1, cam2, clicks1, clicks2)
-        origin_mm = coords["origin_mm"]
-        return (
-            clicks1,
-            clicks2,
-            None if origin_mm is None else (float(origin_mm[0]), float(origin_mm[1])),
-            coords,
-        )
     side = try_load_inputs(model_dir)
     coords = side.coords if side else None
     if not coords:
-        return None, None, None, None
+        return None, None, None
     return (
         _stereo_clicks(coords, cam1),
         _stereo_clicks(coords, cam2),
         _stereo_origin_mm(coords),
-        coords,
     )
 
 
@@ -863,24 +791,18 @@ def detect_stereo_command(args):
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
     knobs = _cli_fit_knobs(args, settings, n_views)
-    frame_grid = _load_grid(scfg.get("world_frame_grid"))
-    frame_grid2 = (
-        _load_grid(scfg.get("world_frame_grid_cam2")) if board == "dotboard" else None
-    )
 
     # Always re-solve, as the GUI does (see detect_mono_command).
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
-    clicks, clicks2, origin_mm, coords = _stereo_picks(
-        args, scfg, model_dir, board, cam1, cam2
-    )
-    if board == "dotboard" and clicks2 is None and frame_grid2 is None:
-        # Dotboard grid indices are re-zeroed per view, so camera 2's features can only be
-        # labelled into camera 1's frame from camera 2's own picks; run_stereo refuses
-        # without them. Fail here, before loading and detecting every view.
+    clicks, clicks2, origin_mm = _stereo_picks(model_dir, cam1, cam2)
+    if board == "dotboard" and clicks2 is None:
+        # Camera 2's features are labelled into camera 1's frame from camera 2's own
+        # clicks; run_stereo refuses without them. Fail here, before loading and
+        # detecting every view.
         raise SystemExit(
-            f"detect-stereo: a dotboard pair needs camera {cam2}'s world-frame picks — "
-            "pass --world-frame-cam2 <clicks.json> (or set fit.world_frame_cam2 / "
-            f"fit.world_frame_grid_cam2 in {cs.settings_path(source)})"
+            f"detect-stereo: a dotboard pair needs camera {cam2}'s world-frame clicks, "
+            f"and {model_dir / 'inputs.mat'} holds none: click both cameras in the GUI "
+            "Calibration tab"
         )
 
     fig_dir = (
@@ -949,8 +871,6 @@ def detect_stereo_command(args):
         datum_index=datum_index,
         spacing_mm=_spacing_mm(board, params),
         figure_dir=fig_dir,
-        frame_grid=frame_grid,
-        frame_grid2=frame_grid2,
         det1=det1,
         det2=det2,
     )
@@ -969,7 +889,6 @@ def detect_stereo_command(args):
         },
         det_key=det_key,
         board_params=rec.geometry_meta(board, params),
-        coords=coords,
     )
     ang = np.degrees(np.arccos(np.clip((np.trace(record.R_stereo) - 1) / 2, -1, 1)))
     print(
@@ -1841,9 +1760,6 @@ def _add_common(p):
         help="mono camera model (polynomial is single-plane / planar only)",
     )
     p.add_argument(
-        "--world-frame", default=None, help="'default' or path to clicks JSON"
-    )
-    p.add_argument(
         "--no-figures",
         action="store_true",
         help="skip the archival proof figures saved beside the model",
@@ -1869,9 +1785,9 @@ def register_calibration_subparsers(subparsers):
     p.set_defaults(func=init_settings_command)
 
     # CLI detection solves the board in the source's settings.yaml. ChArUco needs no
-    # interactive datum/anchor clicks, so it solves headless; a flat dot board needs its
-    # world-frame picks as clicks JSON. Stepped calibration requires the GUI (fiducial /
-    # level picking) and is refused. The CLI can still APPLY any saved model (apply /
+    # interactive datum/anchor clicks, so it solves headless; a flat dot board reads the
+    # clicks made in the GUI from the model's inputs.mat. Stepped calibration requires
+    # the GUI and is refused. The CLI can still APPLY any saved model (apply /
     # apply-stereo) regardless of how it was calibrated.
     p = subparsers.add_parser(
         "detect-charuco",
@@ -1887,12 +1803,6 @@ def register_calibration_subparsers(subparsers):
     )
     _add_common(p)
     p.add_argument("--camera-pair", default=None, help="'1,2'")
-    p.add_argument(
-        "--world-frame-cam2",
-        default=None,
-        help="path to camera 2's clicks JSON (dotboard pairs; camera 1's --world-frame "
-        "carries origin_mm)",
-    )
     p.set_defaults(func=detect_stereo_command)
 
     p = subparsers.add_parser(

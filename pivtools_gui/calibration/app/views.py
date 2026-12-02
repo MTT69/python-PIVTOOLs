@@ -1795,17 +1795,18 @@ def _persist_generate_inputs(
     update_inputs(model_dir, _mutate)
 
 
+REQUEST_MODEL_TYPE_REFUSED = (
+    "the request names a model_type, and a planar fit's model is read from the "
+    "calibration source's settings.yaml (methods.planar.model_type)"
+)
+
+
 def _mono_model_type(data: dict) -> str:
-    """Mono model type: the request's ``model_type``, else the settings' planar type
-    (``cs.planar_model_type``, the CLI rule). An explicit ``null`` is an error, not
-    "use the default"."""
+    """Mono model type: the settings' planar type (``cs.planar_model_type``, the CLI
+    rule). A request naming ``model_type``, whatever its value, is refused with
+    ``REQUEST_MODEL_TYPE_REFUSED``: the route reads the sidecar only."""
     if "model_type" in data:
-        if data["model_type"] is None:
-            raise ValueError(
-                "model_type is null -- send a model type, or omit the key to use the "
-                "settings methods.planar.model_type"
-            )
-        return str(data["model_type"])
+        raise ValueError(REQUEST_MODEL_TYPE_REFUSED)
     return cs.planar_model_type(_settings_for(data.get))
 
 
