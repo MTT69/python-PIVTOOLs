@@ -20,6 +20,7 @@ from typing import Any, Dict, List
 import yaml
 
 from pivtools_core.config_schema.board_preset import preset_problems
+from pivtools_core.config_schema.calibration_sidecar import PRESET_BOARD_KIND
 
 __all__ = [
     "PRESETS_DIR",
@@ -36,9 +37,6 @@ PRESETS_DIR = Path(__file__).resolve().parent
 
 SHIPPED_PRESETS = ("lavision-309-15-3", "lavision-type-11", "lavision-qr7-560-21.2")
 """Every shipped preset id, in the order the GUI lists them."""
-
-PRESET_BOARD_KIND = "preset"
-"""The ``kind`` of a settings ``board`` block that holds a copied preset."""
 
 
 class BoardPresetError(ValueError):

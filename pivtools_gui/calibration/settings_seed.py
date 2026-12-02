@@ -1,17 +1,18 @@
 """calibration.settings_seed — build a settings template from the records on disk.
 
-When a calibration source has no ``settings.yaml`` yet (all pre-existing
-datasets), the GUI needs something to show. The persisted YAML config is
-presumed stale and is never consulted; the model records in the source are
-the truth about what actually produced a calibration, so the seed recovers
-what it can from the newest records:
+When a calibration source has no ``settings.yaml`` yet (a new source, or one whose
+refused file Reset settings set aside), the GUI needs something to show. The
+persisted YAML config is presumed stale and is never consulted; the model records in
+the source are the truth about what actually produced a calibration, so the seed
+recovers what it can from the newest records:
 
-- board geometry / ``model_type`` / ``datum_frame``  from ``board_meta["geometry"]``
-  (``model_type`` into the block whose tab selects it: dotboard and ChArUco, and
-  the stepped stereo block for a stepped stereo record; the mono stepped fit has
-  no selector)
-- ``dt`` / ``n_views`` / ``px_per_mm``               from ``board_meta``
-- ``camera`` / ``camera_pair``                       from the record folder names
+- the ``board`` block                    from the newest record's ``board_meta["geometry"]``
+  (a custom dot board, flat or stepped, or a ChArUco board: a record does not say
+  which preset its geometry came from, so the user picks the preset again)
+- ``methods.planar.model_type``          from the newest mono record that stamps one
+- detector knobs, ``datum_frame``        from ``board_meta["geometry"]``
+- ``dt`` / ``n_views`` / ``px_per_mm``   from ``board_meta``
+- ``camera`` / ``camera_pair``           from the record folder names
 
 The image block (format / type / subfolders) is never stamped into records,
 so it stays at template defaults — the existing validate → suggested-pattern
@@ -28,15 +29,46 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from pivtools_core.calibration_settings import default_settings, root_for_source
+from pivtools_core.calibration_settings import (
+    board_templates,
+    default_settings,
+    root_for_source,
+)
+from pivtools_core.config_schema.calibration_sidecar import (
+    CHARUCO_BOARD_KIND,
+    CUSTOM_DOT_BOARD_KIND,
+)
 from pivtools_core.config_schema.spec import IMAGE_TYPE_STANDARD
 
 from . import record as rec
 
 logger = logging.getLogger(__name__)
 
-# The board blocks that hold their tab's model-type selector.
-MODEL_TYPE_BOARDS = ("dotboard", "charuco")
+# A record's geometry key -> the board block key it seeds, per board kind.
+_CUSTOM_DOT_KEYS = {
+    "dot_spacing_mm": "pitch_mm",
+    "step_height_mm": "step_mm",
+    "level_offset_mm": "level_offset_mm",
+    "board_thickness_mm": "thickness_mm",
+}
+_CHARUCO_KEYS = {
+    "squares_h": "squares_h",
+    "squares_v": "squares_v",
+    "square_size_m": "square_size",
+    "marker_ratio": "marker_ratio",
+    "aruco_dict": "aruco_dict",
+}
+
+# A record's board type -> the detector knob its geometry stamps (methods.<type>).
+_KNOBS = {"dotboard": "k_neighbors", "charuco": "min_corners"}
+
+# The model types a mono record stamps -> the Planar model stored for each (the
+# stepped 3D polynomial is the Planar polynomial on a stepped board).
+_PLANAR_MODEL_OF = {
+    "pinhole": "pinhole",
+    "polynomial": "polynomial",
+    "polynomial3d": "polynomial",
+}
 
 
 def _mtime(path: Path) -> float:
@@ -51,52 +83,22 @@ def _newest(paths: List[Path]) -> Optional[Path]:
     return max(paths, key=_mtime, default=None)
 
 
-def _geometry_to_method_block(geometry: Dict[str, Any]) -> Dict[str, Any]:
-    """Map a record's ``board_meta.geometry`` onto a settings ``methods`` block."""
-    board = geometry.get("board_type", "")
-    block: Dict[str, Any] = {}
-    if board == "dotboard":
-        for key in ("dot_spacing_mm", "k_neighbors"):
-            if geometry.get(key) is not None:
-                block[key] = geometry[key]
-    elif board == "charuco":
-        for key in (
-            "squares_h",
-            "squares_v",
-            "marker_ratio",
-            "aruco_dict",
-            "min_corners",
-        ):
-            if geometry.get(key) is not None:
-                block[key] = geometry[key]
-        # geometry stamps metres as square_size_m; the settings block uses square_size
-        if geometry.get("square_size_m") is not None:
-            block["square_size"] = geometry["square_size_m"]
-    elif board == "stepped":
-        for key in (
-            "dot_spacing_mm",
-            "step_height_mm",
-            "board_thickness_mm",
-            "level_offset_mm",
-        ):
-            if geometry.get(key) is not None:
-                block[key] = geometry[key]
-    if board in MODEL_TYPE_BOARDS and geometry.get("model_type") is not None:
-        block["model_type"] = geometry["model_type"]
+def _board_from_geometry(geometry: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The ``board`` block a record's ``board_meta.geometry`` describes, or None."""
+    board_type = geometry.get("board_type")
+    if board_type in ("dotboard", "stepped"):
+        block = board_templates()[CUSTOM_DOT_BOARD_KIND]
+        block["stepped"] = board_type == "stepped"
+        keys = _CUSTOM_DOT_KEYS
+    elif board_type == "charuco":
+        block = board_templates()[CHARUCO_BOARD_KIND]
+        keys = _CHARUCO_KEYS
+    else:
+        return None
+    for record_key, board_key in keys.items():
+        if geometry.get(record_key) is not None:
+            block[board_key] = geometry[record_key]
     return block
-
-
-def _apply_method_block(
-    settings: Dict[str, Any], board_meta: Dict[str, Any], method_key: str
-) -> None:
-    """Fold one record's per-board geometry into its methods block (in place)."""
-    geometry = board_meta.get("geometry") or {}
-    if geometry and method_key in settings["methods"]:
-        settings["methods"][method_key].update(_geometry_to_method_block(geometry))
-    if board_meta.get("px_per_mm") is not None and method_key == "scale_factor":
-        settings["methods"]["scale_factor"]["px_per_mm"] = float(
-            board_meta["px_per_mm"]
-        )
 
 
 def _apply_shared_rig(settings: Dict[str, Any], board_meta: Dict[str, Any]) -> None:
@@ -112,6 +114,35 @@ def _apply_shared_rig(settings: Dict[str, Any], board_meta: Dict[str, Any]) -> N
         settings["rig"]["dt"] = float(board_meta["dt"])
     if board_meta.get("n_views") is not None:
         settings["image"]["n_views"] = int(board_meta["n_views"])
+
+
+def _apply_board_and_models(
+    settings: Dict[str, Any], readable: List[Tuple[float, Dict[str, Any], bool]]
+) -> None:
+    """Fold the board, detector knobs and Planar model of the newest records in (in place).
+
+    ``readable`` is every loaded record's ``(mtime, board_meta, is_mono)``, newest
+    first. Each value comes from the newest record that stamps it.
+    """
+    for _, meta, _ in readable:
+        board = _board_from_geometry(meta.get("geometry") or {})
+        if board is not None:
+            settings["board"] = board
+            break
+    knobs_seen = set()
+    for _, meta, _ in readable:
+        geometry = meta.get("geometry") or {}
+        board_type = geometry.get("board_type")
+        knob = _KNOBS.get(board_type)
+        if knob is None or knob in knobs_seen or geometry.get(knob) is None:
+            continue
+        settings["methods"][board_type][knob] = geometry[knob]
+        knobs_seen.add(knob)
+    for _, meta, is_mono in readable:
+        stamped = (meta.get("geometry") or {}).get("model_type")
+        if is_mono and stamped in _PLANAR_MODEL_OF:
+            settings["methods"]["planar"]["model_type"] = _PLANAR_MODEL_OF[stamped]
+            break
 
 
 def _mono_candidates(root: Path) -> List[Tuple[Path, int, str]]:
@@ -165,18 +196,10 @@ def seed_settings(source: Path) -> Dict[str, Any]:
     if not root.is_dir():
         return settings
 
-    # The shared rig/image keys (dt, datum_frame, n_views) come from the single
-    # newest readable record overall — they describe the rig, and applying them
-    # per-record would let insertion order pick a stale witness.
-    newest_shared: Optional[Tuple[float, Dict[str, Any]]] = None
+    # (mtime, board_meta, is_mono) of every record read: the newest mono record of
+    # each board folder and the newest stereo record.
+    readable: List[Tuple[float, Dict[str, Any], bool]] = []
 
-    def _consider_shared(path: Path, board_meta: Dict[str, Any]) -> None:
-        nonlocal newest_shared
-        mtime = _mtime(path)
-        if newest_shared is None or mtime > newest_shared[0]:
-            newest_shared = (mtime, board_meta)
-
-    # Per-board mono geometry: newest record of each board wins for its block.
     monos = _mono_candidates(root)
     by_board: Dict[str, List[Tuple[Path, int, str]]] = {}
     for item in monos:
@@ -193,13 +216,15 @@ def seed_settings(source: Path) -> Dict[str, Any]:
             logger.warning("settings seed: skipping unreadable record %s", path)
             continue
         meta = record.board_meta or {}
-        _apply_method_block(settings, meta, board)
-        _consider_shared(path, meta)
+        if board == "scale_factor" and meta.get("px_per_mm") is not None:
+            settings["methods"]["scale_factor"]["px_per_mm"] = float(meta["px_per_mm"])
+        readable.append((_mtime(path), meta, True))
 
     if newest_mono is not None:
         settings["rig"]["camera"] = newest_mono[1]
 
-    # Stereo: newest pair wins camera_pair + its board's stereo method block.
+    # Stereo: the newest pair's folder names the camera pair even when its record
+    # cannot be read.
     stereos = _stereo_candidates(root)
     newest_stereo = _newest([p for p, _, _ in stereos])
     if newest_stereo is not None:
@@ -212,16 +237,10 @@ def seed_settings(source: Path) -> Dict[str, Any]:
                 "settings seed: skipping unreadable record %s", newest_stereo
             )
         else:
-            # Method blocks are per physical BOARD (shared mono/stereo), so a
-            # stereo record seeds its base board's block.
-            meta = record.board_meta or {}
-            _apply_method_block(settings, meta, record.board_type)
-            stereo_type = (meta.get("geometry") or {}).get("model_type")
-            if record.board_type == "stepped" and stereo_type is not None:
-                settings["methods"]["stepped_stereo"]["model_type"] = stereo_type
-            _consider_shared(newest_stereo, meta)
+            readable.append((_mtime(newest_stereo), record.board_meta or {}, False))
 
-    if newest_shared is not None:
-        _apply_shared_rig(settings, newest_shared[1])
-
+    readable.sort(key=lambda item: item[0], reverse=True)
+    if readable:
+        _apply_shared_rig(settings, readable[0][1])
+    _apply_board_and_models(settings, readable)
     return settings
