@@ -4,6 +4,7 @@ Run:
     pytest unit-tests/test_generic_readers.py -v
 """
 
+import re
 import struct
 import zlib
 from pathlib import Path
@@ -40,6 +41,28 @@ def test_multipage_tiff_is_refused_with_its_page_count(tmp_path, pages, width):
 
     with pytest.raises(ValueError, match=rf"stack\.tif.*{pages} pages"):
         read_image(path)
+
+
+@pytest.mark.parametrize(
+    ("name", "contents"),
+    [
+        ("garbage.tif", b"not a tiff at all" * 10),
+        ("empty.tif", b""),
+        # A little-endian TIFF header whose first page offset points past the file.
+        ("header_only.tif", b"II*\x00\x08\x00\x00\x00"),
+    ],
+    ids=["not-a-tiff", "empty", "header-only"],
+)
+def test_damaged_tiff_is_refused_as_a_value_error_naming_the_file(
+    tmp_path, name, contents
+):
+    """A damaged TIFF raises the reader's documented ValueError, naming the file, so a
+    caller that turns an unreadable frame into a refused view sees it as one."""
+    path = tmp_path / name
+    path.write_bytes(contents)
+
+    with pytest.raises(ValueError, match=rf"{re.escape(name)}.*damaged"):
+        read_image(str(path))
 
 
 def test_volumetric_tiff_page_is_refused_with_its_axes(tmp_path):

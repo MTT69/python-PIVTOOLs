@@ -17,12 +17,14 @@ have measured. So each DaVis test checks three things, and only the first is exa
   be zero.
 * Shared fraction. The share of DaVis's marks the detector labels, against a floor per
   view set from the measured value (quoted, with its date, at each floor).
+* World positions (Andre and Type 11, whose DaVis world frame is the board drawing's): the
+  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``.
 * Centres. The distance to DaVis is printed (median, mean offset, 95th percentile), not
   gated. One gate catches a broken detector without tuning on DaVis: the median distance
   left after removing the view's own shift and isotropic scale.
 
 Views: Andre (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Bailey (QR7, the views whose fiducial rings the detector reads), Merle camera 2
+face), Type 11 (one view of the back face, world positions only), Bailey (QR7, the views whose fiducial rings the detector reads), Merle camera 2
 (QR7, every view). The Merle joint record load is a separate, non-DaVis check.
 """
 
@@ -265,6 +267,40 @@ def _read_im7_native(folder: Path, camera: int, frame: int, num_cameras: int):
     )
 
 
+def _davis_world(table: Path, camera: int, view: int) -> np.ndarray:
+    """DaVis ``RawPos`` (x, y) px and ``WorldPos`` (x, y, z) mm of every mark in one camera's
+    ``view`` (1-based), shape (N, 5)."""
+    for cam in ET.parse(table).getroot().findall("Camera"):
+        if int(cam.get("CameraNumber")) != camera:
+            continue
+        marks = cam.findall("View")[view - 1].findall("Mark")
+        rows = [
+            [float(m.find("RawPos").get(k)) for k in "xy"]
+            + [float(m.find("WorldPos").get(k)) for k in "xyz"]
+            for m in marks
+        ]
+        return np.array(rows, dtype=np.float64).reshape(-1, 5)
+    raise ValueError(f"{table} has no camera {camera}")
+
+
+# A board-frame point equals DaVis's WorldPos up to float rounding of the drawing's mm.
+WORLD_POS_TOL_MM = 1e-9
+
+
+def _check_world_positions(result: DetectionResult, world: np.ndarray) -> int:
+    """Assert every dot DaVis also marks (within a quarter pitch) has DaVis's world position
+    as its board-frame point; return how many were compared."""
+    dist, idx = cKDTree(result.image_points).query(world[:, :2])
+    near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+    np.testing.assert_allclose(
+        result.board_local_points[idx[near]],
+        world[near, 2:],
+        rtol=0,
+        atol=WORLD_POS_TOL_MM,
+    )
+    return int(near.sum())
+
+
 def _detect(preset: str, image: np.ndarray) -> DetectionResult:
     return DotBoardDetector(DotBoardParams(boards.load_preset(preset))).detect(image)
 
@@ -309,6 +345,37 @@ def test_andre_stepped_labels_match_davis(real_calibration_data, project, camera
         _davis_marks(folder / "MarkPositionTable.xml", camera, 1),
         ANDRE_MIN_SHARED[(project, camera)],
     )
+    # every dot DaVis also marks sits at DaVis's world position, on either face
+    table = folder / "MarkPositionTable.xml"
+    assert _check_world_positions(result, _davis_world(table, camera, 1)) > 0
+
+
+# ---------------------------------------------------------------------------
+# Type 11: the board frame on a view seen from behind
+# ---------------------------------------------------------------------------
+
+TYPE11_PRESET = "lavision-type-11"
+# Camera 1 of a two-camera DaVis run on the Type 11 plate. It sees the back face, and the
+# detector anchors it from the plate's own fiducials.
+TYPE11_FOLDER = (
+    "davis_models_2026-10/stereo calibration/Properties/Calibration History/"
+    "Calibration_261029_101109 poly/camera1"
+)
+TYPE11_NUM_CAMERAS = 2
+
+
+def test_type11_back_view_board_frame_is_davis_world_frame(real_calibration_data):
+    """Only the frame is checked here; real Type 11 views are not part of the acceptance
+    set, so no shared-fraction floor is set."""
+    folder = real_calibration_data / TYPE11_FOLDER
+    image = _read_im7_native(folder, 1, 1, TYPE11_NUM_CAMERAS)
+
+    result = _detect(TYPE11_PRESET, image)
+
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.diagnostics["side"] == "back"
+    table = folder / "MarkPositionTable.xml"
+    assert _check_world_positions(result, _davis_world(table, 1, 1)) > 0
 
 
 # ---------------------------------------------------------------------------

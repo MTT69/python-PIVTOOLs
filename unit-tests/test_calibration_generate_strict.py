@@ -807,17 +807,17 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 5
+# DETECTOR_VERSION 6
 # ---------------------------------------------------------------------------
 
 
 def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
-    assert dots.DETECTOR_VERSION == 5
+    assert dots.DETECTOR_VERSION == 6
     assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
 
 
 def test_detections_from_detector_version_4_are_stale(env, monkeypatch):
-    """The dot detector (v5) labels from the drawing: a v4 sidecar must not be reused."""
+    """The dot detector labels from the drawing: a v4 sidecar must not be reused."""
     client, _base, _params = env
     monkeypatch.setattr(INP, "DETECTOR_VERSION", 4)
     _post_views(client, camera=1)

@@ -509,17 +509,16 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
             "source_path_idx": 0,
             "sequence_id": "seq",
             "cameras": [1],
-            "model_type": "pinhole",
         },
     )
     _assert_refused_file_body(response, path)
 
 
 def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source):
-    """Generate from a restored sequence of ``own_source`` (index 1), whose frames
-    hold no pixels, so the route re-reads them for the figures. The request names a
-    good source (index 0) and carries dt and the clicks, so the sequence's own
-    settings.yaml is first read by that figure reload."""
+    """Generate, with figures, from a restored sequence of ``own_source`` (index 1),
+    whose frames hold no pixels. The request names a good source (index 0) and carries
+    dt; the route reads the sequence's own settings.yaml itself (its model type comes
+    from there) before it re-reads the frames for the figures."""
     import time
     from types import SimpleNamespace
 
@@ -559,21 +558,16 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
             "source_path_idx": 0,
             "sequence_id": "seq",
             "cameras": [1],
-            "model_type": "pinhole",
             "dt": 1e-3,
-            "fiducials": {"origin": [0, 0], "x_axis": [1, 0], "y_axis": [0, 1]},
-            "clicked_level": "peak",
-            "pose_levels": {"1": "peak"},
         },
     )
 
 
-def test_a_refused_file_read_by_the_stepped_figure_reload_reaches_the_client(
+def test_a_refused_file_of_a_sequence_generated_with_figures_reaches_the_client(
     tmp_path, monkeypatch, client_for
 ):
-    """The figure reload re-reads the sequence's frames through its own source's
-    settings.yaml. A refused file there is answered as the refused file, not turned
-    into a placeholder figure and a log line."""
+    """The sequence's own source's settings.yaml is refused: it is answered as the
+    refused file, not turned into a placeholder figure and a log line."""
     refused, path = _refused_source(tmp_path)
     response = _stepped_generate_with_figures(
         monkeypatch, client_for, tmp_path, refused
@@ -581,7 +575,7 @@ def test_a_refused_file_read_by_the_stepped_figure_reload_reaches_the_client(
     _assert_refused_file_body(response, path)
 
 
-def test_a_missing_file_read_by_the_stepped_figure_reload_is_refused_naming_it(
+def test_a_missing_file_of_a_sequence_generated_with_figures_is_refused_naming_it(
     tmp_path, monkeypatch, client_for
 ):
     own = tmp_path / "no_settings"
@@ -917,6 +911,45 @@ def test_a_seed_from_a_stepped_mono_record_saves(tmp_path):
     assert cs.planar_model_type(cs.load_settings(src)) == "polynomial3d"
 
 
+def test_a_custom_stepped_board_is_seeded_back_from_its_newest_record(tmp_path):
+    """A custom stepped board whose second level is not offset by half the pitch comes
+    back whole from the geometry its record stamps: pitch, dot diameter, step, level
+    offset and thickness."""
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardParams,
+        detector_board,
+    )
+    from pivtools_gui.calibration.pipeline import build_scale_factor_record
+    from pivtools_gui.calibration.settings_seed import seed_settings
+
+    block = {
+        "kind": "custom_dot",
+        "pitch_mm": 10.0,
+        "dot_diameter_mm": 2.5,
+        "stepped": True,
+        "step_mm": 2.0,
+        "level_offset_mm": 3.0,  # not pitch / 2
+        "thickness_mm": 12.0,
+    }
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+    )
+    record.board_meta = {
+        "geometry": REC.geometry_meta(
+            "stepped",
+            DotBoardParams(detector_board(block)),
+            model_type="pinhole",
+        )
+    }
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "stepped"))
+    seeded = seed_settings(src)
+    assert seeded["board"] == block
+    cs.save_settings(src, seeded)
+    assert detector_board(cs.load_settings(src)["board"]) == detector_board(block)
+
+
 # ---------------------------------------------------------------------------
 # The schema's name lists are the readers' name lists
 # ---------------------------------------------------------------------------
@@ -929,7 +962,6 @@ def test_the_allowed_names_match_their_readers():
     from pivtools_gui.calibration.camera_model import DistortionModel
 
     assert sidecar.DISTORTION_MODELS == tuple(m.value for m in DistortionModel)
-    assert sidecar.STEPPED_STEREO_MODEL_TYPES == REC.STEREO_MODEL_TYPES
     assert set(sidecar.PLANAR_MODEL_TYPES) <= set(REC.KNOWN_MODEL_TYPES)
     assert cs.STEREO_MODEL_TYPE in REC.STEREO_MODEL_TYPES
     assert set(cs.BOARD_BACKENDS) == {"charuco", "dotboard", "stepped"}

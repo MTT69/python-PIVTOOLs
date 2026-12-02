@@ -26,10 +26,9 @@ centroid by half the included angle ``theta = --stereo-angle-deg``
                   face (``back_face_points_mm``): the front set translated by
                   +(T - step) along the board normal, an opaque plate T thick
                   whose front face the -z cameras see and whose back face the
-                  +z camera sees.  In the stepped calibrator's terms
-                  (``stepped_calibrate.compute_z_and_offsets`` with
-                  ``z_toward_cam1=False``, which the generator's row-major +Y
-                  fiducial resolves to):
+                  +z camera sees.  In the generator's frame (the stepped
+                  calibrator's board frame has +z out of the front face, the
+                  negative of this one):
                       front  peak lattice   z = 0          (cam 1's datum level,
                                                             raised toward cam 1)
                              trough lattice z = +step      (recessed from cam 1)
@@ -154,8 +153,8 @@ def back_face_points_mm(
     so the plate extends to +z and the back face is the front set translated by
     +(T - step): the lattice behind the front peaks lands at z = T - step (camera 2's
     pockets, its 'trough') and the lattice behind the front troughs at z = T (the
-    back outer plane, camera 2's 'peak'). This is ``compute_z_and_offsets``
-    (transmission) with ``z_toward_cam1=False``.
+    back outer plane, camera 2's 'peak'). Negated, these are the back side's heights in
+    the stepped calibrator's board frame (``dot_board.board_frame_points``).
 
     Returns (peak-lattice (Np, 3), trough-lattice (Nt, 3)) of the back face.
     """

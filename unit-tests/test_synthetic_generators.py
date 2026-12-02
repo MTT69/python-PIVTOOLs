@@ -19,9 +19,15 @@ from scipy.spatial import cKDTree
 from pivtools_cli import generate_synthetic_dotboard as gdot
 from pivtools_cli import generate_synthetic_stepped as gstep
 from pivtools_cli.synthetic_calibration_common import adaptive_dot_radii, render_dots
-from pivtools_gui.calibration.detection.dot_board import detector_board
+from pivtools_gui.calibration.boards import load_preset
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    DotBoardParams,
+    board_frame_points,
+    detector_board,
+)
 from pivtools_gui.calibration.detection.dots import detect_dots
-from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
+from pivtools_gui.calibration.stepped_calibrate import stepped_click_record
 
 MATCH_TOL_PX = 1.0  # detected centre must lie this close to the true centre
 CLEAN_RECOVERY = 0.99
@@ -188,6 +194,87 @@ SAME_SIDE_CAM2_REF_PX = [
 REF_PX_TOL = 1e-8  # the reference is rounded to 1e-9 px
 
 
+# The board the stepped generator draws: its pitch, step, thickness and lattices are this preset's.
+STEPPED_PRESET = "lavision-309-15-3"
+
+
+def _stepped_drawing(gt) -> dict:
+    """The generator's stepped board as a drawing: the preset without its fiducial rings, at the generator's dots.
+
+    The generator draws no fiducial rings, so the views are labelled from clicks. The mark diameter is the
+    generator's: the detector tells the two interleaved levels from one plain lattice by diameter over pitch.
+    """
+    drawing = load_preset(STEPPED_PRESET)
+    assert (drawing["pitch_mm"], drawing["step_mm"]) == (
+        float(gt["spacing_mm"]),
+        float(gt["step_mm"]),
+    )
+    for side in drawing["sides"].values():
+        for level in side["levels"]:
+            level["fiducials"] = []
+    drawing["mark"]["diameter_mm"] = float(gt["dot_diameter_mm"])
+    return drawing
+
+
+def _stepped_detect(img, gt, pose: int, cam: int):
+    """The stepped view detector on one generated view, clicked from its truth: (detection, face seen).
+
+    The clicks are the visible peak dot nearest the board centre whose +column and +row neighbours (one pitch away,
+    same lattice) are visible, placed on the board by ``origin_mm``. The peak lattice is the drawing's A lattice:
+    the near level of the front face, the far level of the back face. Edge dots are avoided: the detector may drop a
+    mark the frame cuts.
+    """
+    cols, rows = gstep.STEPPED_PEAK_SHAPE
+    px = gt[f"points_px_cam{cam}"][pose]
+    vis = gt[f"visible_cam{cam}"][pose]
+    pitch = float(gt["spacing_mm"])
+    usable = [
+        (c, r)
+        for r in range(rows - 1)
+        for c in range(cols - 1)
+        if vis[r * cols + c] and vis[r * cols + c + 1] and vis[(r + 1) * cols + c]
+    ]
+    assert usable, (
+        f"cam{cam} pose {pose}: no visible peak dot with visible +x and +y neighbours"
+    )
+    c, r = min(
+        usable, key=lambda cr: (cr[0] - cols // 2) ** 2 + (cr[1] - rows // 2) ** 2
+    )
+    k = r * cols + c
+    fiducials = {"origin": px[k], "x_axis": px[k + 1], "y_axis": px[k + cols]}
+    clicks = stepped_click_record(fiducials, "peak")
+    if clicks["side"] == "back":
+        clicks = stepped_click_record(fiducials, "trough")
+    clicks["origin_mm"] = [c * pitch, r * pitch]
+    detector = DotBoardDetector(DotBoardParams(_stepped_drawing(gt)))
+    return detector.detect(img, clicks), clicks["side"]
+
+
+def _stepped_mislabelled(res, side: str, gt, pose: int, cam: int) -> int:
+    """How many found dots carry a board-frame point other than their truth dot's (within MATCH_TOL_PX).
+
+    A generator peak dot (col, row) is the drawing's A dot (col, row), a trough dot the B dot; A is the near level
+    of the front face and the far level of the back face.
+    """
+    cols = gstep.STEPPED_PEAK_SHAPE[0]
+    t_cols = gstep.STEPPED_TROUGH_SHAPE[0]
+    n_peak = int(np.prod(gstep.STEPPED_PEAK_SHAPE))
+    dist, k = cKDTree(gt[f"points_px_cam{cam}"][pose]).query(res.image_points)
+    assert (dist <= MATCH_TOL_PX).all(), (
+        f"{int((dist > MATCH_TOL_PX).sum())} found dots match no truth dot"
+    )
+    peak = k < n_peak
+    idx = np.where(
+        peak[:, None],
+        np.column_stack([k % cols, k // cols]),
+        np.column_stack([(k - n_peak) % t_cols, (k - n_peak) // t_cols]),
+    )
+    lattice = np.where(peak, "A", "B")
+    level = (peak != (side == "front")).astype(int)
+    expected = board_frame_points(_stepped_drawing(gt), side, idx, lattice, level)
+    return int((np.abs(res.board_local_points - expected).max(axis=1) > 1e-9).sum())
+
+
 @pytest.mark.parametrize("dot_mm", STEPPED_DOT_CASES)
 def test_stepped_single_camera_ground_truth_and_recovery(
     tmp_path, make_figures, output_dir, dot_mm
@@ -211,13 +298,14 @@ def test_stepped_single_camera_ground_truth_and_recovery(
     assert gt["fiducials_px_cam1"].shape == (3, 2)
     assert len(list((tmp_path / "cam1").glob("calib*.png"))) == 3
 
-    det = SteppedDetector(SteppedParams(dot_spacing_mm=15.0, step_height_mm=3.0))
     W, H = int(gt["image_width"]), int(gt["image_height"])
     for i in range(3):
         img = _read(tmp_path / "cam1" / f"calib{i + 1:05d}.png")
         assert img.shape == (H, W) and img.dtype == np.uint8
-        res = det.detect(img)
-        assert res.success, res.diagnostics.get("error")
+        res, side = _stepped_detect(img, gt, i, 1)
+        assert res.status == "ok", res.reason
+        assert side == "front"
+        assert _stepped_mislabelled(res, side, gt, i, 1) == 0
         truth = gt["points_px_cam1"][i][gt["visible_cam1"][i]]
         frac, _ = recovery(res.image_points, truth)
         print(
@@ -348,14 +436,16 @@ def test_stepped_fiducials_visible_and_snappable(tmp_path, config):
     c, r = (int(v) for v in gt["fiducial_grid_index"])
     cols = gstep.STEPPED_PEAK_SHAPE[0]
     idx = [r * cols + c, r * cols + c + 1, (r + 1) * cols + c]
-    det = SteppedDetector(SteppedParams())
     for cam in (1, 2):
         fid = gt[f"fiducials_px_cam{cam}"]
         assert fid.shape == (3, 2)
         assert np.array_equal(fid, gt[f"points_px_cam{cam}"][0][idx])
         assert gt[f"visible_cam{cam}"][0][idx].all()
-        res = det.detect(_read(tmp_path / f"cam{cam}" / "calib00001.png"))
-        assert res.success, res.diagnostics.get("error")
+        res, side = _stepped_detect(
+            _read(tmp_path / f"cam{cam}" / "calib00001.png"), gt, 0, cam
+        )
+        assert res.status == "ok", res.reason
+        assert _stepped_mislabelled(res, side, gt, 0, cam) == 0
         d, _ = cKDTree(res.image_points).query(fid)
         print(f"stepped {config} cam{cam} fiducial {c, r}: snap distances {d}")
         assert (d <= MATCH_TOL_PX).all(), f"cam{cam}: {d}"
@@ -377,11 +467,14 @@ def test_stepped_transmission_recovery_on_both_cameras(tmp_path):
         ]
     )
     gt = np.load(tmp_path / "stepped_ground_truth.npz")
-    det = SteppedDetector(SteppedParams(dot_spacing_mm=15.0, step_height_mm=3.0))
     for cam in (1, 2):
         for i in range(2):
-            res = det.detect(_read(tmp_path / f"cam{cam}" / f"calib{i + 1:05d}.png"))
-            assert res.success, res.diagnostics.get("error")
+            res, side = _stepped_detect(
+                _read(tmp_path / f"cam{cam}" / f"calib{i + 1:05d}.png"), gt, i, cam
+            )
+            assert res.status == "ok", res.reason
+            assert side == ("front" if cam == 1 else "back")
+            assert _stepped_mislabelled(res, side, gt, i, cam) == 0
             frac, _ = recovery(
                 res.image_points,
                 gt[f"points_px_cam{cam}"][i][gt[f"visible_cam{cam}"][i]],
@@ -424,18 +517,15 @@ def test_stepped_transmission_back_face_matches_calibrator_model(tmp_path):
 
     The cameras sit on the -z side of the front face, so the back face is the
     front set translated by +(T - step): the lattice behind the front peaks sits
-    at z = T - step (camera 2's pockets, 'trough') and the lattice behind the
-    front troughs at z = T (the back outer plane, 'peak'). The front peak plane
-    and the back outer plane are T apart, and the z values are exactly the
-    production ``compute_z_and_offsets`` transmission model with
-    ``z_toward_cam1=False`` (cam 1 clicks the z = 0 peak, cam 2 the pocket dot
-    straight through the plate, its 'trough'). The rig is untouched: thickness
+    at z = T - step (camera 2's pockets, its far level) and the lattice behind the
+    front troughs at z = T (the back outer plane, its near level). The front peak
+    plane and the back outer plane are T apart. In the calibrator's board frame,
+    whose +z points out of the front face (the generator's -z), those are the back
+    side's heights of the 309-15-3 drawing (same pitch, step and thickness): near
+    level (B) at -T, far level (A) at -(T - step). The rig is untouched: thickness
     moves dots, not cameras, so R_stereo / T_stereo and every pose are bitwise
     equal to the zero-thickness (T = step) set, and cam 1 does not change at all.
     """
-    from pivtools_gui.calibration.detection.stepped_levels import SteppedBoardSpec
-    from pivtools_gui.calibration.stepped_calibrate import compute_z_and_offsets
-
     step = gstep.STEPPED_STEP_MM
     thick = gstep.STEPPED_THICKNESS_MM
     thin_gt = _stepped_stereo_gt(tmp_path / "thin", "transmission", step)
@@ -448,21 +538,20 @@ def test_stepped_transmission_back_face_matches_calibrator_model(tmp_path):
     # T = front peak plane (z = 0) to the back face's outermost plane (z = T).
     assert np.isclose(back[n_peak:, 2].max() - front[:n_peak, 2].min(), thick)
 
-    geo = compute_z_and_offsets(
-        "transmission",
-        "peak",
-        "trough",
-        SteppedBoardSpec(
-            dot_spacing_mm=float(gt["spacing_mm"]),
-            step_height_mm=step,
-            board_thickness_mm=thick,
-        ),
-        z_toward_cam1=False,
+    drawing = load_preset(STEPPED_PRESET)
+    assert (drawing["pitch_mm"], drawing["step_mm"]) == (float(gt["spacing_mm"]), step)
+    assert drawing["plate"]["thickness_mm"] == thick
+    origin = np.zeros((1, 2), int)
+    near, far = (
+        board_frame_points(drawing, "back", origin, np.array([lat]), np.array([lvl]))[
+            0, 2
+        ]
+        for lat, lvl in (("B", 0), ("A", 1))
     )
-    assert np.allclose(front[:n_peak, 2], geo["Cam1"]["z"]["peak"])
-    assert np.allclose(front[n_peak:, 2], geo["Cam1"]["z"]["trough"])
-    assert np.allclose(back[:n_peak, 2], geo["Cam2"]["z"]["trough"])  # datum lattice
-    assert np.allclose(back[n_peak:, 2], geo["Cam2"]["z"]["peak"])
+    assert np.allclose(-front[:n_peak, 2], 0.0)
+    assert np.allclose(-front[n_peak:, 2], -step)
+    assert np.allclose(-back[:n_peak, 2], far)  # behind the front peaks: the pockets
+    assert np.allclose(-back[n_peak:, 2], near)  # behind the front troughs: outer plane
 
     for k in RIG_KEYS:
         assert np.array_equal(gt[k], thin_gt[k]), k

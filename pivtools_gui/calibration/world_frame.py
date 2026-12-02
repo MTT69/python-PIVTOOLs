@@ -5,8 +5,7 @@ clicks three points on camera 1 (origin, a +X point, a +Y point); each snaps to 
 nearest DETECTED feature, and the world frame is built from the board's ORTHOGONAL
 grid axes through the origin feature. The clicks only choose which grid axis is +X /
 +Y and the sign — they can never introduce skew, so the axes are perpendicular by
-construction (in board/world space). Generalised from the stepped board's
-``assign_absolute_grid_indices`` (alignment of click vectors to grid axes).
+construction (in board/world space).
 
 Handedness note: +Z follows the right-hand rule from the chosen +X, +Y. If the user
 picks a left-handed in-plane pair, the world frame is left-handed and the

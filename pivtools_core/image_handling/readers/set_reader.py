@@ -1921,9 +1921,21 @@ def _read_single_image(
     -------
     np.ndarray
         Image array (H, W) uint16.
+
+    Raises
+    ------
+    ValueError
+        If the stream holds no entry ``entry_idx``, the stream is blocked, or its
+        encoding or a declared transformer is refused.
+    OSError
+        If the entry is truncated or does not decompress.
     """
     if entry_idx < 0 or entry_idx >= frame_info.n_entries:
-        raise IndexError(f"Entry {entry_idx} out of range [0, {frame_info.n_entries})")
+        raise ValueError(
+            f"Frame stream {frame_info.frame_idx} of "
+            f"{frame_info.data_path.parent.name} holds entries "
+            f"1..{frame_info.n_entries}; entry_no {entry_idx + 1} is not one of them."
+        )
     if frame_info.blocked is not None:
         raise ValueError(frame_info.blocked)
 
@@ -2357,7 +2369,8 @@ def read_set_pair(
     ------
     ValueError
         If ``streams`` does not hold exactly two indices, an index is outside the
-        container, or the two streams differ in shape.
+        container, the two streams differ in shape, or a stream holds no entry
+        ``im_no``.
     """
     # read_set_info, not _parse_set: callers that do not thread set_info through
     # (the pre-paired PIV path and the calibration loader) would otherwise re-parse
@@ -2450,8 +2463,9 @@ def read_set_frame(
     Raises
     ------
     ValueError
-        If ``frame_idx`` is out of range, or ``out`` does not match the frame
-        stream's shape or is not float32.
+        If ``frame_idx`` is out of range, the stream holds no entry
+        ``entry_no``, or ``out`` does not match the frame stream's shape or is
+        not float32.
     """
     # read_set_info, not _parse_set: callers that do not thread set_info through
     # (the pre-paired PIV path and the calibration loader) would otherwise re-parse

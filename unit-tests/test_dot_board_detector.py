@@ -4,8 +4,10 @@
   dot detector reads: a preset is its file, unchanged; a custom board is the same shape
   with no size and no fiducials.
 - The detector's result is repackaged without loss: status and reason, drawing indices,
-  lattice, level and anchoring, and the board-local millimetres of every dot from the
-  drawing (pitch, lattice offset, level depth).
+  lattice, level and anchoring, and each dot's millimetres in the board frame (DaVis's):
+  origin on the drawing's origin index, x along the first index, y up the board, +z out of
+  the front, the front near level at z = 0.
+- Clicks reach the detector; clicks from behind a board drawn on its front only are refused.
 """
 
 from __future__ import annotations
@@ -93,6 +95,11 @@ def test_a_charuco_board_is_not_a_dot_board():
 # ---------------------------------------------------------------------------
 
 
+# The renders carry 1 % noise and a 1 px blur, so the detector's centres sit within a few hundredths of a pixel of
+# the truth: a board-frame point seen through the render's own camera lands on its dot well inside this.
+REPROJECTION_TOL_PX = 0.1
+
+
 def _detect_both(block, render):
     """(the dot detector's own result, the wrapper's DetectionResult) on one render."""
     board = detector_board(block)
@@ -109,7 +116,16 @@ def _same_labels(raw, det) -> None:
     assert det.anchored is raw.anchored
 
 
-def test_a_flat_preset_view_carries_the_detectors_drawing_labels_and_millimetres():
+def _reprojection_px(det, render) -> np.ndarray:
+    """Distance from each dot's centre to its board-frame point seen through the render's camera."""
+    cam = (render.R @ det.board_local_points.T).T + render.t
+    px = (render.K @ cam.T).T
+    return np.linalg.norm(px[:, :2] / px[:, 2:] - det.image_points, axis=1)
+
+
+def test_a_flat_preset_view_carries_the_detectors_labels_in_the_board_frame():
+    """A drawing without an origin index puts the board frame's origin on dot (0, 0): x along the first index, y
+    against the second (the drawing's rows run down the board), z = 0."""
     block = boards.preset_board("lavision-qr7-560-21.2")
     r = render_board(block["geometry"], size=(1600, 1200), bright=False, seed=1)
     raw, det = _detect_both(block, r)
@@ -117,31 +133,102 @@ def test_a_flat_preset_view_carries_the_detectors_drawing_labels_and_millimetres
     assert (det.success, det.status, det.reason) == (True, "ok", "")
     assert det.board_type == "dotboard" and det.spacing_mm == 21.2
     _same_labels(raw, det)
-    expected = np.column_stack([raw.index * 21.2, np.zeros(len(raw.index))])
-    np.testing.assert_array_equal(det.board_local_points, expected)
-    assert det.point_ids is None and det.level_data is None
+    expected = np.column_stack(
+        [raw.index[:, 0] * 21.2, -raw.index[:, 1] * 21.2, np.zeros(len(raw.index))]
+    )
+    np.testing.assert_allclose(det.board_local_points, expected, rtol=0, atol=1e-12)
+    assert _reprojection_px(det, r).max() < REPROJECTION_TOL_PX
+    assert det.point_ids is None
 
 
-def test_a_stepped_preset_view_places_each_lattice_at_its_offset_and_the_far_level_one_step_back():
+def test_a_stepped_preset_front_view_is_in_the_board_frame_with_the_far_level_one_step_back():
+    """Origin on the drawing's origin index, each lattice at its offset, y up the board, near level z = 0."""
     block = boards.preset_board("lavision-309-15-3")
     r = render_board(block["geometry"], size=(1800, 1600), seed=2)
     raw, det = _detect_both(block, r)
     assert raw.status == "ok", raw.reason
     assert det.board_type == "stepped" and det.spacing_mm == 15.0
     _same_labels(raw, det)
-    is_b = det.lattice == "B"
-    offset = np.where(is_b, 7.5, 0.0)[:, None]
-    np.testing.assert_array_equal(
-        det.board_local_points[:, :2], raw.index * 15.0 + offset
+    offset = np.where(det.lattice == "B", 7.5, 0.0)
+    np.testing.assert_allclose(
+        det.board_local_points,
+        np.column_stack(
+            [
+                offset + raw.index[:, 0] * 15.0 - 150.0,
+                150.0 - (offset + raw.index[:, 1] * 15.0),
+                np.where(det.level == 1, -3.0, 0.0),
+            ]
+        ),
+        rtol=0,
+        atol=1e-12,
     )
-    np.testing.assert_array_equal(
-        det.board_local_points[:, 2], np.where(det.level == 1, -3.0, 0.0)
-    )
+    assert _reprojection_px(det, r).max() < REPROJECTION_TOL_PX
     # front side: the A lattice is the near level, the B lattice the far one
     assert set(zip(det.lattice.tolist(), det.level.tolist(), strict=True)) == {
         ("A", 0),
         ("B", 1),
     }
+
+
+def test_a_stepped_preset_back_view_is_in_the_same_board_frame_behind_the_plate():
+    """Seen from behind, the near level (B) is the back face at -thickness and the far level (A) one step in."""
+    block = boards.preset_board("lavision-309-15-3")
+    r = render_board(block["geometry"], size=(1800, 1600), side="back", seed=3)
+    raw, det = _detect_both(block, r)
+    assert raw.status == "ok", raw.reason
+    assert raw.info["side"] == "back"
+    _same_labels(raw, det)
+    assert set(zip(det.lattice.tolist(), det.level.tolist(), strict=True)) == {
+        ("B", 0),
+        ("A", 1),
+    }
+    np.testing.assert_allclose(
+        det.board_local_points[:, 2],
+        np.where(det.level == 0, -14.8, -(14.8 - 3.0)),
+        rtol=0,
+        atol=1e-12,
+    )
+    assert _reprojection_px(det, r).max() < REPROJECTION_TOL_PX
+
+
+def test_clicks_label_a_view_the_fiducials_cannot():
+    """The user's clicks reach the dot detector: a custom board's view is labelled from them."""
+    block = dot_board(pitch_mm=10.0, dot_diameter_mm=4.0)
+    board = detector_board(block)
+    r = render_board(board, size=(1400, 1100), extent={"A": (16, 12)}, seed=4)
+    at = {tuple(ij): p for ij, p in zip(r.index.tolist(), r.px, strict=True)}
+    i, j = min(ij for ij in at if (ij[0] + 1, ij[1]) in at and (ij[0], ij[1] + 1) in at)
+    clicks = {
+        "origin": at[(i, j)].tolist(),
+        "x_axis": at[(i + 1, j)].tolist(),
+        "y_axis": at[(i, j + 1)].tolist(),
+        "origin_mm": [i * 10.0, j * 10.0],
+    }
+    det = DotBoardDetector(DotBoardParams(board)).detect(r.image, clicks)
+    raw = detect_dots(r.image, board, clicks)
+    assert (det.success, det.status) == (True, "ok"), det.reason
+    _same_labels(raw, det)
+    assert _reprojection_px(det, r).max() < REPROJECTION_TOL_PX
+
+
+def test_clicks_from_behind_a_board_drawn_on_its_front_only_are_refused_by_name():
+    """A custom stepped board has no drawn back side: such a view is refused with a reason, not an exception."""
+    board = detector_board(stepped_board())
+    det = DotBoardDetector(DotBoardParams(board)).detect(
+        np.zeros((40, 40), np.uint8),
+        {
+            "origin": [10.0, 10.0],
+            "x_axis": [20.0, 10.0],
+            "y_axis": [10.0, 20.0],
+            "clicked_level": "peak",
+            "side": "back",
+        },
+    )
+    assert (det.success, det.status) == (False, "refused")
+    assert det.reason == (
+        "a custom board has no drawn back side; use a preset, or put both cameras on the front"
+    )
+    assert det.n == 0 and det.board_local_points.shape == (0, 3)
 
 
 def test_a_custom_board_without_clicks_needs_clicks_and_carries_no_points():

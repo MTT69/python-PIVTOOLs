@@ -563,6 +563,41 @@ def parse_excluded_views(value: Any) -> List[Tuple[int, int]]:
     return out
 
 
+# The side whose two levels give a stepped drawing's level offset: every drawing has a
+# front side (a custom stepped board has only that one), and a preset's back side holds
+# the same two lattices.
+_LEVEL_OFFSET_SIDE = "front"
+
+
+def _level_offset_mm(drawing: Dict[str, Any]) -> float:
+    """The in-plane offset of a stepped drawing's second level from its first, mm.
+
+    A custom stepped board offsets its second lattice by one ``level_offset_mm`` along
+    both axes; this is that value read back from any stepped drawing.
+
+    Raises:
+        ValueError: The front side does not have two levels, or its second level is
+            offset by different amounts along x and y, which one ``level_offset_mm``
+            cannot describe.
+    """
+    levels = drawing["sides"][_LEVEL_OFFSET_SIDE]["levels"]
+    if len(levels) != 2:
+        raise ValueError(
+            f"a stepped drawing's {_LEVEL_OFFSET_SIDE} side has {len(levels)} levels, "
+            "not 2"
+        )
+    first, second = (
+        np.asarray(lv.get("offset_mm") or (0.0, 0.0), dtype=np.float64) for lv in levels
+    )
+    dx, dy = (float(v) for v in second - first)
+    if dx != dy:
+        raise ValueError(
+            f"the stepped drawing's second level is offset by ({dx}, {dy}) mm from its "
+            "first; a record's level_offset_mm describes an equal offset along x and y"
+        )
+    return dx
+
+
 def geometry_meta(
     board: str,
     params: Any,
@@ -575,14 +610,27 @@ def geometry_meta(
 
     Makes a saved model self-describing: the geometry that produced it travels with the
     record, so neither config nor the GUI panel is needed to interpret a model. Duck-typed
-    on ``params`` (DotBoardParams / CharucoParams / SteppedParams) to avoid importing the
+    on ``params`` (DotBoardParams / CharucoParams) to avoid importing the
     detection layer into the storage layer. Every key is a valid MATLAB identifier (no
     leading ``_`` or digit) so ``_meta_to_dict`` round-trips it as a nested struct.
+
+    A dot board (flat or stepped) stamps its pitch (``dot_spacing_mm``) and, when the
+    drawing gives one, its dot diameter; a stepped board adds its step, the second
+    level's offset and the plate thickness. These are the keys
+    ``settings_seed`` rebuilds a custom dot board from.
+
+    Raises:
+        ValueError: A stepped drawing whose level offset one value cannot describe
+            (see :func:`_level_offset_mm`).
     """
     g: Dict[str, Any] = {"board_type": str(board)}
-    if board == "dotboard":
+    if board in ("dotboard", "stepped"):
+        drawing = params.board
         g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-    elif board == "charuco":
+        diameter = (drawing.get("mark") or {}).get("diameter_mm")
+        if diameter is not None:
+            g["dot_diameter_mm"] = float(diameter)
+    if board == "charuco":
         g["squares_h"] = int(params.squares_h)
         g["squares_v"] = int(params.squares_v)
         g["square_size_m"] = float(params.square_size_m)
@@ -590,11 +638,11 @@ def geometry_meta(
         g["aruco_dict"] = str(params.aruco_dict)
         g["min_corners"] = int(params.min_corners)
     elif board == "stepped":
-        g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-        g["step_height_mm"] = float(params.step_height_mm)
-        g["board_thickness_mm"] = float(params.board_thickness_mm)
-        if getattr(params, "level_offset_mm", None) is not None:
-            g["level_offset_mm"] = float(params.level_offset_mm)
+        g["step_height_mm"] = float(drawing["step_mm"])
+        g["level_offset_mm"] = _level_offset_mm(drawing)
+        thickness = (drawing.get("plate") or {}).get("thickness_mm")
+        if thickness is not None:
+            g["board_thickness_mm"] = float(thickness)
     if model_type is not None:
         g["model_type"] = str(model_type)
     if datum_frame is not None:
