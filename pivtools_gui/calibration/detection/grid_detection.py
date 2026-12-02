@@ -850,26 +850,6 @@ _OUTLIER_FIT_MAX_NFEV = 200
 # the plain least-squares homography instead, and never refit a round on fewer survivors.
 _OUTLIER_FIT_MIN_DOTS = 20
 
-# Bump when the detector returns different points for the same image and parameters.
-# Folded into the detection cache key (``inputs_store.joint_det_key``) so cached detections
-# from an older detector are re-detected instead of silently reused by the next solve.
-#   1 -- 2026-09-01: outlier gate measures against a homography + radial distortion fit
-#        (was a RANSAC homography, which amputated the periphery of distorted views).
-#   2 -- 2026-10-18 (5425572): the flat-field dot-diameter estimate is capped, not floored,
-#        which changes the blob kernel and therefore the points on large/defocused dots.
-#   3 -- 2026-10-20: two flat-field windows (the image-relative estimate and the 70 px
-#        anchor) x both polarities, every candidate finished through RANSAC / rescue /
-#        outlier gate, winner = largest final grid (was: largest BFS grid, one window).
-#   4 -- 2026-10-21: fixed contourArea >= 50 floor removed. It dropped far-side dots of
-#        3 mm / 1.3 MP synthetic stepped boards (a frontal 9 px dot has contourArea
-#        ~51-60 and falls under 50 when foreshortened: 841 -> 618 blobs at 14.3 deg).
-#        On Merle cam3 v1-4 (2560x1664, ~4000 px^2 dots) and Andre x0_2 (5312x3352,
-#        ~2000 px^2) the 0.15x-median band rejects every contour the floor rejected,
-#        so the kept set is unchanged. On John (1248x1680, ~100 px^2 dots, band floor
-#        ~15 px^2) it admits 5 dim real dots of 19-50 px^2 (grid 118 -> 123, DaVis
-#        matches 113 -> 114; two of the five sit 2.3 and 3.3 px from the DaVis mark).
-DETECTOR_VERSION = 4
-
 
 def _grid_model_points(params: np.ndarray, src: np.ndarray, scale: float) -> np.ndarray:
     """Project grid indices through the 12-parameter homography + radial model.

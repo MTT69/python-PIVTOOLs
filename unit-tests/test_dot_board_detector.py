@@ -170,6 +170,42 @@ def test_a_view_without_a_board_is_refused_with_the_detectors_reason():
     assert det.n == 0 and det.board_local_points.shape == (0, 3)
 
 
+# How far past the frame a board may extend in the cut-off test: its level-0 extent is this
+# many times the shorter image side, so whole rows and columns of marks are cut by the edges.
+OVERFILL = (1.05, 1.3)
+# A wholly visible mark's centre on a clean render is found to about 0.03 px; a mark cut by
+# the edge has its centroid pulled by a large fraction of its radius (several px), so this
+# tolerance separates the two by two orders of magnitude.
+CUT_OFF_CENTRE_TOL_PX = 0.1
+
+
+@pytest.mark.parametrize("fill", OVERFILL)
+@pytest.mark.parametrize(
+    "preset, size, bright",
+    [
+        ("lavision-qr7-560-21.2", (1600, 1200), False),
+        ("lavision-309-15-3", (1800, 1600), None),
+    ],
+)
+def test_a_board_larger_than_the_frame_returns_no_mark_cut_by_the_edge(
+    preset, size, bright, fill
+):
+    block = boards.preset_board(preset)
+    r = render_board(block["geometry"], size=size, fill=fill, bright=bright, seed=3)
+    det = DotBoardDetector(DotBoardParams(detector_board(block))).detect(r.image)
+    assert det.status == "ok", det.reason
+    whole = {
+        (str(name), int(i), int(j)): p
+        for name, (i, j), p in zip(r.lattice, r.index, r.px, strict=True)
+    }
+    for name, (i, j), p in zip(
+        det.lattice, det.grid_indices, det.image_points, strict=True
+    ):
+        key = (str(name), int(i), int(j))
+        assert key in whole, f"mark {key} at {p} is cut by the edge of the frame"
+        assert np.hypot(*(p - whole[key])) < CUT_OFF_CENTRE_TOL_PX
+
+
 # ---------------------------------------------------------------------------
 # DetectionResult status
 # ---------------------------------------------------------------------------

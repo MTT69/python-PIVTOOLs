@@ -48,7 +48,7 @@ from scipy.io import loadmat, savemat
 from pivtools_core.atomic_write import write_atomically
 
 from .detection.base import DetectionResult
-from .detection.grid_detection import DETECTOR_VERSION
+from .detection.dots import DETECTOR_VERSION
 from .record import _empty_if_none, _missing_field, _require, _scalar
 
 SCHEMA_VERSION = 1
@@ -300,6 +300,55 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
         "synthetic_mask": _empty_if_none(d.synthetic_mask),
         "level_data_json": _dumps(d.level_data),
         "diagnostics_json": _dumps(_diagnostics_for_storage(d.diagnostics)),
+        "status": str(d.status),
+        "reason": str(d.reason),
+        "labels_json": _dumps(
+            {
+                "lattice": None if d.lattice is None else d.lattice.tolist(),
+                "level": None if d.level is None else d.level.tolist(),
+                "anchored": d.anchored,
+            }
+        ),
+    }
+
+
+# Fields of a stored detection that every writer since views carried a status emits.
+_DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
+
+
+def _stored_field(obj, name: str) -> Any:
+    """``obj.name`` for a stored detection field the current writer always emits.
+
+    Absent, the detection was stored by an older PIVTOOLs: it raises with the
+    recalibrate sentence rather than guessing a status or labels for it.
+    """
+    if name not in getattr(obj, "_fieldnames", ()):
+        raise ValueError(
+            f"a stored detection has no {name!r} field: this inputs.mat was made by "
+            "an older PIVTOOLs, please recalibrate"
+        )
+    return getattr(obj, name)
+
+
+def _labels_from(json_str: str) -> Dict[str, Any]:
+    """Inverse of the ``labels_json`` field: lattice and level arrays (or None), anchored."""
+    labels = _loads_field(json_str, "labels_json")
+    if not isinstance(labels, dict) or set(labels) != {"lattice", "level", "anchored"}:
+        raise ValueError(
+            "field 'labels_json' must be an object with lattice, level and anchored"
+        )
+    return {
+        "lattice": (
+            None
+            if labels["lattice"] is None
+            else np.asarray(labels["lattice"], dtype="<U1").reshape(-1)
+        ),
+        "level": (
+            None
+            if labels["level"] is None
+            else np.asarray(labels["level"], dtype=np.int64).reshape(-1)
+        ),
+        "anchored": labels["anchored"],
     }
 
 
@@ -335,6 +384,9 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
     level_data = _level_data_from(
         _str_field(getattr(obj, "level_data_json", ""), "level_data_json")
     )
+    status, reason, labels_json = (
+        _str_field(_stored_field(obj, name), name) for name in _DETECTION_STATUS_FIELDS
+    )
 
     d = DetectionResult(
         success=bool(int(_scalar(getattr(obj, "success", 0)))),
@@ -348,6 +400,9 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
         synthetic_mask=sm,
         level_data=level_data,
         diagnostics=diag,
+        status=status,
+        reason=reason,
+        **_labels_from(labels_json),
     )
     return int(_scalar(obj.camera)), int(_scalar(obj.view)), d
 

@@ -7,9 +7,10 @@ type and distortion model are data; there is one code path.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -34,52 +35,58 @@ from .world_frame import (
 def view_diagnostics_summary(
     detections: Sequence[DetectionResult],
 ) -> Dict[str, object]:
-    """Per-view detection diagnostics as mat-safe parallel arrays.
+    """Per-view detection outcome as mat-safe parallel arrays.
 
-    One entry per view, index-aligned with the input image list. Counts default
-    to 0 for detectors that don't report them (e.g. ChArUco has no rescue path).
-    Warnings are joined into one string keyed by view index; the key is omitted
-    when no view warned. Stored under ``board_meta["view_diagnostics"]`` so the
-    record carries the same honesty data the detection figures show.
+    One entry per view, index-aligned with the input image list: whether it was
+    usable and its point count, and in ``outcomes_json`` its ``[status, reason]``
+    (status ok | refused | needs_clicks, reason "" when ok). A view that is not ok is
+    left out of the solve, and this is where the record says which and why. Stored
+    under ``board_meta["view_diagnostics"]``; read the outcomes with
+    :func:`view_outcomes`.
+
+    The outcomes are one JSON string because a MAT cell of strings loses an empty
+    reason and collapses a single view to a scalar on load; a string round-trips
+    unchanged.
     """
-    diags = [d.diagnostics or {} for d in detections]
-    out: Dict[str, object] = {
+    return {
         "view_index": np.arange(len(detections), dtype=np.int64),
         "success": np.array([int(d.success) for d in detections], dtype=np.int64),
         "n_points": np.array([d.n for d in detections], dtype=np.int64),
-        "n_synthetic": np.array(
-            [
-                (
-                    0
-                    if d.synthetic_mask is None
-                    else int(np.count_nonzero(d.synthetic_mask))
-                )
-                for d in detections
-            ],
-            dtype=np.int64,
-        ),
-        "n_rescued": np.array(
-            [int(g.get("n_rescued", 0) or 0) for g in diags], dtype=np.int64
-        ),
-        "n_outliers_dropped": np.array(
-            [int(g.get("n_outliers_dropped", 0) or 0) for g in diags], dtype=np.int64
-        ),
-        "n_border_dropped": np.array(
-            [int(g.get("n_border_dropped", 0) or 0) for g in diags], dtype=np.int64
-        ),
-        "ransac_n_rejected": np.array(
-            [int(g.get("ransac_n_rejected", 0) or 0) for g in diags], dtype=np.int64
-        ),
-        "edge_fraction": np.array(
-            [float(g.get("edge_fraction", 0.0) or 0.0) for g in diags], dtype=np.float64
+        OUTCOMES_FIELD: json.dumps(
+            [[str(d.status), str(d.reason)] for d in detections]
         ),
     }
-    warnings = [
-        f"view {i}: {g['warning']}" for i, g in enumerate(diags) if g.get("warning")
-    ]
-    if warnings:
-        out["warnings"] = "; ".join(warnings)
-    return out
+
+
+# The ``view_diagnostics`` field holding each view's [status, reason].
+OUTCOMES_FIELD = "outcomes_json"
+
+
+def view_outcomes(view_diagnostics: Dict[str, Any]) -> List[Tuple[str, str]]:
+    """``[(status, reason), ...]`` per view, from a loaded ``view_diagnostics`` block.
+
+    Raises:
+        ValueError: The block has no outcomes (a record from an older PIVTOOLs) or
+            they are not a list of [status, reason] pairs.
+    """
+    if OUTCOMES_FIELD not in view_diagnostics:
+        raise ValueError(
+            f"view_diagnostics has no {OUTCOMES_FIELD!r}: this calibration was made by "
+            "an older PIVTOOLs, please recalibrate"
+        )
+    raw = view_diagnostics[OUTCOMES_FIELD]
+    outcomes = json.loads(str(raw)) if np.asarray(raw).size else []
+    if not isinstance(outcomes, list) or not all(
+        isinstance(o, list) and len(o) == 2 and all(isinstance(x, str) for x in o)
+        for o in outcomes
+    ):
+        raise ValueError(f"{OUTCOMES_FIELD} must be a list of [status, reason] pairs")
+    return [(status, reason) for status, reason in outcomes]
+
+
+def not_detected(what: str, det: DetectionResult) -> str:
+    """Why a view the solve needs cannot be used: ``<what> was not detected (<status>: <reason>)``."""
+    return f"{what} was not detected ({det.status}: {det.reason})"
 
 
 @dataclass
@@ -119,10 +126,12 @@ class Calibrator:
         detections = (
             self.detect_views(images) if detections is None else list(detections)
         )
-        ok = [d.success for d in detections]
-        if not ok[datum_index]:
+        if not detections[datum_index].success:
             raise RuntimeError(
-                f"datum view (index {datum_index}) failed detection; cannot define world frame"
+                not_detected(
+                    f"the datum view (view {datum_index + 1})", detections[datum_index]
+                )
+                + "; it defines the world frame"
             )
 
         datum = detections[datum_index]

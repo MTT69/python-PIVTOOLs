@@ -18,7 +18,7 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
 - The generate write-back merges coords under the sidecar lock: a pick committed while
   the model was solving is never overwritten with the stale read.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
-- ``DETECTOR_VERSION`` 4: detections cached by an older detector are stale.
+- ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
 from __future__ import annotations
@@ -52,8 +52,8 @@ import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
-from pivtools_gui.calibration.detection import grid_detection as GD
-from pivtools_gui.calibration.detection.dotboard import DotboardParams
+from pivtools_gui.calibration.detection import dots
+from pivtools_gui.calibration.detection.dot_board import DotBoardParams, detector_board
 from pivtools_gui.calibration.pipeline import Calibrator
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
 
@@ -557,7 +557,7 @@ def _joint_env(tmp_path, monkeypatch):
         ],
     )
     V._joint_detect_cache.clear()
-    params = DotboardParams(dot_spacing_mm=SPACING_MM)
+    params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     return ("dotboard", params, [1], 2, 0, FMT, "standard", SPACING_MM)
 
 
@@ -656,11 +656,6 @@ def _joint_route(tmp_path, monkeypatch):
         "datum_camera": 1,
         "datum_view": 0,
         "dt": 1.0,
-        "board_params": {
-            "squares_h": 15,
-            "squares_v": 10,
-            "square_size": CH_SPACING / 1000.0,
-        },
     }
     return app.test_client(), body
 
@@ -770,17 +765,21 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 4
+# DETECTOR_VERSION 5
 # ---------------------------------------------------------------------------
 
 
-def test_detections_from_detector_version_1_are_stale(env, monkeypatch):
-    """The current detector (v4) returns different points: a v1 sidecar must not be reused."""
+def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
+    assert dots.DETECTOR_VERSION == 5
+    assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
+
+
+def test_detections_from_detector_version_4_are_stale(env, monkeypatch):
+    """The dot detector (v5) labels from the drawing: a v4 sidecar must not be reused."""
     client, _base, _params = env
-    assert GD.DETECTOR_VERSION == 4
-    monkeypatch.setattr(INP, "DETECTOR_VERSION", 1)
+    monkeypatch.setattr(INP, "DETECTOR_VERSION", 4)
     _post_views(client, camera=1)
-    monkeypatch.setattr(INP, "DETECTOR_VERSION", GD.DETECTOR_VERSION)
+    monkeypatch.setattr(INP, "DETECTOR_VERSION", dots.DETECTOR_VERSION)
 
     restored = client.post(
         "/calibration/restore_detections",
