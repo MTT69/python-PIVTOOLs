@@ -631,6 +631,62 @@ def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):
     assert "first-frame numbering" in body["stale_reason"]
 
 
+def _generate_from_sidecar(client):
+    """A stereo generate with no sequence_id: the saved detections are its input."""
+    return client.post(
+        "/calibration/stepped/generate_model",
+        json={
+            "camera_pair": [1, 2],
+            "source_path_idx": 0,
+            "stereo": True,
+            "dt": 1.0,
+            "no_figures": True,
+        },
+    )
+
+
+def test_generate_from_sidecar_refuses_detections_of_another_board(client, tmp_path):
+    """Saved detections labelled on one drawing are never fitted against another: after
+    the board changes, a generate from the sidecar is refused by name and saves no
+    record."""
+    _detect(client, [1, 2])
+    sv._sequence_cache.clear()
+    cs.save_settings(tmp_path, {"board": boards.preset_board("lavision-type-11")})
+
+    r = _generate_from_sidecar(client)
+    assert r.status_code == 409, r.get_json()
+    assert "different board" in r.get_json()["error"]
+    assert not list(_stereo_model_dir(tmp_path).glob("model/stereo_model_*.mat"))
+
+
+def test_generate_from_sidecar_refuses_detections_of_another_numbering(
+    client, tmp_path
+):
+    """Detections read with 1-based numbering came from other files than a 0-based read:
+    a generate from the sidecar after the flip is refused by name."""
+    _detect(client, [1, 2])
+    sv._sequence_cache.clear()
+    cs.save_settings(tmp_path, {"image": {"zero_based_indexing": True}})
+
+    r = _generate_from_sidecar(client)
+    assert r.status_code == 409, r.get_json()
+    assert "first-frame numbering" in r.get_json()["error"]
+
+
+def test_restore_sequence_stale_after_a_board_change(client, tmp_path):
+    """A saved sequence detected on another board is reported stale, naming the board."""
+    _detect(client, [1, 2])
+    sv._sequence_cache.clear()
+    cs.save_settings(tmp_path, {"board": boards.preset_board("lavision-type-11")})
+
+    body = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+    ).get_json()
+    assert body["exists"] is False
+    assert "different board" in body["stale_reason"]
+
+
 def test_restore_sequence_absent_returns_exists_false(client):
     """No sidecar for this source -> the normal first-use state, not an error."""
     r = client.get(
