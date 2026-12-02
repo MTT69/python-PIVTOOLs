@@ -19,12 +19,19 @@ MIN_SIGMA_PX = 1.0  # a LoG scale below one pixel is not resolved by the samplin
 MIN_SITES_ACROSS = (
     3  # a lattice needs three sites across the short image side to be labelled
 )
+# Shortest image side that can hold a board: MIN_SITES_ACROSS sites of the smallest resolved mark. A mark at LoG
+# scale sigma has radius sqrt(2) sigma (Lindeberg 1998) and sites are at least one mark diameter apart, so the side
+# is 2 sqrt(2) MIN_SITES_ACROSS MIN_SIGMA_PX = 8.5 px. It is where the largest searched scale reaches MIN_SIGMA_PX;
+# below it the scale range of find_candidates is empty.
+MIN_IMAGE_SIDE_PX = 2.0 * np.sqrt(2.0) * MIN_SITES_ACROSS * MIN_SIGMA_PX
 FALSE_ALARMS_PER_IMAGE = (
     1.0  # expected noise-only candidates per image; sets the LoG significance
 )
 MAD_TO_SIGMA = (
     1.4826  # median absolute deviation to standard deviation for Gaussian noise
 )
+# A noise spread needs at least two pixel differences (the median absolute deviation of one value is zero).
+MIN_NOISE_PAIRS = 2
 # Run time only: the histogram path of pixel_noise is taken for images whose values are integers of at most this
 # magnitude (every float32 integer up to 2^24 is exact) and whose range gives a difference histogram of at most
 # 2 * NOISE_HIST_RANGE + 1 bins (64 MB of counts at most).
@@ -105,8 +112,9 @@ def _hist_median(values: np.ndarray, counts: np.ndarray, n: int) -> np.float64:
     return (kth(n // 2 - 1) + kth(n // 2)) / 2
 
 
-def pixel_noise(img: np.ndarray) -> float:
-    """Noise standard deviation from horizontal pixel differences (robust, edges ignored by the median).
+def pixel_noise(img: np.ndarray) -> float | None:
+    """Noise standard deviation from horizontal pixel differences (robust, edges ignored by the median), or None
+    when fewer than MIN_NOISE_PAIRS neighbouring pairs lie strictly inside the image's range (nothing to measure).
 
     Pairs that touch the image's extreme values are left out: a clipped pixel carries no noise information, and on a
     heavily clipped image they would drive the median difference to zero. For a float32 image of integer values
@@ -120,10 +128,8 @@ def pixel_noise(img: np.ndarray) -> float:
             arr, NOISE_INT_MAX, float(NOISE_HIST_RANGE)
         )
         if usable:
-            if n < 2:
-                raise ValueError(
-                    "no unclipped neighbouring pixel pairs to estimate the noise from"
-                )
+            if n < MIN_NOISE_PAIRS:
+                return None
             R = (len(hist) - 1) // 2
             d = np.arange(-R, R + 1, dtype=np.float64)
             nz = np.nonzero(hist)[0]
@@ -138,10 +144,8 @@ def pixel_noise(img: np.ndarray) -> float:
     lo, hi = f.min(), f.max()
     a, b = f[:, :-1], f[:, 1:]
     ok = (a > lo) & (a < hi) & (b > lo) & (b < hi)
-    if ok.sum() < 2:
-        raise ValueError(
-            "no unclipped neighbouring pixel pairs to estimate the noise from"
-        )
+    if ok.sum() < MIN_NOISE_PAIRS:
+        return None
     return robust_sigma((b - a)[ok]) / np.sqrt(2.0)
 
 
@@ -219,7 +223,10 @@ def _scale_extrema(L0, L1, L2, n0, n1, n2, thr, border):
 
 
 def find_candidates(f: np.ndarray, noise: float) -> dict[int, Candidates]:
-    """Scale-space extrema of the normalised LoG of the float32 image `f`, both polarities (+1 bright, -1 dark)."""
+    """Scale-space extrema of the normalised LoG of the float32 image `f`, both polarities (+1 bright, -1 dark).
+
+    The short side of `f` must be at least MIN_IMAGE_SIDE_PX (callers refuse smaller images first).
+    """
     h, w = f.shape
     sigma_max = min(h, w) / (2.0 * MIN_SITES_ACROSS) / np.sqrt(2.0)
     n_levels = int(np.floor(SCALES_PER_OCTAVE * np.log2(sigma_max / MIN_SIGMA_PX))) + 1

@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .fiducials import board_side_levels, level_info, plate_label
+from .fiducials import board_side_levels, is_number, level_info, plate_label
 from .find import Candidates
 from .geometry import UNION_BASIS
 from .marks import LOG_RADIUS_PER_SIGMA
@@ -28,23 +28,37 @@ CLICKED_LEVEL = {"peak": 0, "trough": 1}  # level 0 is the one nearest the camer
 WHOLE_PITCH_TOL = 1e-9  # origin_mm / pitch must be an integer up to float rounding
 
 
+def _xy(clicks: dict, key: str) -> np.ndarray:
+    """A click field as two finite numbers, or ValueError naming the field."""
+    v = clicks[key]
+    if not (
+        isinstance(v, (list, tuple, np.ndarray))
+        and len(v) == 2
+        and all(is_number(x) for x in v)
+    ):
+        raise ValueError(f"clicks {key} must be two finite numbers, got {v!r}")
+    return np.asarray(v, float)
+
+
 def check_clicks(clicks: dict, board: dict) -> dict:
-    """Validate a click record against the board drawing; raise ValueError on anything malformed (a caller error)."""
-    stepped = board.get("kind") == "stepped"
+    """Validate a click record against the (validated) board drawing; raise ValueError naming the malformed field."""
+    if not isinstance(clicks, dict):
+        raise ValueError(
+            f"clicks must be a click record dict, got {type(clicks).__name__}"
+        )
+    stepped = board["kind"] == "stepped"
     need = CLICK_KEYS + (CLICK_KEYS_STEPPED if stepped else ())
     missing = [k for k in need if k not in clicks]
     if missing:
         raise ValueError(
             f"clicks lack {missing}; a click record needs {list(need)} (origin_mm optional)"
         )
-    out = {k: np.asarray(clicks[k], float).reshape(2) for k in CLICK_KEYS}
+    out = {k: _xy(clicks, k) for k in CLICK_KEYS}
     oi = np.zeros(2)
     if clicks.get("origin_mm") is not None:
         if not board.get("pitch_mm"):
             raise ValueError("origin_mm needs the board drawing's pitch_mm")
-        oi = np.asarray(clicks["origin_mm"], float).reshape(2) / float(
-            board["pitch_mm"]
-        )
+        oi = _xy(clicks, "origin_mm") / float(board["pitch_mm"])
         if not np.allclose(oi, np.round(oi), atol=WHOLE_PITCH_TOL):
             raise ValueError(
                 f"origin_mm {clicks['origin_mm']} is not whole pitches of {board['pitch_mm']} mm; the "
@@ -54,11 +68,13 @@ def check_clicks(clicks: dict, board: dict) -> dict:
     out["origin_index"] = oi
     sides = dict(board_side_levels(board))
     if stepped:
-        if clicks["clicked_level"] not in CLICKED_LEVEL:
+        if not isinstance(clicks["clicked_level"], str) or (
+            clicks["clicked_level"] not in CLICKED_LEVEL
+        ):
             raise ValueError(
                 f"clicked_level must be 'peak' or 'trough', got {clicks['clicked_level']!r}"
             )
-        if clicks["side"] not in sides:
+        if not isinstance(clicks["side"], str) or clicks["side"] not in sides:
             raise ValueError(
                 f"side must be one of {sorted(sides)}, got {clicks['side']!r}"
             )
