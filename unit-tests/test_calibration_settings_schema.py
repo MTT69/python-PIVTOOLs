@@ -69,7 +69,16 @@ def test_current_writer_file_is_accepted(tmp_path):
     _write(src, _current_file())
     loaded = cs.load_settings(src)
     assert loaded["image"]["image_format"] == "calib%05d.tif"
-    assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
+    assert loaded["methods"]["charuco"]["min_corners"] == 6
+
+
+def test_the_dot_grid_walks_neighbour_count_is_not_a_setting(tmp_path):
+    """The dot detector labels from the board drawing: no grid walk, no neighbour count."""
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["dotboard"] = {"k_neighbors": 9}
+    _write(src, doc)
+    assert _paths(_refusal(src)) == ["methods.dotboard"]
 
 
 def test_file_from_before_the_start_index_removal_is_refused(tmp_path):
@@ -250,9 +259,9 @@ def test_a_refused_file_is_refused_again_after_a_cached_load(tmp_path):
     src = _source(tmp_path)
     path = _write(src, _current_file())
     cs.load_settings(src)
-    text = path.read_text(encoding="utf-8").replace("k_neighbors: 9", "k_neighbors: 0")
+    text = path.read_text(encoding="utf-8").replace("min_corners: 6", "min_corners: 0")
     path.write_text(text, encoding="utf-8")
-    assert _paths(_refusal(src)) == ["methods.dotboard.k_neighbors"]
+    assert _paths(_refusal(src)) == ["methods.charuco.min_corners"]
 
 
 # ---------------------------------------------------------------------------
@@ -332,7 +341,7 @@ def test_a_save_onto_a_refused_file_writes_nothing(tmp_path):
 def test_a_refused_first_save_creates_no_file(tmp_path):
     src = _source(tmp_path)
     with pytest.raises(cs.CalibrationSettingsRefused):
-        cs.save_settings(src, {"methods": {"dotboard": {"k_neighbors": "nine"}}})
+        cs.save_settings(src, {"methods": {"charuco": {"min_corners": "six"}}})
     assert not cs.settings_path(src).exists()
 
 

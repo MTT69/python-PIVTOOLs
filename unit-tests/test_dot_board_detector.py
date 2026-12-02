@@ -206,6 +206,50 @@ def test_a_board_larger_than_the_frame_returns_no_mark_cut_by_the_edge(
         assert np.hypot(*(p - whole[key])) < CUT_OFF_CENTRE_TOL_PX
 
 
+# The decoy sits this far from the missing dot's site, along the cell diagonal: well off
+# the lattice (a label would be a 0.3-pitch error), close enough to be the nearest blob.
+DECOY_OFFSET_PITCH = 0.3
+# Half-width of a pasted patch: inside the bare cell centre (0.71 pitch from every dot)
+# and wider than a QR7 dot (radius 0.25 pitch).
+PATCH_HALF_PITCH = 0.3
+
+
+def test_a_blob_off_the_lattice_where_a_dot_is_missing_is_never_given_that_dots_label():
+    block = boards.preset_board("lavision-qr7-560-21.2")
+    r = render_board(block["geometry"], size=(1600, 1200), bright=False, seed=1)
+    truth = {
+        (str(name), int(i), int(j)): p
+        for name, (i, j), p in zip(r.lattice, r.index, r.px, strict=True)
+    }
+    missing = ("A", 10, 8)
+    site = truth[missing]
+    ex = truth[("A", 11, 8)] - site
+    ey = truth[("A", 10, 9)] - site
+    half = int(round(PATCH_HALF_PITCH * np.hypot(*ex)))
+    img = r.image.copy()
+
+    def window(c):
+        x, y = (int(round(v)) for v in c)
+        return np.s_[y - half : y + half + 1, x - half : x + half + 1]
+
+    bare = img[window(site + 0.5 * (ex + ey))].copy()
+    donor = img[window(truth[("A", 4, 4)])].copy()
+    decoy = site + DECOY_OFFSET_PITCH * (ex + ey) / np.sqrt(2)
+    img[window(site)] = bare
+    img[window(decoy)] = donor
+
+    det = DotBoardDetector(DotBoardParams(detector_board(block))).detect(img)
+
+    assert det.status == "ok", det.reason
+    labels = [
+        (str(name), int(i), int(j))
+        for name, (i, j) in zip(det.lattice, det.grid_indices, strict=True)
+    ]
+    assert missing not in labels, "the decoy was labelled as the missing dot"
+    for key, p in zip(labels, det.image_points, strict=True):
+        assert np.hypot(*(p - truth[key])) < CUT_OFF_CENTRE_TOL_PX, key
+
+
 # ---------------------------------------------------------------------------
 # DetectionResult status
 # ---------------------------------------------------------------------------

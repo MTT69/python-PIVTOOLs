@@ -8,11 +8,12 @@ an independent result.
 
 * Andre (stepped board, LaVision .im7): ``SteppedDetector`` against the DaVis
   ``MarkPositionTable.xml`` pixel positions, on both cameras of all three projects.
-* Bailey (dot board, six views per camera): ``DotboardDetector`` on every view, against
-  the DaVis mark table of the six-view calibration.
+* Bailey and Merle camera 2 (QR7 dot board): ``DotBoardDetector`` on every view it
+  anchors from the plate's fiducial rings, against the DaVis mark tables. The views whose
+  rings are not visible need clicks; ``test_dot_detector_oracle`` pins their status.
 * Merle (three-camera joint dot board): the stored joint model and sidecar load.
 
-Thresholds sit below the values measured on 2026-10-19 (quoted at each constant) so a
+Thresholds sit below the measured values (quoted, with their date, at each constant) so a
 regression trips them and normal run-to-run variation does not.
 """
 
@@ -26,9 +27,13 @@ import pytest
 from scipy.spatial import cKDTree
 
 from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
-from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    DotBoardParams,
+)
 from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
@@ -61,10 +66,16 @@ BAILEY_SPACING_MM = 21.2
 # 10.6 mm, ~140 px, so centroid conventions differ by sub-pixel amounts).
 BAILEY_MIN_SHARED_FRACTION = 0.90
 BAILEY_MAX_MEDIAN_PX = 1.5
-BAILEY_VIEWS = range(1, 7)
-# The detector finds no grid on these two views; DaVis itself marked only 39 and 48 dots
-# on them (partial boards), against 93-231 on the others.
-BAILEY_LOW_MARK_VIEWS = {(1, 3), (2, 2)}
+# The views the dot detector anchors from the QR7 plate's fiducial rings. On the other
+# seven the rings are not visible (0-2 seen) and the detector asks for clicks.
+BAILEY_ANCHORED_VIEWS = ((1, 1), (1, 2), (2, 3), (2, 5), (2, 6))
+
+QR7_PRESET = "lavision-qr7-560-21.2"
+
+
+def _dot_detector(board: dict) -> DotBoardDetector:
+    return DotBoardDetector(DotBoardParams(board))
+
 
 MERLE_CAMERAS = [1, 2, 3]
 MERLE_VIEWS_PER_CAMERA = 5
@@ -145,33 +156,21 @@ def test_andre_stepped_detection_matches_davis_marks(
     )
 
 
-def _bailey_cases():
-    for cam in (1, 2):
-        for view in BAILEY_VIEWS:
-            marks = (
-                pytest.mark.xfail(
-                    reason="partial board: DaVis marked <= 48 dots and the detector "
-                    "finds no grid",
-                    strict=False,
-                )
-                if (cam, view) in BAILEY_LOW_MARK_VIEWS
-                else ()
-            )
-            yield pytest.param(cam, view, marks=marks, id=f"cam{cam}-view{view}")
-
-
-@pytest.mark.parametrize("camera,view", _bailey_cases())
-def test_bailey_dotboard_detection_on_every_view(real_calibration_data, camera, view):
+@pytest.mark.parametrize(
+    "camera,view",
+    BAILEY_ANCHORED_VIEWS,
+    ids=[f"cam{c}-view{v}" for c, v in BAILEY_ANCHORED_VIEWS],
+)
+def test_bailey_dotboard_matches_davis_marks(real_calibration_data, camera, view):
     folder = (
         real_calibration_data / "bailey_calibration" / "Calibration" / f"camera{camera}"
     )
-    image = _read_im7(folder, camera, view)
+    image = _read_im7_native(folder, camera, view, NUM_CAMERAS)
 
-    result = DotboardDetector(DotboardParams(dot_spacing_mm=BAILEY_SPACING_MM)).detect(
-        image
-    )
+    result = _dot_detector(boards.load_preset(QR7_PRESET)).detect(image)
 
-    assert result.success, result.diagnostics.get("error")
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.spacing_mm == BAILEY_SPACING_MM
     davis = _davis_marks(folder / "MarkPositionTable.xml", camera, view)
     stats = _agreement(result.image_points, davis)
     print(f"\n[bailey cam{camera} view{view}] {stats}")
@@ -209,39 +208,24 @@ def test_merle_joint_model_and_sidecar_load(real_calibration_data):
 
 
 # ---------------------------------------------------------------------------
-# Dot-board detector on native-depth frames (DETECTOR_VERSION 3, 2026-10-20)
+# Dot-board detector on native-depth frames
 # ---------------------------------------------------------------------------
 
-# A detected point "matches" a DaVis mark within this distance (dots are 15-21 mm apart,
-# hundreds of pixels, so a nearest point this close is the same dot).
-MATCH_RADIUS_PX = 2.0
-
-MERLE_CAM3_FOLDER = "merle/Calibration/camera3"
+MERLE_CAM2_FOLDER = "merle/Calibration/camera2"
 MERLE_NUM_CAMERAS = 3
 MERLE_SPACING_MM = 21.2
-# Views 1-4 of camera 3 (view 5 is a board sliver beside the QR code, unsolved and out
-# of scope). Views 3 and 4 (~75 px dots beside bright pipe clutter) found NO grid with
-# the single 33 px flat-field window of DETECTOR_VERSION 2; measured 2026-10-20 on the
-# two-window detector: 51/54, 32/32, 27/27, 20/20 marks within 2 px. View 1 is 51/54 = 94.4 %
-# under both detector versions (the 3 unmatched marks are not found by either), so the
-# floor sits just below it rather than at 95 %.
-MERLE_CAM3_VIEWS = (1, 2, 3, 4)
-MERLE_MIN_MATCHED_FRACTION = 0.94
-
-JOHN_FOLDER = "john retro/camera1"
-JOHN_NUM_CAMERAS = 1
-JOHN_SPACING_MM = 15.0
-# Measured 2026-10-20: 113 of 129 DaVis marks within 2 px, median 0.64 px. The 16 missed
-# are dark rows (a lighting limit), not targeted.
-JOHN_MIN_MATCHED = 110
-JOHN_MAX_MEDIAN_PX = 1.0
+# Every view of camera 2 is anchored by the QR7 rings. Measured 2026-12-02: 85.1-98.4 %
+# of DaVis marks shared, median distance 0.03-0.27 px.
+MERLE_CAM2_VIEWS = (1, 2, 3, 4, 5)
+MERLE_CAM2_MIN_SHARED_FRACTION = 0.84
+MERLE_CAM2_MAX_MEDIAN_PX = 0.35
 
 
 def _read_im7_native(folder: Path, camera: int, frame: int, num_cameras: int):
     """One ``.im7`` frame at native bit depth (``normalize_uint8=False``).
 
-    The detector works in float32 on the sensor values; an 8-bit normalised frame tests a
-    different input (John: 24 of 129 marks on uint8 against 113 native).
+    The calibration routes hand the detector the sensor values; an 8-bit normalised
+    frame is a different input from the one production detects on.
     """
     return read_calibration_frame_at(
         folder,
@@ -256,48 +240,17 @@ def _read_im7_native(folder: Path, camera: int, frame: int, num_cameras: int):
     )
 
 
-def _matched(detected: np.ndarray, davis: np.ndarray) -> np.ndarray:
-    """Distance from every DaVis mark to its nearest detected point (px)."""
-    return cKDTree(np.asarray(detected).reshape(-1, 2)).query(davis)[0]
+@pytest.mark.parametrize("view", MERLE_CAM2_VIEWS)
+def test_merle_camera2_dotboard_matches_davis_marks(real_calibration_data, view):
+    folder = real_calibration_data / MERLE_CAM2_FOLDER
+    image = _read_im7_native(folder, 2, view, MERLE_NUM_CAMERAS)
 
+    result = _dot_detector(boards.load_preset(QR7_PRESET)).detect(image)
 
-@pytest.mark.parametrize("view", MERLE_CAM3_VIEWS)
-def test_merle_camera3_dotboard_matches_davis_marks(real_calibration_data, view):
-    folder = real_calibration_data / MERLE_CAM3_FOLDER
-    image = _read_im7_native(folder, 3, view, MERLE_NUM_CAMERAS)
-
-    result = DotboardDetector(DotboardParams(dot_spacing_mm=MERLE_SPACING_MM)).detect(
-        image
-    )
-
-    assert result.success, result.diagnostics.get("error")
-    davis = _davis_marks(folder / "MarkPositionTable.xml", 3, view)
-    dist = _matched(result.image_points, davis)
-    n_matched = int((dist < MATCH_RADIUS_PX).sum())
-    print(
-        f"\n[merle cam3 view{view}] {n_matched}/{len(davis)} within "
-        f"{MATCH_RADIUS_PX:g} px, window {result.diagnostics.get('kernel_px')} px "
-        f"{result.diagnostics.get('image_mode')}"
-    )
-    assert n_matched / len(davis) >= MERLE_MIN_MATCHED_FRACTION
-
-
-def test_john_dotboard_matches_davis_marks(real_calibration_data):
-    folder = real_calibration_data / JOHN_FOLDER
-    image = _read_im7_native(folder, 1, 1, JOHN_NUM_CAMERAS)
-
-    result = DotboardDetector(DotboardParams(dot_spacing_mm=JOHN_SPACING_MM)).detect(
-        image
-    )
-
-    assert result.success, result.diagnostics.get("error")
-    davis = _davis_marks(folder / "MarkPositionTable.xml", 1, 1)
-    dist = _matched(result.image_points, davis)
-    within = dist < MATCH_RADIUS_PX
-    print(
-        f"\n[john] {int(within.sum())}/{len(davis)} within {MATCH_RADIUS_PX:g} px, "
-        f"median {np.median(dist[within]):.2f} px, window "
-        f"{result.diagnostics.get('kernel_px')} px"
-    )
-    assert int(within.sum()) >= JOHN_MIN_MATCHED
-    assert np.median(dist[within]) < JOHN_MAX_MEDIAN_PX
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.spacing_mm == MERLE_SPACING_MM
+    davis = _davis_marks(folder / "MarkPositionTable.xml", 2, view)
+    stats = _agreement(result.image_points, davis)
+    print(f"\n[merle cam2 view{view}] {stats}")
+    assert stats["n_shared"] / stats["n_davis"] >= MERLE_CAM2_MIN_SHARED_FRACTION, stats
+    assert stats["median_px"] <= MERLE_CAM2_MAX_MEDIAN_PX, stats

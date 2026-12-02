@@ -55,7 +55,7 @@ def test_round_trip_with_knob_defaults(tmp_path):
     assert loaded["image"]["image_format"] == "calib%05d.tif"
     assert loaded["rig"]["dt"] == 0.004
     # knob defaults are written from the template into the new file
-    assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
+    assert loaded["methods"]["charuco"]["min_corners"] == 6
     assert loaded["rig"]["interpolator"] == "lanczos"
     assert loaded["schema_version"] == cs.SCHEMA_VERSION
 
@@ -217,7 +217,6 @@ def test_seed_recovers_board_meta_from_mono_record(tmp_path):
         "geometry": {
             "board_type": "dotboard",
             "dot_spacing_mm": 12.5,
-            "k_neighbors": 7,
             "model_type": "pinhole",
             "datum_frame": 3,
         },
@@ -229,7 +228,6 @@ def test_seed_recovers_board_meta_from_mono_record(tmp_path):
     assert seeded["board"]["kind"] == "custom_dot"
     assert seeded["board"]["pitch_mm"] == 12.5
     assert seeded["board"]["stepped"] is False
-    assert seeded["methods"]["dotboard"]["k_neighbors"] == 7
     assert seeded["methods"]["planar"]["model_type"] == "pinhole"
     assert seeded["rig"]["dt"] == 0.004
     assert seeded["rig"]["datum_frame"] == 3

@@ -304,7 +304,6 @@ SCHEMA = Block(
                 "stereo": Block(
                     fields={"stereo_config": Field("str", choices=STEREO_CONFIGS)}
                 ),
-                "dotboard": Block(fields={"k_neighbors": _count(1)}),
                 "charuco": Block(fields={"min_corners": _count(1)}),
                 "scale_factor": Block(
                     fields={

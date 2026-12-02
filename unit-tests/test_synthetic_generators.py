@@ -13,12 +13,14 @@ from __future__ import annotations
 import cv2
 import numpy as np
 import pytest
+from fixtures.calibration_boards import dot_board
 from scipy.spatial import cKDTree
 
 from pivtools_cli import generate_synthetic_dotboard as gdot
 from pivtools_cli import generate_synthetic_stepped as gstep
 from pivtools_cli.synthetic_calibration_common import adaptive_dot_radii, render_dots
-from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
+from pivtools_gui.calibration.detection.dot_board import detector_board
+from pivtools_gui.calibration.detection.dots import detect_dots
 from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
 
 MATCH_TOL_PX = 1.0  # detected centre must lie this close to the true centre
@@ -49,8 +51,49 @@ def _read(path):
     return img
 
 
-def _dot_detect(img):
-    return DotboardDetector(DotboardParams(dot_spacing_mm=15.0)).detect(img)
+def _truth_clicks(gt, view: int, cam: str = "") -> dict:
+    """The user's three clicks, taken from the ground truth of one view.
+
+    The generator's board has no fiducials, so the dot detector labels it from three
+    clicks: the first visible dot whose +x and +y neighbours are visible too, with its
+    position on the board so the labels are the generator's (column, row).
+    """
+    cols, rows = int(gt["cols"]), int(gt["rows"])
+    px = gt[f"points_px{cam}"][view]
+    vis = gt[f"visible{cam}"][view]
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            k = r * cols + c
+            if vis[k] and vis[k + 1] and vis[k + cols]:
+                return {
+                    "origin": px[k],
+                    "x_axis": px[k + 1],
+                    "y_axis": px[k + cols],
+                    "origin_mm": [
+                        c * float(gt["spacing_mm"]),
+                        r * float(gt["spacing_mm"]),
+                    ],
+                }
+    raise AssertionError(
+        f"view {view}: no visible dot with visible +x and +y neighbours"
+    )
+
+
+def _dot_detect(img, gt, view: int, cam: str = ""):
+    """The production dot detector on one generated view, clicked from its truth.
+
+    Every returned dot must carry the generator's (column, row) of the true dot it
+    lies on: the labels, not only the centres, are what the solve consumes.
+    """
+    board = detector_board(dot_board(pitch_mm=float(gt["spacing_mm"])))
+    det = detect_dots(img, board, clicks=_truth_clicks(gt, view, cam))
+    assert det.status == "ok", det.reason
+    cols = int(gt["cols"])
+    nearest = cKDTree(gt[f"points_px{cam}"][view]).query(det.points_px)[1]
+    np.testing.assert_array_equal(
+        det.index, np.column_stack([nearest % cols, nearest // cols])
+    )
+    return det
 
 
 def _save_overlay(output_dir, name, img, truth, detected, title):
@@ -475,10 +518,9 @@ def test_dotboard_clean_ground_truth_and_recovery(tmp_path, make_figures, output
     assert DOTBOARD_KEYS <= set(gt.files)
     for i in range(4):
         img = _read(tmp_path / f"calib{i + 1:05d}.png")
-        res = _dot_detect(img)
-        assert res.success
+        res = _dot_detect(img, gt, i)
         truth = gt["points_px"][i][gt["visible"][i]]
-        frac, err = recovery(res.image_points, truth)
+        frac, err = recovery(res.points_px, truth)
         print(f"dotboard clean view {i}: recovery {frac:.4f}, max err {err:.3f} px")
         assert frac >= CLEAN_RECOVERY, f"view {i}: {frac:.3f}"
         if make_figures:
@@ -487,7 +529,7 @@ def test_dotboard_clean_ground_truth_and_recovery(tmp_path, make_figures, output
                 f"dotboard_clean_view{i}",
                 img,
                 truth,
-                res.image_points,
+                res.points_px,
                 f"dotboard clean, recovery {frac:.3f}",
             )
 
@@ -516,10 +558,9 @@ def test_dotboard_illumination_recovery(
     assert int(gt["image_width"]) == long_side
     for i in range(2):
         img = _read(tmp_path / f"calib{i + 1:05d}.png")
-        res = _dot_detect(img)
-        assert res.success
+        res = _dot_detect(img, gt, i)
         truth = gt["points_px"][i][gt["visible"][i]]
-        frac, err = recovery(res.image_points, truth)
+        frac, err = recovery(res.points_px, truth)
         print(
             f"dotboard {illumination} {long_side}px view {i}: recovery {frac:.4f}, "
             f"max err {err:.3f} px"
@@ -533,7 +574,7 @@ def test_dotboard_illumination_recovery(
                 f"dotboard_{illumination}_{long_side}",
                 img,
                 truth,
-                res.image_points,
+                res.points_px,
                 f"dotboard {illumination} {long_side}px, recovery {frac:.3f}",
             )
 
@@ -569,12 +610,15 @@ def test_dotboard_stereo_clip_cam2(tmp_path, make_figures, output_dir):
         assert v2.sum() < v1.sum(), "clip removed no dots from camera 2"
         # Clipped dots are absent from the image, not merely unlabelled.
         px2 = gt["points_px_cam2"][i]
-        res2 = _dot_detect(_read(tmp_path / "cam2" / f"calib{i + 1:05d}.png"))
-        assert res2.success
-        assert res2.image_points[:, 0].min() >= clip - 1.0
-        frac2, _ = recovery(res2.image_points, px2[v2])
-        res1 = _dot_detect(_read(tmp_path / "cam1" / f"calib{i + 1:05d}.png"))
-        frac1, _ = recovery(res1.image_points, gt["points_px_cam1"][i][v1])
+        res2 = _dot_detect(
+            _read(tmp_path / "cam2" / f"calib{i + 1:05d}.png"), gt, i, "_cam2"
+        )
+        assert res2.points_px[:, 0].min() >= clip - 1.0
+        frac2, _ = recovery(res2.points_px, px2[v2])
+        res1 = _dot_detect(
+            _read(tmp_path / "cam1" / f"calib{i + 1:05d}.png"), gt, i, "_cam1"
+        )
+        frac1, _ = recovery(res1.points_px, gt["points_px_cam1"][i][v1])
         print(
             f"dotboard clipped cam2 view {i}: cam1 {frac1:.4f} ({v1.sum()} dots), "
             f"cam2 {frac2:.4f} ({v2.sum()} of {len(v1)} dots)"
@@ -586,7 +630,7 @@ def test_dotboard_stereo_clip_cam2(tmp_path, make_figures, output_dir):
                 "dotboard_clip_cam2",
                 _read(tmp_path / "cam2" / "calib00001.png"),
                 px2[v2],
-                res2.image_points,
+                res2.points_px,
                 f"cam2 clipped at x={clip}px, recovery {frac2:.3f}",
             )
 
