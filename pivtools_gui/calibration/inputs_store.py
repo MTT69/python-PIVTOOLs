@@ -48,6 +48,7 @@ from scipy.io import loadmat, savemat
 from pivtools_core.atomic_write import write_atomically
 
 from .detection.base import DetectionResult
+from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.grid_detection import DETECTOR_VERSION
 from .record import _empty_if_none, _missing_field, _require, _scalar
 
@@ -137,7 +138,9 @@ def joint_det_key(
     load reuses them only when the current request's params still match — and so the GUI route
     and the headless CLI, which compute it from the same fields, share one detection cache. A
     changed n_views / format / board param yields a new key and forces a re-detect, and so
-    does a bump of ``DETECTOR_VERSION`` (the detector code changed what it returns).
+    does a bump of ``DETECTOR_VERSION`` (the detector code changed what it returns). A ChArUco
+    board's key also carries ``CHARUCO_DETECTION_VERSION``, so a change in ChArUco detection
+    re-detects ChArUco boards and leaves every other board's cached detections valid.
     ``zero_based`` (the sidecar's ``image.zero_based_indexing``) is part of the key because
     flipping it maps every frame number to a different file.
     """
@@ -151,6 +154,8 @@ def joint_det_key(
         repr(params),
         bool(zero_based),
     )
+    if str(board) == CharucoBoardDetector.board_type:
+        sig += (int(CHARUCO_DETECTION_VERSION),)
     return hashlib.md5(repr(sig).encode()).hexdigest()[:16]
 
 

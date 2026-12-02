@@ -19,8 +19,10 @@ so it stays at template defaults — the existing validate → suggested-pattern
 flow walks the user to the right format in one click.
 
 Seeding is a best-effort convenience: a record that fails to load is skipped
-with a warning (the user reviews the seeded form before anything runs), and
-nothing is written to disk here — the seed persists only when the GUI saves.
+(the user reviews the seeded form before anything runs) and its refusal is
+handed back to the caller, so a record made by an older PIVTOOLs is named to
+the user rather than only logged. Nothing is written to disk here — the seed
+persists only when the GUI saves.
 """
 
 from __future__ import annotations
@@ -179,13 +181,23 @@ def _stereo_candidates(root: Path) -> List[Tuple[Path, int, int]]:
     return out
 
 
-def seed_settings(source: Path) -> Dict[str, Any]:
+def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str, Any]:
     """Settings template for a source with no sidecar, upgraded from records.
 
     Returns the defaults template enriched with whatever the newest model
     records on disk can prove. Never writes to disk and never reads the
-    persisted YAML config (which is presumed stale).
+    persisted YAML config (which is presumed stale). A record that cannot be
+    loaded seeds nothing; when ``skipped`` is given, one line per such record
+    (its path and the loader's refusal) is appended to it for the user.
     """
+
+    def _skip(path: Path, exc: Exception) -> None:
+        logger.warning("settings seed: skipping unreadable record %s: %s", path, exc)
+        if skipped is not None:
+            reason = str(exc)
+            # The loader's refusals already name the file; name it for the rest.
+            skipped.append(reason if str(path) in reason else f"{path}: {reason}")
+
     settings = default_settings()
     # Visible starting guesses for the GUI form (the user reviews these before
     # saving); the store's own defaults keep these None so a file that never
@@ -212,8 +224,8 @@ def seed_settings(source: Path) -> Dict[str, Any]:
             newest_mono = entry
         try:
             record = rec.load_mono(path)
-        except Exception:
-            logger.warning("settings seed: skipping unreadable record %s", path)
+        except Exception as exc:
+            _skip(path, exc)
             continue
         meta = record.board_meta or {}
         if board == "scale_factor" and meta.get("px_per_mm") is not None:
@@ -232,10 +244,8 @@ def seed_settings(source: Path) -> Dict[str, Any]:
         settings["rig"]["camera_pair"] = [cam1, cam2]
         try:
             record = rec.load_stereo(newest_stereo)
-        except Exception:
-            logger.warning(
-                "settings seed: skipping unreadable record %s", newest_stereo
-            )
+        except Exception as exc:
+            _skip(newest_stereo, exc)
         else:
             readable.append((_mtime(newest_stereo), record.board_meta or {}, False))
 

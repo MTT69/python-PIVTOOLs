@@ -190,8 +190,14 @@ def test_polynomial_resolve_from_sidecar_matches():
     assert np.allclose(a.world_frame.origin_mm, [2.5, 5.0])
 
 
-def test_pinhole_resolve_from_sidecar_matches():
-    """A pinhole bundle re-solved from the sidecar (no images) reproduces K, dist, and pose."""
+def test_pinhole_resolve_from_sidecar_matches(single_opencv_thread):
+    """A pinhole bundle re-solved from the sidecar (no images) reproduces K, dist, and pose.
+
+    Runs on one OpenCV thread. With OpenCV 4.14.0's parallel solve, 3 of 20 runs failed
+    the rotation comparison: a near-zero entry of R differed by 1.3e-8 between the two
+    solves (6.84e-8 against 8.12e-8), over np.allclose's 1e-8 absolute tolerance.
+    Single-threaded it failed 0 of 20.
+    """
     clicks = _clicks_from_detection(_detection(14.0)[0])
     a, b = _resolve_pair("pinhole", 3, clicks)
     assert np.allclose(a.camera_model.K, b.camera_model.K)

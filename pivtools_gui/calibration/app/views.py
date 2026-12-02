@@ -424,8 +424,9 @@ def get_calibration_settings():
     """Per-source settings sidecar for the requested source.
 
     ``exists: false`` ships a seed built from the model records on disk (the
-    persisted YAML is presumed stale and never consulted); nothing is written
-    until the client saves. The stored file is returned as stored, its image
+    persisted YAML is presumed stale and never consulted), with
+    ``skipped_records`` naming each record the seed could not load and why;
+    nothing is written until the client saves. The stored file is returned as stored, its image
     format and type possibly unset (the blank file ``init-settings`` and a run
     import write), so the form can complete it. A file the sidecar schema
     refuses is answered by the settings gate before this runs, never reseeded.
@@ -437,7 +438,10 @@ def get_calibration_settings():
     existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
-    return jsonify({"exists": False, "settings": seed_settings(source)})
+    # Records the seed could not use (e.g. made by an older PIVTOOLs), one line each.
+    skipped: list = []
+    seed = seed_settings(source, skipped=skipped)
+    return jsonify({"exists": False, "settings": seed, "skipped_records": skipped})
 
 
 def _source_on_disk_error(source: Path) -> Optional[str]:
@@ -4023,8 +4027,12 @@ def joint_model():
             rec.joint_model_dir_for_source(source, board), "pinhole"
         )
         jr = rec.load_joint(jp)
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return jsonify({"exists": False})
+    except ValueError as exc:
+        # Present but refused (made by an older PIVTOOLs, a stale contract, unreadable):
+        # the user needs the refusal's sentence, not a silent "no model".
+        return jsonify({"exists": False, "error": str(exc)}), 200
     meta = jr.board_meta or {}
     try:
         excluded = rec.parse_excluded_views(
@@ -4198,8 +4206,23 @@ def self_cal_result():
         record = rec.load_stereo(
             model_dir, model_type=_model_type_arg(request.args.get, board, stereo=True)
         )
-    except (FileNotFoundError, ValueError, IndexError):
+    except FileNotFoundError:
         return jsonify({"exists": False, "has_self_calibration": False}), 200
+    except (ValueError, IndexError) as exc:
+        # A refused record (made by an older PIVTOOLs, a stale contract) or a bad
+        # source index: say why, never pass it off as "no model". ``success: false``
+        # is what the GUI reads to show ``error``.
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "exists": False,
+                    "has_self_calibration": False,
+                    "error": str(exc),
+                }
+            ),
+            200,
+        )
     try:
         payload = _self_cal_payload(record)
     except ValueError as exc:
