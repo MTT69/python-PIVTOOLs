@@ -49,6 +49,10 @@ import numpy as np
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
 from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS, PIV_TYPES
+from pivtools_core.config_schema.spec import (
+    CALIBRATION_ACTIVE_METHODS,
+    STEREO_CALIBRATION_METHOD,
+)
 from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
 from pivtools_core.image_handling.path_utils import (
     calibration_camera_folder,
@@ -94,36 +98,64 @@ def _cfg2(config) -> dict:
     return config.calibration
 
 
-# --board help for commands that fall back to the board of calibration.active.
 # Calibration frames are addressed by a 1-based logical index, exactly as the GUI reads them
 # (1..N). The sidecar's ``image.zero_based_indexing`` maps that index to the file number
 # (``path_utils``), so there is no separate start-index knob to drift from the GUI.
 FIRST_CALIBRATION_FRAME = 1
 
-_BOARD_HELP = "calibration board (default: the board of calibration.active, which must then be set)"
+_METHOD_HELP = (
+    "calibration method, planar | stereo | scale_factor (default: calibration.active, "
+    "which must then be set); the board comes from the source's settings.yaml"
+)
+
+# The boards the CLI detect and self-calibrate commands solve (the stepped board is
+# calibrated through the GUI's stepped flow).
+CLI_DETECT_BOARDS = ("charuco", "dotboard")
 
 
-def _cli_board(args, cfg: dict) -> Tuple[str, Optional[bool]]:
-    """``(board, stereo)`` for a command, resolved as the GUI's ``_board_and_active`` does.
+def _cli_method(args, cfg: dict) -> str:
+    """The calibration method a command acts on: ``--method``, else ``calibration.active``.
 
-    An explicit ``--board`` wins and ``stereo`` is None: the subcommand itself decides
-    (``detect-stereo`` vs ``detect-charuco``, ``apply-stereo`` vs ``apply-calibration``).
-    Otherwise both come from ``calibration.active``; ``parse_active_method`` raises when
-    the key is missing or unknown, so no board is ever assumed. Only ``apply-calibration``
-    acts on the stereo bit (it dispatches a stereo active method to the stereo apply).
+    Checked by ``runio.parse_active_method``, which raises when both are missing or
+    the value is not a method, before any file is touched.
     """
-    if args.board:
-        return args.board, None
-    return runio.parse_active_method(cfg.get("active"))
+    return runio.parse_active_method(getattr(args, "method", None) or cfg.get("active"))
+
+
+def _source_settings(source: Path) -> Dict[str, Any]:
+    """The source's settings sidecar as stored, the defaults template when it has none.
+
+    Read as stored (``cs.read_stored_settings``): the board, model type and fit
+    knobs are read before any image, so an unset image format or type does not stop
+    it (the image readers refuse it themselves). The template has no board, so any
+    reader of the board refuses it naming the missing board (``cs.board_backend``).
+    """
+    stored = cs.read_stored_settings(source)
+    return stored if stored is not None else cs.default_settings()
+
+
+def _sidecar_board(source: Path, command: str) -> str:
+    """The detection backend of the source's settings board, for a detect command.
+
+    Raises ``SystemExit`` naming the board when the CLI does not detect it.
+    """
+    board = cs.board_backend(_source_settings(source))
+    if board not in CLI_DETECT_BOARDS:
+        raise SystemExit(
+            f"{command}: the board in {cs.settings_path(source)} is a {board} board; "
+            f"the CLI detects {' and '.join(CLI_DETECT_BOARDS)} boards (calibrate a "
+            "stepped board in the GUI)"
+        )
+    return board
 
 
 def _settings_cfg(source: Path) -> dict:
     """Flat legacy-key view of the SOURCE's settings sidecar.
 
-    ``image`` + ``rig`` + ``fit`` knobs at top level, per-board method blocks
-    keyed by board name — the key shape the command bodies (and
-    ``_board_params`` / ``_resolve_datum_index`` / ``_loader_kwargs``) have
-    always consumed. Built from the source's sidecar (defaults template when
+    ``image`` + ``rig`` + ``fit`` knobs at top level, method blocks keyed by
+    method name — the key shape the command bodies (and
+    ``_resolve_datum_index`` / ``_loader_kwargs``) have always consumed. The
+    board is not in it: ``_board_params`` reads the whole settings dict. Built from the source's sidecar (defaults template when
     absent — required keys stay None there and fail loudly downstream); the
     YAML config contributes nothing here.
     """
@@ -216,7 +248,7 @@ def init_settings_command(args):
     print(
         f"calibration: wrote settings template {path}\n"
         "Fill in image.image_format, image.image_type, rig.dt and the board "
-        "geometry under methods.<board> before detecting/generating."
+        "block (a preset or a custom board) before detecting/generating."
     )
 
 
@@ -261,14 +293,14 @@ class BoardSpec:
     spacing_mm: Callable[[object], float]  # physical feature spacing in mm
 
 
-def _require_geometry(d: dict, key: str, where: str):
-    """Pull a required board-geometry value; absent -> actionable error naming the path.
+def _require_geometry(d: dict, key: str, board_key: str):
+    """Pull a required board-geometry value; absent -> actionable error naming the board key.
 
     Board geometry (dot spacing, square count/size) has no safe default — a wrong value
     silently rescales every world coordinate, the exact failure that survives review
-    unnoticed. So the CLI refuses to guess, unlike detector-tuning knobs (k_neighbors,
-    marker_ratio, ...) which keep defaults. This bites an unseeded or hand-edited
-    settings sidecar whose ``methods.<board>`` block omits the geometry.
+    unnoticed. So the CLI refuses to guess. This bites a custom board in the settings
+    sidecar whose ``board`` block leaves a dimension unset. ``key`` is the detector
+    params key, ``board_key`` the settings ``board`` key the user fills in.
 
     Raises ``ValueError`` (not ``SystemExit``): the board-param builders are shared with
     the Flask routes (``views._resolve_board`` / ``stepped_views`` call ``_board_params``),
@@ -277,31 +309,29 @@ def _require_geometry(d: dict, key: str, where: str):
     """
     if d.get(key) is None:
         raise ValueError(
-            f"calibration: {where}.{key} is required — set it in the source's "
-            f"calibration/settings.yaml (GUI Calibration tab, or "
-            f"`pivtools-cli init-settings` then edit), or pass the "
-            f"matching CLI flag (board geometry has no default)"
+            f"calibration: board.{board_key} is required — set it in the source's "
+            f"calibration/settings.yaml (GUI Calibration tab: pick a board preset or "
+            f"describe the custom board), or pass the matching CLI flag (board "
+            f"geometry has no default)"
         )
     return d[key]
 
 
 def _charuco_params_from(d: dict) -> CharucoParams:
     return CharucoParams(
-        squares_h=int(_require_geometry(d, "squares_h", "methods.charuco")),
-        squares_v=int(_require_geometry(d, "squares_v", "methods.charuco")),
-        square_size_m=float(_require_geometry(d, "square_size", "methods.charuco")),
-        marker_ratio=float(d.get("marker_ratio", 0.5)),
-        aruco_dict=str(d.get("aruco_dict", "DICT_4X4_1000")),
-        min_corners=int(d.get("min_corners", 6)),
+        squares_h=int(_require_geometry(d, "squares_h", "squares_h")),
+        squares_v=int(_require_geometry(d, "squares_v", "squares_v")),
+        square_size_m=float(_require_geometry(d, "square_size", "square_size")),
+        marker_ratio=float(d["marker_ratio"]),
+        aruco_dict=str(d["aruco_dict"]),
+        min_corners=int(d["min_corners"]),
     )
 
 
 def _dotboard_params_from(d: dict) -> DotboardParams:
     return DotboardParams(
-        dot_spacing_mm=float(
-            _require_geometry(d, "dot_spacing_mm", "methods.dotboard")
-        ),
-        k_neighbors=int(d.get("k_neighbors", 9)),
+        dot_spacing_mm=float(_require_geometry(d, "dot_spacing_mm", "pitch_mm")),
+        k_neighbors=int(d["k_neighbors"]),
     )
 
 
@@ -313,10 +343,10 @@ def _stepped_params_from(d: dict) -> SteppedParams:
     # dot_spacing/2 in SteppedParams), so it stays optional.
     lo = d.get("level_offset_mm")
     return SteppedParams(
-        dot_spacing_mm=float(_require_geometry(d, "dot_spacing_mm", "methods.stepped")),
-        step_height_mm=float(_require_geometry(d, "step_height_mm", "methods.stepped")),
+        dot_spacing_mm=float(_require_geometry(d, "dot_spacing_mm", "pitch_mm")),
+        step_height_mm=float(_require_geometry(d, "step_height_mm", "step_mm")),
         board_thickness_mm=float(
-            _require_geometry(d, "board_thickness_mm", "methods.stepped")
+            _require_geometry(d, "board_thickness_mm", "thickness_mm")
         ),
         level_offset_mm=None if lo is None else float(lo),
     )
@@ -375,21 +405,95 @@ def _geometry_to_config(geo: Optional[dict]) -> dict:
     return out
 
 
+def _preset_level_offset(geometry: Dict[str, Any]) -> float:
+    """The stepped detector's level offset for a stepped preset, in mm.
+
+    The detector takes one diagonal offset of the second lattice (B) from the first
+    (A); a preset stores each front level's ``offset_mm`` pair. A preset whose B
+    lattice is not offset equally in x and y cannot be described to that detector
+    and is refused.
+    """
+    offsets = {
+        level["lattice"]: level["offset_mm"]
+        for level in geometry["sides"]["front"]["levels"]
+    }
+    dx = float(offsets["B"][0]) - float(offsets["A"][0])
+    dy = float(offsets["B"][1]) - float(offsets["A"][1])
+    if dx != dy:
+        raise ValueError(
+            f"board preset {geometry['id']!r}: its B lattice sits ({dx}, {dy}) mm from "
+            "its A lattice, and the stepped detector takes one offset for both axes"
+        )
+    return dx
+
+
+def _board_geometry(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings ``board`` block in the key shape the ``params_from`` builders take.
+
+    A preset gives its pitch, and for a stepped preset its step, its plate thickness
+    (the front-to-back distance of the peak faces) and its level offset. A custom dot
+    board gives its dimensions as typed, unset ones as None (the builders name them).
+    A ChArUco board gives its squares and markers.
+    """
+    board = settings["board"]
+    kind = board["kind"]
+    if kind == cs.PRESET_BOARD_KIND:
+        geometry = board["geometry"]
+        out: Dict[str, Any] = {"dot_spacing_mm": geometry["pitch_mm"]}
+        if cs.board_is_stepped(settings):
+            out["step_height_mm"] = geometry["step_mm"]
+            out["board_thickness_mm"] = geometry["plate"]["thickness_mm"]
+            out["level_offset_mm"] = _preset_level_offset(geometry)
+        return out
+    if kind == cs.CUSTOM_DOT_BOARD_KIND:
+        return {
+            "dot_spacing_mm": board["pitch_mm"],
+            "step_height_mm": board["step_mm"],
+            "board_thickness_mm": board["thickness_mm"],
+            "level_offset_mm": board["level_offset_mm"],
+        }
+    return {
+        key: board[key]
+        for key in (
+            "squares_h",
+            "squares_v",
+            "square_size",
+            "marker_ratio",
+            "aruco_dict",
+        )
+    }
+
+
 def _board_params(
-    cfg: dict,
+    settings: Dict[str, Any],
     board: str,
     overrides: Optional[dict] = None,
     sidecar: Optional[dict] = None,
 ):
-    """Build board params for a calibration run, source order ``overrides`` > ``sidecar`` > config.
+    """Build board params for a calibration run, source order ``overrides`` > ``sidecar`` > settings.
 
-    ``overrides`` are per-call values (the GUI panel / CLI ``--dot-spacing-mm`` args) and win;
-    they are NOT persisted, so detection stays a pure function of its inputs. ``sidecar`` is the
-    geometry recovered from an existing model's sidecar (``record.geometry_meta`` shape) so a
-    re-run reads the geometry that produced the model rather than config. The
-    ``calibration.<board>`` config block is the last-resort fallback. None layers are skipped.
+    ``settings`` is the source's whole settings dict: its ``board`` block gives the
+    geometry and ``methods.<board>`` the detector knobs (``k_neighbors``,
+    ``min_corners``). ``board`` is the backend the caller resolved; a settings board
+    of another backend is refused, so a detector never reads another board's
+    geometry. ``overrides`` are per-call values (the GUI panel / CLI geometry args)
+    and win; they are NOT persisted, so detection stays a pure function of its
+    inputs. ``sidecar`` is the geometry recovered from an existing model's sidecar
+    (``record.geometry_meta`` shape) so a re-run reads the geometry that produced the
+    model. None values in either layer are skipped.
+
+    Raises:
+        CalibrationSettingsError: The settings have no board.
+        ValueError: The settings board is another backend's, or geometry is missing.
     """
-    merged = dict(cfg.get(board, {}) or {})
+    backend = cs.board_backend(settings)
+    if backend != board:
+        raise ValueError(
+            f"the calibration board in the source's settings.yaml is a {backend} "
+            f"board, and this run calibrates a {board} board"
+        )
+    merged = _board_geometry(settings)
+    merged.update(settings["methods"].get(board) or {})
     if sidecar:
         merged.update(
             {k: v for k, v in _geometry_to_config(sidecar).items() if v is not None}
@@ -579,31 +683,35 @@ def _loader_kwargs(cfg: dict, image_format: str, num_cameras: int) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def _mono_model_type(args, cfg: Dict[str, Any], board: str) -> Optional[str]:
-    """Requested mono record type: --model-type, else the board's configured
-    model_type. None lets the resolver pick the single record present (and raise
-    on ambiguity rather than guess)."""
-    return getattr(args, "model_type", None) or (cfg.get(board) or {}).get("model_type")
+def _mono_model_type(
+    args, stored: Optional[Dict[str, Any]], board: str
+) -> Optional[str]:
+    """Requested mono record type: --model-type, else the settings' planar model type.
+
+    ``stored`` is the settings file as the apply reads it (None for a scale factor
+    with no file). A scale factor has no stored type, so None lets the resolver pick
+    the single record present (and raise on ambiguity rather than guess).
+    """
+    requested = getattr(args, "model_type", None)
+    if requested or stored is None or board == runio.IMAGELESS_BOARD:
+        return requested
+    return cs.planar_model_type(stored)
 
 
-def _stereo_model_type(args, cfg: Dict[str, Any], board: str) -> Optional[str]:
-    """Requested stereo record type: --model-type, else the board's configured
-    model_type when it is a stereo-capable type (the mono-only 'polynomial' /
-    'scale_factor' must not be forwarded to a stereo load). None lets the
-    resolver pick the single record present (ambiguity raises)."""
-    mt = _mono_model_type(args, cfg, board)
-    return mt if mt in rec.STEREO_MODEL_TYPES else None
+def _stereo_model_type(args) -> str:
+    """Requested stereo record type: --model-type, else the stereo fit's pinhole."""
+    return getattr(args, "model_type", None) or cs.STEREO_MODEL_TYPE
 
 
-def _cli_fit_knobs(args, source: Path, board: str) -> Dict[str, Any]:
-    """Calibrator fit knobs: ``cs.fit_knobs`` on the source's sidecar, ``--distortion`` on top.
+def _cli_fit_knobs(args, settings: Dict[str, Any], n_views: int) -> Dict[str, Any]:
+    """Calibrator fit knobs: ``cs.fit_knobs`` on the source's settings, ``--distortion`` on top.
 
     ``cs.fit_knobs`` is the reader the GUI generate routes share, so the CLI and the GUI
-    calibrate a sidecar identically (``use_release_object`` False when unset, mono and
-    stereo alike). Returned as ``Calibrator`` / ``StereoCalibrator`` keyword arguments.
+    calibrate a sidecar identically (``fix_k2`` reaches a fit of fewer than
+    ``cs.FEW_VIEW_LIMIT`` views only). Returned as ``Calibrator`` /
+    ``StereoCalibrator`` keyword arguments.
     """
-    settings = cs.try_load_settings(source) or cs.default_settings()
-    knobs = cs.fit_knobs(settings, board)
+    knobs = cs.fit_knobs(settings, n_views)
     distortion = getattr(args, "distortion", None) or knobs["distortion_model"]
     knobs["distortion_model"] = DistortionModel(distortion)
     return knobs
@@ -612,15 +720,16 @@ def _cli_fit_knobs(args, source: Path, board: str) -> Dict[str, Any]:
 def detect_mono_command(args):
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
+    board = _sidecar_board(source, "detect-charuco")
+    settings = _source_settings(source)
     scfg = _settings_cfg(source)
     camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
-    model_type = args.model_type or scfg.get(board, {}).get("model_type", "pinhole")
-    knobs = _cli_fit_knobs(args, source, board)
+    model_type = args.model_type or cs.planar_model_type(settings)
+    knobs = _cli_fit_knobs(args, settings, n_views)
     clicks = _load_clicks(args.world_frame or scfg.get("world_frame", "default"))
     frame_grid = _load_grid(scfg.get("world_frame_grid"))
 
@@ -635,7 +744,7 @@ def detect_mono_command(args):
 
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
     gen_dt = _generate_dt_cli(args, source)
-    params = _board_params(scfg, board, overrides=_geometry_overrides(args))
+    params = _board_params(settings, board, overrides=_geometry_overrides(args))
     detector = _build_detector(board, params)
     images = _load_views(
         _cam_dir(scfg, source, camera, config.camera_count),
@@ -770,8 +879,9 @@ def detect_stereo_command(args):
         )
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
+    board = _sidecar_board(source, "detect-stereo")
+    settings = _source_settings(source)
     scfg = _settings_cfg(source)
     pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
     if isinstance(pair, str):
@@ -780,7 +890,7 @@ def detect_stereo_command(args):
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
-    knobs = _cli_fit_knobs(args, source, board)
+    knobs = _cli_fit_knobs(args, settings, n_views)
     frame_grid = _load_grid(scfg.get("world_frame_grid"))
     frame_grid2 = (
         _load_grid(scfg.get("world_frame_grid_cam2")) if board == "dotboard" else None
@@ -807,7 +917,7 @@ def detect_stereo_command(args):
 
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
     gen_dt = _generate_dt_cli(args, source)
-    params = _board_params(scfg, board, overrides=_geometry_overrides(args))
+    params = _board_params(settings, board, overrides=_geometry_overrides(args))
     detector = _build_detector(board, params)
     imgs1 = _load_views(
         _cam_dir(scfg, source, cam1, config.camera_count),
@@ -1041,10 +1151,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
     """
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
-    if board not in ("dotboard", "charuco"):
-        raise SystemExit(f"detect-joint: board must be dotboard|charuco, got {board!r}")
     source = _source(cfg, args.source)
+    board = _sidecar_board(source, "detect-joint")
+    settings = _source_settings(source)
     scfg = _settings_cfg(source)
     # Clicked coords (datum + anchors + camera_extends + cameras) come from the sidecar
     # inputs.mat the GUI wizard writes — not config. Same dict shape, so the gg.get(...) reads
@@ -1071,7 +1180,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
         arg_dc if arg_dc is not None else gg.get("datum_camera", cameras[0])
     )
     datum_view = int(arg_dv if arg_dv is not None else gg.get("datum_view", 0))
-    model_type = args.model_type or scfg.get(board, {}).get("model_type", "pinhole")
+    model_type = args.model_type or cs.planar_model_type(settings)
     if model_type not in ("pinhole", "polynomial"):
         raise SystemExit(
             f"detect-joint: model_type must be pinhole|polynomial, got {model_type!r}"
@@ -1103,7 +1212,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # next to the clicks this command already reads) > config. So a config without geometry still
     # solves a previously-set-up joint rig.
     params = _board_params(
-        scfg,
+        settings,
         board,
         overrides=_geometry_overrides(args),
         sidecar=(side.board_params if side else None),
@@ -1251,12 +1360,12 @@ def detect_joint_command(args) -> "Path | List[Path]":
 def apply_calibration_command(args):
     config = get_config()
     cfg = _cfg2(config)
-    board, stereo = _cli_board(args, cfg)
-    if stereo:
-        # calibration.active names a stereo method and no --board was given: apply it as
-        # the GUI's apply route would, through the stereo reconstruction.
+    method = _cli_method(args, cfg)
+    if method == STEREO_CALIBRATION_METHOD:
+        # --method (else calibration.active) is stereo: apply it as the GUI's apply
+        # route would, through the stereo reconstruction.
         return apply_stereo_command(
-            _stereo_args_from_apply(args, board), command="apply-calibration"
+            _stereo_args_from_apply(args), command="apply-calibration"
         )
     source = _source(cfg, args.source)
     # Light-sheet plane for a mono apply: flags > 0.0. Zero is the calibration-board
@@ -1270,14 +1379,13 @@ def apply_calibration_command(args):
     # scale factor made without calibration images may have none:
     # runio.apply_settings), and then only the flags name them.
     try:
-        stored = runio.apply_settings(source, board, False)
+        stored = runio.apply_settings(source, method, False)
     except cs.CalibrationSettingsMissing as exc:
         raise SystemExit(f"apply-calibration: {exc}") from exc
+    board, _ = runio.active_board(method, stored)
     # Which record to load when several model types coexist in the model dir.
     # None -> the single one present (ambiguity raises before any unit runs).
-    model_type = _mono_model_type(
-        args, {} if stored is None else stored["methods"], board
-    )
+    model_type = _mono_model_type(args, stored, board)
 
     # Explicit dirs (flags only) -> one ad-hoc unit. Otherwise --all-paths derives
     # every base_path x camera from config (mirrors the GUI).
@@ -1359,7 +1467,7 @@ def _require_units(units: List[Dict[str, Any]], command: str) -> None:
         )
 
 
-def _stereo_args_from_apply(args, board: str) -> argparse.Namespace:
+def _stereo_args_from_apply(args) -> argparse.Namespace:
     """An ``apply-stereo`` namespace for an ``apply-calibration`` run whose active method is stereo.
 
     Only ``--all-paths`` carries over: explicit stereo input dirs are per camera
@@ -1370,13 +1478,12 @@ def _stereo_args_from_apply(args, board: str) -> argparse.Namespace:
     """
     if not args.all_paths or args.uncalibrated_dir or args.camera is not None:
         raise SystemExit(
-            "apply-calibration: calibration.active is a stereo method; use --all-paths, "
+            "apply-calibration: the method is stereo; use --all-paths, "
             "or run apply-stereo with --uncalibrated-dir-cam1/--uncalibrated-dir-cam2 "
             "and --calibrated-dir"
         )
     return argparse.Namespace(
         source=args.source,
-        board=board,
         camera_pair=None,
         dt=args.dt,
         z_world=args.z_world,
@@ -1408,12 +1515,12 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
     """
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
     try:
-        stored = runio.apply_settings(source, board, True)
+        stored = runio.apply_settings(source, STEREO_CALIBRATION_METHOD, True)
     except cs.CalibrationSettingsMissing as exc:
         raise SystemExit(f"{command}: {exc}") from exc
+    board, _ = runio.active_board(STEREO_CALIBRATION_METHOD, stored)
     pair = args.camera_pair or stored["rig"]["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
@@ -1444,7 +1551,7 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
         type_name,
         camera_pair=[cam1, cam2],
         explicit=explicit,
-        model_type=_stereo_model_type(args, stored["methods"], board),
+        model_type=_stereo_model_type(args),
     )
     _require_units(units, command)
     _print_frame_warnings(units[0]["frame_warnings"])
@@ -1487,8 +1594,8 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
 def self_calibrate_command(args):
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
+    board = _sidecar_board(source, "self-calibrate")
     scfg = _settings_cfg(source)
     pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
     if isinstance(pair, str):
@@ -1505,9 +1612,7 @@ def self_calibrate_command(args):
     apply_filters = not getattr(args, "no_filters", False)
 
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
-    record = rec.load_stereo(
-        model_dir, model_type=_stereo_model_type(args, scfg, board)
-    )
+    record = rec.load_stereo(model_dir, model_type=_stereo_model_type(args))
     # Images load in the record's order: c2sc.run correlates imgs1 against model1.
     cam1, cam2 = rec.record_pair(record, (cam1, cam2))
     # Fail on a stale baked block before the expensive correlation loop.
@@ -1658,12 +1763,18 @@ def global_frame_command(args):
     """
     config = get_config()
     cfg = _cfg2(config)
-    board, _ = _cli_board(args, cfg)
+    method = _cli_method(args, cfg)
+    if method == STEREO_CALIBRATION_METHOD:
+        raise SystemExit(
+            "global-frame: the method is stereo; the global frame chains planar or "
+            "scale-factor cameras (pass --method planar or --method scale_factor)"
+        )
     source = _source(cfg, args.source)
     try:
         settings = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
         raise SystemExit(f"global-frame: {exc}") from exc
+    board, _ = runio.active_board(method, settings)
     gc = settings["global_coordinates"]
     datum_camera = gc["datum_camera"]
     datum_pixel = gc["datum_pixel"]
@@ -1680,7 +1791,7 @@ def global_frame_command(args):
     for p in overlap_pairs:
         cams.add(int(p["camera_a"]))
         cams.add(int(p["camera_b"]))
-    model_type = _mono_model_type(args, settings["methods"], board)
+    model_type = _mono_model_type(args, settings, board)
     dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
     records = {cam: rec.load_mono(d, model_type=model_type) for cam, d in dirs.items()}
     shifts = gc2.compute_camera_shifts(
@@ -1737,7 +1848,6 @@ def _add_common(p):
         "--source", default=None, help="calibration source dir (model saved here)"
     )
     _add_geometry_args(p)
-    p.add_argument("--board", default="charuco", choices=["charuco"])
     p.add_argument(
         "--dt",
         type=float,
@@ -1783,17 +1893,22 @@ def register_calibration_subparsers(subparsers):
     )
     p.set_defaults(func=init_settings_command)
 
-    # CLI detection is ChArUco-only: ChArUco needs no interactive datum/anchor clicks, so it
-    # solves headless. Dotboard and stepped calibration require the GUI (world-frame / fiducial /
-    # level picking) and are intentionally not exposed here. The CLI can still APPLY any saved
-    # model (apply / apply-stereo) regardless of how it was calibrated.
-    p = subparsers.add_parser("detect-charuco", help="calibration: detect mono charuco")
+    # CLI detection solves the board in the source's settings.yaml. ChArUco needs no
+    # interactive datum/anchor clicks, so it solves headless; a flat dot board needs its
+    # world-frame picks as clicks JSON. Stepped calibration requires the GUI (fiducial /
+    # level picking) and is refused. The CLI can still APPLY any saved model (apply /
+    # apply-stereo) regardless of how it was calibrated.
+    p = subparsers.add_parser(
+        "detect-charuco",
+        help="calibration: detect and solve one camera on the settings board",
+    )
     _add_common(p)
     p.add_argument("--camera", type=int, default=None)
-    p.set_defaults(func=detect_mono_command, board="charuco")
+    p.set_defaults(func=detect_mono_command)
 
     p = subparsers.add_parser(
-        "detect-stereo", help="calibration: detect stereo charuco pair"
+        "detect-stereo",
+        help="calibration: detect and solve a stereo pair on the settings board",
     )
     _add_common(p)
     p.add_argument("--camera-pair", default=None, help="'1,2'")
@@ -1803,7 +1918,7 @@ def register_calibration_subparsers(subparsers):
         help="path to camera 2's clicks JSON (dotboard pairs; camera 1's --world-frame "
         "carries origin_mm)",
     )
-    p.set_defaults(func=detect_stereo_command, board="charuco")
+    p.set_defaults(func=detect_stereo_command)
 
     p = subparsers.add_parser(
         "detect-joint",
@@ -1812,7 +1927,6 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--source", default=None, help="calibration source dir (model saved here)"
     )
-    p.add_argument("--board", default="charuco", choices=["charuco"])
     p.add_argument(
         "--cameras",
         default=None,
@@ -1863,15 +1977,15 @@ def register_calibration_subparsers(subparsers):
 
     p = subparsers.add_parser(
         "apply-calibration",
-        help="calibration: apply the --board model (else calibration.active) to vectors; "
-        "a stereo active method runs the stereo apply (--all-paths only)",
+        help="calibration: apply the --method model (else calibration.active) to vectors; "
+        "the stereo method runs the stereo apply (--all-paths only)",
     )
     p.add_argument("--source", default=None)
     p.add_argument(
-        "--board",
+        "--method",
         default=None,
-        choices=["charuco", "dotboard", "stepped", "scale_factor"],
-        help=_BOARD_HELP,
+        choices=list(CALIBRATION_ACTIVE_METHODS),
+        help=_METHOD_HELP,
     )
     p.add_argument(
         "--camera",
@@ -1916,12 +2030,6 @@ def register_calibration_subparsers(subparsers):
         "apply-stereo", help="calibration: 3C stereo reconstruction"
     )
     p.add_argument("--source", default=None)
-    p.add_argument(
-        "--board",
-        default=None,
-        choices=["charuco", "dotboard", "stepped"],
-        help=_BOARD_HELP,
-    )
     p.add_argument("--camera-pair", default=None, help="'1,2'")
     p.add_argument("--dt", type=float, default=None)
     p.add_argument(
@@ -1977,9 +2085,6 @@ def register_calibration_subparsers(subparsers):
     )
     p.add_argument(
         "--source", default=None, help="calibration source dir (stereo model location)"
-    )
-    p.add_argument(
-        "--board", default=None, choices=["charuco", "dotboard"], help=_BOARD_HELP
     )
     p.add_argument("--camera-pair", default=None, help="'1,2'")
     p.add_argument(
@@ -2067,10 +2172,12 @@ def register_calibration_subparsers(subparsers):
         "--source", default=None, help="calibration source dir (models live here)"
     )
     p.add_argument(
-        "--board",
+        "--method",
         default=None,
-        choices=["charuco", "dotboard", "scale_factor"],
-        help=_BOARD_HELP,
+        choices=[
+            m for m in CALIBRATION_ACTIVE_METHODS if m != STEREO_CALIBRATION_METHOD
+        ],
+        help=_METHOD_HELP,
     )
     p.add_argument(
         "--model-type",

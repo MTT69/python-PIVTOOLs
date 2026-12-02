@@ -182,7 +182,6 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
             "/calibration/model",
             query_string={
                 "source_path_idx": 0,
-                "board": "stepped",
                 "stereo": "1",
                 "camera_pair": "1,2",
             },
@@ -457,8 +456,7 @@ def test_try_load_inputs_lets_a_read_error_through(tmp_path, monkeypatch):
 
 
 def test_mono_generate_without_a_model_type_is_refused(client, scene):
-    """The settings file keeps a stepped model type for the stereo fit only, so a
-    mono request must name one: none is assumed."""
+    """A mono request must name its model type: none is assumed."""
     sid, _ = _detect(client, [1])
 
     r = _generate(client, scene, sid, (1,), False)
@@ -466,38 +464,22 @@ def test_mono_generate_without_a_model_type_is_refused(client, scene):
     assert r.status_code == 400
     assert r.get_json() == {
         "error": "model_type is required for a mono stepped fit (pinhole or "
-        "polynomial3d): the settings file keeps a stepped model type for the "
-        "stereo fit only"
+        "polynomial3d)"
     }
 
 
-def test_stereo_generate_takes_the_stored_model_type(client, scene, tmp_path):
-    """No request model_type: the stereo fit takes methods.stepped_stereo.model_type.
-    The stored polynomial3d is the one value a stereo fit refuses, so the refusal
-    shows the stored value was read (it was 'pinhole' from the request default)."""
-    cs.save_settings(
-        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
-    )
+def test_stereo_generate_without_a_model_type_fits_the_pinhole(client, scene):
+    """No request model_type: the stereo fit is the pinhole, the one stereo model."""
     sid, _ = _detect(client, [1, 2])
 
     r = _generate(client, scene, sid, (1, 2), True)
 
-    assert r.status_code == 400
-    assert (
-        "stereo polynomial3d calibration is temporarily disabled"
-        in r.get_json()["error"]
-    )
-
-
-def test_stereo_generate_request_model_type_wins_over_the_file(client, scene, tmp_path):
-    cs.save_settings(
-        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
-    )
-    sid, _ = _detect(client, [1, 2])
-
-    r = _generate(client, scene, sid, (1, 2), True, model_type="pinhole")
-
     assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "completed", done
+    assert done["model_type"] == cs.STEREO_MODEL_TYPE
 
 
 def test_stereo_generate_without_a_model_type_or_a_settings_file_is_refused(
@@ -510,3 +492,50 @@ def test_stereo_generate_without_a_model_type_or_a_settings_file_is_refused(
 
     assert r.status_code == 400
     assert r.get_json() == {"error": cs.missing_settings_message(tmp_path)}
+
+
+# ---------------------------------------------------------------------------
+# The stereo fit's fix_k2: the source file's fit.fix_k2 below the few-view limit
+# ---------------------------------------------------------------------------
+
+
+class _FitCaptured(Exception):
+    """Raised by the stub stereo fit once it has seen its keyword arguments."""
+
+
+def _stereo_fix_k2(client, scene, monkeypatch, **request) -> bool:
+    """The fix_k2 the stepped stereo generate hands the fit."""
+    seen = {}
+
+    def _capture(*args, **kwargs):
+        seen["fix_k2"] = kwargs["fix_k2"]
+        raise _FitCaptured
+
+    monkeypatch.setattr(sv, "calibrate_stepped_stereo", _capture)
+    sid, _ = _detect(client, [1, 2])
+    r = _generate(client, scene, sid, (1, 2), True, **request)
+    assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "failed", done
+    return seen["fix_k2"]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_stereo_fix_k2_is_the_files_below_the_few_view_limit(
+    client, scene, monkeypatch, tmp_path, stored
+):
+    """The request's fix_k2 is not read: the file's value reaches a few-view fit."""
+    monkeypatch.setattr(cs, "FEW_VIEW_LIMIT", len(FRAMES) + 1)
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
+    assert _stereo_fix_k2(client, scene, monkeypatch, fix_k2=not stored) is stored
+
+
+def test_stereo_fix_k2_is_off_at_the_few_view_limit(
+    client, scene, monkeypatch, tmp_path
+):
+    """From FEW_VIEW_LIMIT views on, k2 is fitted whatever the file says."""
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": True}})
+    assert _stereo_fix_k2(client, scene, monkeypatch) is False

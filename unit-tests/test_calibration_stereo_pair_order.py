@@ -14,15 +14,18 @@ from __future__ import annotations
 import types
 
 import pytest
+from fixtures.calibration_boards import dot_board
 from fixtures.vector_sets import plain_piv_source_fields
 from flask import Flask
 from test_calibration_self_cal import _stereo_record
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_cli import calibration_cli as CLI
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import self_cal as SC
 
+# The board the source's settings.yaml names, and so the model folder the stereo record is in.
 BOARD = "dotboard"
 
 
@@ -35,7 +38,7 @@ class _FakeConfig:
 
     def __init__(self, source):
         self._source = source
-        self.calibration = {}
+        self.calibration = {"active": "stereo"}
         self.__dict__.update(plain_piv_source_fields([1, 2], [source / "run"]))
 
     def get_calibration_source(self, idx):
@@ -55,6 +58,14 @@ def _save_reversed(source):
         stereo_method="stereoCalibrate", n_stereo_views=3, relative_angle_deg=30.0
     )
     REC.save_stereo(record, REC.stereo_model_dir_for_source(source, 2, 1, BOARD))
+    # The source's settings: the board, and the images the stereo model was solved from.
+    cs.save_settings(
+        source,
+        {
+            "image": {"image_format": "calib%05d.tif", "image_type": "standard"},
+            "board": dot_board(),
+        },
+    )
     return record
 
 
@@ -115,7 +126,7 @@ def test_self_cal_route_loads_images_in_record_order(tmp_path, monkeypatch):
     app.register_blueprint(V.calibration_bp)
     resp = app.test_client().post(
         "/calibration/self_cal/run",
-        json={"source_path_idx": 0, "board": BOARD, "camera_pair": [1, 2]},
+        json={"source_path_idx": 0, "camera_pair": [1, 2]},
     )
     assert resp.get_json()["success"] is True
     assert seen == [(2, 1)]
@@ -127,7 +138,6 @@ def test_self_calibrate_cli_loads_images_in_record_order(tmp_path, monkeypatch):
     monkeypatch.setattr(CLI, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(SC, "load_particle_pairs", _capturing_loader(seen))
     args = types.SimpleNamespace(
-        board=BOARD,
         source=str(tmp_path),
         camera_pair=[1, 2],
         base_path_idx=None,
@@ -159,7 +169,6 @@ def test_model_summary_reports_record_camera_order(tmp_path, monkeypatch):
             "/calibration/model",
             query_string={
                 "source_path_idx": 0,
-                "board": BOARD,
                 "stereo": "1",
                 "camera_pair": "1,2",
             },

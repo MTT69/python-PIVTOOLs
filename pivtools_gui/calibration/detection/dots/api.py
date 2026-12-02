@@ -1,0 +1,553 @@
+"""Find, label and measure the dots of a calibration board: `detect_dots`.
+
+1. Find. Scale-space extrema of the normalised LoG, both polarities (`find.py`).
+2. Label. Lattices grown from verified seeds; the board is the strongest lattice whose marks the outline fit
+   explains; its square axes from the fitted ellipses; on a stepped board the two levels as the A+B centred lattice
+   (`lattice.py`). The board's own fiducials (rings, or between-site marks on a drawing without rings) fix the
+   drawing indices; without them the user's three clicks do (`fiducials.py`, `clicks.py`).
+3. Measure. The dual-conic outline fit on every mark (`outline.py`, `marks.py`); the image of the physical circle
+   centre is the pole of the local vanishing line; marks a local projective map of their neighbours does not
+   predict are dropped.
+
+Every returned dot carries a drawing label. A dot that cannot be labelled with confidence is dropped; a view whose
+lattice is in doubt is refused with its reason; a view with no fiducial anchor and no clicks returns
+`needs_clicks`. The function holds no state between calls, so concurrent calls from several threads are safe.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass
+
+import numpy as np
+
+from .clicks import check_clicks, click_frame, click_labels, click_sites
+from .fiducials import (
+    MIN_FIDUCIALS,
+    anchor_rings,
+    board_side_levels,
+    drawing_between_site_facts,
+    drawing_has_rings,
+    level_info,
+    plate_label,
+    read_between_site_fiducials,
+    site_classes,
+)
+from .find import find_candidates, pixel_noise, robust_sigma
+from .geometry import (
+    LOCAL_NEIGHBOURS,
+    UNION_BASIS,
+    local_affine,
+    local_jacobians,
+    loo_residual,
+    nearest_sites,
+    vanishing_pole,
+)
+from .lattice import (
+    DECISION_Z,
+    MIN_LATTICE_SITES,
+    SQUARE_SCORE_MAX,
+    align,
+    find_lattices,
+    mark_shape,
+    merge_half_cell,
+    parallax_level,
+    scale_ok,
+)
+from .marks import fit_lattice, fit_ring, sigma_eff
+
+OK = "ok"
+REFUSED = "refused"
+NEEDS_CLICKS = "needs_clicks"
+CLICK_REQUEST = "click the origin, a dot along +x and a dot along +y"
+EDGE_SIGMAS = 3.0  # a blurred edge is complete within 3 sigma (Phi(3) = 0.9987); sizes the ring-test window
+OUTLIER_Z = 3.5  # modified z-score cut (Iglewicz and Hoaglin 1993)
+# A lattice is the board when its outline fits succeed on a majority of its sites (and at least one 3 x 3 patch).
+FIT_MAJORITY = 0.5
+LATTICES_REPORTED = 6  # the strongest lattices listed in info
+SITES_REPORTED = 6  # the sites with the lowest core signal listed in info
+DIGITS_REPORTED = 3  # rounding of reported site signals
+
+
+@dataclass(frozen=True)
+class DotDetection:
+    """The result of `detect_dots`.
+
+    status      "ok", "refused" or "needs_clicks".
+    reason      "" when ok, else one plain sentence naming why (for needs_clicks, also what to click).
+    points_px   float64 (N, 2), x then y, (0, 0) the centre of the top-left pixel, x right, y down: the image of each
+                physical circle centre.
+    index       int (N, 2), the drawing index (i, j) of each dot within its lattice.
+    lattice     str (N,), "A" or "B" (all "A" on a flat board).
+    level       int (N,), 0 for the level nearest the camera, 1 for the far level (all 0 on a flat board).
+    anchored    True when the indices are drawing indices fixed by fiducials or clicks (always True when ok).
+    sigma_px    float64 (N, 2), the fit's 1-sigma uncertainty of each centre in x and y.
+    info        diagnostics: polarity, noise, mark radius, side, what anchored, drop counts, timings.
+    """
+
+    status: str
+    reason: str
+    points_px: np.ndarray
+    index: np.ndarray
+    lattice: np.ndarray
+    level: np.ndarray
+    anchored: bool
+    sigma_px: np.ndarray
+    info: dict
+
+
+def _refuse(reason: str, info: dict, status: str = REFUSED) -> DotDetection:
+    return DotDetection(
+        status=status,
+        reason=reason,
+        points_px=np.zeros((0, 2)),
+        index=np.zeros((0, 2), int),
+        lattice=np.zeros(0, dtype="<U1"),
+        level=np.zeros(0, int),
+        anchored=False,
+        sigma_px=np.zeros((0, 2)),
+        info=info,
+    )
+
+
+def _needs_clicks(reason: str, info: dict) -> DotDetection:
+    """No labelling can be trusted without the user: no points, and the reason says what to click."""
+    return _refuse(f"{reason}: {CLICK_REQUEST}", info, status=NEEDS_CLICKS)
+
+
+def detect_dots(
+    image: np.ndarray, board: dict, clicks: dict | None = None
+) -> DotDetection:
+    """Find, label and measure the dots of a calibration board.
+
+    image: 2D array, any integer or float dtype, row 0 at the top. board: the board drawing (a preset YAML dict, or a
+    custom board in the same shape: kind, pitch_mm, mark.diameter_mm, sides.<side>.levels). clicks: None, or the
+    click record described in `clicks.py`. A malformed board or click record raises ValueError; everything the image
+    decides is a status and a reason.
+    """
+    if not isinstance(board, dict):
+        raise ValueError(
+            f"board must be a board drawing dict, got {type(board).__name__}"
+        )
+    ck = None if clicks is None else check_clicks(clicks, board)
+    return _detect(np.asarray(image), board, ck)
+
+
+def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
+    t_start = time.perf_counter()
+    timings: dict[str, float] = {}
+    info: dict = {"timings_s": timings}
+    if img.ndim != 2:
+        return _refuse("the image is not two-dimensional", info)
+    f = img.astype(np.float32)
+    if not np.all(np.isfinite(f)):
+        return _refuse("the image holds non-finite values", info)
+    noise = pixel_noise(f)
+    info["noise"] = noise
+    stepped = board.get("kind") == "stepped"
+    d_over_p = None
+    if board.get("pitch_mm") and (board.get("mark") or {}).get("diameter_mm"):
+        d_over_p = board["mark"]["diameter_mm"] / board["pitch_mm"]
+
+    t = time.perf_counter()
+    cands = find_candidates(f, noise)
+    timings["find"] = time.perf_counter() - t
+    info["n_candidates"] = {pol: len(c.pos) for pol, c in cands.items()}
+
+    t = time.perf_counter()
+    lats = []
+    seeds_tried = {}
+    for pol in (+1, -1):
+        found, seeds_tried[pol] = find_lattices(
+            cands[pol], stepped, pol, np.zeros(len(cands[pol].pos), bool)
+        )
+        lats += found
+    info["seeds_tried"] = seeds_tried
+    timings["lattice"] = time.perf_counter() - t
+    if not lats:
+        return _refuse("no lattice of marks was found", info)
+    lats.sort(key=lambda L: -L.energy)
+    info["lattices"] = [
+        (L.polarity, len(L.sites), round(L.energy, 1), L.conflicts)
+        for L in lats[:LATTICES_REPORTED]
+    ]
+    # a set in which one candidate fits two sites is not a lattice (dense texture can grow such sets)
+    lats = [L for L in lats if L.conflicts == 0]
+    if not lats:
+        return _refuse("no conflict-free lattice of marks was found", info)
+
+    # ---- the board is the lattice whose marks the outline fit explains: try the strongest lattice of each polarity
+    # in energy order and keep the first in which a majority of the marks fit
+    t = time.perf_counter()
+    tried = []
+    best = None
+    fits: dict = {}
+    for pol_try in [L.polarity for L in lats]:
+        if pol_try in [q[0] for q in tried]:
+            continue
+        cand_lat = next(L for L in lats if L.polarity == pol_try)
+        why: dict = {}
+        fits_try = fit_lattice(
+            f, cands[pol_try], cand_lat, pol_try, stepped, why, timings
+        )
+        tried.append((pol_try, len(cand_lat.sites), len(fits_try), why))
+        if len(fits_try) >= MIN_LATTICE_SITES and len(fits_try) > FIT_MAJORITY * len(
+            cand_lat.sites
+        ):
+            best, fits = cand_lat, fits_try
+            break
+    timings["fit"] = time.perf_counter() - t
+    info["polarity_trials"] = [(q[0], q[1], q[2]) for q in tried]
+    info["fit_dropped"] = tried[-1][3]
+    if best is None:
+        return _refuse(
+            "no lattice whose marks the mark model explains (a majority of fits failed in each polarity)",
+            info,
+        )
+    pol = best.polarity
+    info["polarity"] = "bright" if pol > 0 else "dark"
+    c = cands[pol]
+    lattice_rows = set(best.sites.values())
+
+    # ---- metric alignment: the fitted ellipses are images of circles
+    fits, T, s_best, s_second = align(fits, stepped)
+    info["metric_alignment"] = {
+        "T": T.tolist(),
+        "score": s_best,
+        "next_score": s_second,
+    }
+    centres = {k: m.params[:2] for k, m in fits.items()}
+    jac = local_jacobians(centres, stepped)
+    shapes = {k: mark_shape(m.params) for k, m in fits.items()}
+
+    # ---- diameter to spacing ratio decides single lattice or A+B centred lattice on a stepped board
+    rho = float(
+        np.median(
+            [
+                2
+                * np.linalg.det(shapes[k]) ** 0.25
+                / np.sqrt(abs(np.linalg.det(jac[k])))
+                for k in jac
+            ]
+        )
+    )
+    info["diameter_over_spacing"] = rho
+    union = False
+    if d_over_p is not None:
+        info["diameter_over_pitch_drawing"] = d_over_p
+        if stepped:
+            union = abs(np.log(rho / (np.sqrt(2) * d_over_p))) < abs(
+                np.log(rho / d_over_p)
+            )
+    # ---- the grid must be one square lattice in the marks' circle metric (SQUARE_SCORE_MAX). On a stepped board the
+    # levels are the (i + j) parity classes of the grown grid, so a grid that fails is refused, not split
+    if s_best > SQUARE_SCORE_MAX:
+        info["square_gate"] = {"score": float(s_best), "max": SQUARE_SCORE_MAX}
+        return _refuse(
+            f"the grown grid is not one square lattice in the marks' circle metric (alignment score "
+            f"{s_best:.3f} > {SQUARE_SCORE_MAX:.3f})",
+            info,
+        )
+    # ---- a stepped board seen at a steep angle: the other level is its own lattice; merge it by its half-cell offset
+    if stepped and not union:
+        s_med_cand = np.median([c.sigma[j] for j in best.sites.values()])
+        for other in lats[1:]:
+            # the other level carries the same marks: same polarity, same scale
+            if other.polarity != pol or not scale_ok(
+                np.median([c.sigma[j] for j in other.sites.values()]), s_med_cand
+            ):
+                continue
+            fits2 = fit_lattice(f, c, other, pol, stepped, why, timings)
+            if len(fits2) < MIN_LATTICE_SITES:
+                continue
+            merged = merge_half_cell(fits, fits2)
+            info["merge"] = merged[1]
+            if merged[0] is not None:
+                fits = merged[0]
+                union = True
+                lattice_rows |= set(other.sites.values())
+                break
+    info["union_lattice"] = union
+    centres = {k: m.params[:2] for k, m in fits.items()}
+    shapes = {k: mark_shape(m.params) for k, m in fits.items()}
+
+    # ---- rings: classify every site in the labelled index box whose window is in frame
+    t = time.perf_counter()
+    keys = list(fits)
+    ks = np.array(keys)
+    # one site beyond the measured range: the same one-step prediction the lattice growth uses
+    box = [
+        (i, j)
+        for i in range(ks[:, 0].min() - 1, ks[:, 0].max() + 2)
+        for j in range(ks[:, 1].min() - 1, ks[:, 1].max() + 2)
+    ]
+    site_pos, site_L, site_g = {}, {}, {}
+    for k in box:
+        nb = nearest_sites(keys, k, LOCAL_NEIGHBOURS, stepped and union)
+        if len(nb) < 3:
+            continue
+        fit = local_affine(np.array(nb, float), np.array([centres[q] for q in nb]))
+        if fit is None:
+            continue
+        # at most one step of extrapolation beyond the index range of the neighbours
+        nba = np.array(nb)
+        if not (
+            nba[:, 0].min() - 1 <= k[0] <= nba[:, 0].max() + 1
+            and nba[:, 1].min() - 1 <= k[1] <= nba[:, 1].max() + 1
+        ):
+            continue
+        site_pos[k] = (
+            centres[k] if k in centres else np.array(k, float) @ fit[:2] + fit[2]
+        )
+        Ls = [
+            np.array(
+                [
+                    [np.exp(fits[q].params[2]), 0.0],
+                    [fits[q].params[3], np.exp(fits[q].params[4])],
+                ]
+            )
+            for q in nb
+        ]
+        site_L[k] = np.mean(Ls, axis=0)
+        site_g[k] = float(np.median([fits[q].params[9] for q in nb]))
+    sigmas = [sigma_eff(m.params[5]) for m in fits.values()]
+    r_med = float(
+        np.median([np.sqrt(np.sqrt(np.linalg.det(s))) for s in shapes.values()])
+    )
+    s_med = float(np.median(sigmas))
+    r_win_frac = np.sqrt(1.0 + (1.0 + EDGE_SIGMAS * s_med / r_med) ** 2)
+    raw = site_classes(f, site_pos, site_L, site_g, r_win_frac, noise)
+    # a site counts as examined only when both decisions lie DECISION_Z standard errors from the midpoint
+    classes = {
+        k: (core, rim)
+        for k, (core, rim, se_c, se_r) in raw.items()
+        if abs(core - 0.5) > DECISION_Z * se_c and abs(rim - 0.5) > DECISION_Z * se_r
+    }
+    info["sites_undecided"] = len(raw) - len(classes)
+    # model classes: a dot has core and rim near 1, a ring core near 0 and rim near 1, no mark both near 0; each
+    # decision is taken at the midpoint between the two model values
+    rings = {k for k, (core, rim) in classes.items() if core < 0.5 and rim > 0.5}
+    info["site_core_lowest"] = sorted(
+        (round(v[0], DIGITS_REPORTED), round(v[1], DIGITS_REPORTED), k)
+        for k, v in classes.items()
+    )[:SITES_REPORTED]
+    examined = set(classes)
+    info["n_rings"] = len(rings)
+    ring_fits = {}
+    ring_results = {}
+    for k in sorted(rings):
+        L = site_L[k]
+        shape0 = (
+            np.array([np.log(L[0, 0]), L[1, 0], np.log(L[1, 1])])
+            if L[0, 0] > 0 and L[1, 1] > 0
+            else None
+        )
+        mf, ring_results[k] = fit_ring(f, site_pos[k], r_med, pol, shape0)
+        if mf is not None:
+            ring_fits[k] = mf
+    info["ring_fits"] = {str(k): v for k, v in ring_results.items()}
+    for k in rings:
+        fits.pop(k, None)
+    timings["rings"] = time.perf_counter() - t
+
+    # ---- anchoring: rings by hypothesis enumeration against the drawing; between-site fiducials on a drawing
+    # without open circles; the clicks
+    all_marks = {**fits, **ring_fits}
+    anchor_why: dict = {}
+    # which sites are rings is what anchors; a ring whose centre fit failed still counts, it is just not returned
+    hyps = anchor_rings(board, union, all_marks, rings, examined, anchor_why)
+    info["anchor_rejections"] = anchor_why
+    info["n_anchor_hypotheses"] = len(hyps)
+    near = None
+    if stepped and union:
+        near, rep = parallax_level({k: m.params[:2] for k, m in all_marks.items()})
+        info["parallax"] = rep
+        info["parallax_near_class"] = near
+    # the rings decide; when they leave several hypotheses, only those that put every mark on the drawing stay
+    if len(hyps) > 1:
+        hyps = [h for h in hyps if not h[3]]
+        info["n_anchor_hypotheses_on_drawing"] = len(hyps)
+    M = UNION_BASIS if union else np.eye(2)
+    fid = None  # (labels, marks off the drawing, what anchored, side) from the fiducials, when they anchor uniquely
+    if len(hyps) == 1:
+        side, g, tvec, off = hyps[0]
+        lat_info = level_info(dict(board_side_levels(board))[side])
+        labels = {}
+        for k in all_marks:
+            lab = plate_label(g @ M @ np.array(k, float) + tvec, lat_info)
+            if lab is not None:
+                labels[k] = lab
+        if stepped and union:
+            ring_class = (next(iter(rings))[0] + next(iter(rings))[1]) % 2
+            info["ring_class"] = ring_class
+            if near is not None and near != ring_class:
+                return _refuse(
+                    "the fiducials and the parallax disagree on which level is near",
+                    info,
+                )
+        fid = (labels, len(off), "rings", side)
+    elif not hyps and not drawing_has_rings(board):
+        sides_spec = drawing_between_site_facts(board)
+        # a between-site mark is read on its level, so the level of each class must be known: the only class of a
+        # flat board, the parallax near class of a stepped A+B lattice
+        near_cls = 0 if not stepped else (near if union else None)
+        if sides_spec and near_cls is not None:
+            t = time.perf_counter()
+            sols = read_between_site_fiducials(
+                f, c, all_marks, union, near_cls, pol, lattice_rows, sides_spec, info
+            )
+            timings["between_site"] = time.perf_counter() - t
+            if len(sols) == 1:
+                side, g, tU = sols[0]
+                lat_info = level_info(dict(board_side_levels(board))[side])
+                labels, n_off = {}, 0
+                for k in all_marks:
+                    cls = (k[0] + k[1]) % 2 if union else 0
+                    lab = plate_label(g @ M @ np.array(k, float) + tU / 2.0, lat_info)
+                    if lab is None:
+                        n_off += 1
+                        continue
+                    if lab[2] != (0 if cls == near_cls else 1):
+                        return _refuse(
+                            "the fiducials put the near level on the far lattice of the drawing; the "
+                            "level and the anchoring disagree",
+                            info,
+                        )
+                    labels[k] = lab
+                fid = (labels, n_off, "between_site_fiducials", side)
+        else:
+            info["between_site"] = {
+                "result": "not read: "
+                + (
+                    "the drawing has no between-site fiducials"
+                    if not sides_spec
+                    else "the level of each class is not known (parallax "
+                    "undecided or one level visible)"
+                )
+            }
+    if ck is not None:
+        # the clicks name sites of the grid grown above (they neither seed nor count anything)
+        sites = click_sites(all_marks, c, ck)
+        if isinstance(sites, str):
+            return _needs_clicks(sites, info)
+        k_o, k_x, k_y = sites
+        R = click_frame(k_o, k_x, k_y, union)
+        if isinstance(R, str):
+            return _needs_clicks(R, info)
+        info["clicks"] = {"sites": [list(k_o), list(k_x), list(k_y)], "R": R.tolist()}
+        origin_class = (k_o[0] + k_o[1]) % 2
+        if (
+            stepped
+            and union
+            and near is not None
+            and (near == origin_class) != (ck["level"] == 0)
+        ):
+            return _refuse(
+                "the clicks and the parallax disagree on which level is near", info
+            )
+        r = click_labels(all_marks, union, ck, board, k_o, R)
+        if isinstance(r, str):
+            return _needs_clicks(r, info)
+        labels_of, n_off = r
+        if fid is not None and any(fid[0].get(k) != v for k, v in labels_of.items()):
+            n_diff = sum(fid[0].get(k) != v for k, v in labels_of.items())
+            return _refuse(
+                f"the clicks and the {fid[2].replace('_', ' ')} disagree on {n_diff} of {len(labels_of)} "
+                "labels",
+                info,
+            )
+        info["anchored_by"] = "clicks" + (
+            f" (agrees with {fid[2].replace('_', ' ')})" if fid is not None else ""
+        )
+        info["side"] = ck["side"]
+    elif fid is not None:
+        labels_of, n_off = fid[0], fid[1]
+        info["anchored_by"] = fid[2]
+        info["side"] = fid[3]
+    else:
+        n_rings = len(rings)
+        return _needs_clicks(
+            f"fiducials not found or not matching the drawing ({n_rings} ring"
+            f"{'s' if n_rings != 1 else ''} seen, at least {MIN_FIDUCIALS} fiducials needed; "
+            f"{len(hyps)} anchor hypotheses)",
+            info,
+        )
+    info["dropped_off_drawing"] = n_off
+    all_marks = {k: m for k, m in all_marks.items() if k in labels_of}
+
+    # ---- partly hidden far-level marks (stepped boards): every whole mark has the same diameter-to-pitch ratio and
+    # parallel levels share the local Jacobian, so fitted area / local cell area is one number for every whole mark.
+    # Walls never hide the near level, which gives the reference; a far-level mark whose ratio falls below it by more
+    # than OUTLIER_Z robust sigmas is missing part of its outline and is dropped (one-sided: hiding only shrinks).
+    if stepped and union:
+        pos_all = {k: m.params[:2] for k, m in all_marks.items()}
+        jl = local_jacobians(pos_all, True)
+        ratio = {}
+        for k, m in all_marks.items():
+            if k in jl:
+                # fitted ellipse area / local cell area, both up to constant factors common to every mark
+                ratio[k] = np.log(
+                    np.exp(m.params[2] + m.params[4]) / abs(np.linalg.det(jl[k]))
+                )
+        near_r = np.array([v for k, v in ratio.items() if labels_of[k][2] == 0])
+        if len(near_r) >= MIN_LATTICE_SITES:
+            med, sd = np.median(near_r), robust_sigma(near_r)
+            hidden = [
+                k
+                for k, v in ratio.items()
+                if labels_of[k][2] == 1 and sd > 0 and (v - med) / sd < -OUTLIER_Z
+            ]
+            info["dropped_partly_hidden"] = len(hidden)
+            for k in hidden:
+                all_marks.pop(k)
+
+    # ---- plate coordinates (pitch units up to a plate affinity) for local homographies
+    plate = {k: M @ np.array(k, float) for k in all_marks}
+    same_plane = stepped and union
+    centres = {k: m.params[:2] for k, m in all_marks.items()}
+
+    # ---- image of the physical centre: pole of the local vanishing line
+    corrected = {}
+    for k, m in all_marks.items():
+        pole = vanishing_pole(m.params, k, centres, plate, same_plane)
+        if pole is not None and np.hypot(*(pole - m.params[:2])) < r_med:
+            corrected[k] = pole
+    # ---- self-consistency: drop marks a local projective map of their neighbours does not predict
+    loo = {k: loo_residual(k, corrected, plate, same_plane) for k in corrected}
+    vals = np.array([v for v in loo.values() if np.isfinite(v)])
+    keep = []
+    if len(vals) >= MIN_LATTICE_SITES:
+        med = np.median(vals)
+        s = robust_sigma(vals)
+        for k, v in loo.items():
+            if np.isfinite(v) and (s == 0 or (v - med) / s <= OUTLIER_Z):
+                keep.append(k)
+    info["dropped_by_consistency"] = len(corrected) - len(keep)
+    if len(keep) < MIN_LATTICE_SITES:
+        return _refuse("fewer than nine marks survived the consistency check", info)
+
+    keep.sort()
+    pts = np.array([corrected[k] for k in keep])
+    idx = np.array([labels_of[k][0] for k in keep], int)
+    lat = np.array([labels_of[k][1] for k in keep])
+    lev = np.array([labels_of[k][2] for k in keep], int)
+    sig = np.array(
+        [np.sqrt(np.clip(np.diag(all_marks[k].cov_c), 0, None)) for k in keep]
+    )
+    info["n_marks"] = len(keep)
+    info["ring_indices"] = [labels_of[k][0] for k in ring_fits if k in labels_of]
+    info["mark_radius_px_median"] = r_med
+    info["blur_sigma_px_median"] = s_med
+    info["loo_residual_px_median"] = float(np.median(vals))
+    timings["total"] = time.perf_counter() - t_start
+    return DotDetection(
+        status=OK,
+        reason="",
+        points_px=pts.astype(np.float64),
+        index=idx,
+        lattice=lat,
+        level=lev,
+        anchored=True,
+        sigma_px=sig.astype(np.float64),
+        info=info,
+    )

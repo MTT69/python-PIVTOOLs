@@ -13,7 +13,7 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   polynomial).
 - ``snap_fiducial`` requires the click, resolves the camera like ``detect_datum`` and
   refuses a datum detection made for another source/board/frame.
-- ``model_type`` absent means the settings sidecar's ``methods.<board>.model_type``;
+- ``model_type`` absent means the settings sidecar's ``methods.planar.model_type``;
   ``null`` is an error. ``camera_pair`` absent from request and rig is an error.
 - The generate write-back merges coords under the sidecar lock: a pick committed while
   the model was solving is never overwritten with the stale read.
@@ -28,6 +28,7 @@ import time
 
 import numpy as np
 import pytest
+from fixtures.calibration_boards import charuco_board, dot_board
 from flask import Flask
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse)
     FMT,
@@ -65,7 +66,6 @@ def _gen(client, **extra):
     """POST generate_model with the suite's defaults (figures off, dt given)."""
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         "datum_frame": 1,
@@ -88,7 +88,7 @@ def _stereo_dir(base):
 
 
 def _load_model(client, **query):
-    q = {"source_path_idx": 0, "board": "dotboard", **query}
+    q = {"source_path_idx": 0, **query}
     return client.get("/calibration/model", query_string=q).get_json()
 
 
@@ -300,7 +300,6 @@ def test_mono_generate_and_load_state_rms_units(env):
 def _detect_datum(client, **extra):
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "camera": 1,
         "datum_frame": 1,
         "image_format": FMT,
@@ -312,7 +311,7 @@ def _detect_datum(client, **extra):
 
 
 def _snap(client, **extra):
-    body = {"source_path_idx": 0, "board": "dotboard", "datum_frame": 1, **extra}
+    body = {"source_path_idx": 0, "datum_frame": 1, **extra}
     return client.post("/calibration/snap_fiducial", json=body)
 
 
@@ -399,9 +398,8 @@ def test_generate_model_type_absent_uses_settings(env):
     client, base, _params = env
     settings = cs.default_settings()
     settings["image"].update(image_format=FMT, image_type="standard")
-    settings["methods"]["dotboard"].update(
-        dot_spacing_mm=SPACING_MM, model_type="polynomial"
-    )
+    settings["board"] = dot_board(pitch_mm=SPACING_MM)
+    settings["methods"]["planar"]["model_type"] = "polynomial"
     cs.save_settings(base, settings)
     c1, _c2 = _pair_clicks()
 
@@ -435,7 +433,6 @@ def test_detect_views_stereo_without_camera_pair_is_an_error(env, monkeypatch):
         "/calibration/detect_views",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "stereo": True,
@@ -468,7 +465,6 @@ def test_stereo_pair_never_comes_from_the_defaults_template(env, monkeypatch):
         "/calibration/detect_views",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "stereo": True,
@@ -488,7 +484,6 @@ def test_restore_detections_stereo_rig_pair_is_used(env, monkeypatch):
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "stereo": True,
@@ -623,6 +618,15 @@ def _joint_route(tmp_path, monkeypatch):
     from pivtools_gui.calibration.detection.base import DetectionResult
 
     _joint_env(tmp_path, monkeypatch)
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": charuco_board(
+                squares_h=15, squares_v=10, square_size=CH_SPACING / 1000.0
+            ),
+        },
+    )
     dets = _dataset(seed=3, flat=False)
     cam, view = _JOINT_FAILED_VIEW
     dets[cam][view] = DetectionResult(
@@ -644,7 +648,7 @@ def _joint_route(tmp_path, monkeypatch):
     app.register_blueprint(V.calibration_bp)
     body = {
         "source_path_idx": 0,
-        "board": "charuco",
+        "method": "planar",
         "model_type": "pinhole",
         "cameras": [1, 2, 3],
         "n_views": CH_VIEWS,
@@ -676,7 +680,7 @@ def _joint_model(client) -> dict:
         "/calibration/joint/model",
         query_string={
             "source_path_idx": 0,
-            "board": "charuco",
+            "method": "planar",
             "model_type": "pinhole",
         },
     ).get_json()
@@ -703,7 +707,7 @@ def _poly_model(client) -> dict:
         "/calibration/joint/model",
         query_string={
             "source_path_idx": 0,
-            "board": "charuco",
+            "method": "planar",
             "model_type": "polynomial",
             "cameras": "1,2,3",
         },
@@ -782,7 +786,6 @@ def test_detections_from_detector_version_1_are_stale(env, monkeypatch):
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "camera": 1,

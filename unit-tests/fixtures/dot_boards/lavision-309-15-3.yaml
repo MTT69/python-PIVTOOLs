@@ -1,0 +1,56 @@
+schema_version: 1
+id: lavision-309-15-3
+name: LaVision 309-15-3
+kind: stepped
+source: DaVis CalibrationPlates.xml v1.1, plate '309-15-3', group 'DualLevel'
+mark: {form: dot, diameter_mm: 3.0, polarity: bright_on_dark}
+pitch_mm: 15.0
+step_mm: 3.0
+plate: {width_mm: 309.0, height_mm: 309.0, thickness_mm: 14.8}
+origin_index: [10, 10]
+davis: {IsGrooveOrientationShifted: '1', HasDiagonalPattern: '0'}
+sides:
+  front:
+    levels:
+    - lattice: A
+      nx: 21
+      ny: 21
+      offset_mm: [0.0, 0.0]
+      n_marks: 441
+      fiducials:
+      - form: opencircle
+        index: [10.0, 10.0]
+      - form: opencircle
+        index: [12.0, 10.0]
+      - form: opencircle
+        index: [10.0, 9.0]
+    - lattice: B
+      nx: 20
+      ny: 20
+      offset_mm: [7.5, 7.5]
+      n_marks: 400
+      fiducials:
+      - form: cross
+        index: [9.5, 9.0]
+  back:
+    levels:
+    - lattice: B
+      nx: 20
+      ny: 20
+      offset_mm: [7.5, 7.5]
+      n_marks: 400
+      fiducials:
+      - form: opencircle
+        index: [9.0, 9.0]
+      - form: opencircle
+        index: [12.0, 9.0]
+      - form: opencircle
+        index: [9.0, 8.0]
+    - lattice: A
+      nx: 21
+      ny: 21
+      offset_mm: [0.0, 0.0]
+      n_marks: 441
+      fiducials:
+      - form: cross
+        index: [9.5, 9.0]

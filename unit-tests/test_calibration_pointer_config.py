@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixtures.calibration_boards import charuco_board
 from fixtures.configs import (
     Whole,
     make_refused_test_config,
@@ -73,7 +74,7 @@ def test_stale_calibration_keys_are_refused_at_read(tmp_path):
                 "calibration_sources": ["/data/calib_a", "/data/calib_b"],
                 "source": "",
                 "source_idx": 1,
-                "active": "dotboard",
+                "active": "planar",
             },
         },
         # Whole: a stale key whose value is a mapping (``dotboard``) is refused as
@@ -96,7 +97,7 @@ def test_calibration_source_path_is_stripped(tmp_path):
     """
     yaml_path = _write_yaml(
         tmp_path,
-        {"calibration_sources": ["  /data/calib_a 	"], "active": "charuco"},
+        {"calibration_sources": ["  /data/calib_a 	"], "active": "planar"},
     )
     cfg = Config(path=str(yaml_path))
     assert cfg.calibration_sources == [Path("/data/calib_a")]
@@ -113,7 +114,7 @@ def test_blank_calibration_source_is_rejected(tmp_path, blank):
     """
     yaml_path = _write_yaml(
         tmp_path,
-        {"calibration_sources": ["/data/calib_a", blank], "active": "charuco"},
+        {"calibration_sources": ["/data/calib_a", blank], "active": "planar"},
     )
     cfg = Config(path=str(yaml_path))
     assert cfg.get_calibration_source(0) == Path("/data/calib_a")
@@ -223,7 +224,7 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
     """Regression: detect-stereo built its board params from the pointer-only YAML
     block instead of the settings sidecar, so sidecar geometry never reached the
     detector. Drive the command up to the detector build and assert the sidecar
-    geometry arrived."""
+    board's geometry arrived."""
     import pivtools_cli.calibration_cli as cc
 
     source = tmp_path / "calib"
@@ -232,9 +233,7 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
         {
             "image": {**_VALID_IMAGE, "n_views": 3},
             "rig": {"dt": 1.0, "camera_pair": [1, 2]},
-            "methods": {
-                "charuco": {"squares_h": 12, "squares_v": 9, "square_size": 0.04}
-            },
+            "board": charuco_board(squares_h=12, squares_v=9, square_size=0.04),
         },
     )
 
@@ -249,11 +248,10 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
 
     monkeypatch.setattr(cc, "_build_detector", _capture_build)
     monkeypatch.setattr(
-        cc, "get_config", lambda: argparse.Namespace(calibration={"active": "charuco"})
+        cc, "get_config", lambda: argparse.Namespace(calibration={"active": "planar"})
     )
 
     args = argparse.Namespace(
-        board="charuco",
         source=str(source),
         camera_pair=None,
         image_format=None,

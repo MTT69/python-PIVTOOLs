@@ -83,7 +83,7 @@ def test_generate_no_image_needs_no_existing_model(env, monkeypatch):
 
     m = client.get(
         "/calibration/model",
-        query_string={"board": "scale_factor", "camera": 1, "source_path_idx": 0},
+        query_string={"method": "scale_factor", "camera": 1, "source_path_idx": 0},
     ).get_json()
     assert m["exists"] is True and m["model_type"] == "scale_factor"
     assert m["px_per_mm"] == pytest.approx(4.0)
@@ -102,7 +102,7 @@ def test_load_model_without_stamped_dt_reports_none(env):
 
     m = client.get(
         "/calibration/model",
-        query_string={"board": "scale_factor", "camera": 1, "source_path_idx": 0},
+        query_string={"method": "scale_factor", "camera": 1, "source_path_idx": 0},
     ).get_json()
     assert m["exists"] is True and m["model_type"] == "scale_factor"
     assert m["dt"] is None
@@ -304,7 +304,7 @@ def test_apply_route_rejects_zero_dt_before_job_starts(env, monkeypatch):
     monkeypatch.setattr(V.job_manager, "create_job", _no_job)
 
     data = client.post(
-        "/calibration/apply", json={"board": "scale_factor", "dt": 0}
+        "/calibration/apply", json={"method": "scale_factor", "dt": 0}
     ).get_json()
     assert data["success"] is False
     assert "dt" in data["error"]

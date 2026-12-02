@@ -3,7 +3,7 @@
 - 8(a) the CLI never reuses an existing model: every detect re-solves, as the GUI does.
 - 8(b) the fit knobs come from ONE reader, ``calibration_settings.fit_knobs``, with
   ``use_release_object`` defaulting False for mono and stereo alike (GUI parity).
-- 8(c) ``apply-calibration`` with a stereo ``calibration.active`` runs the stereo apply.
+- 8(c) ``apply-calibration`` with the stereo method runs the stereo apply.
 - 8(d) ``calibration.source`` is not read: ``calibration_sources[source_idx]`` only.
 - 8(e) ``_load_clicks`` keeps ``origin_mm``.
 - 8(f) the joint detections sidecar: OSError warns (persist skipped), ValueError raises.
@@ -27,6 +27,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import yaml
+from fixtures.calibration_boards import charuco_board, dot_board
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_cli import cli as top_cli
@@ -41,7 +42,7 @@ class _Stop(Exception):
 class _FakeConfig:
     """The Config surface the calibration CLI commands read."""
 
-    def __init__(self, source: Path, active: str = "charuco", camera_count: int = 2):
+    def __init__(self, source: Path, active: str = "planar", camera_count: int = 2):
         self._source = source
         self.calibration = {
             "calibration_sources": [str(source)],
@@ -69,9 +70,7 @@ def _charuco_source(tmp_path: Path) -> Path:
                 "n_views": 2,
             },
             "rig": {"dt": 1e-3},
-            "methods": {
-                "charuco": {"squares_h": 5, "squares_v": 4, "square_size": 0.01}
-            },
+            "board": charuco_board(),
         },
     )
     return src
@@ -86,7 +85,6 @@ def source(tmp_path, monkeypatch):
 
 def _detect_args(**over) -> SimpleNamespace:
     base = dict(
-        board="charuco",
         source=None,
         camera=None,
         camera_pair=None,
@@ -162,7 +160,7 @@ def test_reuse_helpers_removed():
 
 
 def test_fit_knobs_defaults():
-    knobs = cs.fit_knobs(cs.default_settings(), "charuco")
+    knobs = cs.fit_knobs(cs.default_settings(), cs.FEW_VIEW_LIMIT)
     assert knobs == {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
@@ -171,20 +169,17 @@ def test_fit_knobs_defaults():
     }
 
 
-def test_fit_knobs_reads_fit_and_board_blocks():
+def test_fit_knobs_reads_the_fit_block():
     settings = cs.default_settings()
     settings["fit"].update(
         distortion_model="rational", fix_aspect_ratio=False, use_release_object=True
     )
-    settings["methods"]["dotboard"]["fix_k2"] = True
-    assert cs.fit_knobs(settings, "dotboard") == {
+    assert cs.fit_knobs(settings, 2) == {
         "distortion_model": "rational",
         "fix_aspect_ratio": False,
         "fix_k2": True,
         "use_release_object": True,
     }
-    # fix_k2 is per board: another board's flag does not leak.
-    assert cs.fit_knobs(settings, "charuco")["fix_k2"] is False
 
 
 @pytest.mark.parametrize(
@@ -208,7 +203,8 @@ def test_cli_use_release_object_defaults_false(source, monkeypatch, command, cal
     with pytest.raises(_Stop):
         getattr(cli, command)(_detect_args(camera=1))
     assert seen["use_release_object"] is False
-    assert seen["fix_k2"] is False
+    # The source has two views, below the few-view limit, so the stored fix_k2 applies.
+    assert seen["fix_k2"] is True
     assert seen["fix_aspect_ratio"] is True
     assert seen["distortion_model"].value == "standard"
 
@@ -229,13 +225,13 @@ def test_cli_distortion_flag_overrides_sidecar(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(c) apply-calibration honours a stereo active method
+# 8(c) apply-calibration honours the stereo method
 # ---------------------------------------------------------------------------
 
 
 def _apply_args(**over) -> SimpleNamespace:
     base = dict(
-        board=None,
+        method=None,
         source=None,
         camera=None,
         dt=None,
@@ -254,9 +250,7 @@ def _apply_args(**over) -> SimpleNamespace:
 
 def test_apply_calibration_dispatches_stereo_active(tmp_path, monkeypatch):
     src = _charuco_source(tmp_path)
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     seen = {}
 
     def _stereo(args, *, command):
@@ -268,7 +262,7 @@ def test_apply_calibration_dispatches_stereo_active(tmp_path, monkeypatch):
     assert cli.apply_calibration_command(_apply_args()) == 7
     assert seen["command"] == "apply-calibration"
     stereo_args = seen["args"]
-    assert stereo_args.board == "charuco"
+    assert not hasattr(stereo_args, "board")
     assert stereo_args.all_paths is True
     assert stereo_args.camera_pair is None
     assert stereo_args.interpolator is None
@@ -278,17 +272,17 @@ def test_apply_calibration_stereo_active_refuses_explicit_mono_dirs(
     tmp_path, monkeypatch
 ):
     src = _charuco_source(tmp_path)
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     with pytest.raises(SystemExit, match="apply-stereo"):
         cli.apply_calibration_command(
             _apply_args(all_paths=False, uncalibrated_dir="u", calibrated_dir="c")
         )
 
 
-def test_apply_calibration_explicit_board_stays_mono(source, monkeypatch):
-    """An explicit --board names a mono apply, as an explicit GUI board does."""
+def test_apply_calibration_explicit_method_stays_mono(tmp_path, monkeypatch):
+    """--method planar names a mono apply while calibration.active is stereo."""
+    src = _charuco_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     monkeypatch.setattr(
         cli, "apply_stereo_command", lambda a: pytest.fail("dispatched to stereo")
     )
@@ -299,7 +293,7 @@ def test_apply_calibration_explicit_board_stays_mono(source, monkeypatch):
 
     monkeypatch.setattr(cli.runio, "plan_apply_units", _plan)
     with pytest.raises(_Stop):
-        cli.apply_calibration_command(_apply_args(board="charuco"))
+        cli.apply_calibration_command(_apply_args(method="planar"))
 
 
 # ---------------------------------------------------------------------------
@@ -400,13 +394,12 @@ def test_joint_persist_success_returns_none(monkeypatch):
 def test_apply_calibration_zero_units_exits(source, monkeypatch):
     monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [])
     with pytest.raises(SystemExit, match="no datasets/cameras configured"):
-        cli.apply_calibration_command(_apply_args(board="charuco"))
+        cli.apply_calibration_command(_apply_args())
 
 
 def test_apply_stereo_zero_units_exits(source, monkeypatch):
     monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [])
     args = _apply_args(
-        board="charuco",
         camera_pair=None,
         interpolator=None,
         uncalibrated_dir_cam1=None,
@@ -447,7 +440,6 @@ def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
 
     monkeypatch.setattr(cli.runio, "reconstruct_stereo_run", reconstruct)
     fields = dict(
-        board="charuco",
         camera_pair=None,
         interpolator=interpolator_flag,
         uncalibrated_dir_cam1=None,
@@ -515,7 +507,6 @@ def test_apply_stereo_without_settings_refuses_whatever_the_flags(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     fields = dict(
-        board="charuco",
         camera_pair=None,
         interpolator=None,
         uncalibrated_dir_cam1=None,
@@ -536,9 +527,7 @@ def test_apply_calibration_stereo_without_settings_refuses_naming_the_file(
     settings.yaml in its own name."""
     src = tmp_path / "bare"
     src.mkdir()
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     monkeypatch.setattr(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
@@ -562,20 +551,19 @@ def _mono_apply_plan(monkeypatch, **over) -> dict:
     return seen
 
 
-@pytest.mark.parametrize("board", ["charuco", "dotboard", "stepped"])
 @pytest.mark.parametrize("flags", [{}, {"model_type": "pinhole"}])
 def test_apply_calibration_mono_without_settings_refuses_whatever_the_flags(
-    tmp_path, monkeypatch, board, flags
+    tmp_path, monkeypatch, flags
 ):
-    """No settings.yaml: a mono apply of a board fitted from calibration images is
-    refused naming the file, even with --model-type given. With no file the model
-    type would come from the defaults template."""
+    """No settings.yaml: a planar apply is refused naming the file, even with
+    --model-type given. With no file the board and model type would come from the
+    defaults template."""
     src = _bare_source(tmp_path, monkeypatch)
     monkeypatch.setattr(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     with pytest.raises(SystemExit) as info:
-        cli.apply_calibration_command(_apply_args(board=board, **flags))
+        cli.apply_calibration_command(_apply_args(**flags))
     assert str(info.value) == f"apply-calibration: {cs.missing_settings_message(src)}"
     assert not cs.settings_path(src).exists()
 
@@ -586,15 +574,18 @@ def test_apply_calibration_mono_reads_the_model_type_from_a_file_with_the_image_
     """The mono apply calibrates vectors, not images: a settings file whose image
     format and type are unset (as init-settings writes it) gives the model type."""
     src = _bare_source(tmp_path, monkeypatch)
-    cs.save_settings(src, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    cs.save_settings(
+        src,
+        {"board": charuco_board(), "methods": {"planar": {"model_type": "polynomial"}}},
+    )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
-    seen = _mono_apply_plan(monkeypatch, board="charuco")
+    seen = _mono_apply_plan(monkeypatch)
     assert seen["model_type"] == "polynomial"
 
 
 def test_apply_calibration_mono_model_type_flag_wins_over_the_file(source, monkeypatch):
-    cs.save_settings(source, {"methods": {"charuco": {"model_type": "polynomial"}}})
-    seen = _mono_apply_plan(monkeypatch, board="charuco", model_type="pinhole")
+    cs.save_settings(source, {"methods": {"planar": {"model_type": "polynomial"}}})
+    seen = _mono_apply_plan(monkeypatch, model_type="pinhole")
     assert seen["model_type"] == "pinhole"
 
 
@@ -602,7 +593,6 @@ def test_apply_calibration_explicit_dirs_take_the_files_camera(source, monkeypat
     cs.save_settings(source, {"rig": {"camera": 2}})
     seen = _mono_apply_plan(
         monkeypatch,
-        board="charuco",
         all_paths=False,
         uncalibrated_dir="u",
         calibrated_dir="c",
@@ -634,7 +624,7 @@ def test_apply_calibration_scale_factor_without_settings_plans_image_less(
     no value from the defaults template, only what the flags name (the single
     record present; an explicit run reads no result type)."""
     src = _bare_source(tmp_path, monkeypatch)
-    seen = _mono_apply_plan(monkeypatch, board="scale_factor", **flags)
+    seen = _mono_apply_plan(monkeypatch, method="scale_factor", **flags)
     assert seen == planned
     assert not cs.settings_path(src).exists()
 
@@ -643,12 +633,12 @@ def test_apply_calibration_takes_the_result_type_from_the_file(source, monkeypat
     """With no --type-name, --all-paths calibrates the result type the GUI's apply
     selector saved (rig.piv_type), not a fixed 'instantaneous'."""
     cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
-    assert _mono_apply_plan(monkeypatch, board="charuco")["type_name"] == "ensemble"
+    assert _mono_apply_plan(monkeypatch)["type_name"] == "ensemble"
 
 
 def test_apply_calibration_type_name_flag_wins_over_the_file(source, monkeypatch):
     cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
-    seen = _mono_apply_plan(monkeypatch, board="charuco", type_name="instantaneous")
+    seen = _mono_apply_plan(monkeypatch, type_name="instantaneous")
     assert seen["type_name"] == "instantaneous"
 
 
@@ -665,7 +655,7 @@ def test_apply_calibration_scale_factor_without_settings_needs_a_type_name(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     with pytest.raises(SystemExit) as info:
-        cli.apply_calibration_command(_apply_args(board="scale_factor"))
+        cli.apply_calibration_command(_apply_args(method="scale_factor"))
     assert str(info.value) == (
         "apply-calibration: --all-paths needs the PIV result type to calibrate: "
         "pass --type-name instantaneous or --type-name ensemble (the source has no "
@@ -684,7 +674,7 @@ def test_apply_calibration_scale_factor_without_settings_needs_a_camera(
     )
     with pytest.raises(SystemExit) as info:
         cli.apply_calibration_command(
-            _apply_args(board="scale_factor", **EXPLICIT_DIRS)
+            _apply_args(method="scale_factor", **EXPLICIT_DIRS)
         )
     assert str(info.value) == (
         "apply-calibration: --uncalibrated-dir applies one camera's model: pass "
@@ -714,7 +704,7 @@ def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
 
 
 def _global_frame_args(**over) -> SimpleNamespace:
-    base = dict(source=None, board="charuco", model_type=None)
+    base = dict(source=None, method=None, model_type=None)
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -741,7 +731,8 @@ def test_global_frame_reads_a_settings_file_whose_image_is_unset(tmp_path, monke
         src,
         {
             "global_coordinates": {"datum_camera": 2, "datum_pixel": [10.0, 20.0]},
-            "methods": {"charuco": {"model_type": "polynomial"}},
+            "board": charuco_board(),
+            "methods": {"planar": {"model_type": "polynomial"}},
         },
     )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
@@ -766,7 +757,7 @@ def test_apply_stereo_reads_a_settings_file_whose_image_is_unset(tmp_path, monke
         src,
         {
             "rig": {"interpolator": "cubic", "camera_pair": [2, 3]},
-            "methods": {"charuco": {"model_type": "pinhole"}},
+            "board": charuco_board(),
         },
     )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
@@ -833,7 +824,7 @@ def test_camera_with_all_paths_refused(source, monkeypatch):
     with pytest.raises(
         SystemExit, match="--camera needs an explicit --uncalibrated-dir"
     ):
-        cli.apply_calibration_command(_apply_args(board="charuco", camera=2))
+        cli.apply_calibration_command(_apply_args(camera=2))
 
 
 # ---------------------------------------------------------------------------
@@ -921,7 +912,7 @@ def _dotboard_stereo_source(tmp_path: Path) -> Path:
                 "n_views": 2,
             },
             "rig": {"dt": 1e-3, "camera_pair": [1, 2]},
-            "methods": {"dotboard": {"dot_spacing_mm": 5.0}},
+            "board": dot_board(pitch_mm=5.0),
         },
     )
     return src
@@ -989,7 +980,6 @@ def test_cli_stereo_sidecar_round_trips_through_gui(tmp_path, monkeypatch):
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
     args = _detect_args(
-        board="dotboard",
         world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (15.0, -5.0)),
         world_frame_cam2=_clicks_file(tmp_path, "c2.json", (300, 210)),
     )
@@ -1008,7 +998,7 @@ def test_cli_stereo_sidecar_round_trips_through_gui(tmp_path, monkeypatch):
     assert kw["origin_mm"] == (15.0, -5.0)
 
     # A re-run with no click files reads both cameras' picks back from the sidecar.
-    cli.detect_stereo_command(_detect_args(board="dotboard"))
+    cli.detect_stereo_command(_detect_args())
     kw2 = seen[1]
     np.testing.assert_allclose(kw2["clicks"]["origin"], [100, 200])
     np.testing.assert_allclose(kw2["clicks2"]["origin"], [300, 210])
@@ -1021,7 +1011,6 @@ def test_cli_dotboard_stereo_requires_cam2_picks(tmp_path, monkeypatch):
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
     args = _detect_args(
-        board="dotboard",
         world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (0.0, 0.0)),
     )
     with pytest.raises(SystemExit, match="--world-frame-cam2"):
