@@ -311,7 +311,7 @@ def test_stereo_origin_mm_reaches_cam2(stereo_render):
 _DOT_COLS, _DOT_ROWS = 14, 10
 _DOT_SPACING_MM = 6.0
 # Camera 2 misses the board's first columns: its grid walk starts there, so its indices
-# are re-zeroed (grid_detection.py re-bases the BFS walk on the dots it found).
+# are re-zeroed, as a detector that labels each view by its own grid walk numbers them.
 _CAM2_CLIP_COLS = 3
 # The physical dots both cameras pick as origin / +X / +Y (full-board col, row).
 _PICK_DOTS = {"origin": (5, 2), "x_axis": (9, 2), "y_axis": (5, 6)}

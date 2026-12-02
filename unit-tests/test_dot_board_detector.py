@@ -138,7 +138,7 @@ def test_a_flat_preset_view_carries_the_detectors_labels_in_the_board_frame():
     )
     np.testing.assert_allclose(det.board_local_points, expected, rtol=0, atol=1e-12)
     assert _reprojection_px(det, r).max() < REPROJECTION_TOL_PX
-    assert det.point_ids is None and det.level_data is None
+    assert det.point_ids is None
 
 
 def test_a_stepped_preset_front_view_is_in_the_board_frame_with_the_far_level_one_step_back():

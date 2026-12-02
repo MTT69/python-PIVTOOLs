@@ -213,25 +213,6 @@ def _diagnostics_for_storage(diag: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
-def _rehydrate_level(lv: Any) -> Optional[Dict[str, Any]]:
-    """One loaded per-level grid dict -> arrays restored to ndarray (or None)."""
-    if not isinstance(lv, dict):
-        return None
-    out = dict(lv)
-    if "centers" in out:
-        out["centers"] = np.asarray(out["centers"], dtype=np.float64).reshape(-1, 2)
-    if "grid_indices" in out:
-        out["grid_indices"] = np.asarray(out["grid_indices"], dtype=np.int64).reshape(
-            -1, 2
-        )
-    if out.get("H") is not None:
-        out["H"] = np.asarray(out["H"], dtype=np.float64).reshape(3, 3)
-    for k in ("vec1", "vec2"):
-        if out.get(k) is not None:
-            out[k] = np.asarray(out[k], dtype=np.float64).reshape(-1)
-    return out
-
-
 def _loads_field(json_str: str, field: str) -> Any:
     """Parse one stored JSON field. The writer encodes "absent" as JSON ``null``.
 
@@ -243,18 +224,6 @@ def _loads_field(json_str: str, field: str) -> Any:
         return json.loads(json_str)
     except (ValueError, TypeError) as exc:
         raise ValueError(f"field {field!r} is not valid JSON: {exc}") from exc
-
-
-def _level_data_from(json_str: str) -> Optional[Dict[str, Any]]:
-    """Inverse of ``_dumps(level_data)`` — rehydrate the two per-level grids to ndarrays."""
-    ld = _loads_field(json_str, "level_data_json")
-    if ld is None:
-        return None
-    if not isinstance(ld, dict):
-        raise ValueError(
-            f"field 'level_data_json' must be a JSON object, got {type(ld).__name__}"
-        )
-    return {"a": _rehydrate_level(ld.get("a")), "b": _rehydrate_level(ld.get("b"))}
 
 
 def _str_field(v: Any, field: str) -> str:
@@ -303,7 +272,6 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
         "board_to_pixel": _empty_if_none(d.board_to_pixel),
         "spacing_mm": float(d.spacing_mm) if d.spacing_mm is not None else float("nan"),
         "synthetic_mask": _empty_if_none(d.synthetic_mask),
-        "level_data_json": _dumps(d.level_data),
         "diagnostics_json": _dumps(_diagnostics_for_storage(d.diagnostics)),
         "status": str(d.status),
         "reason": str(d.reason),
@@ -386,9 +354,6 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
     )
     if diag is None:
         diag = {}
-    level_data = _level_data_from(
-        _str_field(getattr(obj, "level_data_json", ""), "level_data_json")
-    )
     status, reason, labels_json = (
         _str_field(_stored_field(obj, name), name) for name in _DETECTION_STATUS_FIELDS
     )
@@ -403,7 +368,6 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
         board_to_pixel=b2p,
         spacing_mm=spacing,
         synthetic_mask=sm,
-        level_data=level_data,
         diagnostics=diag,
         status=status,
         reason=reason,
