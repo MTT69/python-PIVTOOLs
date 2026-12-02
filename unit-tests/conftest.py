@@ -48,24 +48,96 @@ def output_dir():
     return d
 
 
-# Env var naming the external calibration data volume, and its default mount.
+# The external calibration volume (read-only). Its location comes from this variable
+# only, with no default mount, so a machine without the volume says so instead of
+# guessing a path.
 REAL_CALIBRATION_DATA_ENV = "PIVTOOLS_CAL_DATA"
-REAL_CALIBRATION_DATA_DEFAULT = "/Volumes/DATA/calibration_check"
+REAL_DATA_MARKER = "real_data"
+REAL_CALIBRATION_FIXTURE = "real_calibration_data"
+_REAL_DATA_ROOT = pytest.StashKey[Path | None]()
+
+
+def _real_data_root_from_env() -> Path | None:
+    """The volume named by ``$PIVTOOLS_CAL_DATA``, or None when it is unset or empty.
+
+    Raises ``pytest.UsageError`` when the variable names something that is not a
+    directory. Setting the variable says the data is there, so its absence is a
+    set-up fault, not a reason to skip.
+    """
+    value = os.environ.get(REAL_CALIBRATION_DATA_ENV, "")
+    if not value:
+        return None
+    root = Path(value)
+    if not root.is_dir():
+        raise pytest.UsageError(
+            f"{REAL_CALIBRATION_DATA_ENV} is set to {root}, which is not a directory. "
+            "Point it at the calibration data folder, or unset it to skip the "
+            "real-data tests."
+        )
+    return root
+
+
+def pytest_configure(config):
+    """Resolve the real-data volume once, at session start."""
+    config.stash[_REAL_DATA_ROOT] = _real_data_root_from_env()
+
+
+def pytest_collection_modifyitems(config, items):
+    """Refuse unmarked users of the volume, and skip marked tests when it is unset."""
+    unmarked = [
+        item.nodeid
+        for item in items
+        if REAL_CALIBRATION_FIXTURE in getattr(item, "fixturenames", ())
+        and item.get_closest_marker(REAL_DATA_MARKER) is None
+    ]
+    if unmarked:
+        raise pytest.UsageError(
+            f"these tests request {REAL_CALIBRATION_FIXTURE} without the "
+            f"{REAL_DATA_MARKER} marker (add @pytest.mark.{REAL_DATA_MARKER}): "
+            + ", ".join(unmarked)
+        )
+    if config.stash[_REAL_DATA_ROOT] is not None:
+        return
+    skip = pytest.mark.skip(
+        reason=f"real calibration data not configured: set {REAL_CALIBRATION_DATA_ENV} "
+        "to the calibration data folder"
+    )
+    for item in items:
+        if item.get_closest_marker(REAL_DATA_MARKER) is not None:
+            item.add_marker(skip)
+
+
+def pytest_terminal_summary(terminalreporter, exitstatus, config):
+    """State how many real-data tests did not run because the volume is not set.
+
+    Counts skipped reports carrying the marker, so it also counts the tests that ran
+    on xdist workers (their reports carry the item's keywords).
+    """
+    if config.stash[_REAL_DATA_ROOT] is not None:
+        return
+    n_skipped = sum(
+        REAL_DATA_MARKER in report.keywords
+        for report in terminalreporter.stats.get("skipped", [])
+    )
+    if n_skipped == 0:
+        return
+    noun = "test" if n_skipped == 1 else "tests"
+    terminalreporter.section("real data", sep="=", yellow=True)
+    terminalreporter.write_line(
+        f"{n_skipped} real-data {noun} did not run: set {REAL_CALIBRATION_DATA_ENV} "
+        "to the calibration data folder to run them.",
+        yellow=True,
+    )
 
 
 @pytest.fixture(scope="session")
-def real_calibration_data() -> Path:
-    """Root of the external real-calibration data set (read-only), or skip.
+def real_calibration_data(pytestconfig) -> Path:
+    """Root of the external real-calibration data set (read-only).
 
-    The location is ``$PIVTOOLS_CAL_DATA`` (default ``/Volumes/DATA/calibration_check``).
-    Tests using it must never write into it; copy what they need to ``tmp_path``.
+    Only tests marked ``real_data`` may request it, and they are skipped before it
+    runs when ``$PIVTOOLS_CAL_DATA`` is unset. Tests must never write into the
+    volume; copy what they need to ``tmp_path``.
     """
-    root = Path(
-        os.environ.get(REAL_CALIBRATION_DATA_ENV, REAL_CALIBRATION_DATA_DEFAULT)
-    )
-    if not root.is_dir():
-        pytest.skip(
-            f"real calibration data not found: {root} "
-            f"(set {REAL_CALIBRATION_DATA_ENV} to its location)"
-        )
+    root = pytestconfig.stash[_REAL_DATA_ROOT]
+    assert root is not None, "real_data tests are skipped when the volume is not set"
     return root

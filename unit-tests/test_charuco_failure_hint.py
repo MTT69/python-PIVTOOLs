@@ -12,9 +12,9 @@ whether the dictionary, the board size or the image was wrong.
 markers and names the likely cause; detect_datum / detect_frame put the hint in
 their ``error`` text.
 
-Images come from the repo's synthetic ChArUco generator
-(``pivtools_cli/generate_synthetic_charuco.py``): the committed 10x7 DICT_4X4_1000
-set, and a fresh render with DICT_5X5_100.
+Images are rendered per module by the repo's synthetic ChArUco generator
+(``pivtools_cli/generate_synthetic_charuco.py``): one view of the detector's default
+10x7 DICT_4X4_1000 board, and one of the same board printed with DICT_5X5_100.
 
 Usage:
     pytest unit-tests/test_charuco_failure_hint.py -v
@@ -32,6 +32,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_gui.calibration.app.views as V  # noqa: E402
 from pivtools_cli.generate_synthetic_charuco import (  # noqa: E402
+    ARUCO_DICT_ID,
     SQUARE_SIZE,
     SQUARES_H,
     SQUARES_V,
@@ -47,35 +48,31 @@ from pivtools_gui.calibration.detection.charuco import (  # noqa: E402
     CharucoParams,
 )
 
-COMMITTED_VIEW = (
-    Path(__file__).resolve().parent
-    / "synthetic_calibration"
-    / "charuco"
-    / "calib00001.png"
-)
 RENDER_PX = 600
 
 
-def _committed_image() -> np.ndarray:
-    img = cv2.imread(str(COMMITTED_VIEW), cv2.IMREAD_GRAYSCALE)
-    assert img is not None, f"missing synthetic view {COMMITTED_VIEW}"
-    return img
-
-
-@pytest.fixture(scope="module")
-def dict5x5_image(tmp_path_factory) -> np.ndarray:
-    """One synthetic view of a 10x7 board printed with DICT_5X5_100."""
-    out = tmp_path_factory.mktemp("charuco5x5")
+def _render_view(out: Path, dict_id: int) -> np.ndarray:
+    """One synthetic view of the generator's 10x7 board printed with ``dict_id``."""
     cam = make_camera_matrix(RENDER_PX, RENDER_PX)
     board_w = SQUARES_H * SQUARE_SIZE
     centre = np.array([board_w / 2, SQUARES_V * SQUARE_SIZE / 2, 0.0])
     poses = make_poses(1, centre, cam[0, 0], RENDER_PX, board_w)
-    generate_charuco_images(
-        out, cam, poses, RENDER_PX, RENDER_PX, dict_id=cv2.aruco.DICT_5X5_100
-    )
+    generate_charuco_images(out, cam, poses, RENDER_PX, RENDER_PX, dict_id=dict_id)
     img = cv2.imread(str(out / "calib00001.png"), cv2.IMREAD_GRAYSCALE)
-    assert img is not None
+    assert img is not None, f"generator wrote no image into {out}"
     return img
+
+
+@pytest.fixture(scope="module")
+def default_board_image(tmp_path_factory) -> np.ndarray:
+    """The board the detector's default parameters expect (10x7, DICT_4X4_1000)."""
+    return _render_view(tmp_path_factory.mktemp("charuco4x4"), ARUCO_DICT_ID)
+
+
+@pytest.fixture(scope="module")
+def dict5x5_image(tmp_path_factory) -> np.ndarray:
+    """The same 10x7 board printed with DICT_5X5_100."""
+    return _render_view(tmp_path_factory.mktemp("charuco5x5"), cv2.aruco.DICT_5X5_100)
 
 
 def _diagnose(params: CharucoParams, img: np.ndarray) -> dict:
@@ -89,9 +86,9 @@ def test_gui_dictionary_list_has_twelve_entries():
     assert len(GUI_ARUCO_DICTS) == 12
 
 
-def test_control_committed_view_detects():
+def test_control_default_board_view_detects(default_board_image):
     """Without this, a detector that always fails would satisfy the tests below."""
-    assert CharucoBoardDetector(CharucoParams()).detect(_committed_image()).success
+    assert CharucoBoardDetector(CharucoParams()).detect(default_board_image).success
 
 
 def test_wrong_dictionary_names_the_right_one(dict5x5_image):
@@ -109,8 +106,8 @@ def test_wrong_dictionary_names_the_right_one(dict5x5_image):
     assert fixed.detect(dict5x5_image).success
 
 
-def test_wrong_squares_count_gives_board_size_hint():
-    diag = _diagnose(CharucoParams(squares_h=6, squares_v=5), _committed_image())
+def test_wrong_squares_count_gives_board_size_hint(default_board_image):
+    diag = _diagnose(CharucoParams(squares_h=6, squares_v=5), default_board_image)
     assert diag["n_markers"] > 0
     assert diag["marker_ids_max"] >= 15
     assert diag["hint"] == (

@@ -1,9 +1,10 @@
-"""Smoke tests on real calibration data (run with ``-m slow``; skipped when absent).
+"""Smoke tests on real calibration data (``real_data`` and ``slow`` markers).
 
-The data is the external ``calibration_check`` volume (``$PIVTOOLS_CAL_DATA``, default
-``/Volumes/DATA/calibration_check``), read-only. Every test reads through the production
-calibration reader and detector, then compares against a reference that was not produced
-by this code, so a pass means agreement with an independent result.
+The data is the external ``calibration_check`` volume named by ``$PIVTOOLS_CAL_DATA``,
+read-only. With the variable unset these tests skip and the run's summary counts them.
+Every test reads through the production calibration reader and detector, then compares
+against a reference that was not produced by this code, so a pass means agreement with
+an independent result.
 
 * Andre (stepped board, LaVision .im7): ``SteppedDetector`` against the DaVis
   ``MarkPositionTable.xml`` pixel positions, on both cameras of all three projects.
@@ -30,7 +31,7 @@ from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
 from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
 
-pytestmark = pytest.mark.slow
+pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
 IM7_FORMAT = "B%05d.im7"
 IM7_TYPE = "lavision_im7"
