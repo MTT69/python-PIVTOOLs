@@ -22,6 +22,7 @@ from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
+    OutdatedRecordError,
     inputs_path,
     load_inputs,
     save_inputs,
@@ -255,7 +256,7 @@ def test_a_detector_without_labels_reads_back_without_them(tmp_path):
 def test_a_stored_detection_without_its_status_or_labels_is_refused(
     tmp_path, monkeypatch, field
 ):
-    """A detection stored before views carried a status is from an older PIVTOOLs."""
+    """A current-version file whose detection lacks its status or labels is damaged."""
     write_one = INP._detection_to_dict
 
     def _older_writer(camera, view, d):
@@ -271,8 +272,52 @@ def test_a_stored_detection_without_its_status_or_labels_is_refused(
         detections={1: [_labelled_dot_detection()]},
     )
     monkeypatch.undo()
-    with pytest.raises(InputsCorrupt, match="older PIVTOOLs, please recalibrate"):
+    with pytest.raises(
+        InputsCorrupt, match=f"a stored detection has no '{field}' field"
+    ):
         try_load_inputs(tmp_path)
+
+
+def _rewrite_version(model_dir, version) -> None:
+    """Rewrite a saved sidecar's ``schema_version`` (None: drop the field)."""
+    from scipy.io import loadmat, savemat
+
+    path = inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    if version is None:
+        del mat["schema_version"]
+    else:
+        mat["schema_version"] = version
+    savemat(str(path), mat, oned_as="row")
+
+
+@pytest.mark.parametrize("version", [1, None], ids=["schema-1", "no-version"])
+def test_an_inputs_file_from_an_older_pivtools_is_refused(tmp_path, version):
+    """The schema version is checked on read: an older file is recalibrated, not read."""
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_labelled_dot_detection()]},
+    )
+    _rewrite_version(tmp_path, version)
+    with pytest.raises(OutdatedRecordError) as info:
+        try_load_inputs(tmp_path)
+    assert str(info.value) == (
+        f"{inputs_path(tmp_path)} was made by an older PIVTOOLs, please recalibrate"
+    )
+
+
+def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard")
+    _rewrite_version(tmp_path, INP.SCHEMA_VERSION + 1)
+    with pytest.raises(INP.NewerInputsError) as info:
+        try_load_inputs(tmp_path)
+    assert str(info.value).endswith("please update PIVTOOLs")
+
+
+def test_the_inputs_schema_is_version_2():
+    assert INP.SCHEMA_VERSION == 2
 
 
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.

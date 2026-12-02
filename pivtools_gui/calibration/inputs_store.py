@@ -26,9 +26,11 @@ ragged ``anchors`` / ``same_as`` shapes losslessly, and the existing
 ``_global_grid_spec_from_cfg`` consumes that exact dict unchanged. Detections are stored as
 native ``.mat`` arrays (not pickle) so the file is a real model artefact.
 
-Every field above except ``detections`` is always written, so ``load_inputs`` requires it
-and raises naming the file and field when it is absent (a sidecar from an older build —
-regenerate it). ``detections`` is required exactly when ``det_count > 0``.
+``schema_version`` is checked first: a file without it or of an older version raises
+``OutdatedRecordError`` (made by an older PIVTOOLs, please recalibrate), a newer one asks
+for a PIVTOOLs update. Every other field above except ``detections`` is always written, so
+``load_inputs`` requires it and raises naming the file and field when it is absent (a
+damaged file). ``detections`` is required exactly when ``det_count > 0``.
 """
 
 from __future__ import annotations
@@ -50,9 +52,18 @@ from pivtools_core.atomic_write import write_atomically
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
-from .record import _empty_if_none, _missing_field, _require, _scalar
+from .record import (
+    OutdatedRecordError,
+    _empty_if_none,
+    _missing_field,
+    _outdated,
+    _require,
+    _scalar,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+"""The ``inputs.mat`` format this build reads and writes (2: each click stored with the
+label of the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
 
 # Serialises the read-merge-write in save_inputs / update_inputs across the Flask worker
@@ -74,6 +85,14 @@ class InputsReadError(OSError):
     An I/O failure (permissions, a dropped network share), not damage: the file may be
     fine, so it is never reported as ``InputsCorrupt`` (whose advice is to delete it).
     Subclasses ``OSError`` so callers that already treat I/O failures as such still do.
+    """
+
+
+class NewerInputsError(ValueError):
+    """The ``inputs.mat`` sidecar was made by a newer PIVTOOLs than this build.
+
+    Not damage: the advice is to update PIVTOOLs, so ``try_load_inputs`` raises it
+    unchanged rather than as ``InputsCorrupt`` (whose advice is to delete the file).
     """
 
 
@@ -290,16 +309,13 @@ _DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
 
 
 def _stored_field(obj, name: str) -> Any:
-    """``obj.name`` for a stored detection field the current writer always emits.
+    """``obj.name`` for a stored detection field the writer always emits.
 
-    Absent, the detection was stored by an older PIVTOOLs: it raises with the
-    recalibrate sentence rather than guessing a status or labels for it.
+    Absent in a file of the current schema version, the file is damaged: it raises
+    naming the field rather than guessing a status or labels for it.
     """
     if name not in getattr(obj, "_fieldnames", ()):
-        raise ValueError(
-            f"a stored detection has no {name!r} field: this inputs.mat was made by "
-            "an older PIVTOOLs, please recalibrate"
-        )
+        raise ValueError(f"a stored detection has no {name!r} field")
     return getattr(obj, name)
 
 
@@ -381,12 +397,28 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
 # ---------------------------------------------------------------------------
 
 
+def _check_version(mat: Dict[str, Any], path: Path) -> None:
+    """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
+    if "schema_version" not in mat:
+        raise _outdated(path)
+    version = int(_scalar(mat["schema_version"]))
+    if version < SCHEMA_VERSION:
+        raise _outdated(path)
+    if version > SCHEMA_VERSION:
+        raise NewerInputsError(
+            f"{path} was made by a newer PIVTOOLs (inputs schema {version}; this build "
+            f"reads {SCHEMA_VERSION}), please update PIVTOOLs"
+        )
+
+
 def load_inputs(model_dir) -> InputsRecord:
     """Load the sidecar for a model dir.
 
     Raises ``FileNotFoundError`` if absent, ``OSError`` when the file cannot be read from
-    disk, and ``ValueError`` when it does not parse or an always-written field is missing
-    (a sidecar from an older build), naming the file and field.
+    disk, ``OutdatedRecordError`` when it was made by an older PIVTOOLs (no
+    ``schema_version``, or an older one), ``NewerInputsError`` when it was made by a newer
+    one, and ``ValueError`` when it does not parse or lacks an always-written field,
+    naming the file and field.
     """
     path = inputs_path(model_dir)
     if not path.is_file():
@@ -399,6 +431,7 @@ def load_inputs(model_dir) -> InputsRecord:
         mat = loadmat(io.BytesIO(raw), squeeze_me=True, struct_as_record=False)
     except Exception as exc:
         raise ValueError(f"{path} is not a readable .mat file: {exc}") from exc
+    _check_version(mat, path)
 
     coords = _loads_field(
         _str_field(_require(mat, "coords_json", path), "coords_json"), "coords_json"
@@ -449,8 +482,10 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
     """``load_inputs``, or ``None`` when the sidecar does not exist.
 
     Absence is the only "no sidecar" case. A file that cannot be read from disk raises
-    ``InputsReadError`` (an ``OSError``) with its own message; a file that reads but does
-    not parse, or lacks an always-written field, raises ``InputsCorrupt``. Writes are atomic
+    ``InputsReadError`` (an ``OSError``) with its own message; a file made by an older
+    or a newer PIVTOOLs raises ``OutdatedRecordError`` or ``NewerInputsError`` unchanged,
+    so its one sentence reaches the user; a file that reads but does not parse, or lacks an always-written field, raises
+    ``InputsCorrupt``. Writes are atomic
     (temp-then-replace), so a reader never sees a half-written file and an unparseable one is
     genuinely damaged. Treating either as absent would let ``save_inputs`` /
     ``update_inputs`` overwrite the user's detections and clicks with defaults.
@@ -462,6 +497,8 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
         return load_inputs(model_dir)
     except OSError as exc:
         raise InputsReadError(f"could not read inputs.mat at {path}: {exc}") from exc
+    except (OutdatedRecordError, NewerInputsError):
+        raise
     except Exception as exc:
         raise InputsCorrupt(Path(model_dir), path, exc) from exc
 
