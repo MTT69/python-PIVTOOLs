@@ -4,7 +4,11 @@ A click record (pixel positions use the same convention as the detector's points
 top-left pixel, x right, y down):
 
     origin, x_axis, y_axis   pixel (x, y). origin is a dot; x_axis a dot along the board's +x (increasing first
-                             index) from it; y_axis a dot along +y. Any number of pitches.
+                             index) from it; y_axis a dot along the second index, in the sense y_axis_along names.
+                             Any number of pitches.
+    y_axis_along             "+j" (the y click is a dot of increasing second index, down the drawing seen from the
+                             front) or "-j" (decreasing, up the drawing: the +Y of the board frame, so a click set
+                             meant in the world frame reads as it is meant)
     origin_mm (optional)     where the origin dot sits, in mm along +x and +y from index (0, 0) of its own lattice.
                              Absent, the origin dot is index (0, 0). It must be whole pitches, since the labels are
                              drawing indices.
@@ -23,6 +27,10 @@ from .geometry import UNION_BASIS
 from .marks import LOG_RADIUS_PER_SIGMA
 
 CLICK_KEYS = ("origin", "x_axis", "y_axis")
+Y_AXIS_ALONG = {
+    "+j": 1,
+    "-j": -1,
+}  # the sense of the second drawing index the y click lies along
 CLICK_KEYS_STEPPED = ("clicked_level", "side")
 CLICKED_LEVEL = {"peak": 0, "trough": 1}  # level 0 is the one nearest the camera
 WHOLE_PITCH_TOL = 1e-9  # origin_mm / pitch must be an integer up to float rounding
@@ -47,13 +55,19 @@ def check_clicks(clicks: dict, board: dict) -> dict:
             f"clicks must be a click record dict, got {type(clicks).__name__}"
         )
     stepped = board["kind"] == "stepped"
-    need = CLICK_KEYS + (CLICK_KEYS_STEPPED if stepped else ())
+    need = CLICK_KEYS + ("y_axis_along",) + (CLICK_KEYS_STEPPED if stepped else ())
     missing = [k for k in need if k not in clicks]
     if missing:
         raise ValueError(
             f"clicks lack {missing}; a click record needs {list(need)} (origin_mm optional)"
         )
     out = {k: _xy(clicks, k) for k in CLICK_KEYS}
+    along = clicks["y_axis_along"]
+    if not isinstance(along, str) or along not in Y_AXIS_ALONG:
+        raise ValueError(
+            f"clicks y_axis_along must be one of {list(Y_AXIS_ALONG)}, got {along!r}"
+        )
+    out["y_sign"] = Y_AXIS_ALONG[along]
     oi = np.zeros(2)
     if clicks.get("origin_mm") is not None:
         if not board.get("pitch_mm"):
@@ -123,11 +137,11 @@ def click_sites(all_marks: dict, c: Candidates, ck: dict):
     return tuple(out)
 
 
-def click_frame(k_o: tuple, k_x: tuple, k_y: tuple, union: bool):
+def click_frame(k_o: tuple, k_x: tuple, k_y: tuple, union: bool, y_sign: int):
     """Signed permutation R taking plate offsets from the origin (grid frame) to drawing +x, +y; or a reason.
 
-    The index difference origin to +x gives the axis and sign of +x, origin to +y those of +y, any number of
-    pitches. Each difference must lie along one grid axis (one component zero): a diagonal difference is refused. On
+    The index difference origin to +x gives the axis and sign of +x, origin to the y click those of +y times y_sign
+    (+1: the y click is along +j; -1: along -j), any number of pitches. Each difference must lie along one grid axis (one component zero): a diagonal difference is refused. On
     a stepped A+B lattice the differences are taken in plate coordinates, and the +x and +y dots must be on the
     origin's level (same parity class).
     """
@@ -145,7 +159,7 @@ def click_frame(k_o: tuple, k_x: tuple, k_y: tuple, union: bool):
             return f"the {name} click is diagonal to the grid; click a dot along a row or column"
         ax = 0 if d[0] != 0 else 1
         axes.append(ax)
-        R[row, ax] = int(np.sign(d[ax]))
+        R[row, ax] = int(np.sign(d[ax])) * (y_sign if row == 1 else 1)
     if axes[0] == axes[1]:
         return "the +x and +y clicks lie along the same grid line; click +y along the other one"
     return R

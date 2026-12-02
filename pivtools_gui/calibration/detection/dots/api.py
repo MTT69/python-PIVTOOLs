@@ -462,7 +462,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         if isinstance(sites, str):
             return _needs_clicks(sites, info)
         k_o, k_x, k_y = sites
-        R = click_frame(k_o, k_x, k_y, union)
+        R = click_frame(k_o, k_x, k_y, union, ck["y_sign"])
         if isinstance(R, str):
             return _needs_clicks(R, info)
         info["clicks"] = {"sites": [list(k_o), list(k_x), list(k_y)], "R": R.tolist()}

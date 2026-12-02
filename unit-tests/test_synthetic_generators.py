@@ -75,6 +75,7 @@ def _truth_clicks(gt, view: int, cam: str = "") -> dict:
                     "origin": px[k],
                     "x_axis": px[k + 1],
                     "y_axis": px[k + cols],
+                    "y_axis_along": "+j",
                     "origin_mm": [
                         c * float(gt["spacing_mm"]),
                         r * float(gt["spacing_mm"]),

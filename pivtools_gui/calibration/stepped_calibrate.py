@@ -83,6 +83,7 @@ def stepped_click_record(
         "origin": [float(v) for v in fiducials["origin"]],
         "x_axis": [float(v) for v in fiducials["x_axis"]],
         "y_axis": [float(v) for v in fiducials["y_axis"]],
+        "y_axis_along": "+j",
         "clicked_level": str(clicked_level),
         "side": side,
     }
