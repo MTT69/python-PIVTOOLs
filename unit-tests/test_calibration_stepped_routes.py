@@ -36,6 +36,7 @@ from test_calibration_stepped_mono import _needs_clicks
 import pivtools_gui.calibration.app.stepped_views as sv
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
+from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -121,7 +122,8 @@ def client(scene, tmp_path, monkeypatch):
     """Flask test client with the image reader, config and detector seams mocked.
 
     ``client.unlabelled`` is the set of (camera, pose index) views served as
-    ``needs_clicks``; ``client.unreadable`` the (camera, frame) images that fail to read.
+    ``needs_clicks``; ``client.unreadable`` the (camera, frame) images that fail to read,
+    and ``client.damaged`` those read by the real TIFF reader from a damaged file.
     """
     cfg = _FakeConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
@@ -136,6 +138,7 @@ def client(scene, tmp_path, monkeypatch):
     )
     unlabelled: set = set()
     unreadable: set = set()
+    damaged: set = set()
 
     def _fake_read(
         frame,
@@ -146,6 +149,10 @@ def client(scene, tmp_path, monkeypatch):
         image_type=None,
         normalize_uint8=True,
     ):
+        if (int(camera), int(frame)) in damaged:
+            path = tmp_path / f"damaged_cam{int(camera)}_{int(frame):05d}.tif"
+            path.write_bytes(b"not a tiff at all")
+            return read_image(str(path))
         if (int(camera), int(frame)) in unreadable:
             raise OSError(f"calib{int(frame):05d}.tif: no such file")
         return scene["views"][int(camera)][int(frame) - 1].image
@@ -172,6 +179,7 @@ def client(scene, tmp_path, monkeypatch):
     c = app.test_client()
     c.unlabelled = unlabelled
     c.unreadable = unreadable
+    c.damaged = damaged
     return c
 
 
@@ -318,6 +326,32 @@ def test_a_pose_that_needs_clicks_or_cannot_be_read_says_why(client):
         "image_size": list(S.SIZE),
         "n_points": 0,
     }
+
+
+def test_a_damaged_image_is_a_refused_pose_not_a_failed_job(client):
+    """A frame the real TIFF reader cannot decode is one refused pose with the
+    reader's reason; the other poses are still detected."""
+    client.damaged.add((1, 2))
+    _sid, done = _detect(client, [1])
+    first, damaged, third = done["poses"]["1"]
+    assert first["status"] == OK and third["status"] == OK
+    assert damaged["status"] == REFUSED
+    assert damaged["reason"].startswith("the image could not be read: ")
+    assert "damaged_cam1_00002.tif" in damaged["reason"]
+
+
+def test_a_detector_error_fails_the_job_by_name(client, monkeypatch):
+    """An exception from the detector is not an unreadable image: the job fails,
+    naming the exception."""
+
+    class _Broken:
+        def detect(self, image, clicks=None):
+            raise RuntimeError("the detector broke")
+
+    monkeypatch.setattr(sv.c2, "_build_detector", lambda board, params: _Broken())
+    _sid, done = _start_detect(client, [1])
+    assert done["status"] == "failed"
+    assert "RuntimeError: the detector broke" in done["error"]
 
 
 def test_detect_refuses_board_params_in_the_request(client):
