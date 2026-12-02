@@ -65,6 +65,7 @@ from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
 from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
@@ -79,6 +80,7 @@ from pivtools_gui.calibration.camera_model import (
 )
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
+from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
@@ -157,6 +159,30 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
             if on_done is not None:
                 on_done()
     return dets
+
+
+def _with_stored_clicks(
+    params: Any,
+    dets: List[DetectionResult],
+    frames: List[int],
+    imgs: List[np.ndarray],
+    records: Dict[int, dict],
+) -> List[DetectionResult]:
+    """``dets`` with each dot-board view that needs clicks labelled from its stored click
+    record (``click_records.apply_clicks``); a ChArUco board's views as they are.
+
+    ``dets[n]`` and ``imgs[n]`` are the view of frame ``frames[n]``.
+    """
+    if not isinstance(params, DotBoardParams) or not records:
+        return dets
+    image_of = dict(zip(frames, imgs, strict=True))
+    return CR.apply_clicks(dets, frames, records, image_of.__getitem__, params.board)
+
+
+def _stored_clicks(model_dir: Path, camera: int) -> Dict[int, dict]:
+    """The click records stored for ``camera`` in ``model_dir``'s sidecar, by frame."""
+    side = try_load_inputs(model_dir)
+    return dict(side.clicks.get(camera, {})) if side else {}
 
 
 def _board_not_detected(detector: Any, img: np.ndarray, det: Any) -> Tuple[str, dict]:
@@ -1407,7 +1433,10 @@ def detect_views():
     the same sidecar the solve will look in, under the same ``det_key``. The response carries
     the successful views per camera for the overlay; the sidecar receives the full per-view
     list with failed detections kept in place (a board legitimately absent from a view is
-    dropped by the solve, not an error). Stored world-frame clicks are left untouched.
+    dropped by the solve, not an error). Each view that needs clicks and has a click
+    record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
+    whose stored click now lands on another dot is refused, naming the click. The stored
+    clicks themselves are left untouched.
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
@@ -1447,6 +1476,12 @@ def detect_views():
         logger.warning("calibration detect_views: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
+    source = _source_path(source_idx)
+    model_dir = (
+        rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
+        if stereo
+        else rec.mono_model_dir_for_source(source, cameras[0], board)
+    )
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
@@ -1480,7 +1515,13 @@ def detect_views():
         # cv2 detector objects are not documented thread-safe). Results come back
         # in image order, so ``loaded`` still lines up with ``dets``. A 40-view
         # Detect Dots was ~30 s sequential on gF_Ramp.
-        dets: list = _detect_parallel(board, params, imgs)
+        dets: list = _with_stored_clicks(
+            params,
+            _detect_parallel(board, params, imgs),
+            loaded,
+            imgs,
+            _stored_clicks(model_dir, camera),
+        )
         for frame, det in zip(loaded, dets, strict=True):
             frames[str(frame)] = _view_payload(det)
         by_camera[str(camera)] = {
@@ -1497,12 +1538,6 @@ def detect_views():
     if unloadable:
         persist_skipped = "incomplete set, not persisted: " + "; ".join(unloadable)
     else:
-        source = _source_path(source_idx)
-        model_dir = (
-            rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
-            if stereo
-            else rec.mono_model_dir_for_source(source, cameras[0], board)
-        )
         det_key = joint_det_key(
             board,
             frame_total,
@@ -1750,6 +1785,153 @@ def snap_fiducial():
     )
 
 
+CLICK_VIEW_CLEARED = "cleared"
+
+
+def _click_view_payload(status: str, reason: str, record, n_dots: int) -> dict:
+    """One clicked view as ``/calibration/clicks/save`` answers it."""
+    return {"status": status, "reason": reason, "record": record, "n_dots": n_dots}
+
+
+def _click_requests(raw: Any, cameras: List[int], frame_total: int, stepped: bool):
+    """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
+    naming the first malformed camera, frame or field."""
+    if not isinstance(raw, dict):
+        raise ValueError(
+            'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
+            f"{type(raw).__name__}"
+        )
+    out: Dict[int, Dict[int, Optional[dict]]] = {}
+    for cam_key, views in raw.items():
+        camera = int(cam_key)
+        if camera not in cameras:
+            raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
+        if not isinstance(views, dict):
+            raise ValueError(f"clicks of camera {camera} must map frames to requests")
+        for frame_key, req in views.items():
+            frame = int(frame_key)
+            if not 1 <= frame <= frame_total:
+                raise ValueError(
+                    f"clicks of camera {camera}: frame {frame} is outside 1..{frame_total}"
+                )
+            out.setdefault(camera, {})[frame] = (
+                None if req is None else CR.check_click_request(req, stepped)
+            )
+    return out
+
+
+@calibration_bp.route("/calibration/clicks/save", methods=["POST"])
+def clicks_save():
+    """Label views that need clicks from the user's world-frame clicks, and store them.
+
+    Body: ``source_path_idx``, ``camera`` (mono) or ``stereo`` + ``camera_pair``,
+    ``image_format``, ``image_type``, and ``clicks`` = ``{"<camera>": {"<frame>":
+    request}}``, each request ``{origin: {px}, x_axis: {px}, y_axis: {px}, origin_mm}``
+    (``click_records``: +Y up the board's front face), or null to clear the view's record.
+    Each clicked view is detected from its clicks; a view they label is stored in the
+    model dir's ``inputs.mat`` (the record, each click with the label of its dot, and the
+    view's detection when the sidecar holds that camera's views). Answers each view's
+    ``status``, ``reason``, ``record`` (null unless stored) and ``n_dots``; a view the
+    clicks cannot label (mirrored clicks, a click off the detected dots) is answered with
+    its reason and nothing is stored for it. A malformed body is a 400 naming the field.
+    """
+    data = request.get_json() or {}
+    try:
+        _, board, params, _ = _resolve_board(data.get)
+        if not isinstance(params, DotBoardParams):
+            raise ValueError(
+                "a ChArUco board is labelled by its marker ids; it takes no clicks"
+            )
+        source_idx = _source_idx(data.get)
+        stereo = bool(data.get("stereo", False))
+        cameras = (
+            list(_require_camera_pair(data.get))
+            if stereo
+            else [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+        )
+        frame_total = (
+            _pair_frame_total(data.get, cameras, source_idx)
+            if stereo
+            else _frame_total(data.get, cameras[0], source_idx)
+        )[0]
+        requests = _click_requests(
+            data.get("clicks"), cameras, frame_total, params.board["kind"] == "stepped"
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    image_format = data.get("image_format")
+    image_type = data.get("image_type")
+    source = _source_path(source_idx)
+    model_dir = (
+        rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
+        if stereo
+        else rec.mono_model_dir_for_source(source, cameras[0], board)
+    )
+
+    views: Dict[str, Dict[str, dict]] = {}
+    stored: Dict[int, Dict[int, Optional[dict]]] = {}
+    labelled: Dict[int, Dict[int, DetectionResult]] = {}
+    for camera, by_frame in requests.items():
+        for frame, req in by_frame.items():
+            out = views.setdefault(str(camera), {})
+            if req is None:
+                stored.setdefault(camera, {})[frame] = None
+                out[str(frame)] = _click_view_payload(CLICK_VIEW_CLEARED, "", None, 0)
+                continue
+            try:
+                img = _load_one(
+                    camera,
+                    frame,
+                    source_idx,
+                    image_format,
+                    image_type,
+                    normalize_uint8=False,
+                )
+            except (FileNotFoundError, ValueError, IndexError) as exc:
+                out[str(frame)] = _click_view_payload(
+                    REFUSED, f"the image could not be read: {exc}", None, 0
+                )
+                continue
+            try:
+                det = CR.detect_clicked(img, params.board, req)
+                record = CR.clicked_record(req, det)
+            except CR.ClicksRefused as exc:
+                out[str(frame)] = _click_view_payload(REFUSED, str(exc), None, 0)
+                continue
+            stored.setdefault(camera, {})[frame] = record
+            labelled.setdefault(camera, {})[frame] = det
+            out[str(frame)] = _click_view_payload(det.status, det.reason, record, det.n)
+
+    def _mutate(prev) -> dict:
+        clicks = {c: dict(v) for c, v in (prev.clicks if prev else {}).items()}
+        for camera, by_frame in stored.items():
+            for frame, record in by_frame.items():
+                if record is None:
+                    clicks.get(camera, {}).pop(frame, None)
+                else:
+                    clicks.setdefault(camera, {})[frame] = record
+        fields: Dict[str, Any] = {
+            "path_type": prev.path_type if prev else ("stereo" if stereo else "mono"),
+            "board_type": prev.board_type if prev else board,
+            "clicks": {c: v for c, v in clicks.items() if v},
+        }
+        dets = prev.detections if prev else None
+        if dets and labelled:
+            fields["detections"] = {
+                c: [labelled.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
+                for c, views_c in dets.items()
+            }
+        return fields
+
+    try:
+        update_inputs(model_dir, _mutate)
+    except OSError as exc:
+        return jsonify(
+            {"success": False, "error": f"clicks not saved: {exc}", "views": views}
+        )
+    return jsonify({"success": True, "views": views})
+
+
 # ---------------------------------------------------------------------------
 # Model generation
 # ---------------------------------------------------------------------------
@@ -1902,7 +2084,17 @@ def _generate_mono_camera(
         model_type=model_type,
         **_fit_knobs(source_idx, frame_total),
     )
-    dets = list(cached) if cache_hit else _detect_parallel(board, params, imgs)
+    dets = (
+        list(cached)
+        if cache_hit
+        else _with_stored_clicks(
+            params,
+            _detect_parallel(board, params, imgs),
+            list(range(1, frame_total + 1)),
+            imgs,
+            side.clicks.get(camera, {}) if side else {},
+        )
+    )
     record = calr.run_mono(
         imgs,
         camera=camera,
@@ -2090,8 +2282,22 @@ def generate_model():
             if cache_hit:
                 det1, det2 = side.detections[cam1], side.detections[cam2]
             else:
-                det1 = _detect_parallel(board, params, imgs1)
-                det2 = _detect_parallel(board, params, imgs2)
+                frames = list(range(1, frame_total + 1))
+                stored = side.clicks if side else {}
+                det1 = _with_stored_clicks(
+                    params,
+                    _detect_parallel(board, params, imgs1),
+                    frames,
+                    imgs1,
+                    stored.get(cam1, {}),
+                )
+                det2 = _with_stored_clicks(
+                    params,
+                    _detect_parallel(board, params, imgs2),
+                    frames,
+                    imgs2,
+                    stored.get(cam2, {}),
+                )
             sc = StereoCalibrator(
                 detector=detector,
                 board_type=board,
