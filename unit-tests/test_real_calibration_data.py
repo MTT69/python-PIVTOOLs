@@ -392,7 +392,8 @@ BAILEY_ANCHORED_VIEWS = ((1, 1), (1, 2), (2, 3), (2, 5), (2, 6))
 BAILEY_MIN_SHARED = {
     (1, 1): 0.94,  # 158/167 = 0.946
     (1, 2): 0.91,  # 217/237 = 0.916
-    (2, 3): 0.89,  # 193/215 = 0.898
+    # re-measured 2026-12-02 after the outline fit stopped excluding arcs: the consistency check drops 2 more
+    (2, 3): 0.88,  # 191/215 = 0.888
     (2, 5): 0.93,  # 164/176 = 0.932
     (2, 6): 0.96,  # 185/192 = 0.964
 }
@@ -433,7 +434,8 @@ MERLE_CAM2_VIEWS = (1, 2, 3, 4, 5)
 MERLE_CAM2_MIN_SHARED = {
     1: 0.85,  # 120/141 = 0.851
     2: 0.98,  # 126/128 = 0.984
-    3: 0.89,  # 125/139 = 0.899
+    # re-measured 2026-12-02 after the outline fit stopped excluding arcs: the consistency check drops 3 more
+    3: 0.87,  # 122/139 = 0.878
     4: 0.95,  # 129/135 = 0.956
     5: 0.89,  # 135/150 = 0.900
 }
