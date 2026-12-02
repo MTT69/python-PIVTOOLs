@@ -19,7 +19,10 @@ from pivtools_cli import generate_synthetic_dotboard as gdot
 from pivtools_cli import generate_synthetic_stepped as gstep
 from pivtools_cli.synthetic_calibration_common import adaptive_dot_radii, render_dots
 from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
-from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
+from pivtools_gui.calibration.stepped_calibrate import (
+    detect_stepped_view,
+    stepped_click_record,
+)
 
 MATCH_TOL_PX = 1.0  # detected centre must lie this close to the true centre
 CLEAN_RECOVERY = 0.99
@@ -145,6 +148,56 @@ SAME_SIDE_CAM2_REF_PX = [
 REF_PX_TOL = 1e-8  # the reference is rounded to 1e-9 px
 
 
+def _stepped_drawing(gt) -> dict:
+    """The generator's stepped board as a custom drawing: two unbounded lattices, no fiducials.
+
+    The second lattice (the generator's trough) sits half a pitch along both axes from the first.
+    """
+    pitch = float(gt["spacing_mm"])
+
+    def level(lattice: str, offset: float) -> dict:
+        return {
+            "lattice": lattice,
+            "offset_mm": [offset, offset],
+            "nx": None,
+            "ny": None,
+            "fiducials": [],
+        }
+
+    return {
+        "kind": "stepped",
+        "pitch_mm": pitch,
+        "step_mm": float(gt["step_mm"]),
+        "mark": {"form": "dot", "diameter_mm": None, "polarity": None},
+        "sides": {"front": {"levels": [level("A", 0.0), level("B", pitch / 2.0)]}},
+    }
+
+
+def _stepped_detect(img, gt, pose: int, cam: int):
+    """The stepped view detector on one generated view, clicked from its truth.
+
+    The clicks are the first visible peak dot whose +column and +row neighbours are visible, placed on the board by
+    ``origin_mm``; the peak lattice is the level nearest the cameras of the front face.
+    """
+    cols, rows = gstep.STEPPED_PEAK_SHAPE
+    px = gt[f"points_px_cam{cam}"][pose]
+    vis = gt[f"visible_cam{cam}"][pose]
+    pitch = float(gt["spacing_mm"])
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            k = r * cols + c
+            if vis[k] and vis[k + 1] and vis[k + cols]:
+                clicks = stepped_click_record(
+                    {"origin": px[k], "x_axis": px[k + 1], "y_axis": px[k + cols]},
+                    "peak",
+                )
+                clicks["origin_mm"] = [c * pitch, r * pitch]
+                return detect_stepped_view(img, _stepped_drawing(gt), clicks)
+    raise AssertionError(
+        f"cam{cam} pose {pose}: no visible peak dot with visible +x and +y neighbours"
+    )
+
+
 @pytest.mark.parametrize("dot_mm", STEPPED_DOT_CASES)
 def test_stepped_single_camera_ground_truth_and_recovery(
     tmp_path, make_figures, output_dir, dot_mm
@@ -168,13 +221,12 @@ def test_stepped_single_camera_ground_truth_and_recovery(
     assert gt["fiducials_px_cam1"].shape == (3, 2)
     assert len(list((tmp_path / "cam1").glob("calib*.png"))) == 3
 
-    det = SteppedDetector(SteppedParams(dot_spacing_mm=15.0, step_height_mm=3.0))
     W, H = int(gt["image_width"]), int(gt["image_height"])
     for i in range(3):
         img = _read(tmp_path / "cam1" / f"calib{i + 1:05d}.png")
         assert img.shape == (H, W) and img.dtype == np.uint8
-        res = det.detect(img)
-        assert res.success, res.diagnostics.get("error")
+        res = _stepped_detect(img, gt, i, 1)
+        assert res.status == "ok", res.reason
         truth = gt["points_px_cam1"][i][gt["visible_cam1"][i]]
         frac, _ = recovery(res.image_points, truth)
         print(
@@ -305,14 +357,15 @@ def test_stepped_fiducials_visible_and_snappable(tmp_path, config):
     c, r = (int(v) for v in gt["fiducial_grid_index"])
     cols = gstep.STEPPED_PEAK_SHAPE[0]
     idx = [r * cols + c, r * cols + c + 1, (r + 1) * cols + c]
-    det = SteppedDetector(SteppedParams())
     for cam in (1, 2):
         fid = gt[f"fiducials_px_cam{cam}"]
         assert fid.shape == (3, 2)
         assert np.array_equal(fid, gt[f"points_px_cam{cam}"][0][idx])
         assert gt[f"visible_cam{cam}"][0][idx].all()
-        res = det.detect(_read(tmp_path / f"cam{cam}" / "calib00001.png"))
-        assert res.success, res.diagnostics.get("error")
+        res = _stepped_detect(
+            _read(tmp_path / f"cam{cam}" / "calib00001.png"), gt, 0, cam
+        )
+        assert res.status == "ok", res.reason
         d, _ = cKDTree(res.image_points).query(fid)
         print(f"stepped {config} cam{cam} fiducial {c, r}: snap distances {d}")
         assert (d <= MATCH_TOL_PX).all(), f"cam{cam}: {d}"
@@ -334,11 +387,12 @@ def test_stepped_transmission_recovery_on_both_cameras(tmp_path):
         ]
     )
     gt = np.load(tmp_path / "stepped_ground_truth.npz")
-    det = SteppedDetector(SteppedParams(dot_spacing_mm=15.0, step_height_mm=3.0))
     for cam in (1, 2):
         for i in range(2):
-            res = det.detect(_read(tmp_path / f"cam{cam}" / f"calib{i + 1:05d}.png"))
-            assert res.success, res.diagnostics.get("error")
+            res = _stepped_detect(
+                _read(tmp_path / f"cam{cam}" / f"calib{i + 1:05d}.png"), gt, i, cam
+            )
+            assert res.status == "ok", res.reason
             frac, _ = recovery(
                 res.image_points,
                 gt[f"points_px_cam{cam}"][i][gt[f"visible_cam{cam}"][i]],
