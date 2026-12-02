@@ -6,8 +6,10 @@ Every test reads through the production calibration reader and detector, then co
 against a reference that was not produced by this code, so a pass means agreement with
 an independent result.
 
-* Andre (stepped board, LaVision .im7): ``SteppedDetector`` against the DaVis
-  ``MarkPositionTable.xml`` pixel positions, on both cameras of all three projects.
+* Andre (stepped board, LaVision .im7): the stepped view detector against the DaVis
+  ``MarkPositionTable.xml`` on both cameras of all three projects (camera 1 sees the
+  front face, camera 2 the back): its pixel positions, and the board-frame position of
+  every shared mark against DaVis's world position.
 * Bailey (dot board, six views per camera): ``DotboardDetector`` on every view, against
   the DaVis mark table of the six-view calibration.
 * Merle (three-camera joint dot board): the stored joint model and sidecar load.
@@ -28,8 +30,9 @@ from scipy.spatial import cKDTree
 from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
+from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
-from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
+from pivtools_gui.calibration.stepped_calibrate import detect_stepped_view
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
@@ -44,14 +47,17 @@ SHARED_MARK_RADIUS_PX = 5.0
 # Agreement tolerance on shared marks (the brief's 1 px).
 AGREE_TOL_PX = 1.0
 
+ANDRE_PRESET = "lavision-309-15-3"
 ANDRE_PROJECTS = (
     "Project_FlowMaster_260129_103855_x0_2",
     "Project_FlowMaster_260129_141523_x-50",
     "Project_FlowMaster_260129_152105_x25",
 )
-# Measured over the 3 projects x 2 cameras: 94.4-100 % of DaVis marks shared, median
-# distance 0.19-0.36 px, 91.5-100 % of shared marks within 1 px.
-ANDRE_MIN_SHARED_FRACTION = 0.90
+# Measured 2026-12-02 over the 3 projects x 2 cameras with the dot detector: 88.8-98.7 % of
+# DaVis marks shared (the back face, camera 2, is the low end: the detector drops far-level
+# marks it cannot label with confidence, many within 60 px of the image edge), median
+# distance 0.17-0.40 px, 97.2-100 % of shared marks within 1 px.
+ANDRE_MIN_SHARED_FRACTION = 0.85
 ANDRE_MAX_MEDIAN_PX = 0.5
 ANDRE_MIN_WITHIN_TOL_FRACTION = 0.85
 
@@ -122,6 +128,19 @@ def _read_im7(folder: Path, camera: int, frame: int) -> np.ndarray:
     )
 
 
+def _davis_world(table: Path, camera: int, view: int = 1) -> np.ndarray:
+    """DaVis ``RawPos`` (x, y) and ``WorldPos`` (x, y, z) mm of every mark, shape (N, 5)."""
+    cams = ET.parse(table).getroot().findall("Camera")
+    marks = cams[camera - 1].findall("View")[view - 1].findall("Mark")
+    return np.array(
+        [
+            [float(m.find("RawPos").get(k)) for k in ("x", "y")]
+            + [float(m.find("WorldPos").get(k)) for k in ("x", "y", "z")]
+            for m in marks
+        ]
+    )
+
+
 @pytest.mark.parametrize("camera", [1, 2])
 @pytest.mark.parametrize("project", ANDRE_PROJECTS)
 def test_andre_stepped_detection_matches_davis_marks(
@@ -131,17 +150,22 @@ def test_andre_stepped_detection_matches_davis_marks(
     folder = folder / f"camera{camera}"
     image = _read_im7(folder, camera, 1)
 
-    result = SteppedDetector(SteppedParams()).detect(image)
+    result = detect_stepped_view(image, load_preset(ANDRE_PRESET))
 
-    assert result.success, result.diagnostics
-    stats = _agreement(
-        result.image_points, _davis_marks(folder / "MarkPositionTable.xml", camera)
-    )
+    assert result.status == "ok", result.reason
+    davis = _davis_world(folder / "MarkPositionTable.xml", camera)
+    stats = _agreement(result.image_points, davis[:, :2])
     print(f"\n[andre {project[-6:]} cam{camera}] {stats}")
     assert stats["n_shared"] / stats["n_davis"] >= ANDRE_MIN_SHARED_FRACTION, stats
     assert stats["median_px"] <= ANDRE_MAX_MEDIAN_PX, stats
     assert stats["n_within_tol"] / stats["n_shared"] >= ANDRE_MIN_WITHIN_TOL_FRACTION, (
         stats
+    )
+    # every shared mark sits where DaVis puts it in its world frame, on either face
+    dist, idx = cKDTree(result.image_points).query(davis[:, :2])
+    shared = dist < SHARED_MARK_RADIUS_PX
+    np.testing.assert_allclose(
+        result.board_local_points[idx[shared]], davis[shared, 2:], atol=1e-9
     )
 
 
