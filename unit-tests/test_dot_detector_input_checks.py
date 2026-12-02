@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 import yaml
 
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration.detection.dots import REFUSED, detect_dots
 
 BOARDS = Path(__file__).resolve().parent / "fixtures" / "dot_boards"
@@ -21,6 +22,9 @@ NO_NOISE_PAIRS = (
 
 
 def _board(name: str) -> dict:
+    """A shipped board preset, or a board that ships with no preset (kept as a test fixture)."""
+    if name in boards.SHIPPED_PRESETS:
+        return boards.load_preset(name)
     return yaml.safe_load((BOARDS / f"{name}.yaml").read_text(encoding="utf-8"))
 
 

@@ -21,6 +21,7 @@ import tifffile
 import yaml
 from scipy.spatial import cKDTree
 
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration.detection.dots import OK, detect_dots
 
 SET_FOLDER = "sealed_synth_2026-11-16"
@@ -28,7 +29,10 @@ BOARDS = Path(__file__).resolve().parent / "fixtures" / "dot_boards"
 
 
 def _board(set_root: Path, preset: str) -> dict:
-    """The preset's drawing from the test fixtures, or the set's own drawing of a user-defined board."""
+    """The shipped preset's drawing, a board kept as a test fixture, or the set's own drawing of a user-defined
+    board."""
+    if preset in boards.SHIPPED_PRESETS:
+        return boards.load_preset(preset)
     for folder in (BOARDS, set_root / "boards"):
         path = folder / f"{preset}.yaml"
         if path.is_file():
