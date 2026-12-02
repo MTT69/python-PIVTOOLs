@@ -7,34 +7,32 @@ saw fx 3956 vs 68321 from a single-pose non-planar init). This module preserves 
 canonical **two-stage fit** verbatim (no silent algorithm change): a multi-image
 Zhang init on one coplanar level extracted from every pose, then a 3D refine on both
 levels with ``CALIB_USE_INTRINSIC_GUESS``. The datum pose is then re-solved with
-``fit_pose(planar=False)`` (SQPNP) in the user's clicked world frame, so the model
-carries one ``(R, t, K, dist)`` covering both surfaces (invariant 4).
+``fit_pose(planar=False)`` (SQPNP) in the board frame, so the model carries one
+``(R, t, K, dist)`` covering both surfaces (invariant 4).
 
-The canonical math (``compute_z_and_offsets``, ``build_object_points``,
-``fit_pinhole``, ``assign_absolute_grid_indices``) is ported unchanged from the
-orphaned v1 ``calibration_stepped.stepped_calibration_production``, with one
-deliberate change: ``fit_pinhole`` always enforces fx == fy (DaVis convention,
-square pixels) instead of v1's free-vs-fixed aspect comparison. The level
-separation / stitch geometry lives in ``detection.stepped_levels``. Output is the
-unified ``CameraModel`` + ``WorldFrame`` + ``MonoRecord``.
+Every pose's object points are the detector's ``board_local_points``: the board
+drawing's own frame (for a LaVision preset, DaVis's world frame), fixed by the
+board's fiducials or by the user's three clicks. Every labelled dot of every view is
+in that one frame, so no view is stitched to another and no level is labelled by
+hand: the detector's ``level`` (0 near the camera, 1 far) and the drawing's plane
+heights place each dot. ``fit_pinhole`` enforces fx == fy (DaVis convention, square
+pixels). Output is the unified ``CameraModel`` + ``WorldFrame`` + ``MonoRecord``.
 
-Stereo (S3) reuses the same mono machinery per camera and composes the two
-world-frame poses into ``R_stereo`` / ``T_stereo`` (CLAUDE.md gotcha #7). The
-same-side vs transmission classification is derived deterministically from the two
-cameras' fiducial clicks (``classify_stereo_config``) instead of v1's fit-cam2-twice
-auto-test; the resulting Z shift lands in cam2's fitted pose (invariant 6).
+Stereo reuses the same mono machinery per camera and composes the two board-frame
+poses into ``R_stereo`` / ``T_stereo`` (CLAUDE.md gotcha #7). Whether the two cameras
+see the same face or opposite faces (same-side vs transmission) is read from the
+detections: the board frame's +Z points out of the front face, so a camera whose near
+level sits higher in Z than its far level sees the front.
 """
 
 from __future__ import annotations
 
-from collections import Counter
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
 from loguru import logger
-from scipy.spatial import cKDTree
 
 from .camera_model import (
     CameraModel,
@@ -44,333 +42,88 @@ from .camera_model import (
     per_view_rms,
 )
 from .detection.base import DetectionResult
-from .detection.stepped_levels import SteppedBoardSpec, stitch_levels_pose_local
-from .record import MonoRecord, StereoRecord, WorldFrame, geometry_meta
+from .detection.dot_board import BACK_SIDE, FRONT_SIDE
+from .detection.dots import OK
+from .record import MonoRecord, StereoRecord, WorldFrame
 from .stereo_model import camera_z_sign, compose_stereo
 
+STEREO_CONFIGS = ("auto", "same_side", "transmission")
+"""``calibrate_stepped_stereo``'s configurations: read from the detections, or stated."""
+
+# Detector level numbers (``DetectionResult.level``): 0 is the level nearest the camera.
+NEAR_LEVEL = 0
+FAR_LEVEL = 1
+
 # ---------------------------------------------------------------------------
-# Fiducial -> absolute grid index assignment (datum pose only) — ported verbatim
+# The click record of one stepped view
 # ---------------------------------------------------------------------------
 
 
-def _pixel_to_grid_index(pixel_px: np.ndarray, H: np.ndarray) -> np.ndarray:
-    """Map a pixel position to fractional grid indices using homography inverse."""
-    H_inv = np.linalg.inv(H)
-    p = np.array([pixel_px[0], pixel_px[1], 1.0], dtype=np.float64)
-    q = H_inv @ p
-    return (q[:2] / q[2]).astype(np.float32)
+def stepped_click_record(
+    fiducials: Mapping[str, Sequence[float]], clicked_level: str
+) -> Dict[str, Any]:
+    """The dot detector's click record from a camera's stored datum clicks.
 
+    The stored clicks name the origin dot, a dot along the drawing's +x (increasing
+    first index) and one along its +y (increasing second index, which runs down the
+    drawing seen from the front), as the detector reads them; and the face the origin
+    dot is on (``clicked_level``, 'peak' or 'trough'). The detector also needs the face
+    of the board the camera sees. Seen from the front, +x then +y turn clockwise on
+    the y-down screen (positive ``_click_chirality``); seen from the back the drawing
+    is mirrored and they turn counter-clockwise. Raises ``ValueError`` on
+    near-collinear clicks.
 
-def _inject_click_into_level(
-    level_data: dict, click_px: np.ndarray
-) -> Tuple[dict, int]:
-    """Inject a fiducial click into a level's detected grid.
-
-    Uses the homography to determine the grid index from the clicked pixel
-    position. If a detected dot already exists at that grid index, returns it.
-    Otherwise injects the click as a new point.
+    Interim convention: the stored +Y click is read as the drawing's +y, down the
+    board, which is world -Y. The clicks are not yet read in the world frame (origin,
+    +X, +Y with +Y up the front face and +Z = X x Y toward the camera), and a +Y click
+    up the board is not refused: it labels the view mirrored.
     """
-    centers = level_data["centers"]
-    gi = level_data["grid_indices"]
-    H = level_data["H"]
-
-    fractional_gi = _pixel_to_grid_index(click_px, H)
-    click_gi = np.round(fractional_gi).astype(np.int32)
-
-    existing = np.where((gi[:, 0] == click_gi[0]) & (gi[:, 1] == click_gi[1]))[0]
-    if len(existing) > 0:
-        return level_data, int(existing[0])
-
-    new_centers = np.vstack([centers, click_px.reshape(1, 2)])
-    new_gi = np.vstack([gi, click_gi.reshape(1, 2)])
-    updated = dict(level_data)
-    updated["centers"] = new_centers
-    updated["grid_indices"] = new_gi
-    return updated, len(new_centers) - 1
-
-
-def assign_absolute_grid_indices(
-    fiducials: dict,
-    level_A_data: dict,
-    level_B_data: Optional[dict],
-    clicked_level: str,
-    board: SteppedBoardSpec,
-) -> dict:
-    """Assign absolute grid indices using the user-clicked origin.
-
-    The clicked dot becomes grid index (0, 0); all other dots are relative to it.
-    Ported verbatim from v1 (no silent algorithm change).
-
-    Args:
-        fiducials: dict with 'origin', 'x_axis', 'y_axis' image-down pixel coords.
-        level_A_data, level_B_data: ``run_single_level_detection`` dicts (B may be None).
-        clicked_level: 'peak' or 'trough' — the face the origin click landed on.
-        board: board specification.
-
-    Returns:
-        dict with the clicked level and (if present) the other level, each
-        {'centers', 'grid_indices'}; plus 'orientation'
-        {swap_axes, col_sign, row_sign} and '_origin_on_level' ('A' or 'B').
-    """
-    origin_px = np.array(fiducials["origin"], dtype=np.float32)
-    x_axis_px = np.array(fiducials["x_axis"], dtype=np.float32)
-    y_axis_px = np.array(fiducials["y_axis"], dtype=np.float32)
-
-    # Determine which level the clicked dot belongs to using homography residual.
-    frac_A = _pixel_to_grid_index(origin_px, level_A_data["H"])
-    res_A = float(np.max(np.abs(frac_A - np.round(frac_A))))
-    if level_B_data is not None:
-        frac_B = _pixel_to_grid_index(origin_px, level_B_data["H"])
-        res_B = float(np.max(np.abs(frac_B - np.round(frac_B))))
-    else:
-        res_B = np.inf
-
-    if res_A <= res_B:
-        origin_data = level_A_data
-        other_data = level_B_data
-    else:
-        origin_data = level_B_data
-        other_data = level_A_data
-
-    logger.debug(
-        f"Origin on {'A' if res_A <= res_B else 'B'} "
-        f"(residual A={res_A:.3f}, B={res_B:.3f})"
-    )
-
-    # Inject origin click into the origin level's grid.
-    origin_data, origin_idx_in_level = _inject_click_into_level(origin_data, origin_px)
-
-    # Inject +X and +Y clicks into whichever level they belong to.
-    for click_px in [x_axis_px, y_axis_px]:
-
-        def grid_residual_for_level(ld, point):
-            if ld is None or "H" not in ld:
-                return np.inf
-            frac_gi = _pixel_to_grid_index(point, ld["H"])
-            return float(np.max(np.abs(frac_gi - np.round(frac_gi))))
-
-        res_origin = grid_residual_for_level(origin_data, click_px)
-        res_other = grid_residual_for_level(other_data, click_px)
-        if res_origin <= res_other:
-            origin_data, _ = _inject_click_into_level(origin_data, click_px)
-        elif other_data is not None:
-            other_data, _ = _inject_click_into_level(other_data, click_px)
-
-    origin_bfs = origin_data["grid_indices"][origin_idx_in_level].copy()
-
-    # Determine axis orientation from fiducial vectors vs BFS vectors.
-    fid_x_vec = x_axis_px - origin_px
-    fid_y_vec = y_axis_px - origin_px
-    bfs_vec1 = origin_data["vec1"]
-    bfs_vec2 = origin_data["vec2"]
-
-    def alignment(a, b):
-        na, nb = np.linalg.norm(a), np.linalg.norm(b)
-        if na < 1e-6 or nb < 1e-6:
-            return 0.0
-        return float(np.dot(a, b) / (na * nb))
-
-    align_x_v1 = alignment(fid_x_vec, bfs_vec1)
-    align_x_v2 = alignment(fid_x_vec, bfs_vec2)
-
-    if abs(align_x_v1) >= abs(align_x_v2):
-        col_sign = 1 if align_x_v1 > 0 else -1
-        row_sign = 1 if alignment(fid_y_vec, bfs_vec2) > 0 else -1
-        swap_axes = False
-    else:
-        col_sign = 1 if align_x_v2 > 0 else -1
-        row_sign = 1 if alignment(fid_y_vec, bfs_vec1) > 0 else -1
-        swap_axes = True
-
-    def transform_indices(gi, origin_bfs_indices):
-        abs_gi = gi.copy()
-        if swap_axes:
-            abs_gi = abs_gi[:, ::-1]
-            ob = origin_bfs_indices[::-1]
-        else:
-            ob = origin_bfs_indices
-        abs_gi[:, 0] = col_sign * (abs_gi[:, 0] - ob[0])
-        abs_gi[:, 1] = row_sign * (abs_gi[:, 1] - ob[1])
-        return abs_gi
-
-    # Origin level: transform BFS -> absolute (origin = grid (0,0)).
-    abs_gi_origin = transform_indices(origin_data["grid_indices"].copy(), origin_bfs)
-
-    result = {}
-    result[clicked_level] = {
-        "centers": origin_data["centers"].copy(),
-        "grid_indices": abs_gi_origin,
-    }
-
-    # Other level: BFS + anchor offset.
-    other_level = "trough" if clicked_level == "peak" else "peak"
-    if other_data is not None:
-        origin_centers = result[clicked_level]["centers"]
-        origin_abs_gi = result[clicked_level]["grid_indices"]
-        origin_tree = cKDTree(origin_centers)
-
-        spacing = board.dot_spacing_mm
-        level_offset = board.level_offset_mm
-
-        origin_phys_x = origin_abs_gi[:, 0].astype(float) * spacing
-        origin_phys_y = origin_abs_gi[:, 1].astype(float) * spacing
-
-        other_bfs_gi = other_data["grid_indices"].copy()
-        dummy_origin = np.array([0, 0], dtype=np.int32)
-        oriented_other_gi = transform_indices(other_bfs_gi, dummy_origin)
-
-        other_centers = other_data["centers"].copy()
-        n_other = len(other_centers)
-
-        anchor_offsets = []
-        for i in range(n_other):
-            dists, idxs = origin_tree.query(other_centers[i], k=4)
-            neighbor_gi = origin_abs_gi[idxs]
-            gi_range = neighbor_gi.max(axis=0) - neighbor_gi.min(axis=0)
-
-            if gi_range[0] != 1 or gi_range[1] != 1:
-                continue
-
-            mean_phys_x = float(np.mean(origin_phys_x[idxs]))
-            mean_phys_y = float(np.mean(origin_phys_y[idxs]))
-            expected_gi_col = round((mean_phys_x - level_offset) / spacing)
-            expected_gi_row = round((mean_phys_y - level_offset) / spacing)
-            expected_abs = np.array([expected_gi_col, expected_gi_row], dtype=np.int32)
-
-            off = expected_abs - oriented_other_gi[i]
-            anchor_offsets.append(off)
-
-        if len(anchor_offsets) > 0:
-            anchor_offsets_arr = np.array(anchor_offsets)
-            offset_tuples = [tuple(o) for o in anchor_offsets_arr]
-            offset_counts = Counter(offset_tuples)
-            best_offset, best_count = offset_counts.most_common(1)[0]
-            abs_offset = np.array(best_offset, dtype=np.int32)
-
-            consensus_pct = 100 * best_count / len(anchor_offsets)
-            logger.debug(
-                f"{other_level} anchoring: offset=({abs_offset[0]}, {abs_offset[1]}), "
-                f"consensus={consensus_pct:.0f}% ({best_count}/{len(anchor_offsets)})"
-            )
-
-            abs_gi_other = oriented_other_gi + abs_offset
-
-            result[other_level] = {
-                "centers": other_centers,
-                "grid_indices": abs_gi_other,
-            }
-        else:
-            logger.warning(f"No anchor points found for {other_level} level")
-
-    # Expose the fiducial-derived orientation so non-datum poses reuse the SAME
-    # convention instead of re-deriving it from raw BFS vectors (back-view cameras
-    # silently disagree with their datum otherwise, blowing up the intrinsic fit).
-    result["orientation"] = {
-        "swap_axes": bool(swap_axes),
-        "col_sign": int(col_sign),
-        "row_sign": int(row_sign),
-    }
-    # Which of level_A / level_B the fiducial origin click landed on.
-    result["_origin_on_level"] = "A" if res_A <= res_B else "B"
-
-    return result
-
-
-# ---------------------------------------------------------------------------
-# Object points + per-level Z / xy-offset — ported verbatim
-# ---------------------------------------------------------------------------
-
-
-def build_object_points(
-    grid_indices: np.ndarray, z_mm: float, spacing_mm: float, xy_offset_mm: float = 0.0
-) -> np.ndarray:
-    """Create 3D world object points from grid indices."""
-    n = len(grid_indices)
-    obj = np.zeros((n, 3), dtype=np.float32)
-    obj[:, 0] = grid_indices[:, 0] * spacing_mm + xy_offset_mm
-    obj[:, 1] = grid_indices[:, 1] * spacing_mm + xy_offset_mm
-    obj[:, 2] = z_mm
-    return obj
-
-
-def compute_z_and_offsets(
-    stereo_config: str,
-    cam1_clicked_level: str,
-    cam2_clicked_level: str,
-    board: SteppedBoardSpec,
-    z_toward_cam1: bool = True,
-) -> dict:
-    """Compute Z values and XY offsets for each camera's levels.
-
-    Convention: cam1's clicked level is at Z=0 (reference plane). The clicked level
-    on both cameras has xy_offset=0; the other level has xy_offset=level_offset_mm.
-    Mono uses only the 'Cam1' slice (cam1's Z values are independent of
-    stereo_config).
-
-    ``'peak'`` / ``'trough'`` are PHYSICAL labels: the face raised toward / recessed
-    from the camera that sees it. Camera 2 in transmission views the back of the
-    plate, so its ``'peak'`` is the back outer plane (``-thickness`` from the front
-    peak plane) and its ``'trough'`` the back pockets (``-(thickness - step)``); which
-    of the two camera 2 CLICKED does not change where each one sits. (Until
-    2026-10-22 the table was keyed by clicked/other, which silently assumed the
-    camera 2 origin was always on the back pockets.)
-
-    ``z_toward_cam1`` is whether the clicked world frame's +Z (= +X x +Y) points
-    toward camera 1 (``z_toward_camera_from_clicks``). The table is derived for
-    that case and negated otherwise, so an operator who clicks +Y clockwise of +X
-    gets the frame they drew with the levels still at the right physical heights
-    (previously the trough was hard-wired to -step along +Z, which is only "farther
-    from the camera" when +Z points at it).
-
-    Raises ``ValueError`` for a ``same_side`` rig whose cameras clicked different
-    levels: both see the same face, so the datum fiducial must be the same physical
-    dot. Composing the two poses otherwise puts their world origins ``level_offset_mm``
-    apart in X/Y with a normal-looking rms on each camera (review 2026-08-26).
-    """
-    if stereo_config == "same_side" and cam1_clicked_level != cam2_clicked_level:
-        raise ValueError(
-            f"stepped same_side rig: cam1 clicked the {cam1_clicked_level!r} level but "
-            f"cam2 clicked {cam2_clicked_level!r}; both cameras must click the same "
-            f"fiducial dot on the same face"
-        )
-    step = board.step_height_mm
-    thickness = board.board_thickness_mm
-    offset = board.level_offset_mm
-
-    cam1_other = "trough" if cam1_clicked_level == "peak" else "peak"
-
-    if cam1_clicked_level == "peak":
-        cam1_z = {"peak": 0.0, "trough": -step}
-    else:
-        cam1_z = {"trough": 0.0, "peak": step}
-
-    cam1_xy_offset = {cam1_clicked_level: 0.0, cam1_other: offset}
-
-    cam2_other = "trough" if cam2_clicked_level == "peak" else "peak"
-
-    if stereo_config == "same_side":
-        cam2_z = cam1_z.copy()
-    else:
-        # Transmission: cam2 sees the back face. Its pockets ('trough', recessed from
-        # cam2) are the lattice behind the front peaks at -(thickness - step); its outer
-        # plane ('peak', raised toward cam2) is at -thickness. Keyed by the physical
-        # label, not by which one was clicked.
-        shift = 0.0 if cam1_clicked_level == "peak" else step
-        cam2_z = {
-            "trough": -(thickness - step) + shift,
-            "peak": -thickness + shift,
-        }
-
-    cam2_xy_offset = {cam2_clicked_level: 0.0, cam2_other: offset}
-
-    if not z_toward_cam1:
-        cam1_z = {k: -v for k, v in cam1_z.items()}
-        cam2_z = {k: -v for k, v in cam2_z.items()}
-
+    side = FRONT_SIDE if _click_chirality(fiducials) > 0.0 else BACK_SIDE
     return {
-        "Cam1": {"z": cam1_z, "xy_offset": cam1_xy_offset},
-        "Cam2": {"z": cam2_z, "xy_offset": cam2_xy_offset},
+        "origin": [float(v) for v in fiducials["origin"]],
+        "x_axis": [float(v) for v in fiducials["x_axis"]],
+        "y_axis": [float(v) for v in fiducials["y_axis"]],
+        "clicked_level": str(clicked_level),
+        "side": side,
     }
+
+
+# Minimum sine of the angle between the two clicked axis vectors for the
+# handedness sign to be trustworthy. Below this the clicks are near-collinear
+# and the chirality is ambiguous, so we refuse to auto-classify.
+_CHIRALITY_MIN_SIN = 0.05
+
+
+def _click_chirality(fiducials: Mapping[str, Sequence[float]]) -> float:
+    """Signed handedness of one camera's (origin, +X, +Y) fiducial clicks.
+
+    The 2D cross product of the two clicked axis vectors in image-down pixels:
+
+        chi = (x_axis - origin) x (y_axis - origin)
+
+    Its SIGN is invariant to camera roll and tilt (rotation preserves the cross
+    product; foreshortening only shrinks it) as long as the camera stays on one
+    side of the board plane. Crossing to the opposite face — a mirror — flips the
+    sign, which is how ``stepped_click_record`` tells the face the camera sees.
+    Returns +1.0 or -1.0; raises if the clicks are near-collinear (sign
+    untrustworthy).
+    """
+    o = np.asarray(fiducials["origin"], dtype=np.float64).reshape(2)
+    vx = np.asarray(fiducials["x_axis"], dtype=np.float64).reshape(2) - o
+    vy = np.asarray(fiducials["y_axis"], dtype=np.float64).reshape(2) - o
+    nx, ny = np.linalg.norm(vx), np.linalg.norm(vy)
+    if nx < 1e-9 or ny < 1e-9:
+        raise ValueError(
+            "click chirality undefined: +X or +Y click coincides with origin"
+        )
+    cross = float(vx[0] * vy[1] - vx[1] * vy[0])
+    if abs(cross) < _CHIRALITY_MIN_SIN * nx * ny:
+        raise ValueError(
+            "click chirality ambiguous: +X and +Y clicks are near-collinear "
+            f"(sin angle {abs(cross) / (nx * ny):.3f} < {_CHIRALITY_MIN_SIN}); "
+            "click +Y along the other grid line"
+        )
+    return 1.0 if cross > 0.0 else -1.0
 
 
 # ---------------------------------------------------------------------------
@@ -404,18 +157,6 @@ def _view_residuals(
             np.linalg.norm(proj.reshape(-1, 2) - np.asarray(img, np.float64), axis=1)
         )
     return out
-
-
-def z_toward_camera_from_clicks(fiducials: Dict[str, Sequence[float]]) -> bool:
-    """Whether the clicked frame's +Z = +X x +Y points toward the camera that clicked.
-
-    Image pixels are y-down, so +X to the right and +Y clicked ABOVE the origin
-    (counter-clockwise on screen) give a negative 2D cross product and a +Z that comes
-    out of the board toward the camera; +Y clicked below gives +Z into the board. The
-    calibrator honours either and places the levels accordingly
-    (``compute_z_and_offsets``). Raises via ``_click_chirality`` on degenerate clicks.
-    """
-    return _click_chirality(fiducials) < 0.0
 
 
 def fit_pinhole(
@@ -539,85 +280,80 @@ def fit_pinhole_single_view(
 
 
 # ---------------------------------------------------------------------------
-# Non-datum pose object-point construction (re-stitch with datum orientation)
-# ---------------------------------------------------------------------------
-
-
-def _build_non_datum_pose_view(
-    level_A: Optional[dict],
-    level_B: Optional[dict],
-    geo_cam: dict,
-    A_label: str,
-    B_label: str,
-    board: SteppedBoardSpec,
-    orientation_override: Optional[dict] = None,
-) -> Tuple[Optional[np.ndarray], Optional[np.ndarray], Optional[dict]]:
-    """Build a NON-DATUM pose's (obj_points, img_points) using BOTH levels, stitched
-    into one pose-local frame via ``stitch_levels_pose_local``.
-
-    ``orientation_override`` (the datum pose's fiducial-derived swap/col/row) is
-    forwarded so every non-datum stitch reuses the same convention — without it,
-    strongly-foreshortened poses can invert chirality and break the multi-view fit.
-    Per-dot z comes from the operator-supplied A/B labels via geo_cam. The in-plane
-    half-pitch offset follows the STITCH's roles (reference lattice at 0, other at
-    ``level_offset_mm``), because the stitch already indexed the other lattice half a
-    pitch from its reference; the pose-local frame is arbitrary, so that is always a
-    valid frame. Until 2026-10-22 the offset was looked up by label (0 for the clicked
-    level), which coincides with the stitch roles only when the clicked level is the
-    larger one: a trough-lattice datum click (or a view where the trough lattice has
-    more dots) put the two levels a full pitch apart, 75 px RMS and fx / 4.
-
-    Returns (obj_np, img_np, stitch_meta) or (None, None, None).
-    """
-    spacing = board.dot_spacing_mm
-    stitched = stitch_levels_pose_local(
-        level_A,
-        level_B,
-        board,
-        orientation_override=orientation_override,
-    )
-    if stitched is None:
-        return None, None, None
-
-    ref = stitched["reference"]
-    other = stitched.get("other")
-    stitch_meta = dict(stitched.get("metadata", {}))
-
-    def _level_name(source_letter):
-        return A_label if source_letter == "A" else B_label
-
-    all_obj = []
-    all_img = []
-    for entry, xy_off in ((ref, 0.0), (other, board.level_offset_mm)):
-        if entry is None:
-            continue
-        level_name = _level_name(entry["source_level"])
-        gi = np.asarray(entry["grid_indices"], dtype=np.int32)
-        centers = np.asarray(entry["centers"], dtype=np.float32)
-        z_mm = geo_cam["z"][level_name]
-        obj = build_object_points(gi, z_mm, spacing, xy_off)
-        all_obj.append(obj)
-        all_img.append(centers)
-
-    if not all_obj:
-        return None, None, None
-
-    return np.vstack(all_obj), np.vstack(all_img), stitch_meta
-
-
-# ---------------------------------------------------------------------------
 # Mono orchestrator
 # ---------------------------------------------------------------------------
 
 
-def _level_dicts(detection: DetectionResult) -> Tuple[Optional[dict], Optional[dict]]:
-    """Pull the two raw per-level grid dicts (the stepped solve input).
+def _usable(det: Optional[DetectionResult]) -> bool:
+    """Whether a pose's detection labelled its dots (status ok)."""
+    return det is not None and det.status == OK
 
-    Lives on ``DetectionResult.level_data`` (first-class, persisted to the sidecar), not
-    in diagnostics — so it survives a detect -> save -> reopen round-trip.
+
+def _why_unusable(det: Optional[DetectionResult]) -> str:
+    """One phrase naming why a pose's detection cannot enter the fit."""
+    if det is None:
+        return "its image could not be read"
+    return f"its detection is {det.status}: {det.reason}"
+
+
+def _z_toward_camera(det: DetectionResult, camera: int) -> bool:
+    """Whether the board frame's +Z points toward the camera that took ``det``.
+
+    The near level (``NEAR_LEVEL``) is the one closer to the camera, so +Z points at
+    the camera exactly when the near level sits higher in Z than the far level.
+    Raises ``ValueError`` when the view does not show both levels.
     """
-    ld = detection.level_data or {}
-    return ld.get("a"), ld.get("b")
+    z = np.asarray(det.board_local_points, dtype=np.float64)[:, 2]
+    level = np.asarray(det.level)
+    near, far = z[level == NEAR_LEVEL], z[level == FAR_LEVEL]
+    if len(near) == 0 or len(far) == 0:
+        raise ValueError(
+            f"cam{camera}: the datum view shows one level of the stepped board; a "
+            "stepped datum needs both levels. Pick a datum view where both levels "
+            "are detected."
+        )
+    return bool(near[0] > far[0])
+
+
+def _world_frame(datum_clicks: Optional[Mapping[str, Any]]) -> WorldFrame:
+    """Provenance of the board frame the fit is expressed in.
+
+    The board frame maps drawing index (i, j) to x along +i and y along -j (the
+    drawing's j runs down the board, the frame's y up), hence ``row_sign = -1``. Mode
+    ``clicks`` records the clicks that anchored the datum's labels; ``fiducials`` a
+    datum anchored by the board's own fiducials.
+    """
+    if datum_clicks is None:
+        return WorldFrame(
+            mode="fiducials",
+            swap_axes=False,
+            col_sign=1,
+            row_sign=-1,
+            origin_mm=np.array([0.0, 0.0]),
+        )
+    return WorldFrame(
+        mode="clicks",
+        origin_px=np.asarray(datum_clicks["origin"], dtype=np.float64).reshape(2),
+        x_axis_px=np.asarray(datum_clicks["x_axis"], dtype=np.float64).reshape(2),
+        y_axis_px=np.asarray(datum_clicks["y_axis"], dtype=np.float64).reshape(2),
+        swap_axes=False,
+        col_sign=1,
+        row_sign=-1,
+        origin_mm=np.array([0.0, 0.0]),
+    )
+
+
+def _board_meta(board: Mapping[str, Any], model_type: str) -> Dict[str, Any]:
+    """The board geometry a stepped record carries (pitch, step, plate thickness)."""
+    meta: Dict[str, Any] = {
+        "spacing_mm": float(board["pitch_mm"]),
+        "step_height_mm": float(board["step_mm"]),
+    }
+    thickness = (board.get("plate") or {}).get("thickness_mm")
+    if thickness is not None:
+        meta["board_thickness_mm"] = float(thickness)
+    meta["geometry"] = {"board_type": "stepped", "model_type": str(model_type), **meta}
+    return meta
 
 
 def _write_poly3d_figure(
@@ -677,27 +413,23 @@ def _write_poly3d_figure(
 def _calibrate_stepped_mono_poly3d(
     datum_obj: np.ndarray,
     datum_img: np.ndarray,
-    fiducials: Dict[str, Sequence[float]],
-    orientation: dict,
-    clicked_level: str,
-    board: SteppedBoardSpec,
-    spacing: float,
+    board: Mapping[str, Any],
     camera: int,
     image_size: Tuple[int, int],
-    datum: DetectionResult,
     images: Optional[Sequence[np.ndarray]],
     datum_index: int,
     figure_dir: Optional[Path],
     figure_prefix: str,
     n_images: int,
     z_sign: float,
+    world_frame: WorldFrame,
 ) -> MonoRecord:
     """Fit a single-view 3D polynomial (world->image) on the datum view's two planes.
 
     The two physical levels of ONE view give the Z leverage, so no extra poses are
     needed (matches DaVis ``poly1`` = 1 image/camera). ``z_sign`` (+1 / -1) is whether
-    the clicked frame's +Z points toward camera 1 (``z_toward_camera_from_clicks``),
-    carried as ``world_z_toward_camera`` for the stereo W sign.
+    the board frame's +Z points toward camera 1, carried as ``world_z_toward_camera``
+    for the stereo W sign.
     """
     model = fit_polynomial3d(
         datum_obj, datum_img, image_size, world_z_toward_camera=float(z_sign)
@@ -706,30 +438,16 @@ def _calibrate_stepped_mono_poly3d(
         f"stepped poly3d cam{camera}: rms={model.rms_px:.3f}px, "
         f"per-plane={[round(v, 3) for v in model.plane_rms_px]}"
     )
-    wf = WorldFrame(
-        mode="clicks",
-        origin_px=np.asarray(fiducials["origin"], dtype=np.float64).reshape(2),
-        x_axis_px=np.asarray(fiducials["x_axis"], dtype=np.float64).reshape(2),
-        y_axis_px=np.asarray(fiducials["y_axis"], dtype=np.float64).reshape(2),
-        swap_axes=bool(orientation["swap_axes"]),
-        col_sign=int(orientation["col_sign"]),
-        row_sign=int(orientation["row_sign"]),
-        origin_grid=np.array([0.0, 0.0]),
-        origin_mm=np.array([0.0, 0.0]),
+    meta = _board_meta(board, "polynomial3d")
+    meta.update(
+        {
+            "model_type": "polynomial3d",
+            # Image count, not the single datum view the poly fit uses: the GUI compares
+            # this with the configured number of images ("settings changed" banner).
+            "n_views": int(n_images),
+            "world_z_toward_camera": float(z_sign),
+        }
     )
-    meta = {
-        "spacing_mm": float(spacing),
-        "step_height_mm": float(board.step_height_mm),
-        "board_thickness_mm": float(board.board_thickness_mm),
-        "level_offset_mm": float(board.level_offset_mm),
-        "clicked_level": str(clicked_level),
-        "model_type": "polynomial3d",
-        # Image count, not the single datum view the poly fit uses: the GUI compares this
-        # with the configured number of images ("settings changed" banner).
-        "n_views": int(n_images),
-        "world_z_toward_camera": float(z_sign),
-        "geometry": geometry_meta("stepped", board, model_type="polynomial3d"),
-    }
     if figure_dir is not None:
         try:
             _write_poly3d_figure(
@@ -747,25 +465,22 @@ def _calibrate_stepped_mono_poly3d(
         camera=int(camera),
         board_type="stepped",
         camera_model=model,
-        world_frame=wf,
+        world_frame=world_frame,
         per_view_rms=[float(model.rms_px)],
         board_meta=meta,
     )
 
 
 def calibrate_stepped_mono(
-    detections: Sequence[DetectionResult],
-    fiducials: Dict[str, Sequence[float]],
-    clicked_level: str,
-    pose_levels: Sequence[str],
-    board: SteppedBoardSpec,
+    detections: Sequence[Optional[DetectionResult]],
+    board: Mapping[str, Any],
     image_size: Tuple[int, int],
     camera: int = 1,
     datum_index: int = 0,
     distortion_model: DistortionModel = DistortionModel.STANDARD,
-    geo_override: Optional[dict] = None,
     model_type: str = "pinhole",
     fix_k2: bool = False,
+    datum_clicks: Optional[Mapping[str, Any]] = None,
     images: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
     figure_prefix: str = "",
@@ -776,175 +491,90 @@ def calibrate_stepped_mono(
     ``model_type`` selects the model family. ``'pinhole'`` (default) runs the multi-view
     two-stage fit below. ``'polynomial3d'`` fits a single-view 3D cubic forward map
     (world->image) on the datum view's two planes only (the DaVis ``poly`` model); it
-    needs no extra poses and ignores everything after the datum assembly. See
-    ``camera_model.Polynomial3DModel``.
+    needs no extra poses. See ``camera_model.Polynomial3DModel``.
 
     Parameters
     ----------
-    detections : one ``DetectionResult`` per pose (from ``SteppedDetector.detect``),
-        each carrying the raw per-level dicts in ``diagnostics``.
-    fiducials : {'origin', 'x_axis', 'y_axis'} image-down pixel coords on the datum.
-    clicked_level : 'peak' | 'trough' — the face the origin fiducial click landed on.
-        This level is the world Z=0 datum plane.
-    pose_levels : per-pose label ('peak'|'trough') for level A of each pose,
-        position-aligned to ``detections``. The DATUM entry is ignored: level A's face
-        on the datum is derived here from the origin fiducial (which detector slot the
-        clicked dot belongs to) combined with ``clicked_level``. Slot a/b membership is
-        the blob-walk pass order, arbitrary per image, so a caller cannot know it —
-        only the entries for the non-datum poses are read.
-    board : board geometry.
+    detections : one detection per pose (``DotBoardDetector``), ``None`` for a pose
+        whose image could not be read. Only ``ok`` detections enter the fit; the others
+        are skipped with their reason logged. The datum must be ``ok``.
+    board : the board drawing the detections were made with (pitch, step, plate).
     image_size : (width, height) in pixels.
     camera : camera number for the record.
-    datum_index : index of the datum pose in ``detections``.
+    datum_index : index of the datum pose in ``detections``; its pose is the model's
+        ``(R, t)``.
     distortion_model : distortion model for the resulting ``CameraModel``.
-    geo_override : optional ``{'z': {...}, 'xy_offset': {...}}`` slice from
-        ``compute_z_and_offsets`` to use instead of the cam1 default. The default
-        places the clicked level at world Z=0 in this camera's own frame; stereo
-        passes the cam2 slice so cam2's levels sit at their SHARED-frame absolute Z
-        (invariant 6 — the same/transmission Z shift lands in the fitted pose, not a
-        post-hoc negation). Intrinsics are unaffected by a global Z shift (it is
-        absorbed per-pose by ``tvec``); only the datum pose's placement moves.
+    datum_clicks : the click record that anchored the datum's labels, ``None`` when the
+        board's fiducials did (recorded as the world frame's provenance).
     images : optional per-pose image list (position-aligned to ``detections``), used
-        ONLY to draw the detection-overlay + world-frame proof figures. Ignored unless
-        ``figure_dir`` is set.
+        ONLY to draw the proof figures. Ignored unless ``figure_dir`` is set.
     figure_dir : optional directory; when set, the stepped proof figures (detection
         overlays, world frame, reprojection on the fitted views, 3D boards) are written
         there. Figure failures are non-fatal.
     figure_prefix : filename prefix for the figures (``"cam1_"`` / ``"cam2_"`` in a
         stereo run; empty for mono — the empty-prefix run also gets the 3D boards plot).
-    z_toward_cam1 : whether the shared frame's +Z points toward camera 1. Mono derives
-        it from its own clicks (``z_toward_camera_from_clicks``) when ``None``; a stereo
-        run passes camera 1's value to BOTH cameras so the two records carry one
-        ``world_z_toward_camera`` convention for the W sign. Must accompany
-        ``geo_override`` (the override is already signed).
+    z_toward_cam1 : whether the board frame's +Z points toward camera 1. Mono reads it
+        from its own datum (``None``); a stereo run passes camera 1's value to BOTH
+        cameras so the two records carry one ``world_z_toward_camera`` convention for
+        the W sign.
 
     Returns
     -------
-    MonoRecord with a ``CameraModel`` (one (R,t,K,dist) covering both surfaces) and
-    the resolved ``WorldFrame``. ``board_meta`` reports ``world_z_toward_camera``
-    (+1 / -1), and for the pinhole fit the reprojection gate (``n_gated_points``,
-    ``gate_limit_px``).
+    MonoRecord with a ``CameraModel`` (one (R,t,K,dist) covering both surfaces) in the
+    board frame. ``board_meta`` reports ``world_z_toward_camera`` (+1 / -1), and for
+    the pinhole fit the reprojection gate (``n_gated_points``, ``gate_limit_px``).
+
+    Raises
+    ------
+    ValueError : no detections, a datum index out of range, a datum view that is not
+        ``ok`` or shows one level, or an unknown ``model_type``.
     """
-    if clicked_level not in ("peak", "trough"):
-        raise ValueError(
-            f"clicked_level must be 'peak' or 'trough', got {clicked_level!r}"
-        )
     n_poses = len(detections)
     if n_poses == 0:
         raise ValueError("calibrate_stepped_mono: no detections provided")
     if not (0 <= datum_index < n_poses):
         raise ValueError(f"datum_index {datum_index} out of range [0, {n_poses})")
-    if len(pose_levels) != n_poses:
+    if model_type not in ("pinhole", "polynomial3d"):
         raise ValueError(
-            f"pose_levels has length {len(pose_levels)} but there are {n_poses} poses"
+            f"model_type must be 'pinhole' or 'polynomial3d', got {model_type!r}"
         )
-    for i, lbl in enumerate(pose_levels):
-        if lbl not in ("peak", "trough"):
-            raise ValueError(f"pose_levels[{i}]={lbl!r}, expected 'peak' or 'trough'")
-
-    other_level = "trough" if clicked_level == "peak" else "peak"
-    if geo_override is not None:
-        if z_toward_cam1 is None:
-            raise ValueError(
-                "calibrate_stepped_mono: geo_override needs z_toward_cam1 (the "
-                "override is signed by the shared frame, so the sign must be stated)"
-            )
-        geo_cam = geo_override
-    else:
-        if z_toward_cam1 is None:
-            z_toward_cam1 = z_toward_camera_from_clicks(fiducials)
-        geo_cam = compute_z_and_offsets(
-            "same_side", clicked_level, clicked_level, board, z_toward_cam1
-        )["Cam1"]
+    datum = detections[datum_index]
+    if not _usable(datum):
+        raise ValueError(
+            f"cam{camera}: the datum view (pose {datum_index}) cannot anchor the board "
+            f"frame: {_why_unusable(datum)}"
+        )
+    z_toward_own = _z_toward_camera(datum, camera)
+    if z_toward_cam1 is None:
+        z_toward_cam1 = z_toward_own
     z_sign = 1.0 if z_toward_cam1 else -1.0
     logger.info(
-        f"cam{camera}: world +Z points {'toward' if z_toward_cam1 else 'away from'} "
-        f"camera 1 (from the clicked +X/+Y handedness)"
+        f"cam{camera}: board +Z points {'toward' if z_toward_own else 'away from'} "
+        f"this camera; world +Z points {'toward' if z_toward_cam1 else 'away from'} "
+        "camera 1"
     )
-    spacing = board.dot_spacing_mm
+    wf = _world_frame(datum_clicks)
 
-    # ---- Datum pose: fiducial-anchored world frame ----
-    datum = detections[datum_index]
-    lv_A, lv_B = _level_dicts(datum)
-    if lv_A is None and lv_B is None:
-        raise RuntimeError("datum pose has no detected grid level")
-
-    absolute = assign_absolute_grid_indices(fiducials, lv_A, lv_B, clicked_level, board)
-
-    missing = [
-        name for name in (clicked_level, other_level) if absolute.get(name) is None
-    ]
-    if missing:
-        raise RuntimeError(
-            f"datum pose missing {' and '.join(missing)} level(s); a stepped datum "
-            f"needs both levels to anchor the world frame. Pick a different datum "
-            f"frame or reduce board tilt."
-        )
-
-    orientation = absolute["orientation"]
-    origin_on_level = absolute.get("_origin_on_level")
-    if origin_on_level == "A":
-        datum_A_label = clicked_level
-    elif origin_on_level == "B":
-        datum_A_label = other_level
-    else:
-        raise RuntimeError(
-            "datum fiducial origin-on-level unresolved; re-run fiducial snap"
-        )
-
-    # The datum's level-A face is DERIVED, never taken from the caller: slot a/b is the
-    # blob-walk pass order and is arbitrary per image, so a caller has no way to know it.
-    # Callers that fill this entry in from clicked_level are right only when the origin
-    # dot happens to land in slot a; the derived value wins in either case.
-    resolved_levels = list(pose_levels)
-    if resolved_levels[datum_index] != datum_A_label:
-        logger.info(
-            f"cam{camera}: datum level-A face derived as {datum_A_label!r} "
-            f"(origin landed on level {origin_on_level}, clicked_level={clicked_level!r}); "
-            f"caller passed pose_levels[{datum_index}]={resolved_levels[datum_index]!r}, "
-            f"using the derived value."
-        )
-    resolved_levels[datum_index] = datum_A_label
-
-    # Datum object/image points are already in the world frame (clicked dot = origin).
-    datum_obj = []
-    datum_img = []
-    for level_name in (clicked_level, other_level):
-        data = absolute[level_name]
-        z_mm = geo_cam["z"][level_name]
-        xy_off = geo_cam["xy_offset"][level_name]
-        datum_obj.append(
-            build_object_points(data["grid_indices"], z_mm, spacing, xy_off)
-        )
-        datum_img.append(np.asarray(data["centers"], dtype=np.float32))
-    datum_obj = np.vstack(datum_obj).astype(np.float32)
-    datum_img = np.vstack(datum_img).astype(np.float32)
+    datum_obj = np.asarray(datum.board_local_points, dtype=np.float32)
+    datum_img = np.asarray(datum.image_points, dtype=np.float32)
 
     W_H = (int(image_size[0]), int(image_size[1]))
     if model_type == "polynomial3d":
         # Single datum view, two planes -> 3D cubic forward map. No multi-pose fit,
-        # no pinhole intrinsics/pose: the polynomial absorbs the clicked frame directly.
+        # no pinhole intrinsics/pose: the polynomial absorbs the board frame directly.
         return _calibrate_stepped_mono_poly3d(
             datum_obj=datum_obj,
             datum_img=datum_img,
-            fiducials=fiducials,
-            orientation=orientation,
-            clicked_level=clicked_level,
             board=board,
-            spacing=spacing,
             camera=camera,
             image_size=W_H,
-            datum=datum,
             images=images,
             datum_index=datum_index,
             figure_dir=figure_dir,
             figure_prefix=figure_prefix,
             n_images=len(detections),
             z_sign=z_sign,
-        )
-    if model_type != "pinhole":
-        raise ValueError(
-            f"model_type must be 'pinhole' or 'polynomial3d', got {model_type!r}"
+            world_frame=wf,
         )
 
     # ---- Accumulate pose views (datum first) ----
@@ -954,47 +584,18 @@ def calibrate_stepped_mono(
     # position-aligned to pose_obj_views (datum first). Used only for figure labelling.
     used_pose_indices = [datum_index]
     used_detections = [datum]
-
-    for pose_idx in range(n_poses):
+    for pose_idx, det in enumerate(detections):
         if pose_idx == datum_index:
             continue
-        det = detections[pose_idx]
-        a_pose, b_pose = _level_dicts(det)
-        if a_pose is None or b_pose is None:
+        if not _usable(det):
             logger.warning(
-                f"pose {pose_idx}: only one level detected — both required for "
-                f"per-pose labelling, skipping"
+                f"cam{camera} pose {pose_idx}: skipped, {_why_unusable(det)}"
             )
             continue
-        A_label = resolved_levels[pose_idx]
-        B_label = "trough" if A_label == "peak" else "peak"
-        obj_np, img_np, meta = _build_non_datum_pose_view(
-            a_pose,
-            b_pose,
-            geo_cam,
-            A_label,
-            B_label,
-            board,
-            orientation_override=orientation,
-        )
-        if obj_np is None:
-            continue
-        pose_obj_views.append(obj_np.astype(np.float32))
-        pose_img_views.append(img_np.astype(np.float32))
+        pose_obj_views.append(np.asarray(det.board_local_points, dtype=np.float32))
+        pose_img_views.append(np.asarray(det.image_points, dtype=np.float32))
         used_pose_indices.append(pose_idx)
         used_detections.append(det)
-        if meta and not meta.get("degraded_single_level", False):
-            cp = meta.get("consensus_pct", float("nan"))
-            if cp == cp and cp < 80.0:
-                logger.warning(
-                    f"pose {pose_idx}: stitch consensus only {cp:.0f}% — included, "
-                    f"treat with suspicion"
-                )
-
-    if len(pose_obj_views) == 0:
-        raise RuntimeError(
-            "calibrate_stepped_mono: no usable poses for the intrinsic fit"
-        )
 
     # ---- Pinhole intrinsic fit (fx == fy enforced, DaVis convention, square pixels) ----
     # >=3 poses -> multi-view Zhang init (best-conditioned). Fewer -> single-view 3D-object
@@ -1055,7 +656,6 @@ def calibrate_stepped_mono(
 
     # ---- Datum pose in the world frame (SQPNP, both levels non-coplanar) ----
     R, t = fit_pose(datum_obj, datum_img, K, dist, planar=False)
-
     cam = CameraModel(
         K=K,
         dist=dist,
@@ -1068,32 +668,18 @@ def calibrate_stepped_mono(
 
     pv = per_view_rms(pose_obj_views, pose_img_views, K, dist, rvecs, tvecs)
 
-    wf = WorldFrame(
-        mode="clicks",
-        origin_px=np.asarray(fiducials["origin"], dtype=np.float64).reshape(2),
-        x_axis_px=np.asarray(fiducials["x_axis"], dtype=np.float64).reshape(2),
-        y_axis_px=np.asarray(fiducials["y_axis"], dtype=np.float64).reshape(2),
-        swap_axes=bool(orientation["swap_axes"]),
-        col_sign=int(orientation["col_sign"]),
-        row_sign=int(orientation["row_sign"]),
-        origin_grid=np.array([0.0, 0.0]),  # clicked dot is re-anchored to grid (0,0)
-        origin_mm=np.array([0.0, 0.0]),
+    meta = _board_meta(board, "pinhole")
+    meta.update(
+        {
+            # Image count (dense detection list), not the usable pose count: the GUI
+            # compares this with the configured number of images. Usable poses are in
+            # per_view_rms.
+            "n_views": int(len(detections)),
+            "world_z_toward_camera": float(z_sign),
+            "n_gated_points": int(n_gated),
+            "gate_limit_px": float(gate_limit),
+        }
     )
-
-    meta = {
-        "spacing_mm": float(spacing),
-        "step_height_mm": float(board.step_height_mm),
-        "board_thickness_mm": float(board.board_thickness_mm),
-        "level_offset_mm": float(board.level_offset_mm),
-        "clicked_level": str(clicked_level),
-        # Image count (dense detection list), not the usable pose count: the GUI compares
-        # this with the configured number of images. Usable poses are in per_view_rms.
-        "n_views": int(len(detections)),
-        "world_z_toward_camera": float(z_sign),
-        "n_gated_points": int(n_gated),
-        "gate_limit_px": float(gate_limit),
-        "geometry": geometry_meta("stepped", board, model_type="pinhole"),
-    }
 
     # ---- Proof figures (optional; drawn while the fit arrays are live) ----
     if figure_dir is not None:
@@ -1113,7 +699,7 @@ def calibrate_stepped_mono(
                 rms=float(rms),
                 cam=cam,
                 wf=wf,
-                spacing=float(spacing),
+                spacing=float(board["pitch_mm"]),
                 datum_index=datum_index,
                 datum_detection=datum,
                 prefix=figure_prefix,
@@ -1132,63 +718,8 @@ def calibrate_stepped_mono(
 
 
 # ---------------------------------------------------------------------------
-# Stereo: same-side / transmission classification + orchestrator
+# Stereo: same-side / transmission from the detections + orchestrator
 # ---------------------------------------------------------------------------
-
-# Minimum sine of the angle between the two clicked axis vectors for the
-# handedness sign to be trustworthy. Below this the clicks are near-collinear
-# and the chirality is ambiguous, so we refuse to auto-classify.
-_CHIRALITY_MIN_SIN = 0.05
-
-
-def _click_chirality(fiducials: Dict[str, Sequence[float]]) -> float:
-    """Signed handedness of one camera's (origin, +X, +Y) fiducial clicks.
-
-    The 2D cross product of the two clicked axis vectors in image-down pixels:
-
-        chi = (x_axis - origin) x (y_axis - origin)
-
-    Its SIGN is invariant to camera roll and tilt (rotation preserves the cross
-    product; foreshortening only shrinks it) as long as the camera stays on one
-    side of the board plane. Crossing to the opposite face — a mirror — flips the
-    sign. That is exactly the same-side vs transmission distinction, read straight
-    off the clicks without touching the BFS grid (whose index ordering is not
-    physically anchored). Returns +1.0 or -1.0; raises if the clicks are
-    near-collinear (sign untrustworthy).
-    """
-    o = np.asarray(fiducials["origin"], dtype=np.float64).reshape(2)
-    vx = np.asarray(fiducials["x_axis"], dtype=np.float64).reshape(2) - o
-    vy = np.asarray(fiducials["y_axis"], dtype=np.float64).reshape(2) - o
-    nx, ny = np.linalg.norm(vx), np.linalg.norm(vy)
-    if nx < 1e-9 or ny < 1e-9:
-        raise ValueError(
-            "click chirality undefined: +X or +Y click coincides with origin"
-        )
-    cross = float(vx[0] * vy[1] - vx[1] * vy[0])
-    if abs(cross) < _CHIRALITY_MIN_SIN * nx * ny:
-        raise ValueError(
-            "click chirality ambiguous: +X and +Y clicks are near-collinear "
-            f"(sin angle {abs(cross) / (nx * ny):.3f} < {_CHIRALITY_MIN_SIN}); "
-            "pass an explicit stereo_config"
-        )
-    return 1.0 if cross > 0.0 else -1.0
-
-
-def classify_stereo_config(
-    fiducials1: Dict[str, Sequence[float]],
-    fiducials2: Dict[str, Sequence[float]],
-) -> str:
-    """Derive 'same_side' | 'transmission' from the two cameras' click handedness.
-
-    Equal click chirality => both cameras view the same face => 'same_side'.
-    Opposite chirality => the cameras view opposite faces => 'transmission'.
-    Replaces v1's fit-cam2-twice-keep-lower-RMS auto-test with one deterministic
-    geometric read (invariant 6). Raises (via ``_click_chirality``) if either
-    camera's clicks are too collinear to read a sign.
-    """
-    chi1 = _click_chirality(fiducials1)
-    chi2 = _click_chirality(fiducials2)
-    return "same_side" if chi1 == chi2 else "transmission"
 
 
 def _stereo_view_diagnostics(
@@ -1197,8 +728,8 @@ def _stereo_view_diagnostics(
 ) -> Dict[str, object]:
     """Per-camera view-diagnostics summary for board_meta (parity with the flat path).
 
-    Stepped detection lists carry ``None`` for poses that failed to detect; those are
-    dropped here so the summary covers the views that actually fed the fit.
+    Stepped detection lists carry ``None`` for poses whose image could not be read;
+    those are dropped here so the summary covers the views that were detected.
     """
     from .pipeline import view_diagnostics_summary
 
@@ -1209,15 +740,9 @@ def _stereo_view_diagnostics(
 
 
 def calibrate_stepped_stereo(
-    detections1: Sequence[DetectionResult],
-    detections2: Sequence[DetectionResult],
-    fiducials1: Dict[str, Sequence[float]],
-    fiducials2: Dict[str, Sequence[float]],
-    clicked_level1: str,
-    clicked_level2: str,
-    pose_levels1: Sequence[str],
-    pose_levels2: Sequence[str],
-    board: SteppedBoardSpec,
+    detections1: Sequence[Optional[DetectionResult]],
+    detections2: Sequence[Optional[DetectionResult]],
+    board: Mapping[str, Any],
     image_size1: Tuple[int, int],
     image_size2: Tuple[int, int],
     cam1: int = 1,
@@ -1227,49 +752,64 @@ def calibrate_stepped_stereo(
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     model_type: str = "pinhole",
     fix_k2: bool = False,
+    datum_clicks1: Optional[Mapping[str, Any]] = None,
+    datum_clicks2: Optional[Mapping[str, Any]] = None,
     images1: Optional[Sequence[np.ndarray]] = None,
     images2: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
 ) -> StereoRecord:
-    """Calibrate a stepped-board stereo pair into one shared world frame.
+    """Calibrate a stepped-board stereo pair into one shared board frame.
 
-    Each camera is calibrated with the mono machinery (``calibrate_stepped_mono``):
-    cam1 defines the shared frame with its clicked level at world Z=0; cam2 is fit
-    with its levels placed at their absolute Z in that SAME frame, via the cam2
-    slice of ``compute_z_and_offsets`` for the resolved same/transmission config.
-    The stereo relation is then composed from the two world-frame poses
-    (``compose_stereo`` — gotcha #7); no ``cv2.stereoCalibrate``, no common 3D points
-    (in transmission the cameras see different faces).
+    Each camera is calibrated with the mono machinery (``calibrate_stepped_mono``) on
+    the detector's board-frame points, so both poses are already in the one frame. The
+    stereo relation is composed from the two datum poses (``compose_stereo`` — gotcha
+    #7); no ``cv2.stereoCalibrate``, no common 3D points (in transmission the cameras
+    see different faces).
 
-    Parameters mirror ``calibrate_stepped_mono`` per camera. ``stereo_config`` is
-    'auto' (classify from click handedness — the default), 'same_side', or
-    'transmission'. ``clicked_level{1,2}`` is each camera's datum-origin face; for a
-    checkerboard board (level_offset = spacing/2) transmission requires the two
-    cameras to have clicked OPPOSITE levels at the same physical (x, y).
+    ``stereo_config`` is 'auto' (read from the detections: the two cameras see the same
+    face when the board's +Z points toward both or away from both), or 'same_side' /
+    'transmission', which must agree with the detections. ``datum_clicks{1,2}`` are the
+    click records that anchored each datum (provenance), ``images{1,2}`` + ``figure_dir``
+    are figures-only.
 
-    ``images1``/``images2`` + ``figure_dir`` are figures-only (each camera gets its
-    ``cam1_``/``cam2_`` mono proof figures, then the stereo rig + dewarp pair).
+    Returns a ``StereoRecord`` whose ``world_frame`` is camera 1's.
 
-    Returns a ``StereoRecord`` whose ``world_frame`` is cam1's clicked frame.
+    Raises
+    ------
+    ValueError : an unknown ``stereo_config``, a stated one the detections contradict,
+        or any ``calibrate_stepped_mono`` refusal.
     """
-    if stereo_config == "auto":
-        resolved_config = classify_stereo_config(fiducials1, fiducials2)
-        logger.info(f"stepped stereo: auto-classified config = {resolved_config!r}")
-    elif stereo_config in ("same_side", "transmission"):
-        resolved_config = stereo_config
-    else:
+    if stereo_config not in STEREO_CONFIGS:
         raise ValueError(
-            f"stereo_config must be 'auto', 'same_side', or 'transmission', "
+            f"stereo_config must be one of {', '.join(STEREO_CONFIGS)}, "
             f"got {stereo_config!r}"
         )
-
-    # The shared frame is cam1's clicked frame; whether its +Z points at cam1 is read
-    # from cam1's click handedness and honoured (levels placed accordingly), never
-    # assumed. Both cameras carry the same value as world_z_toward_camera.
-    z_toward_cam1 = z_toward_camera_from_clicks(fiducials1)
-    geo = compute_z_and_offsets(
-        resolved_config, clicked_level1, clicked_level2, board, z_toward_cam1
+    for cam, dets in ((cam1, detections1), (cam2, detections2)):
+        if not (0 <= datum_index < len(dets)) or not _usable(dets[datum_index]):
+            reason = (
+                _why_unusable(dets[datum_index])
+                if 0 <= datum_index < len(dets)
+                else "it is out of range"
+            )
+            raise ValueError(
+                f"cam{cam}: the datum view (pose {datum_index}) cannot anchor the board "
+                f"frame: {reason}"
+            )
+    z_toward_cam1 = _z_toward_camera(detections1[datum_index], cam1)
+    cam2_sees_cam1_face = _z_toward_camera(detections2[datum_index], cam2) == (
+        z_toward_cam1
     )
+    detected_config = "same_side" if cam2_sees_cam1_face else "transmission"
+    if stereo_config != "auto" and stereo_config != detected_config:
+        raise ValueError(
+            f"stereo_config is {stereo_config!r} in the settings, but the detections "
+            f"show a {detected_config} rig (camera {cam1} and camera {cam2} see "
+            f"{'the same face' if cam2_sees_cam1_face else 'opposite faces'} of the "
+            "board); set methods.stereo.stereo_config to auto or to the rig's "
+            "configuration"
+        )
+    resolved_config = detected_config
+    logger.info(f"stepped stereo: config = {resolved_config!r} (from the detections)")
 
     # A stereo run prefixes each camera's mono figures so they don't collide; the
     # cam-specific prefix also suppresses the per-camera 3D-boards plot (the stereo
@@ -1277,13 +817,8 @@ def calibrate_stepped_stereo(
     cam1_prefix = "cam1_" if figure_dir is not None else ""
     cam2_prefix = "cam2_" if figure_dir is not None else ""
 
-    # Cam1 defines the shared world frame (clicked level at Z=0). Its geometry is
-    # config-independent, so the mono default (== geo['Cam1']) is correct as-is.
     rec1 = calibrate_stepped_mono(
         detections=detections1,
-        fiducials=fiducials1,
-        clicked_level=clicked_level1,
-        pose_levels=pose_levels1,
         board=board,
         image_size=image_size1,
         camera=cam1,
@@ -1291,25 +826,22 @@ def calibrate_stepped_stereo(
         distortion_model=distortion_model,
         model_type=model_type,
         fix_k2=fix_k2,
+        datum_clicks=datum_clicks1,
         images=images1,
         figure_dir=figure_dir,
         figure_prefix=cam1_prefix,
         z_toward_cam1=z_toward_cam1,
     )
-    # Cam2 into the SAME frame: its levels sit at their absolute Z (geo['Cam2']).
     rec2 = calibrate_stepped_mono(
         detections=detections2,
-        fiducials=fiducials2,
-        clicked_level=clicked_level2,
-        pose_levels=pose_levels2,
         board=board,
         image_size=image_size2,
         camera=cam2,
         datum_index=datum_index,
         distortion_model=distortion_model,
-        geo_override=geo["Cam2"],
         model_type=model_type,
         fix_k2=fix_k2,
+        datum_clicks=datum_clicks2,
         images=images2,
         figure_dir=figure_dir,
         figure_prefix=cam2_prefix,
@@ -1327,22 +859,20 @@ def calibrate_stepped_stereo(
             f"stepped stereo poly3d ({resolved_config}): cam{cam1} RMS={model1.rms_px:.3f}px, "
             f"cam{cam2} RMS={model2.rms_px:.3f}px (baseline/angle n/a for polynomial)"
         )
-        meta = {
-            "spacing_mm": float(board.dot_spacing_mm),
-            "step_height_mm": float(board.step_height_mm),
-            "board_thickness_mm": float(board.board_thickness_mm),
-            "level_offset_mm": float(board.level_offset_mm),
-            "stereo_config": str(resolved_config),
-            "clicked_level1": str(clicked_level1),
-            "clicked_level2": str(clicked_level2),
-            "model_type": "polynomial3d",
-            "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
-            "z_sign_toward_cameras": camera_z_sign(model1, model2),
-            "stereo_method": "polynomial",
-            "n_stereo_views": int(min(len(rec1.per_view_rms), len(rec2.per_view_rms))),
-            "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),
-            "geometry": geometry_meta("stepped", board, model_type="polynomial3d"),
-        }
+        meta = _board_meta(board, "polynomial3d")
+        meta.update(
+            {
+                "stereo_config": str(resolved_config),
+                "model_type": "polynomial3d",
+                "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
+                "z_sign_toward_cameras": camera_z_sign(model1, model2),
+                "stereo_method": "polynomial",
+                "n_stereo_views": int(
+                    min(len(rec1.per_view_rms), len(rec2.per_view_rms))
+                ),
+                "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),
+            }
+        )
         return StereoRecord(
             cam1=int(cam1),
             cam2=int(cam2),
@@ -1376,55 +906,31 @@ def calibrate_stepped_stereo(
         f"cam{cam1} RMS={model1.rms:.3f}, cam{cam2} RMS={model2.rms:.3f}"
     )
 
-    meta = {
-        "spacing_mm": float(board.dot_spacing_mm),
-        "step_height_mm": float(board.step_height_mm),
-        "board_thickness_mm": float(board.board_thickness_mm),
-        "level_offset_mm": float(board.level_offset_mm),
-        "stereo_config": str(resolved_config),
-        "clicked_level1": str(clicked_level1),
-        "clicked_level2": str(clicked_level2),
-        "baseline_mm": baseline_mm,
-        "relative_angle_deg": relative_angle_deg,
-        "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
-        "n_gated_points1": int(rec1.board_meta["n_gated_points"]),
-        "n_gated_points2": int(rec2.board_meta["n_gated_points"]),
-        "gate_limit_px1": float(rec1.board_meta["gate_limit_px"]),
-        "gate_limit_px2": float(rec2.board_meta["gate_limit_px"]),
-        "z_sign_toward_cameras": camera_z_sign(model1, model2),
-        "stereo_method": "compose",
-        "n_stereo_views": int(min(len(rec1.per_view_rms), len(rec2.per_view_rms))),
-        "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),
-        "geometry": geometry_meta("stepped", board, model_type="pinhole"),
-    }
+    meta = _board_meta(board, "pinhole")
+    meta.update(
+        {
+            "stereo_config": str(resolved_config),
+            "baseline_mm": baseline_mm,
+            "relative_angle_deg": relative_angle_deg,
+            "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
+            "n_gated_points1": int(rec1.board_meta["n_gated_points"]),
+            "n_gated_points2": int(rec2.board_meta["n_gated_points"]),
+            "gate_limit_px1": float(rec1.board_meta["gate_limit_px"]),
+            "gate_limit_px2": float(rec2.board_meta["gate_limit_px"]),
+            "z_sign_toward_cameras": camera_z_sign(model1, model2),
+            "stereo_method": "compose",
+            "n_stereo_views": int(min(len(rec1.per_view_rms), len(rec2.per_view_rms))),
+            "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),
+        }
+    )
 
     # ---- Stereo-only rig figures (cameras-vs-board + dewarp anaglyph) ----
-    # cam1's mono figures were already written above; this adds the geometry pair.
-    # The datum board world points are recomputed via the SAME helpers the mono path
-    # uses (deterministic — not a divergent re-derivation), purely to draw the board.
+    # cam1's mono figures were already written above; this adds the geometry pair,
+    # drawn on camera 1's datum board points.
     if figure_dir is not None and images1 is not None and images2 is not None:
         from . import figures as c2figs
 
         try:
-            datum1 = detections1[datum_index]
-            lv_A, lv_B = _level_dicts(datum1)
-            absolute = assign_absolute_grid_indices(
-                fiducials1, lv_A, lv_B, clicked_level1, board
-            )
-            other1 = "trough" if clicked_level1 == "peak" else "peak"
-            geo_cam1 = geo["Cam1"]
-            board_world = np.vstack(
-                [
-                    build_object_points(
-                        absolute[lvl]["grid_indices"],
-                        geo_cam1["z"][lvl],
-                        board.dot_spacing_mm,
-                        geo_cam1["xy_offset"][lvl],
-                    )
-                    for lvl in (clicked_level1, other1)
-                    if absolute.get(lvl) is not None
-                ]
-            ).astype(np.float64)
             c2figs.write_stereo_figures(
                 figure_dir,
                 model1=model1,
@@ -1433,8 +939,10 @@ def calibrate_stepped_stereo(
                 T_stereo=T_stereo,
                 img1=images1[datum_index],
                 img2=images2[datum_index],
-                datum_board_world=board_world,
-                spacing=float(board.dot_spacing_mm),
+                datum_board_world=np.asarray(
+                    detections1[datum_index].board_local_points, dtype=np.float64
+                ),
+                spacing=float(board["pitch_mm"]),
                 cam1_num=int(cam1),
                 cam2_num=int(cam2),
             )

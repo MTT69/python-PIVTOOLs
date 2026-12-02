@@ -575,7 +575,7 @@ def geometry_meta(
 
     Makes a saved model self-describing: the geometry that produced it travels with the
     record, so neither config nor the GUI panel is needed to interpret a model. Duck-typed
-    on ``params`` (DotBoardParams / CharucoParams / SteppedParams) to avoid importing the
+    on ``params`` (DotBoardParams / CharucoParams) to avoid importing the
     detection layer into the storage layer. Every key is a valid MATLAB identifier (no
     leading ``_`` or digit) so ``_meta_to_dict`` round-trips it as a nested struct.
     """
@@ -590,11 +590,12 @@ def geometry_meta(
         g["aruco_dict"] = str(params.aruco_dict)
         g["min_corners"] = int(params.min_corners)
     elif board == "stepped":
+        drawing = params.board
         g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-        g["step_height_mm"] = float(params.step_height_mm)
-        g["board_thickness_mm"] = float(params.board_thickness_mm)
-        if getattr(params, "level_offset_mm", None) is not None:
-            g["level_offset_mm"] = float(params.level_offset_mm)
+        g["step_height_mm"] = float(drawing["step_mm"])
+        thickness = (drawing.get("plate") or {}).get("thickness_mm")
+        if thickness is not None:
+            g["board_thickness_mm"] = float(thickness)
     if model_type is not None:
         g["model_type"] = str(model_type)
     if datum_frame is not None:

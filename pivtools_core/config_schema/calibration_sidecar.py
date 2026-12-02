@@ -94,10 +94,6 @@ DISTORTION_MODELS = ("standard", "rational", "tilted")
 # and the board says which dimension.
 PLANAR_MODEL_TYPES = ("pinhole", "polynomial")
 
-# The stereo record types a stepped stereo fit can be asked for (record.STEREO_MODEL_TYPES).
-# The Stereo tab stores no model: it fits pinhole only.
-STEPPED_STEREO_MODEL_TYPES = ("pinhole", "polynomial3d")
-
 # stepped_calibrate.calibrate_stereo_stepped's stereo configurations.
 STEREO_CONFIGS = ("auto", "same_side", "transmission")
 

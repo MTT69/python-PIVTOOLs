@@ -97,9 +97,6 @@ def test_charuco_present_builds():
     [
         ({"pitch_mm": None}, "board.pitch_mm"),
         ({"step_mm": None}, "board.step_mm"),
-        # thickness only bites transmission stereo, but a silent default there
-        # corrupts the opposite-face Z — so it is required like the rest.
-        ({"thickness_mm": None}, "board.thickness_mm"),
     ],
 )
 def test_stepped_missing_geometry_raises(unset, board_key):
@@ -107,28 +104,26 @@ def test_stepped_missing_geometry_raises(unset, board_key):
         _board_params(_settings(stepped_board(**unset)), "stepped")
 
 
-def test_stepped_present_builds():
+def test_a_custom_stepped_board_is_its_drawing():
+    """Two lattices on one front side, B at the level offset (half the pitch when
+    unset), the step and the plate thickness as typed."""
     board = stepped_board(pitch_mm=15.0, step_mm=3.0, thickness_mm=14.8)
     p = _board_params(_settings(board), "stepped")
-    assert (p.dot_spacing_mm, p.step_height_mm, p.board_thickness_mm) == (
-        15.0,
-        3.0,
-        14.8,
-    )
-    # level_offset unset stays unset: the stepped board derives it (half the pitch).
-    assert p.level_offset_mm is None
+    assert p.stepped and p.dot_spacing_mm == 15.0
+    assert p.board["step_mm"] == 3.0
+    assert isinstance(_build_detector("stepped", p), DotBoardDetector)
+    assert p.board["plate"] == {"thickness_mm": 14.8}
+    levels = p.board["sides"]["front"]["levels"]
+    assert [(lv["lattice"], lv["offset_mm"]) for lv in levels] == [
+        ("A", [0.0, 0.0]),
+        ("B", [7.5, 7.5]),
+    ]
 
 
-def test_a_stepped_preset_gives_its_pitch_step_thickness_and_level_offset():
-    """The 309-15-3 drawing: 15 mm pitch, 3 mm step, 14.8 mm plate, B lattice at
-    (7.5, 7.5) mm from A."""
+def test_a_stepped_preset_gives_its_drawing_unchanged():
     p = _board_params(_settings(boards.preset_board("lavision-309-15-3")), "stepped")
-    assert (
-        p.dot_spacing_mm,
-        p.step_height_mm,
-        p.board_thickness_mm,
-        p.level_offset_mm,
-    ) == (15.0, 3.0, 14.8, 7.5)
+    assert p.board == boards.load_preset("lavision-309-15-3")
+    assert p.stepped and p.dot_spacing_mm == 15.0
 
 
 def test_a_flat_preset_gives_its_drawing_unchanged():
@@ -139,14 +134,13 @@ def test_a_flat_preset_gives_its_drawing_unchanged():
     assert p.dot_spacing_mm == 21.2
 
 
-def test_a_preset_offset_unequally_in_x_and_y_is_refused():
-    board = boards.preset_board("lavision-309-15-3")
-    for side in board["geometry"]["sides"].values():
-        for level in side["levels"]:
-            if level["lattice"] == "B":
-                level["offset_mm"] = [7.5, 5.0]
-    with pytest.raises(ValueError, match="one offset for both axes"):
-        _board_params(_settings(board), "stepped")
+def test_a_stepped_board_takes_no_geometry_from_a_request_or_a_record():
+    """A stepped dot board is a drawing too: the settings board block is its one source."""
+    settings = _settings(stepped_board())
+    with pytest.raises(ValueError, match="settings.yaml"):
+        _board_params(settings, "stepped", overrides={"step_mm": 2.0})
+    with pytest.raises(ValueError, match="a record"):
+        _board_params(settings, "stepped", sidecar={"step_height_mm": 2.0})
 
 
 def test_a_board_of_another_backend_is_refused():

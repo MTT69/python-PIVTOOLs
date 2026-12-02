@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import dataclass
-from typing import Any, Dict
+from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 
@@ -21,7 +21,7 @@ from pivtools_core.config_schema.calibration_sidecar import (
 )
 
 from .base import DetectionResult
-from .dots import OK, DotDetection, detect_dots
+from .dots import OK, REFUSED, detect_dots
 
 # The drawing of a custom board: one lattice per level, no size and no fiducials (the
 # user's three clicks fix its indices). The second level of a stepped board is the B
@@ -29,6 +29,13 @@ from .dots import OK, DotDetection, detect_dots
 CUSTOM_FIRST_LATTICE = "A"
 CUSTOM_SECOND_LATTICE = "B"
 CUSTOM_SIDE = "front"
+
+# The faces of a board drawing. The board frame's +z points out of the front face.
+FRONT_SIDE = "front"
+BACK_SIDE = "back"
+# Why a view clicked from behind is refused on a drawing with only a front side (a custom
+# board): the back's levels are not drawn, so its dots cannot be labelled.
+NO_BACK_SIDE_REASON = "a custom board has no drawn back side; use a preset, or put both cameras on the front"
 
 
 def _require(block: Dict[str, Any], key: str) -> Any:
@@ -115,24 +122,41 @@ class DotBoardParams:
         return float(self.board["pitch_mm"])
 
 
-def _board_local_points(board: Dict[str, Any], det: DotDetection) -> np.ndarray:
-    """Board-local millimetres of each labelled dot, from the drawing.
+def board_frame_points(
+    board: Mapping[str, Any],
+    side: str,
+    index: np.ndarray,
+    lattice: np.ndarray,
+    level: np.ndarray,
+) -> np.ndarray:
+    """Board-frame millimetres of labelled dots seen on one ``side`` of a drawing, (N, 3).
 
-    x, y = the dot's lattice offset + its drawing index times the pitch, in the drawing's
-    own axes (first index along x, second along y). z = 0 on the near level and
-    ``-step_mm`` on the far level, the depth convention of the stepped calibration (a
-    flat board is all z = 0). The axes are the drawing's: they are not oriented to the
-    camera here.
+    The board frame is DaVis's world frame for a LaVision plate: x = (off_x + i p) - ox p,
+    y = oy p - (off_y + j p), with p the pitch, (off_x, off_y) the dot's lattice offset and
+    (ox, oy) the drawing's ``origin_index`` ((0, 0) for a drawing without one). The
+    drawing's second index runs down the board, so y runs up it, and +z = x cross y points
+    out of the front face. The front near level is at z = 0 and its far level at -step;
+    the back near level is at -thickness and its far level at -(thickness - step). A flat
+    board is z = 0.
     """
-    if det.status != OK:
-        return np.empty((0, 3))
-    levels = board["sides"][det.info["side"]]["levels"]
-    offset = {lv["lattice"]: lv.get("offset_mm") or [0.0, 0.0] for lv in levels}
-    xy = det.index * float(board["pitch_mm"]) + np.array(
-        [offset[name] for name in det.lattice], dtype=np.float64
-    ).reshape(-1, 2)
-    z = np.where(det.level == 1, -float(board["step_mm"]), 0.0)
-    return np.column_stack([xy, z])
+    pitch = float(board["pitch_mm"])
+    step = float(board.get("step_mm") or 0.0)
+    ox, oy = (float(v) for v in board.get("origin_index") or (0, 0))
+    offsets = {
+        lv["lattice"]: np.asarray(lv.get("offset_mm") or (0.0, 0.0), dtype=np.float64)
+        for lv in board["sides"][side]["levels"]
+    }
+    off = np.array([offsets[str(name)] for name in lattice], dtype=np.float64)
+    off = off.reshape(-1, 2)
+    idx = np.asarray(index, dtype=np.float64).reshape(-1, 2)
+    lev = np.asarray(level, dtype=np.float64).reshape(-1)
+    x = off[:, 0] + idx[:, 0] * pitch - ox * pitch
+    y = oy * pitch - (off[:, 1] + idx[:, 1] * pitch)
+    if side == FRONT_SIDE:
+        z = -lev * step
+    else:
+        z = -(float(board["plate"]["thickness_mm"]) - lev * step)
+    return np.column_stack([x, y, z])
 
 
 class DotBoardDetector:
@@ -147,14 +171,33 @@ class DotBoardDetector:
         self.params = params
         self.board_type = "stepped" if params.stepped else "dotboard"
 
-    def detect(self, image: np.ndarray) -> DetectionResult:
+    def detect(
+        self, image: np.ndarray, clicks: Optional[Mapping[str, Any]] = None
+    ) -> DetectionResult:
+        """Detect one view; ``clicks`` is the user's click record for a view the board's
+        fiducials cannot label (see :mod:`~pivtools_gui.calibration.detection.dots.clicks`).
+        Clicks from behind a drawing with no back side are refused (``NO_BACK_SIDE_REASON``).
+        """
         board = self.params.board
-        det = detect_dots(image, board)
+        if (
+            clicks is not None
+            and clicks.get("side") == BACK_SIDE
+            and BACK_SIDE not in board["sides"]
+        ):
+            return self._refused(NO_BACK_SIDE_REASON)
+        det = detect_dots(image, board, None if clicks is None else dict(clicks))
+        ok = det.status == OK
         return DetectionResult(
-            success=det.status == OK,
+            success=ok,
             board_type=self.board_type,
             image_points=det.points_px,
-            board_local_points=_board_local_points(board, det),
+            board_local_points=(
+                board_frame_points(
+                    board, det.info["side"], det.index, det.lattice, det.level
+                )
+                if ok
+                else np.empty((0, 3))
+            ),
             grid_indices=det.index,
             spacing_mm=self.params.dot_spacing_mm,
             diagnostics=det.info,
@@ -163,4 +206,21 @@ class DotBoardDetector:
             lattice=det.lattice,
             level=det.level,
             anchored=det.anchored,
+        )
+
+    def _refused(self, reason: str) -> DetectionResult:
+        """A view refused before detection: no dots, ``refused`` and the reason."""
+        return DetectionResult(
+            success=False,
+            board_type=self.board_type,
+            image_points=np.empty((0, 2)),
+            board_local_points=np.empty((0, 3)),
+            grid_indices=np.empty((0, 2), dtype=np.int64),
+            spacing_mm=self.params.dot_spacing_mm,
+            diagnostics={},
+            status=REFUSED,
+            reason=reason,
+            lattice=np.empty(0, dtype="<U1"),
+            level=np.empty(0, dtype=np.int64),
+            anchored=False,
         )

@@ -74,7 +74,6 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
     detector_board,
 )
-from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
 from pivtools_gui.calibration.global_grid import (
     Anchor,
     Correspondence,
@@ -304,7 +303,7 @@ class BoardSpec:
 
 # Backends whose geometry is the board drawing in the settings ``board`` block, read
 # whole and from nowhere else (no request or record layer over it).
-DRAWING_BACKENDS = ("dotboard",)
+DRAWING_BACKENDS = ("dotboard", "stepped")
 
 DRAWING_GEOMETRY_FROM_SETTINGS = (
     "a dot board's geometry comes from the calibration source's settings.yaml (its "
@@ -351,23 +350,6 @@ def _dot_board_params_from(block: dict) -> DotBoardParams:
     return DotBoardParams(board=detector_board(block))
 
 
-def _stepped_params_from(d: dict) -> SteppedParams:
-    # dot_spacing + step_height + board_thickness are all rig geometry with no safe
-    # default: step_height sets the level Z-separation (every pose), board_thickness sets
-    # the opposite-face Z on a transmission stereo fit — a wrong value there silently
-    # corrupts cam2's world points. level_offset is genuinely derived (defaults to
-    # dot_spacing/2 in SteppedParams), so it stays optional.
-    lo = d.get("level_offset_mm")
-    return SteppedParams(
-        dot_spacing_mm=float(_require_geometry(d, "dot_spacing_mm", "pitch_mm")),
-        step_height_mm=float(_require_geometry(d, "step_height_mm", "step_mm")),
-        board_thickness_mm=float(
-            _require_geometry(d, "board_thickness_mm", "thickness_mm")
-        ),
-        level_offset_mm=None if lo is None else float(lo),
-    )
-
-
 BOARD_REGISTRY: Dict[str, BoardSpec] = {
     "charuco": BoardSpec(
         _charuco_params_from, CharucoBoardDetector, lambda p: p.square_size_mm
@@ -376,7 +358,7 @@ BOARD_REGISTRY: Dict[str, BoardSpec] = {
         _dot_board_params_from, DotBoardDetector, lambda p: p.dot_spacing_mm
     ),
     "stepped": BoardSpec(
-        _stepped_params_from, SteppedDetector, lambda p: p.dot_spacing_mm
+        _dot_board_params_from, DotBoardDetector, lambda p: p.dot_spacing_mm
     ),
 }
 
@@ -421,53 +403,10 @@ def _geometry_to_config(geo: Optional[dict]) -> dict:
     return out
 
 
-def _preset_level_offset(geometry: Dict[str, Any]) -> float:
-    """The stepped detector's level offset for a stepped preset, in mm.
-
-    The detector takes one diagonal offset of the second lattice (B) from the first
-    (A); a preset stores each front level's ``offset_mm`` pair. A preset whose B
-    lattice is not offset equally in x and y cannot be described to that detector
-    and is refused.
-    """
-    offsets = {
-        level["lattice"]: level["offset_mm"]
-        for level in geometry["sides"]["front"]["levels"]
-    }
-    dx = float(offsets["B"][0]) - float(offsets["A"][0])
-    dy = float(offsets["B"][1]) - float(offsets["A"][1])
-    if dx != dy:
-        raise ValueError(
-            f"board preset {geometry['id']!r}: its B lattice sits ({dx}, {dy}) mm from "
-            "its A lattice, and the stepped detector takes one offset for both axes"
-        )
-    return dx
-
-
 def _board_geometry(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """The settings ``board`` block in the key shape the ``params_from`` builders take.
-
-    A preset gives its pitch, and for a stepped preset its step, its plate thickness
-    (the front-to-back distance of the peak faces) and its level offset. A custom dot
-    board gives its dimensions as typed, unset ones as None (the builders name them).
-    A ChArUco board gives its squares and markers.
-    """
+    """A ChArUco settings ``board`` block in the key shape its ``params_from`` builder takes:
+    its squares and markers. Dot boards are :data:`DRAWING_BACKENDS` and never come here."""
     board = settings["board"]
-    kind = board["kind"]
-    if kind == cs.PRESET_BOARD_KIND:
-        geometry = board["geometry"]
-        out: Dict[str, Any] = {"dot_spacing_mm": geometry["pitch_mm"]}
-        if cs.board_is_stepped(settings):
-            out["step_height_mm"] = geometry["step_mm"]
-            out["board_thickness_mm"] = geometry["plate"]["thickness_mm"]
-            out["level_offset_mm"] = _preset_level_offset(geometry)
-        return out
-    if kind == cs.CUSTOM_DOT_BOARD_KIND:
-        return {
-            "dot_spacing_mm": board["pitch_mm"],
-            "step_height_mm": board["step_mm"],
-            "board_thickness_mm": board["thickness_mm"],
-            "level_offset_mm": board["level_offset_mm"],
-        }
     return {
         key: board[key]
         for key in (
