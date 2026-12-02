@@ -1,9 +1,9 @@
 """Pose-diversity diagnostic (joint.py): metrics, detectors, storage round-trip, failures.
 
-The headline test drives the production solve on a fronto-parallel synthetic and asserts, in
-one place, that the reprojection rms is low AND the pose set is flagged degenerate -- the
-exact situation the diagnostic exists for (figures/debug/
-synth3cam_fx-error_fronto-vs-tilted-standoff.png: ~1000 % fx error at 0.4 px rms).
+The diagnostic exists for fits whose reprojection rms looks healthy while the poses cannot
+fix the intrinsics (figures/debug/synth3cam_fx-error_fronto-vs-tilted-standoff.png: ~1000 %
+fx error at 0.4 px rms). The last test drives the production solve on such a
+fronto-parallel synthetic, which now fails loudly.
 """
 
 from __future__ import annotations
@@ -228,30 +228,29 @@ def test_meta_short_view_field_raises_not_truncates():
         pose_diversity_from_meta(meta)
 
 
-def test_fronto_parallel_solve_has_low_rms_and_is_degenerate():
-    """The headline: a fit the rms would call healthy, flagged in the same assertion."""
+def test_fronto_parallel_solve_raises_on_the_view_it_cannot_place():
+    """A fronto-parallel rig cannot fix the focal length, and the solve says so.
+
+    With OpenCV >= 4.14 the intrinsic fit on this rig lands a view with the board behind
+    the camera, and the pose-diversity check refuses it naming that view. Which view varies
+    from run to run (the parallel solve is not bit-reproducible), so any view is accepted.
+    Older OpenCV returned a self-consistent wrong fit (measured 2026-08-26, seed 3: fx
+    145 % off at 0.3 px rms) that only the degenerate flag exposed. That the flag fires on
+    fronto-parallel poses is pinned on hand-built poses by
+    ``test_fronto_parallel_fires_low_tilt_and_azimuth_is_nan`` and
+    ``test_degenerate_is_rig_level``.
+    """
     detections = _dataset(seed=3, fronto=True, noise_px=0.3)
     grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
-    res = run_joint(
-        detections,
-        grid,
-        SPACING,
-        datum_camera=1,
-        datum_view=0,
-        board_release="full3d",
-        image_size_by_cam=_IMG_SIZES,
-    )
-    pd = res.pose_diversity
-    assert res.rms_px < 0.5 and pd.degenerate is True, (res.rms_px, pd)
-    # The solved geometry is self-consistent and wrong (measured 2026-08-26, seed 3: fx
-    # 145 % off, standoff 1700 mm for a 700 mm truth, cam2 tilt 25 deg for a 14 deg truth,
-    # board bowed to 24 mm planarity rms), so the solved poses are NOT compared with truth.
-    # The diagnostic must fire on them as they are.
-    assert pd.flag_low_tilt[1] and pd.tilt_deg_median[1] < 5.0
-    assert not pd.flag_constant_standoff[1]
-    assert (
-        pd.board_planarity_rms_mm > 5.0
-    )  # a flat board absorbing the missing constraint
-    assert set(pd.view_rms_px) == set(res.view_poses)
-    text = format_pose_diversity(pd)
-    assert "DEGENERATE" in text and "cam1" in text
+    with pytest.raises(
+        ValueError, match=r"view \(\d+, \d+\) places the board behind the camera"
+    ):
+        run_joint(
+            detections,
+            grid,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            board_release="full3d",
+            image_size_by_cam=_IMG_SIZES,
+        )
