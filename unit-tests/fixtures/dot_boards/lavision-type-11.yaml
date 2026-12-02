@@ -1,0 +1,52 @@
+schema_version: 1
+id: lavision-type-11
+name: LaVision Type 11
+kind: stepped
+source: DaVis CalibrationPlates.xml v1.1, plate 'Type 11', group 'Legacy'
+mark: {form: dot, diameter_mm: 2.2, polarity: bright_on_dark}
+pitch_mm: 10.0
+step_mm: 2.0
+plate: {width_mm: 106.0, height_mm: 106.0, thickness_mm: 11.8}
+origin_index: [5, 5]
+davis: {IsGrooveOrientationShifted: '1', HasDiagonalPattern: '0'}
+sides:
+  front:
+    levels:
+    - lattice: A
+      nx: 11
+      ny: 11
+      offset_mm: [0.0, 0.0]
+      n_marks: 118
+      fiducials:
+      - form: triangle
+        index: [5.5, 5.0]
+      missing:
+      - [8, 10]
+      - [9, 10]
+      - [10, 10]
+    - lattice: B
+      nx: 10
+      ny: 10
+      offset_mm: [5.0, 5.0]
+      n_marks: 100
+      fiducials:
+      - form: rectangle
+        index: [4.5, 4.0]
+  back:
+    levels:
+    - lattice: B
+      nx: 10
+      ny: 10
+      offset_mm: [5.0, 5.0]
+      n_marks: 100
+      fiducials:
+      - form: rectangle
+        index: [4.5, 4.0]
+    - lattice: A
+      nx: 11
+      ny: 11
+      offset_mm: [0.0, 0.0]
+      n_marks: 121
+      fiducials:
+      - form: triangle
+        index: [5.5, 5.0]
