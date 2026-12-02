@@ -201,7 +201,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     info["fit_dropped"] = tried[-1][3]
     if best is None:
         return _refuse(
-            "no lattice whose marks the outline fit explains (a majority of fits failed in each polarity)",
+            "no lattice whose marks the mark model explains (a majority of fits failed in each polarity)",
             info,
         )
     pol = best.polarity

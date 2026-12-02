@@ -1,0 +1,26 @@
+schema_version: 1
+id: user-glass-15mm
+name: 15mm glass plate
+kind: flat
+source: DaVis CalibrationPlates.xml v1.1 in the 'john retro' folder, plate '15mm glass plate', group 'User'
+mark: {form: dot, diameter_mm: 2.0, polarity: null}
+polarity_observed: dark dots on a bright board (seen in the image, not stated by the plate file; a detector should find this itself)
+pitch_mm: 15.0
+step_mm: 0.0
+plate: {width_mm: 287.0, height_mm: 197.0, thickness_mm: 0.0}
+davis: {IsGrooveOrientationShifted: '1', HasDiagonalPattern: '0', AreColorsInverted: '0'}
+sides:
+  front:
+    levels:
+    - lattice: A
+      nx: 19
+      ny: 13
+      offset_mm: [0.0, 0.0]
+      n_marks: 247
+      fiducials:
+      - form: opencircle
+        index: [9.0, 6.0]
+      - form: opencircle
+        index: [11.0, 6.0]
+      - form: opencircle
+        index: [9.0, 5.0]

@@ -256,3 +256,12 @@ def test_clicks_missing_the_stepped_keys_are_a_caller_error():
             board,
             {"origin": (0, 0), "x_axis": (1, 0), "y_axis": (0, 1)},
         )
+
+
+def test_an_image_with_no_board_in_it_is_refused_by_name():
+    board = _board("lavision-qr7-560-21.2")
+    rng = np.random.default_rng(7)
+    img = rng.integers(400, 600, size=(600, 800)).astype(np.uint16)
+    det = detect_dots(img, board)
+    assert (det.status, det.reason) == ("refused", "no lattice of marks was found")
+    assert len(det.points_px) == 0
