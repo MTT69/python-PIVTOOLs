@@ -381,17 +381,17 @@ def test_stepped_transmission_back_face_matches_calibrator_model(tmp_path):
 
     The cameras sit on the -z side of the front face, so the back face is the
     front set translated by +(T - step): the lattice behind the front peaks sits
-    at z = T - step (camera 2's pockets, 'trough') and the lattice behind the
-    front troughs at z = T (the back outer plane, 'peak'). The front peak plane
-    and the back outer plane are T apart, and the z values are exactly the
-    production ``compute_z_and_offsets`` transmission model with
-    ``z_toward_cam1=False`` (cam 1 clicks the z = 0 peak, cam 2 the pocket dot
-    straight through the plate, its 'trough'). The rig is untouched: thickness
+    at z = T - step (camera 2's pockets, its far level) and the lattice behind the
+    front troughs at z = T (the back outer plane, its near level). The front peak
+    plane and the back outer plane are T apart. In the calibrator's board frame,
+    whose +z points out of the front face (the generator's -z), those are the back
+    side's heights of the 309-15-3 drawing (same pitch, step and thickness): near
+    level (B) at -T, far level (A) at -(T - step). The rig is untouched: thickness
     moves dots, not cameras, so R_stereo / T_stereo and every pose are bitwise
     equal to the zero-thickness (T = step) set, and cam 1 does not change at all.
     """
-    from pivtools_gui.calibration.detection.stepped_levels import SteppedBoardSpec
-    from pivtools_gui.calibration.stepped_calibrate import compute_z_and_offsets
+    from pivtools_gui.calibration.boards import load_preset
+    from pivtools_gui.calibration.stepped_calibrate import _board_points_mm
 
     step = gstep.STEPPED_STEP_MM
     thick = gstep.STEPPED_THICKNESS_MM
@@ -405,21 +405,20 @@ def test_stepped_transmission_back_face_matches_calibrator_model(tmp_path):
     # T = front peak plane (z = 0) to the back face's outermost plane (z = T).
     assert np.isclose(back[n_peak:, 2].max() - front[:n_peak, 2].min(), thick)
 
-    geo = compute_z_and_offsets(
-        "transmission",
-        "peak",
-        "trough",
-        SteppedBoardSpec(
-            dot_spacing_mm=float(gt["spacing_mm"]),
-            step_height_mm=step,
-            board_thickness_mm=thick,
-        ),
-        z_toward_cam1=False,
+    drawing = load_preset("lavision-309-15-3")
+    assert (drawing["pitch_mm"], drawing["step_mm"]) == (float(gt["spacing_mm"]), step)
+    assert drawing["plate"]["thickness_mm"] == thick
+    origin = np.zeros((1, 2), int)
+    near, far = (
+        _board_points_mm(drawing, "back", origin, np.array([lat]), np.array([lvl]))[
+            0, 2
+        ]
+        for lat, lvl in (("B", 0), ("A", 1))
     )
-    assert np.allclose(front[:n_peak, 2], geo["Cam1"]["z"]["peak"])
-    assert np.allclose(front[n_peak:, 2], geo["Cam1"]["z"]["trough"])
-    assert np.allclose(back[:n_peak, 2], geo["Cam2"]["z"]["trough"])  # datum lattice
-    assert np.allclose(back[n_peak:, 2], geo["Cam2"]["z"]["peak"])
+    assert np.allclose(-front[:n_peak, 2], 0.0)
+    assert np.allclose(-front[n_peak:, 2], -step)
+    assert np.allclose(-back[:n_peak, 2], far)  # behind the front peaks: the pockets
+    assert np.allclose(-back[n_peak:, 2], near)  # behind the front troughs: outer plane
 
     for k in RIG_KEYS:
         assert np.array_equal(gt[k], thin_gt[k]), k
