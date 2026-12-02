@@ -29,8 +29,9 @@ SQUARE_M = 0.030
 MARKER_RATIO = 0.5
 
 # Mean offset of measured corners from the analytic truth. The old generator, which
-# took its source points from CharucoDetector, was off by 0.47 px; OpenCV 4.12's
-# detector by +0.5 px. On the frontal canvas cornerSubPix is exact (0.0000 px).
+# took its source points from CharucoDetector and mapped output pixels to the canvas as
+# x * 4, was off by (-0.376, -0.376) px on OpenCV 4.14; OpenCV 4.12's detector added
+# +0.5 px. On the frontal canvas cornerSubPix is exact (0.0000 px).
 CORNER_TOL_PX = 0.02
 # Bound on any single corner of a warped render: cornerSubPix scatters by up to
 # 0.12 px on these hard-edged corners (median 0.05 px) at every oversample from 2 to
