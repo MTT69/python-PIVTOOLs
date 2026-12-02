@@ -308,3 +308,68 @@ def test_the_detector_is_told_the_y_click_runs_up_the_drawing(custom_front):
         "y_axis": request["y_axis"]["px"],
         "y_axis_along": "-j",
     }
+
+
+# ---------------------------------------------------------------------------
+# A detect path applies the stored records
+# ---------------------------------------------------------------------------
+
+
+def _views(board, r, frames):
+    """Base detections of ``frames`` (all the same render), as a detect path makes them."""
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardDetector,
+        DotBoardParams,
+    )
+
+    det = DotBoardDetector(DotBoardParams(board)).detect(r.image)
+    return [det for _ in frames]
+
+
+def test_a_view_that_needs_clicks_is_relabelled_from_its_stored_record(custom_front):
+    board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 9), (8, 9), (3, 4)), False)
+    record = CR.clicked_record(request, CR.detect_clicked(r.image, board, request))
+    frames = [1, 2]
+    dets = _views(board, r, frames)
+    assert [d.status for d in dets] == ["needs_clicks", "needs_clicks"]
+
+    out = CR.apply_clicks(dets, frames, {2: record}, lambda f: r.image, board)
+
+    assert out[0] is dets[0]
+    assert out[1].status == OK, out[1].reason
+    _assert_positions(out[1], r, board, "front", (3, 9))
+
+
+def test_a_stored_click_that_now_lands_on_another_dot_refuses_the_view(custom_front):
+    board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 9), (8, 9), (3, 4)), False)
+    record = CR.clicked_record(request, CR.detect_clicked(r.image, board, request))
+    record["y_axis"]["index"] = [0, -4]
+    out = CR.apply_clicks(
+        _views(board, r, [1]), [1], {1: record}, lambda f: r.image, board
+    )
+    assert (out[0].status, out[0].reason) == (
+        "refused",
+        "the +Y click now lands on a different dot; re-click",
+    )
+    assert len(out[0].image_points) == 0
+
+
+def test_a_view_the_fiducials_label_keeps_its_detection():
+    board = load_preset("lavision-qr7-560-21.2")
+    r = render_board(board, size=(1600, 1200), bright=False, seed=1)
+    dets = _views(board, r, [1])
+    assert dets[0].status == OK
+    request = CR.check_click_request(_request(r, (10, 7), (12, 7), (10, 5)), False)
+    record = {
+        **{
+            role: {**request[role], "index": [0, 0], "lattice": "A", "level": 0}
+            for role in CR.CLICK_ROLES
+        },
+        "origin_mm": None,
+    }
+    out = CR.apply_clicks(
+        dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+    )
+    assert out[0] is dets[0]

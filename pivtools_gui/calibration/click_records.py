@@ -28,7 +28,7 @@ the same shape, with each role carrying the label of the dot it snapped to:
 from __future__ import annotations
 
 import copy
-from typing import Any, Mapping, Optional
+from typing import Any, Callable, List, Mapping, Optional, Sequence
 
 import numpy as np
 
@@ -39,6 +39,7 @@ from .detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
 )
+from .detection.dots import NEEDS_CLICKS, REFUSED
 from .detection.dots.fiducials import is_number
 
 CLICK_ROLES = ("origin", "x_axis", "y_axis")
@@ -237,6 +238,61 @@ def check_stored_record(record: Any) -> dict:
         raise ValueError("the click record has no origin_mm")
     om = record["origin_mm"]
     out["origin_mm"] = None if om is None else _px(om, "origin_mm")
+    return out
+
+
+def request_from_record(record: Mapping[str, Any], board: Mapping[str, Any]) -> dict:
+    """The click request a stored record was made from: its pixels, the origin's level on a
+    stepped board, and its ``origin_mm``."""
+    out = {role: {"px": list(record[role]["px"])} for role in CLICK_ROLES}
+    if board["kind"] == "stepped":
+        out["origin"]["level"] = int(record["origin"]["level"])
+    out["origin_mm"] = record["origin_mm"]
+    return out
+
+
+def _refused(board: Mapping[str, Any], reason: str) -> DetectionResult:
+    """A view the stored clicks cannot label: refused, no dots, ``reason`` naming the click."""
+    return DetectionResult(
+        success=False,
+        board_type="stepped" if board["kind"] == "stepped" else "dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        status=REFUSED,
+        reason=reason,
+    )
+
+
+def apply_clicks(
+    detections: Sequence[DetectionResult],
+    frames: Sequence[int],
+    records: Mapping[int, Mapping[str, Any]],
+    load_image: Callable[[int], np.ndarray],
+    board: Mapping[str, Any],
+) -> List[DetectionResult]:
+    """One camera's detections with each view that needs clicks labelled from its stored record.
+
+    ``detections[n]`` is the view of frame ``frames[n]``; ``records`` maps a frame to its
+    stored click record. A view that needs clicks and has a record is detected again from
+    its clicks (``load_image(frame)`` gives its image), and the labels its clicks land on
+    must be the stored ones: a view whose click now lands on another dot is refused, naming
+    the click. Every other view is returned as it is (a labelled view's record serves its
+    frame, not its labels).
+    """
+    out = list(detections)
+    for n, frame in enumerate(frames):
+        record = records.get(int(frame))
+        if record is None or out[n].status != NEEDS_CLICKS:
+            continue
+        request = request_from_record(record, board)
+        try:
+            det = detect_clicked(load_image(int(frame)), board, request)
+            fresh = clicked_record(request, det)
+        except ClicksRefused as exc:
+            out[n] = _refused(board, str(exc))
+            continue
+        refusal = relabel_refusal(record, fresh)
+        out[n] = det if refusal is None else _refused(board, refusal)
     return out
 
 
