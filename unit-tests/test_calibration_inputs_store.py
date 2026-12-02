@@ -511,3 +511,86 @@ def test_update_inputs_sees_none_without_sidecar_and_returns_written(tmp_path):
     assert seen == [None]
     assert isinstance(written, INP.InputsRecord)
     assert written.detection_stamp == load_inputs(tmp_path).detection_stamp
+
+
+# ---------------------------------------------------------------------------
+# Click records, one per (camera, view)
+# ---------------------------------------------------------------------------
+
+
+def _click_record(dx: float = 0.0) -> dict:
+    return {
+        "origin": {
+            "px": [10.0 + dx, 20.0],
+            "index": [0, 0],
+            "lattice": "A",
+            "level": 0,
+        },
+        "x_axis": {
+            "px": [60.0 + dx, 20.0],
+            "index": [5, 0],
+            "lattice": "A",
+            "level": 0,
+        },
+        "y_axis": {
+            "px": [10.0 + dx, -30.0],
+            "index": [0, -5],
+            "lattice": "A",
+            "level": 0,
+        },
+        "origin_mm": [12.5, -3.0],
+    }
+
+
+def test_click_records_round_trip_per_camera_and_view(tmp_path):
+    clicks = {
+        1: {3: _click_record()},
+        2: {1: _click_record(5.0), 4: _click_record(7.0)},
+    }
+    save_inputs(tmp_path, path_type="stereo", board_type="dotboard", clicks=clicks)
+    assert load_inputs(tmp_path).clicks == clicks
+
+
+def test_a_sidecar_without_clicks_reads_back_an_empty_map(tmp_path):
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_good_detection(charuco=False)]},
+    )
+    assert load_inputs(tmp_path).clicks == {}
+
+
+def test_a_detections_write_keeps_the_clicks(tmp_path):
+    """Clicks are pixel positions on the images: a re-detection keeps them, and the re-detected labels are checked
+    against them by the caller."""
+    clicks = {1: {2: _click_record()}}
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard", clicks=clicks)
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_good_detection(charuco=False)]},
+    )
+    assert load_inputs(tmp_path).clicks == clicks
+
+
+@pytest.mark.parametrize(
+    "damage, field",
+    [
+        (lambda r: r.pop("x_axis"), "x_axis"),
+        (lambda r: r["origin"].pop("index"), "origin.index"),
+        (lambda r: r["y_axis"].update(px=[1.0]), "y_axis.px"),
+        (lambda r: r.pop("origin_mm"), "origin_mm"),
+        (lambda r: r["x_axis"].pop("lattice"), "x_axis.lattice"),
+    ],
+)
+def test_a_damaged_click_record_is_refused_naming_its_view_and_field(
+    tmp_path, damage, field
+):
+    record = _click_record()
+    damage(record)
+    with pytest.raises(ValueError, match=rf"camera 1 view 3: .*{re.escape(field)}"):
+        save_inputs(
+            tmp_path, path_type="mono", board_type="dotboard", clicks={1: {3: record}}
+        )

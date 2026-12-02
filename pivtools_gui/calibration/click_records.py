@@ -189,6 +189,57 @@ def clicked_record(request: Mapping[str, Any], detection: DetectionResult) -> di
     return out
 
 
+def check_stored_record(record: Any) -> dict:
+    """A stored click record as plain lists; ``ValueError`` naming the first malformed field.
+
+    Each role holds ``px`` (two numbers), ``index`` (two integers), ``lattice`` (a string,
+    or None on a board without lattices) and ``level`` (an integer, or None); ``origin_mm``
+    is two numbers or None.
+    """
+    if not isinstance(record, Mapping):
+        raise ValueError(
+            f"a click record must be a mapping, got {type(record).__name__}"
+        )
+    out: dict = {}
+    for role in CLICK_ROLES:
+        entry = record.get(role)
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"the click record has no {role}")
+        index = entry.get("index")
+        if not (
+            isinstance(index, (list, tuple))
+            and len(index) == 2
+            and all(
+                isinstance(v, (int, np.integer)) and not isinstance(v, bool)
+                for v in index
+            )
+        ):
+            raise ValueError(f"{role}.index must be two integers, got {index!r}")
+        absent = [k for k in ("lattice", "level") if k not in entry]
+        if absent:
+            raise ValueError(
+                f"{role}.{absent[0]} is missing (null on a board without it)"
+            )
+        lattice, level = entry["lattice"], entry["level"]
+        if lattice is not None and not isinstance(lattice, str):
+            raise ValueError(
+                f"{role}.lattice must be a string or null, got {lattice!r}"
+            )
+        if level is not None and not isinstance(level, (int, np.integer)):
+            raise ValueError(f"{role}.level must be an integer or null, got {level!r}")
+        out[role] = {
+            "px": _px(entry.get("px"), f"{role}.px"),
+            "index": [int(v) for v in index],
+            "lattice": lattice,
+            "level": None if level is None else int(level),
+        }
+    if "origin_mm" not in record:
+        raise ValueError("the click record has no origin_mm")
+    om = record["origin_mm"]
+    out["origin_mm"] = None if om is None else _px(om, "origin_mm")
+    return out
+
+
 def relabel_refusal(
     stored: Mapping[str, Any], fresh: Mapping[str, Any]
 ) -> Optional[str]:

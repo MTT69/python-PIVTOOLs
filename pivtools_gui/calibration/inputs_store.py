@@ -11,7 +11,11 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     schema_version     int
     path_type          'joint' | 'mono' | 'stereo' | 'stepped'
     board_type         'dotboard' | 'charuco' | 'stepped'
-    coords_json        JSON string of the path-specific clicked inputs (None -> "null")
+    coords_json        JSON string of the path-specific inputs (the joint grid spec, the
+                       stepped sequence descriptor; None -> "null")
+    clicks_json        JSON string {"<camera>": {"<view>": click record}}: the user's
+                       world-frame clicks on each view, each with the label of the dot it
+                       names (``click_records.check_stored_record``); "{}" when none
     board_params_json  JSON string of the board geometry (None -> "null")
     det_key            parameter key of the stored detections ('' if not keyed)
     det_count          number of (camera, view) detections stored
@@ -49,6 +53,7 @@ from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
 
+from .click_records import check_stored_record
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
@@ -120,6 +125,9 @@ class InputsRecord:
     path_type: str
     board_type: str
     coords: Optional[Dict[str, Any]] = None
+    # {camera: {view: click record}}: the clicks of each (camera, view), views numbered as
+    # the frames the routes load.
+    clicks: Dict[int, Dict[int, Dict[str, Any]]] = field(default_factory=dict)
     detections: Optional[Dict[int, List[DetectionResult]]] = None
     image_size_by_cam: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # Board geometry (the ``record.geometry_meta`` dict) that produced the detections, so a model
@@ -397,6 +405,26 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
 # ---------------------------------------------------------------------------
 
 
+def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
+    """``{camera: {view: record}}`` with integer keys and checked records; ``ValueError``
+    naming the camera, view and field of the first malformed record."""
+    if not isinstance(clicks, dict):
+        raise ValueError(f"clicks must be a mapping of camera to views, got {clicks!r}")
+    out: Dict[int, Dict[int, Dict[str, Any]]] = {}
+    for cam, views in clicks.items():
+        if not isinstance(views, dict):
+            raise ValueError(
+                f"clicks of camera {cam} must be a mapping of view to record"
+            )
+        for view, record in views.items():
+            try:
+                checked = check_stored_record(record)
+            except ValueError as exc:
+                raise ValueError(f"clicks of camera {cam} view {view}: {exc}") from exc
+            out.setdefault(int(cam), {})[int(view)] = checked
+    return out
+
+
 def _check_version(mat: Dict[str, Any], path: Path) -> None:
     """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
     if "schema_version" not in mat:
@@ -440,6 +468,11 @@ def load_inputs(model_dir) -> InputsRecord:
         _str_field(_require(mat, "board_params_json", path), "board_params_json"),
         "board_params_json",
     )
+    clicks = _checked_clicks(
+        _loads_field(
+            _str_field(_require(mat, "clicks_json", path), "clicks_json"), "clicks_json"
+        )
+    )
 
     # ``detections`` is written exactly when det_count > 0; det_count == 0 -> None.
     detections: Optional[Dict[int, List[DetectionResult]]] = None
@@ -467,6 +500,7 @@ def load_inputs(model_dir) -> InputsRecord:
         path_type=_str_field(_require(mat, "path_type", path), "path_type"),
         board_type=_str_field(_require(mat, "board_type", path), "board_type"),
         coords=coords,
+        clicks=clicks,
         detections=detections,
         image_size_by_cam=image_size,
         # Both always written; '' (not keyed / never detected) is legitimate.
@@ -509,6 +543,7 @@ def save_inputs(
     path_type: str,
     board_type: str,
     coords: Any = _UNSET,
+    clicks: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -534,6 +569,7 @@ def save_inputs(
             path_type=path_type,
             board_type=board_type,
             coords=coords,
+            clicks=clicks,
             detections=detections,
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
@@ -572,6 +608,7 @@ def _write_merged(
     path_type: str,
     board_type: str,
     coords: Any = _UNSET,
+    clicks: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -579,6 +616,11 @@ def _write_merged(
 ) -> Tuple[Path, InputsRecord]:
     """Merge the given fields over ``prev`` and write atomically. Caller holds ``_write_lock``."""
     fin_coords = coords if coords is not _UNSET else (prev.coords if prev else None)
+    fin_clicks = (
+        _checked_clicks(clicks)
+        if clicks is not _UNSET
+        else (prev.clicks if prev else {})
+    )
     fin_dets = (
         detections if detections is not _UNSET else (prev.detections if prev else None)
     )
@@ -604,6 +646,12 @@ def _write_merged(
         "path_type": str(path_type),
         "board_type": str(board_type),
         "coords_json": _dumps(fin_coords),  # None -> "null"
+        "clicks_json": _dumps(
+            {
+                str(c): {str(v): r for v, r in views.items()}
+                for c, views in fin_clicks.items()
+            }
+        ),
         "board_params_json": _dumps(fin_params),  # None -> "null"
         "det_key": str(fin_key or ""),
         "detection_stamp": str(fin_stamp),
@@ -635,6 +683,7 @@ def _write_merged(
         path_type=str(path_type),
         board_type=str(board_type),
         coords=fin_coords,
+        clicks=fin_clicks,
         detections=fin_dets,
         image_size_by_cam=dict(fin_sizes or {}),
         board_params=fin_params,
