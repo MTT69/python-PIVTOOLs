@@ -1116,7 +1116,6 @@ def calibrate_stepped_mono(
                 spacing=float(spacing),
                 datum_index=datum_index,
                 datum_detection=datum,
-                pose_levels=list(resolved_levels),
                 prefix=figure_prefix,
             )
         except Exception:  # figures never abort the fit

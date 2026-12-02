@@ -26,6 +26,7 @@ from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, a
 from pivtools_gui.calibration.camera_model import PolynomialModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.pipeline import view_outcomes
 from pivtools_gui.calibration.record import (
     format_excluded_views,
     load_joint,
@@ -194,12 +195,19 @@ def _drop_anchor(spec, cam: int, view: int):
     return spec
 
 
+CLICK_REASON = (
+    "fiducials not found: click the origin, a dot along +x and a dot along +y"
+)
+
+
 def _failed_dotboard() -> DetectionResult:
     return DetectionResult(
         success=False,
         board_type="dotboard",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        status="needs_clicks",
+        reason=CLICK_REASON,
     )
 
 
@@ -240,6 +248,11 @@ def test_dotboard_joint_reports_excluded_view(tmp_path, detected):
     assert parse_excluded_views(jr.board_meta["excluded_views"]) == [
         (_DROP_CAM, _DROP_VIEW + 1)
     ]
+    # the record says why each view of each camera was or was not usable
+    outcomes = view_outcomes(jr.board_meta["view_diagnostics"][f"cam{_DROP_CAM}"])
+    expected = ("ok", "") if detected else ("needs_clicks", CLICK_REASON)
+    assert outcomes[_DROP_VIEW] == expected
+    assert sorted(jr.board_meta["view_diagnostics"]) == [f"cam{c}" for c in cams]
 
 
 def test_dotboard_joint_polynomial_excluded_view_is_per_camera(tmp_path):
@@ -266,8 +279,35 @@ def test_dotboard_joint_polynomial_excluded_view_is_per_camera(tmp_path):
 
     assert res.excluded_views == [(_DROP_CAM, _DROP_VIEW + 1)]
     for cam, p in zip(res.cameras, res.paths, strict=True):
-        stored = parse_excluded_views(load_mono(p).board_meta["excluded_views"])
+        meta = load_mono(p).board_meta
+        stored = parse_excluded_views(meta["excluded_views"])
         assert stored == ([(_DROP_CAM, _DROP_VIEW + 1)] if cam == _DROP_CAM else [])
+        status = [st for st, _ in view_outcomes(meta["view_diagnostics"])]
+        assert status[_DROP_VIEW] == ("needs_clicks" if cam == _DROP_CAM else "ok")
+
+
+def test_a_camera_with_no_usable_view_is_refused_naming_each_views_reason(tmp_path):
+    detections, _truth, pixel_of = _make_dataset(0)
+    detections[2] = [_failed_dotboard() for _ in detections[2]]
+    with pytest.raises(ValueError) as info:
+        run_joint_from_spec(
+            detections,
+            _image_size_by_cam(detections),
+            source=tmp_path,
+            board="dotboard",
+            model_type="pinhole",
+            spacing_mm=SPACING,
+            dt=1.0,
+            datum_camera=1,
+            datum_view=0,
+            spec=_spec(pixel_of),
+            cameras=sorted(detections),
+            n_views=_N_VIEWS,
+        )
+    msg = str(info.value)
+    assert "camera 2" in msg
+    assert f"view 1 needs_clicks: {CLICK_REASON}" in msg
+    assert f"view {_N_VIEWS} needs_clicks" in msg
 
 
 @pytest.mark.parametrize("views", [[], [(2, 5)], [(2, 5), (3, 1)], [(10, 12)]], ids=str)

@@ -14,7 +14,7 @@ import hashlib
 
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.detection import charuco as CH
-from pivtools_gui.calibration.detection.grid_detection import DETECTOR_VERSION
+from pivtools_gui.calibration.detection.dots import DETECTOR_VERSION
 
 _FMT = "calib%05d.tif"
 _TYPE = "standard"

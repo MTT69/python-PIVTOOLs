@@ -575,14 +575,13 @@ def geometry_meta(
 
     Makes a saved model self-describing: the geometry that produced it travels with the
     record, so neither config nor the GUI panel is needed to interpret a model. Duck-typed
-    on ``params`` (DotboardParams / CharucoParams / SteppedParams) to avoid importing the
+    on ``params`` (DotBoardParams / CharucoParams / SteppedParams) to avoid importing the
     detection layer into the storage layer. Every key is a valid MATLAB identifier (no
     leading ``_`` or digit) so ``_meta_to_dict`` round-trips it as a nested struct.
     """
     g: Dict[str, Any] = {"board_type": str(board)}
     if board == "dotboard":
         g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-        g["k_neighbors"] = int(getattr(params, "k_neighbors", 9))
     elif board == "charuco":
         g["squares_h"] = int(params.squares_h)
         g["squares_v"] = int(params.squares_v)

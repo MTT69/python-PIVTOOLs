@@ -69,7 +69,11 @@ from pivtools_gui.calibration.detection.charuco import (
     CharucoBoardDetector,
     CharucoParams,
 )
-from pivtools_gui.calibration.detection.dotboard import DotboardDetector, DotboardParams
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    DotBoardParams,
+    detector_board,
+)
 from pivtools_gui.calibration.detection.stepped import SteppedDetector, SteppedParams
 from pivtools_gui.calibration.global_grid import (
     Anchor,
@@ -81,7 +85,10 @@ from pivtools_gui.calibration.inputs_store import (
     save_inputs,
     try_load_inputs,
 )
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import (
+    run_joint_from_spec,
+    view_outcome_text,
+)
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
 
@@ -288,9 +295,21 @@ def _generate_dt_cli(args, source: Path) -> float:
 
 @dataclass(frozen=True)
 class BoardSpec:
-    params_from: Callable[[dict], object]  # merged config dict -> Params dataclass
+    # merged geometry dict -> Params dataclass; for a DRAWING_BACKENDS board, the
+    # settings ``board`` block -> Params
+    params_from: Callable[[dict], object]
     detector_cls: type  # detector constructed from the Params
     spacing_mm: Callable[[object], float]  # physical feature spacing in mm
+
+
+# Backends whose geometry is the board drawing in the settings ``board`` block, read
+# whole and from nowhere else (no request or record layer over it).
+DRAWING_BACKENDS = ("dotboard",)
+
+DRAWING_GEOMETRY_FROM_SETTINGS = (
+    "a dot board's geometry comes from the calibration source's settings.yaml (its "
+    "board block) only; this call also passed board geometry from {where}"
+)
 
 
 def _require_geometry(d: dict, key: str, board_key: str):
@@ -328,11 +347,8 @@ def _charuco_params_from(d: dict) -> CharucoParams:
     )
 
 
-def _dotboard_params_from(d: dict) -> DotboardParams:
-    return DotboardParams(
-        dot_spacing_mm=float(_require_geometry(d, "dot_spacing_mm", "pitch_mm")),
-        k_neighbors=int(d["k_neighbors"]),
-    )
+def _dot_board_params_from(block: dict) -> DotBoardParams:
+    return DotBoardParams(board=detector_board(block))
 
 
 def _stepped_params_from(d: dict) -> SteppedParams:
@@ -357,7 +373,7 @@ BOARD_REGISTRY: Dict[str, BoardSpec] = {
         _charuco_params_from, CharucoBoardDetector, lambda p: p.square_size_mm
     ),
     "dotboard": BoardSpec(
-        _dotboard_params_from, DotboardDetector, lambda p: p.dot_spacing_mm
+        _dot_board_params_from, DotBoardDetector, lambda p: p.dot_spacing_mm
     ),
     "stepped": BoardSpec(
         _stepped_params_from, SteppedDetector, lambda p: p.dot_spacing_mm
@@ -470,21 +486,27 @@ def _board_params(
     overrides: Optional[dict] = None,
     sidecar: Optional[dict] = None,
 ):
-    """Build board params for a calibration run, source order ``overrides`` > ``sidecar`` > settings.
+    """Build board params for a calibration run.
 
-    ``settings`` is the source's whole settings dict: its ``board`` block gives the
-    geometry and ``methods.<board>`` the detector knobs (``k_neighbors``,
-    ``min_corners``). ``board`` is the backend the caller resolved; a settings board
-    of another backend is refused, so a detector never reads another board's
-    geometry. ``overrides`` are per-call values (the GUI panel / CLI geometry args)
-    and win; they are NOT persisted, so detection stays a pure function of its
-    inputs. ``sidecar`` is the geometry recovered from an existing model's sidecar
+    ``settings`` is the source's whole settings dict. ``board`` is the backend the
+    caller resolved; a settings board of another backend is refused, so a detector
+    never reads another board's geometry.
+
+    A dot board (:data:`DRAWING_BACKENDS`) is its drawing, built from the settings
+    ``board`` block alone; ``overrides`` or ``sidecar`` passed for it are refused.
+
+    Other boards, source order ``overrides`` > ``sidecar`` > settings: the ``board``
+    block gives the geometry and ``methods.<board>`` the detector knobs
+    (``min_corners``). ``overrides`` are per-call values (the CLI geometry args) and
+    win; they are NOT persisted, so detection stays a pure function of its inputs.
+    ``sidecar`` is the geometry recovered from an existing model's sidecar
     (``record.geometry_meta`` shape) so a re-run reads the geometry that produced the
     model. None values in either layer are skipped.
 
     Raises:
         CalibrationSettingsError: The settings have no board.
-        ValueError: The settings board is another backend's, or geometry is missing.
+        ValueError: The settings board is another backend's, geometry is missing, or
+            a dot board was passed geometry from outside the settings.
     """
     backend = cs.board_backend(settings)
     if backend != board:
@@ -492,6 +514,17 @@ def _board_params(
             f"the calibration board in the source's settings.yaml is a {backend} "
             f"board, and this run calibrates a {board} board"
         )
+    if board in DRAWING_BACKENDS:
+        layers = [
+            name
+            for name, layer in (("the request", overrides), ("a record", sidecar))
+            if layer
+        ]
+        if layers:
+            raise ValueError(
+                DRAWING_GEOMETRY_FROM_SETTINGS.format(where=" and ".join(layers))
+            )
+        return _board_spec(board).params_from(settings["board"])
     merged = _board_geometry(settings)
     merged.update(settings["methods"].get(board) or {})
     if sidecar:
@@ -1215,7 +1248,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
         settings,
         board,
         overrides=_geometry_overrides(args),
-        sidecar=(side.board_params if side else None),
+        sidecar=(side.board_params if side and board not in DRAWING_BACKENDS else None),
     )
     spacing = _spacing_mm(board, params)
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
@@ -1252,20 +1285,23 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # on ChArUco) and the solve uses the views that detected. Only a camera with NO successful view
     # is fatal (almost always a wrong path/format); report the dropped frames so they are not silent.
     failed = [
-        (cam, v)
+        f"camera {cam} view {v + 1} {d.status}: {d.reason}"
         for cam in cameras
         for v, d in enumerate(detections[cam])
         if not d.success
     ]
     if failed:
         print(
-            f"[calibration] joint: dropping {len(failed)} undetected view(s): {failed}"
+            f"[calibration] joint: dropping {len(failed)} view(s) that are not usable: "
+            + "; ".join(failed)
         )
     blank = [cam for cam in cameras if not any(d.success for d in detections[cam])]
     if blank:
         raise SystemExit(
-            f"detect-joint: camera(s) {blank} detected no calibration target in any image — "
-            f"check the image path, format and board parameters"
+            "detect-joint: no usable view of the calibration target — "
+            + "; ".join(
+                f"camera {cam}: {view_outcome_text(detections[cam])}" for cam in blank
+            )
         )
 
     # Persist the detections into the sidecar (merging, so saved coords are untouched) so a

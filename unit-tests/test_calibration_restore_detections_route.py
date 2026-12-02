@@ -26,9 +26,11 @@ from __future__ import annotations
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     FMT,
     N_VIEWS,
+    NO_BOARD,
     TILTS,
     _FakeDetector,
     _post_views,
+    _RefusesFrameTwo,
     _uneven_counts,
     env,  # noqa: F401  (pytest fixture)
 )
@@ -141,24 +143,13 @@ def test_restore_stereo_returns_both_cameras_in_one_call(env):
     assert restored["by_camera"] == drawn["by_camera"]
 
 
-def test_restore_omits_failed_views_so_that_frame_blanks(env, monkeypatch):
-    """A view where the board was not found stays blank rather than restoring an
-    empty point list. Both render as "no detection", but only omission is honest
-    about there being nothing there. Also pins the index -> frame mapping: the
-    stored list is dense, so position i is frame i+1."""
+def test_restore_reports_a_refused_view_with_its_reason_and_no_points(env, monkeypatch):
+    """A view where the board was not found restores with its status and reason and
+    no points, so the overlay can say why that frame is blank. Also pins the
+    index -> frame mapping: the stored list is dense, so position i is frame i+1."""
     client, base, params = env
-
-    class _MissTwo(_FakeDetector):
-        def detect(self, img):
-            d = super().detect(img)
-            if int(img[0, 0]) == 2:
-                d.success = False
-            return d
-
-    miss = _MissTwo()
-    monkeypatch.setattr(
-        V, "_resolve_board", lambda get, overrides=None: ({}, "dotboard", params, miss)
-    )
+    miss = _RefusesFrameTwo()
+    monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
     # detect_views detects through the pool, so the fake detector goes in there.
     monkeypatch.setattr(
         V,
@@ -173,7 +164,10 @@ def test_restore_omits_failed_views_so_that_frame_blanks(env, monkeypatch):
 
     restored = _restore(client, camera=1)
 
-    assert sorted(restored["by_camera"]["1"]["frames"]) == ["1", "3"]
+    frames = restored["by_camera"]["1"]["frames"]
+    assert sorted(frames) == ["1", "2", "3"]
+    assert [frames[f]["status"] for f in ("1", "2", "3")] == ["ok", "refused", "ok"]
+    assert frames["2"]["reason"] == NO_BOARD and frames["2"]["image_points"] == []
     assert restored["by_camera"]["1"]["n_detected"] == N_VIEWS - 1
     assert restored["n_views"] == N_VIEWS
 
@@ -214,13 +208,18 @@ def test_restore_under_different_board_geometry_returns_no_points(env, monkeypat
     client, _base, _params = env
     _post_views(client, camera=1)
 
-    from pivtools_gui.calibration.detection.dotboard import DotboardParams
+    from fixtures.calibration_boards import dot_board
 
-    other = DotboardParams(dot_spacing_mm=999.0)
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardParams,
+        detector_board,
+    )
+
+    other = DotBoardParams(detector_board(dot_board(pitch_mm=999.0)))
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, overrides=None: ({}, "dotboard", other, _FakeDetector()),
+        lambda get: ({}, "dotboard", other, _FakeDetector()),
     )
     restored = _restore(client, camera=1)
 
@@ -276,7 +275,7 @@ def test_restore_without_board_geometry_reports_absent(env, monkeypatch):
     and that is not an error."""
     client, _base, _params = env
 
-    def _no_geometry(get, overrides=None):
+    def _no_geometry(get):
         raise ValueError("dot_spacing_mm is required")
 
     monkeypatch.setattr(V, "_resolve_board", _no_geometry)

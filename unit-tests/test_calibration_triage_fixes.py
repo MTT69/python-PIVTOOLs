@@ -1,25 +1,17 @@
-"""Targeted tests for the 2026-06 triage fixes (dossier items A5, B3).
+"""Targeted tests for the 2026-06 triage fix (dossier item A5).
 
 A5 — ``record`` must raise on an unrecognized ``model_type`` tag instead of
 silently loading the record as pinhole (no-silent-fallback rule). Files merely
 MISSING the tag (pre-tag era) now also raise — the legacy pinhole default was
 removed, so a tagless file is not a valid per-type record.
-
-B3 — the BFS grid walk's reciprocity check must be a real check: stepping back
-from a candidate by the ideal lattice vector must land nearest the current
-blob. The old form stepped back by the candidate's own actual vector, which
-reconstructs the query point exactly (a tautology), letting off-lattice decoys
-into the grid whenever the true dot was missing.
 """
 
 import numpy as np
 import pytest
 from scipy.io import savemat
-from scipy.spatial import cKDTree
 
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import CameraModel, DistortionModel
-from pivtools_gui.calibration.detection.grid_detection import _bfs_grid_walk_dict
 
 # ---------------------------------------------------------------------------
 # A5 — unknown model_type tag
@@ -71,48 +63,3 @@ def test_load_mono_missing_tag_raises(tmp_path):
     savemat(str(path), data, oned_as="row")
     with pytest.raises(ValueError, match="no model_type tag"):
         rec.load_mono(path)
-
-
-# ---------------------------------------------------------------------------
-# B3 — reciprocity check rejects an off-lattice decoy
-# ---------------------------------------------------------------------------
-
-SPACING = 100.0
-
-
-def _lattice_with_decoy():
-    """5x5 lattice with the dot right of centre missing and a decoy nearby.
-
-    The decoy at centre + (130, 70) passes the distance band (40..160) and the
-    30-degree cone toward +v1, and trivially passed the old tautological
-    reciprocity check. Stepping BACK from it by the ideal v1 lands at
-    centre + (30, 70), whose nearest blob is the dot ABOVE the centre — so the
-    real reciprocity check rejects it.
-    """
-    pts = [
-        np.array([i * SPACING, j * SPACING], float)
-        for i in range(5)
-        for j in range(5)
-        if not (i == 3 and j == 2)
-    ]  # hole right of the centre (2,2)
-    decoy = np.array([2 * SPACING + 130.0, 2 * SPACING + 70.0])
-    centers = np.vstack(pts + [decoy])
-    return centers, len(centers) - 1
-
-
-def test_bfs_rejects_off_lattice_decoy():
-    centers, decoy_idx = _lattice_with_decoy()
-    grid = _bfs_grid_walk_dict(
-        centers, np.array([SPACING, 0.0]), np.array([0.0, SPACING]), cKDTree(centers)
-    )
-    assert decoy_idx not in grid.values(), "decoy blob entered the grid"
-    # Every true lattice dot is still reachable (the walk routes around the hole).
-    assert len(grid) == len(centers) - 1
-    # Grid coords must be lattice-consistent: index deltas match position deltas.
-    inv = {idx: coord for coord, idx in grid.items()}
-    items = sorted(inv.items())
-    (i0, (c0, r0)) = items[0]
-    p0 = centers[i0]
-    for idx, (c, r) in items[1:]:
-        d = (centers[idx] - p0) / SPACING
-        assert (c - c0, r - r0) == (round(d[0]), round(d[1]))

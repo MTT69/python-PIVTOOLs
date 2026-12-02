@@ -62,7 +62,7 @@ _CHARUCO_KEYS = {
 }
 
 # A record's board type -> the detector knob its geometry stamps (methods.<type>).
-_KNOBS = {"dotboard": "k_neighbors", "charuco": "min_corners"}
+_KNOBS = {"charuco": "min_corners"}
 
 # The model types a mono record stamps -> the Planar model stored for each (the
 # stepped 3D polynomial is the Planar polynomial on a stepped board).

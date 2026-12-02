@@ -16,11 +16,16 @@ from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
 
 from pivtools_cli.calibration_cli import (
     _board_params,
+    _build_detector,
     _cam_dir,
     _resolve_datum_index,
 )
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    detector_board,
+)
 
 # ---------------------------------------------------------------------------
 # A3 — datum bridge
@@ -49,10 +54,22 @@ def test_dotboard_missing_pitch_raises():
         _board_params(_settings(dot_board(pitch_mm=None)), "dotboard")
 
 
-def test_dotboard_present_builds():
-    p = _board_params(_settings(dot_board(pitch_mm=15.0)), "dotboard")
+def test_dotboard_present_builds_the_drawing_the_dot_detector_reads():
+    board = dot_board(pitch_mm=15.0)
+    p = _board_params(_settings(board), "dotboard")
+    assert p.board == detector_board(board)
     assert p.dot_spacing_mm == 15.0
-    assert p.k_neighbors == 9  # tuning knob, methods.dotboard in the template
+    assert isinstance(_build_detector("dotboard", p), DotBoardDetector)
+
+
+def test_a_dot_board_takes_no_geometry_from_the_request():
+    """The settings board block is the one source of a dot board's geometry."""
+    with pytest.raises(ValueError, match="settings.yaml"):
+        _board_params(
+            _settings(dot_board(pitch_mm=15.0)),
+            "dotboard",
+            overrides={"pitch_mm": 10.0},
+        )
 
 
 def test_charuco_missing_squares_raises():
@@ -114,10 +131,11 @@ def test_a_stepped_preset_gives_its_pitch_step_thickness_and_level_offset():
     ) == (15.0, 3.0, 14.8, 7.5)
 
 
-def test_a_flat_preset_gives_its_pitch():
+def test_a_flat_preset_gives_its_drawing_unchanged():
     p = _board_params(
         _settings(boards.preset_board("lavision-qr7-560-21.2")), "dotboard"
     )
+    assert p.board == boards.load_preset("lavision-qr7-560-21.2")
     assert p.dot_spacing_mm == 21.2
 
 
