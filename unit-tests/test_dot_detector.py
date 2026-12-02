@@ -7,12 +7,17 @@ whole-pitch error and fails the test outright.
 
 from __future__ import annotations
 
+import time
+from contextlib import contextmanager
 from pathlib import Path
 
+import cv2
+import numba
 import numpy as np
 import pytest
 import yaml
 from dot_board_render import render_board
+from threadpoolctl import threadpool_limits
 
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, detect_dots
 
@@ -265,3 +270,47 @@ def test_an_image_with_no_board_in_it_is_refused_by_name():
     det = detect_dots(img, board)
     assert (det.status, det.reason) == ("refused", "no lattice of marks was found")
     assert len(det.points_px) == 0
+
+
+# The detector's time budget: one 25 MP view on one thread (OpenCV, numba and BLAS each pinned to one).
+SINGLE_THREAD_BUDGET_S = 5.0
+SIZE_25MP = (5800, 4350)
+WARM_UP_CROP = (
+    slice(0, 1200),
+    slice(0, 1600),
+)  # a small view that compiles or loads every kernel first
+
+
+@contextmanager
+def _one_thread():
+    """Pin OpenCV, numba and the BLAS pools to one thread; restore them after."""
+    cv_before, nb_before = cv2.getNumThreads(), numba.get_num_threads()
+    cv2.setNumThreads(1)
+    numba.set_num_threads(1)
+    try:
+        with threadpool_limits(1):
+            yield
+    finally:
+        cv2.setNumThreads(cv_before)
+        numba.set_num_threads(nb_before)
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize(
+    ("name", "bright"),
+    [
+        ("lavision-qr7-560-21.2", False),
+        ("lavision-309-15-3", None),
+        ("lavision-type-11", None),
+    ],
+)
+def test_a_25_megapixel_view_is_detected_within_the_single_thread_budget(name, bright):
+    board = _board(name)
+    r = render_board(board, size=SIZE_25MP, bright=bright, seed=11)
+    with _one_thread():
+        detect_dots(r.image[WARM_UP_CROP], board)
+        t = time.perf_counter()
+        det = detect_dots(r.image, board)
+        elapsed = time.perf_counter() - t
+    assert det.status == OK, det.reason
+    assert elapsed <= SINGLE_THREAD_BUDGET_S, f"{elapsed:.2f} s on one thread"
