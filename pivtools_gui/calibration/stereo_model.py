@@ -49,7 +49,7 @@ from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
 from .apply import local_jacobians
 from .camera_model import CameraModel, DistortionModel, fit_intrinsics
 from .detection.base import BoardDetector, DetectionResult
-from .pipeline import Calibrator, view_diagnostics_summary
+from .pipeline import Calibrator, not_detected, view_diagnostics_summary
 from .record import StereoRecord, WorldFrame
 from .world_frame import (
     apply_world_frame,
@@ -275,10 +275,14 @@ class StereoCalibrator:
         # Caller-supplied detections (the sidecar cache) are reused when given.
         det1 = mono.detect_views(images1) if det1 is None else list(det1)
         det2 = mono.detect_views(images2) if det2 is None else list(det2)
-        if not det1[datum_index].success:
-            raise RuntimeError("cam1 datum view failed detection")
-        if not det2[datum_index].success:
-            raise RuntimeError("cam2 datum view failed detection")
+        for cam, dets in ((cam1, det1), (cam2, det2)):
+            if not dets[datum_index].success:
+                raise RuntimeError(
+                    not_detected(
+                        f"camera {cam}'s datum view (view {datum_index + 1})",
+                        dets[datum_index],
+                    )
+                )
 
         # Release-object intrinsics need identical board points in every view; downgrade
         # per camera (visibly) to a plain fit when a board is partial, so RO-default never

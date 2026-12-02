@@ -16,13 +16,17 @@ end to end at the unit level (no Flask, no rendered images):
 from __future__ import annotations
 
 import numpy as np
+from fixtures.calibration_boards import dot_board
 
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoParams
-from pivtools_gui.calibration.detection.dotboard import DotboardParams
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardParams,
+    detector_board,
+)
 from pivtools_gui.calibration.pipeline import Calibrator
 
 DOT_COLS, DOT_ROWS, SPACING_MM = 15, 12, 14.0
@@ -107,7 +111,9 @@ def test_inputs_roundtrip_detections_coords_geometry(tmp_path):
     """Detections, clicked coords, and board geometry survive the inputs.mat round-trip."""
     det, _size = _detection(14.0)
     clicks = _clicks_from_detection(det)
-    geom = REC.geometry_meta("dotboard", DotboardParams(dot_spacing_mm=SPACING_MM))
+    geom = REC.geometry_meta(
+        "dotboard", DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
+    )
     INP.save_inputs(
         tmp_path,
         path_type="mono",
@@ -162,7 +168,8 @@ def _resolve_pair(model_type, n_views, clicks):
             image_size_by_cam={1: size},
             det_key="k",
             board_params=REC.geometry_meta(
-                "dotboard", DotboardParams(dot_spacing_mm=SPACING_MM)
+                "dotboard",
+                DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM))),
             ),
             coords=clicks,
         )
@@ -190,8 +197,14 @@ def test_polynomial_resolve_from_sidecar_matches():
     assert np.allclose(a.world_frame.origin_mm, [2.5, 5.0])
 
 
-def test_pinhole_resolve_from_sidecar_matches():
-    """A pinhole bundle re-solved from the sidecar (no images) reproduces K, dist, and pose."""
+def test_pinhole_resolve_from_sidecar_matches(single_opencv_thread):
+    """A pinhole bundle re-solved from the sidecar (no images) reproduces K, dist, and pose.
+
+    Runs on one OpenCV thread. With OpenCV 4.14.0's parallel solve, 3 of 20 runs failed
+    the rotation comparison: a near-zero entry of R differed by 1.3e-8 between the two
+    solves (6.84e-8 against 8.12e-8), over np.allclose's 1e-8 absolute tolerance.
+    Single-threaded it failed 0 of 20.
+    """
     clicks = _clicks_from_detection(_detection(14.0)[0])
     a, b = _resolve_pair("pinhole", 3, clicks)
     assert np.allclose(a.camera_model.K, b.camera_model.K)
@@ -210,7 +223,7 @@ def test_run_mono_stamps_geometry_when_detector_has_params(tmp_path):
 
     class _Det:
         board_type = "dotboard"
-        params = DotboardParams(dot_spacing_mm=SPACING_MM)
+        params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
 
         def detect(self, image):  # pragma: no cover - not called (detections passed)
             raise AssertionError

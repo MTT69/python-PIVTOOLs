@@ -3,8 +3,9 @@
 OpenCV before 4.14 reported every ChArUco corner 0.5 px off in x and y, so a ChArUco
 model made with it is offset by half a pixel. A ChArUco record therefore stores the
 OpenCV version it was written with, and loading one made below 4.14 (or with no stamp)
-refuses with one sentence asking for a recalibration. Dot-board detection did not
-change between those versions, so dot-board records carry no stamp.
+refuses with one sentence asking for a recalibration (an ``OutdatedRecordError``, a
+``ValueError``). Dot-board detection did not change between those versions, so
+dot-board records carry no stamp.
 """
 
 from __future__ import annotations
@@ -96,7 +97,7 @@ def test_charuco_record_from_old_opencv_is_refused(kind, tmp_path, monkeypatch):
     monkeypatch.setattr(cv2, "__version__", OLD_OPENCV)
     path = save(tmp_path, "charuco")
     monkeypatch.undo()
-    with pytest.raises(ValueError, match=REFUSAL) as exc:
+    with pytest.raises(REC.OutdatedRecordError, match=REFUSAL) as exc:
         load(path)
     assert path.name in str(exc.value)
 
@@ -105,7 +106,7 @@ def test_charuco_record_from_old_opencv_is_refused(kind, tmp_path, monkeypatch):
 def test_charuco_record_without_a_stamp_is_refused(kind, tmp_path):
     save, load = KINDS[kind]
     path = rewrite_mat(save(tmp_path, "charuco"), drop="opencv_version")
-    with pytest.raises(ValueError, match=REFUSAL):
+    with pytest.raises(REC.OutdatedRecordError, match=REFUSAL):
         load(path)
 
 

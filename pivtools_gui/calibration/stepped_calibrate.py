@@ -42,7 +42,8 @@ from .camera_model import (
     per_view_rms,
 )
 from .detection.base import DetectionResult
-from .detection.dots import OK, REFUSED, detect_dots
+from .detection.dot_board import BACK_SIDE, FRONT_SIDE
+from .detection.dots import OK
 from .record import MonoRecord, StereoRecord, WorldFrame
 from .stereo_model import camera_z_sign, compose_stereo
 
@@ -53,116 +54,9 @@ STEREO_CONFIGS = ("auto", "same_side", "transmission")
 NEAR_LEVEL = 0
 FAR_LEVEL = 1
 
-# The face a click record names when its +X x +Y points toward / away from the camera:
-# the board frame's +Z points out of the front face.
-FRONT_SIDE = "front"
-BACK_SIDE = "back"
-# Why a back view is refused on a drawing with only a front side (a custom board): the far side's dots and levels
-# are not drawn, so they cannot be labelled.
-NO_BACK_SIDE_REASON = "a custom board has no drawn back side; use a preset, or put both cameras on the front"
-
-
 # ---------------------------------------------------------------------------
-# Detection of one stepped view through the dot detector
+# The click record of one stepped view
 # ---------------------------------------------------------------------------
-
-
-def _board_points_mm(
-    board: Mapping[str, Any],
-    side: str,
-    index: np.ndarray,
-    lattice: np.ndarray,
-    level: np.ndarray,
-) -> np.ndarray:
-    """Board-frame (DaVis) millimetres of labelled marks on one side of a stepped drawing.
-
-    x = (off_x + i p) - ox p, y = oy p - (off_y + j p): the drawing's j runs down, the
-    frame's y runs up, and (ox, oy) is the drawing's ``origin_index`` ((0, 0) for a
-    drawing without one). The front near level is at z = 0 and its far level at
-    -step; the back near level at -thickness and its far level at -(thickness - step).
-    """
-    pitch = float(board["pitch_mm"])
-    step = float(board["step_mm"])
-    ox, oy = (float(v) for v in board.get("origin_index") or (0, 0))
-    offsets = {
-        lv["lattice"]: np.asarray(lv.get("offset_mm") or (0.0, 0.0), dtype=np.float64)
-        for lv in board["sides"][side]["levels"]
-    }
-    off = np.array([offsets[str(lat)] for lat in lattice]).reshape(-1, 2)
-    idx = np.asarray(index, dtype=np.float64).reshape(-1, 2)
-    lev = np.asarray(level, dtype=np.float64).reshape(-1)
-    x = off[:, 0] + idx[:, 0] * pitch - ox * pitch
-    y = oy * pitch - (off[:, 1] + idx[:, 1] * pitch)
-    if side == FRONT_SIDE:
-        z = -lev * step
-    else:
-        z = -(float(board["plate"]["thickness_mm"]) - lev * step)
-    return np.column_stack([x, y, z])
-
-
-def detect_stepped_view(
-    image: np.ndarray,
-    board: Mapping[str, Any],
-    clicks: Optional[Mapping[str, Any]] = None,
-) -> DetectionResult:
-    """Detect one view of a stepped board: labelled dots in the board frame, or a reason.
-
-    ``board`` is the board drawing the dot detector takes; ``clicks`` the detector's
-    click record (``stepped_click_record``) for a view whose fiducials cannot anchor
-    it. The result carries the detector's ``status`` and ``reason``, and for an ``ok``
-    view each dot's drawing ``grid_indices``, ``lattice``, ``level`` and its
-    ``board_local_points``. Clicks seen from the back of a drawing that has no
-    back side are refused (``NO_BACK_SIDE_REASON``).
-    """
-    if (
-        clicks is not None
-        and clicks["side"] == BACK_SIDE
-        and BACK_SIDE not in board["sides"]
-    ):
-        return _refused_view(board, NO_BACK_SIDE_REASON)
-    d = detect_dots(
-        np.asarray(image), dict(board), None if clicks is None else dict(clicks)
-    )
-    ok = d.status == OK
-    side = d.info.get("side") if ok else None
-    result = DetectionResult(
-        success=ok,
-        board_type="stepped",
-        image_points=d.points_px,
-        board_local_points=(
-            _board_points_mm(board, side, d.index, d.lattice, d.level)
-            if ok
-            else np.empty((0, 3))
-        ),
-        grid_indices=d.index,
-        spacing_mm=float(board["pitch_mm"]),
-        diagnostics={"error": d.reason} if not ok else {},
-    )
-    result.status = d.status
-    result.reason = d.reason
-    result.lattice = np.asarray(d.lattice)
-    result.level = np.asarray(d.level, dtype=np.int64)
-    result.anchored = bool(d.anchored)
-    return result
-
-
-def _refused_view(board: Mapping[str, Any], reason: str) -> DetectionResult:
-    """A view refused before detection: no dots, the detector's ``refused`` status and ``reason``."""
-    result = DetectionResult(
-        success=False,
-        board_type="stepped",
-        image_points=np.empty((0, 2)),
-        board_local_points=np.empty((0, 3)),
-        grid_indices=np.empty((0, 2), dtype=np.int64),
-        spacing_mm=float(board["pitch_mm"]),
-        diagnostics={},
-    )
-    result.status = REFUSED
-    result.reason = reason
-    result.lattice = np.empty(0, dtype="<U1")
-    result.level = np.empty(0, dtype=np.int64)
-    result.anchored = False
-    return result
 
 
 def stepped_click_record(
@@ -601,7 +495,7 @@ def calibrate_stepped_mono(
 
     Parameters
     ----------
-    detections : one detection per pose (``detect_stepped_view``), ``None`` for a pose
+    detections : one detection per pose (``DotBoardDetector``), ``None`` for a pose
         whose image could not be read. Only ``ok`` detections enter the fit; the others
         are skipped with their reason logged. The datum must be ``ok``.
     board : the board drawing the detections were made with (pitch, step, plate).

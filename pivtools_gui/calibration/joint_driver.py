@@ -27,6 +27,7 @@ from .joint import (
     run_joint,
     run_joint_polynomial,
 )
+from .pipeline import view_diagnostics_summary
 from .runio import require_positive_dt
 
 ViewKey = Tuple[int, int]
@@ -73,9 +74,20 @@ def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) ->
     ]
     if blank:
         raise ValueError(
-            f"joint: camera(s) {blank} detected no calibration target in any image — check the "
-            f"image path, format and board parameters"
+            "joint: no usable view of the calibration target — "
+            + "; ".join(
+                f"camera {cam}: {view_outcome_text(detections_by_cam[cam])}"
+                for cam in blank
+            )
         )
+
+
+def view_outcome_text(dets: Sequence[DetectionResult]) -> str:
+    """``view 1 needs_clicks: <reason>, view 2 refused: <reason>`` — 1-based, every view."""
+    return ", ".join(
+        f"view {k + 1} {d.status}" + (f": {d.reason}" if d.reason else "")
+        for k, d in enumerate(dets)
+    )
 
 
 def _excluded_views(
@@ -214,6 +226,9 @@ def run_joint_from_spec(
                     "excluded_views": rec.format_excluded_views(
                         [ev for ev in excluded_views if ev[0] == cam]
                     ),
+                    "view_diagnostics": view_diagnostics_summary(
+                        detections_by_cam[cam]
+                    ),
                     **({"geometry": geo} if geo else {}),
                 },
             )
@@ -297,6 +312,10 @@ def run_joint_from_spec(
             ),
             "spacing_mm": result.spacing_mm,
             "excluded_views": rec.format_excluded_views(excluded_views),
+            "view_diagnostics": {
+                f"cam{cam}": view_diagnostics_summary(detections_by_cam[cam])
+                for cam in cams
+            },
             **({"geometry": geo} if geo else {}),
         },
     )

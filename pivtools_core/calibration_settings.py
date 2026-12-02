@@ -29,7 +29,7 @@ Contract
   ``load_settings``, which every image read goes through, raises
   :class:`CalibrationSettingsError` until both are set. Board geometry and
   ``rig.dt`` are required at *generate* time and enforced there.
-- Knob defaults (``k_neighbors``, ``min_corners``, ``interpolator``,
+- Knob defaults (``min_corners``, ``interpolator``,
   ``zero_based_indexing``, ``fix_k2``, the Planar model, ...) live in
   :func:`default_settings` and nowhere else, and a custom board's in
   :func:`board_templates`: every new file is written from them, so every stored
@@ -298,7 +298,6 @@ _DEFAULTS: Dict[str, Any] = {
         # The Stereo tab fits pinhole only, so it stores no model. stereo_config
         # says which faces of a stepped board the two cameras see.
         "stereo": {"stereo_config": "auto"},
-        "dotboard": {"k_neighbors": 9},
         "charuco": {"min_corners": 6},
         "scale_factor": {
             "px_per_mm": None,

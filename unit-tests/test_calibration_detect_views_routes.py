@@ -32,7 +32,11 @@ from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
-from pivtools_gui.calibration.detection.dotboard import DotboardParams
+from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardParams,
+    detector_board,
+)
 
 W, H = 1600, 1200
 FMT = "cal_%03d.tif"
@@ -76,9 +80,28 @@ class _FakeDetector:
         return _detection(_tilt(int(img[0, 0]), int(img[0, 1])))[0]
 
 
+NO_BOARD = "no lattice of marks was found"
+
+
+class _RefusesFrameTwo(_FakeDetector):
+    """As :class:`_FakeDetector`, except frame 2, which it refuses: no board in view."""
+
+    def detect(self, img):
+        if int(img[0, 0]) == 2:
+            return DetectionResult(
+                success=False,
+                board_type="dotboard",
+                image_points=np.empty((0, 2)),
+                board_local_points=np.empty((0, 3)),
+                status="refused",
+                reason=NO_BOARD,
+            )
+        return super().detect(img)
+
+
 @pytest.fixture
 def env(tmp_path, monkeypatch):
-    params = DotboardParams(dot_spacing_mm=SPACING_MM)
+    params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     detector = _FakeDetector()
     # The source's board, and the pinhole fit the solves here are checked against.
     cs.save_settings(
@@ -93,7 +116,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, overrides=None: ({}, "dotboard", params, detector),
+        lambda get: ({}, "dotboard", params, detector),
     )
     monkeypatch.setattr(
         V,
@@ -187,21 +210,12 @@ def test_detect_views_stereo_writes_pair_sidecar_once(env):
 
 
 def test_detect_views_failed_view_is_stored_as_failed(env, monkeypatch):
-    """A view where the board is NOT found is a legitimate outcome: it is stored in place as
-    a failed detection (the solve drops it), and the set still counts as complete."""
+    """A view where the board is NOT found is a legitimate outcome: it is stored in place
+    with its status and reason (the solve drops it), it is listed with no points, and the
+    set still counts as complete."""
     client, base, params = env
-
-    class _MissTwo(_FakeDetector):
-        def detect(self, img):
-            d = super().detect(img)
-            if int(img[0, 0]) == 2:
-                d.success = False
-            return d
-
-    miss = _MissTwo()
-    monkeypatch.setattr(
-        V, "_resolve_board", lambda get, overrides=None: ({}, "dotboard", params, miss)
-    )
+    miss = _RefusesFrameTwo()
+    monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
     # detect_views detects through _detect_parallel (which builds a detector per
     # task -- cv2 detectors are not documented thread-safe), so a custom detector
     # has to be injected at that seam, not only at _resolve_board.
@@ -216,9 +230,13 @@ def test_detect_views_failed_view_is_stored_as_failed(env, monkeypatch):
 
     assert data["persisted"] is True
     assert data["by_camera"]["1"]["n_detected"] == N_VIEWS - 1
-    assert sorted(data["by_camera"]["1"]["frames"]) == ["1", "3"]
+    frames = data["by_camera"]["1"]["frames"]
+    assert sorted(frames) == ["1", "2", "3"]
+    assert (frames["2"]["status"], frames["2"]["reason"]) == ("refused", NO_BOARD)
+    assert frames["2"]["image_points"] == [] and frames["2"]["n_points"] == 0
     side = INP.load_inputs(rec.mono_model_dir_for_source(base, 1, "dotboard"))
-    assert [d.success for d in side.detections[1]] == [True, False, True]
+    assert [d.status for d in side.detections[1]] == ["ok", "refused", "ok"]
+    assert side.detections[1][1].reason == NO_BOARD
 
 
 def test_detect_views_unloadable_view_is_not_persisted(env, monkeypatch):
@@ -362,7 +380,7 @@ def test_joint_detect_memory_cache_follows_source_path(tmp_path, monkeypatch):
 
     monkeypatch.setattr(V, "_detect_parallel", _detect)
     V._joint_detect_cache.clear()
-    params = DotboardParams(dot_spacing_mm=SPACING_MM)
+    params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     args = ("dotboard", params, [1], 2, 0, FMT, "standard", SPACING_MM)
 
     first, _, _ = V._joint_detect(*args)

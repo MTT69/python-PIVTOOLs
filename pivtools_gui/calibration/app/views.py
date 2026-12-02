@@ -77,7 +77,9 @@ from pivtools_gui.calibration.camera_model import (
     PolynomialModel,
     ScaleFactorModel,
 )
+from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
+from pivtools_gui.calibration.detection.dots import REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
     first_view_orientation_candidates,
@@ -94,7 +96,10 @@ from pivtools_gui.calibration.joint import (
     format_pose_diversity,
     pose_diversity_from_meta,
 )
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import (
+    run_joint_from_spec,
+    view_outcome_text,
+)
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
@@ -155,17 +160,45 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
 
 
 def _board_not_detected(detector: Any, img: np.ndarray, det: Any) -> Tuple[str, dict]:
-    """Error text and diagnostics for one frame whose board was not detected.
+    """Error text and diagnostics for one frame whose board was refused.
 
     ChArUco failures are diagnosed (wrong dictionary, wrong squares count, no
     markers) and the hint is folded into the text: "board not detected — <hint>".
     The diagnosis re-runs marker detection, so it belongs on single-frame failure
-    paths only.
+    paths only. A dot board's refusal carries its own reason.
     """
     if isinstance(detector, CharucoBoardDetector):
         diag = detector.diagnose_failure(img, det)
         return f"board not detected — {diag['hint']}", diag
-    return "board not detected", det.diagnostics
+    return f"board not detected — {det.reason}", det.diagnostics
+
+
+def _view_payload(det: DetectionResult) -> Dict[str, Any]:
+    """One view's detection as the GUI receives it, whatever its status.
+
+    ``status`` ok | refused | needs_clicks and its ``reason`` ("" when ok); the points
+    with their grid (drawing) indices, and for a dot board the lattice, level and
+    anchoring of each (null for a detector that does not report them). A view that is
+    not ok carries no points.
+    """
+    return {
+        "status": det.status,
+        "reason": det.reason,
+        "n_points": det.n,
+        "image_points": det.image_points.tolist(),
+        "grid_indices": ([] if det.grid_indices is None else det.grid_indices.tolist()),
+        "lattice": None if det.lattice is None else det.lattice.tolist(),
+        "level": None if det.level is None else det.level.tolist(),
+        "anchored": det.anchored,
+    }
+
+
+def _view_statuses(dets: List[DetectionResult]) -> List[Dict[str, Any]]:
+    """``{frame, status, reason, n_points}`` of each view, frame 1-based in view order."""
+    return [
+        {"frame": k + 1, "status": d.status, "reason": d.reason, "n_points": d.n}
+        for k, d in enumerate(dets)
+    ]
 
 
 # Datum-view detections cached for the snap workflow: camera number ->
@@ -223,6 +256,11 @@ REQUEST_BOARD_REFUSED = (
     "instead ('method': planar | stereo | scale_factor)"
 )
 
+REQUEST_BOARD_PARAMS_REFUSED = (
+    "the request carries board_params, and a board's geometry is read from the "
+    "calibration source's settings.yaml (its board block) only: save the board there"
+)
+
 
 def _cfg() -> dict:
     return c2._cfg2(get_config())
@@ -254,12 +292,15 @@ def _request_method(get: Callable[[str], Any]) -> str:
     """The calibration method a request acts on: its ``method``, else ``calibration.active``.
 
     Raises:
-        ValueError: The request names a ``board`` (the board is the settings
-            file's), or the method is missing or not a method.
+        ValueError: The request names a ``board`` or carries ``board_params`` (the
+            board and its geometry are the settings file's), or the method is missing
+            or not a method.
     """
     named = get("board")
     if named not in (None, ""):
         raise ValueError(REQUEST_BOARD_REFUSED.format(board=named))
+    if get("board_params") is not None:
+        raise ValueError(REQUEST_BOARD_PARAMS_REFUSED)
     return c2runio.parse_active_method(get("method") or _cfg().get("active"))
 
 
@@ -405,16 +446,15 @@ def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
     return c2runio.require_positive_dt(dt, "settings rig.dt")
 
 
-def _resolve_board(get: Callable[[str], Any], overrides: Optional[dict] = None):
-    """Resolve (cfg, board, params, detector). Board params may be overridden per-call.
+def _resolve_board(get: Callable[[str], Any]):
+    """Resolve (cfg, board, params, detector).
 
     ``cfg`` (the YAML calibration block) supplies only the ``active`` pointer;
-    board geometry comes from the source's settings ``board`` block + request
-    overrides.
+    board geometry comes from the source's settings ``board`` block alone.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
-    params = c2._board_params(_settings_for(get), board, overrides)
+    params = c2._board_params(_settings_for(get), board)
     detector = c2._build_detector(board, params)
     return cfg, board, params, detector
 
@@ -424,8 +464,9 @@ def get_calibration_settings():
     """Per-source settings sidecar for the requested source.
 
     ``exists: false`` ships a seed built from the model records on disk (the
-    persisted YAML is presumed stale and never consulted); nothing is written
-    until the client saves. The stored file is returned as stored, its image
+    persisted YAML is presumed stale and never consulted), with
+    ``skipped_records`` naming each record the seed could not load and why;
+    nothing is written until the client saves. The stored file is returned as stored, its image
     format and type possibly unset (the blank file ``init-settings`` and a run
     import write), so the form can complete it. A file the sidecar schema
     refuses is answered by the settings gate before this runs, never reseeded.
@@ -437,7 +478,10 @@ def get_calibration_settings():
     existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
-    return jsonify({"exists": False, "settings": seed_settings(source)})
+    # Records the seed could not use (e.g. made by an older PIVTOOLs), one line each.
+    skipped: list = []
+    seed = seed_settings(source, skipped=skipped)
+    return jsonify({"exists": False, "settings": seed, "skipped_records": skipped})
 
 
 def _source_on_disk_error(source: Path) -> Optional[str]:
@@ -1128,9 +1172,7 @@ def detect_datum():
     """Detect the datum view for a camera; cache it and return dot pixels for clicking."""
     data = request.get_json() or {}
     try:
-        cfg, board, params, detector = _resolve_board(
-            data.get, data.get("board_params")
-        )
+        cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
         # Missing board geometry is a routine incomplete-form condition, not a fault —
         # the message is already actionable, so one WARNING line, no traceback.
@@ -1152,35 +1194,26 @@ def detect_datum():
         return jsonify({"success": False, "error": str(exc)}), 400
 
     det = detector.detect(img)
-    if not det.success:
-        error, diagnostics = _board_not_detected(detector, img, det)
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": error,
-                    "diagnostics": diagnostics,
-                }
-            ),
-            200,
-        )
-
-    with _datum_lock:
-        _datum_cache[camera] = ((camera, int(source_idx), str(board), int(frame)), det)
     h, w = np.asarray(img).shape[:2]
-    return jsonify(
-        {
-            "success": True,
-            "camera": camera,
-            "board": board,
-            "frame": int(frame),
-            "n_points": det.n,
-            "width": int(w),
-            "height": int(h),
-            "image_points": det.image_points.tolist(),
-            "grid_indices": det.grid_indices.tolist(),
-        }
-    )
+    out = {
+        "success": det.success,
+        "camera": camera,
+        "board": board,
+        "frame": int(frame),
+        "width": int(w),
+        "height": int(h),
+        **_view_payload(det),
+    }
+    if det.success:
+        with _datum_lock:
+            _datum_cache[camera] = (
+                (camera, int(source_idx), str(board), int(frame)),
+                det,
+            )
+    # A view that needs clicks is not an error: its reason says what to click.
+    if det.status == REFUSED:
+        out["error"], out["diagnostics"] = _board_not_detected(detector, img, det)
+    return jsonify(out), 200
 
 
 @calibration_bp.route("/calibration/datum_image", methods=["GET"])
@@ -1315,9 +1348,7 @@ def detect_frame():
     """
     data = request.get_json() or {}
     try:
-        cfg, board, params, detector = _resolve_board(
-            data.get, data.get("board_params")
-        )
+        cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
         # See detect_datum: incomplete board geometry is routine, not a fault.
         logger.warning("calibration detect_frame: %s", exc)
@@ -1349,38 +1380,21 @@ def detect_frame():
         )
     det = detector.detect(img)
     h, w = np.asarray(img).shape[:2]
-    if not det.success:
-        error, diagnostics = _board_not_detected(detector, img, det)
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": error,
-                    "frame": int(frame),
-                    "frame_count": frame_count,
-                    "frame_count_error": frame_count_error,
-                    "width": int(w),
-                    "height": int(h),
-                    "diagnostics": diagnostics,
-                }
-            ),
-            200,
-        )
-    return jsonify(
-        {
-            "success": True,
-            "camera": camera,
-            "board": board,
-            "frame": int(frame),
-            "frame_count": frame_count,
-            "frame_count_error": frame_count_error,
-            "n_points": det.n,
-            "width": int(w),
-            "height": int(h),
-            "image_points": det.image_points.tolist(),
-            "grid_indices": det.grid_indices.tolist(),
-        }
-    )
+    out = {
+        "success": det.success,
+        "camera": camera,
+        "board": board,
+        "frame": int(frame),
+        "frame_count": frame_count,
+        "frame_count_error": frame_count_error,
+        "width": int(w),
+        "height": int(h),
+        **_view_payload(det),
+    }
+    # A view that needs clicks is not an error: its reason says what to click.
+    if det.status == REFUSED:
+        out["error"], out["diagnostics"] = _board_not_detected(detector, img, det)
+    return jsonify(out), 200
 
 
 @calibration_bp.route("/calibration/detect_views", methods=["POST"])
@@ -1407,7 +1421,7 @@ def detect_views():
         # _detect_parallel, which builds one per task because cv2 detectors are
         # not documented thread-safe. _resolve_board is still what validates the
         # board geometry and yields the board name + params the pool needs.
-        cfg, board, params, _ = _resolve_board(data.get, data.get("board_params"))
+        cfg, board, params, _ = _resolve_board(data.get)
     except ValueError as exc:
         # See detect_datum: incomplete board geometry is routine, not a fault.
         logger.warning("calibration detect_views: %s", exc)
@@ -1468,15 +1482,10 @@ def detect_views():
         # Detect Dots was ~30 s sequential on gF_Ramp.
         dets: list = _detect_parallel(board, params, imgs)
         for frame, det in zip(loaded, dets, strict=True):
-            if det.success:
-                frames[str(frame)] = {
-                    "image_points": det.image_points.tolist(),
-                    "grid_indices": det.grid_indices.tolist(),
-                    "n_points": det.n,
-                }
+            frames[str(frame)] = _view_payload(det)
         by_camera[str(camera)] = {
             "frames": frames,
-            "n_detected": len(frames),
+            "n_detected": sum(1 for det in dets if det.success),
             "width": width,
             "height": height,
         }
@@ -1567,9 +1576,7 @@ def restore_detections():
     """
     data = request.get_json() or {}
     try:
-        cfg, board, params, detector = _resolve_board(
-            data.get, data.get("board_params")
-        )
+        cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
         # first-visit state. Without geometry there is no det_key to compare, so
@@ -1661,24 +1668,16 @@ def restore_detections():
         dets = side.detections[camera]
         frames: dict[str, dict] = {}
         for view, det in enumerate(dets):
-            # A failed view is stored in place as DetectionResult(success=False),
+            # A view that is not ok is stored in place with its status and reason,
             # never as None, so the list stays dense and position i is frame i+1.
             # That mapping holds because detect_views only persists a COMPLETE
             # set: an unloadable view skips the write entirely, so no position
-            # can shift. Omit failures rather than emitting an empty point list —
-            # both render as "no detection", but only omission is honest about
-            # there being nothing there.
-            if not det.success:
-                continue
-            frames[str(view + 1)] = {
-                "image_points": det.image_points.tolist(),
-                "grid_indices": det.grid_indices.tolist(),
-                "n_points": det.n,
-            }
+            # can shift.
+            frames[str(view + 1)] = _view_payload(det)
         width, height = side.image_size_by_cam.get(camera, (0, 0))
         by_camera[str(camera)] = {
             "frames": frames,
-            "n_detected": len(frames),
+            "n_detected": sum(1 for det in dets if det.success),
             "width": int(width),
             "height": int(height),
         }
@@ -1943,6 +1942,7 @@ def _generate_mono_camera(
         "detections_cached": bool(cache_hit),
         "frame_total": frame_total,
         "frame_total_source": frame_total_source,
+        "views_by_camera": {str(camera): _view_statuses(dets)},
         "figures": _list_figures(fig_dir),
     }
     if isinstance(cm, PolynomialModel):
@@ -1993,9 +1993,7 @@ def generate_model():
     """
     data = request.get_json() or {}
     try:
-        cfg, board, params, detector = _resolve_board(
-            data.get, data.get("board_params")
-        )
+        cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
         # See detect_datum: incomplete board geometry is routine, not a fault.
         logger.warning("calibration generate_model: %s", exc)
@@ -2169,6 +2167,10 @@ def generate_model():
                     "detections_cached": bool(cache_hit),
                     "frame_total": frame_total,
                     "frame_total_source": frame_total_source,
+                    "views_by_camera": {
+                        str(cam1): _view_statuses(list(det1)),
+                        str(cam2): _view_statuses(list(det2)),
+                    },
                     "figures": _list_figures(fig_dir),
                 }
             )
@@ -3350,10 +3352,7 @@ def _joint_setup(get: Callable[[str], Any]):
         raise ValueError("joint: n_views must be >= 1")
     image_format = get("image_format") or image_settings.get("image_format")
     image_type = get("image_type") or image_settings.get("image_type")
-    # Request board_params override the sidecar (same contract as _resolve_board): the GUI's
-    # live input wins over a debounce-lagged settings save, so a Detect click right after
-    # typing the geometry doesn't read a stale sidecar.
-    params = c2._board_params(settings, board, get("board_params"))
+    params = c2._board_params(settings, board)
     spacing = c2._spacing_mm(board, params)
     return (
         cfg,
@@ -3487,8 +3486,10 @@ def _joint_detect(
     blank = [c for c in cameras if not any(d.success for d in detections[c])]
     if blank:
         raise ValueError(
-            f"joint: camera(s) {blank} detected no calibration target in any image — check the "
-            f"image path, format and board parameters"
+            "joint: no usable view of the calibration target — "
+            + "; ".join(
+                f"camera {cam}: {view_outcome_text(detections[cam])}" for cam in blank
+            )
             + "".join(f"; {hint}" for hint in blank_hints)
         )
 
@@ -3665,11 +3666,11 @@ def joint_resolve_grid():
     for cam in cameras:
         for v, d in enumerate(detections[cam]):
             gi = resolved.get((cam, v))
-            # A view that failed detection carries no dots — say so explicitly so the user can skip
-            # that frame rather than wonder why the overlay is empty there.
+            # A view that is not ok carries no dots — give the detector's status and reason so
+            # the user can click it, skip it or replace it rather than wonder why it is empty.
             reason = reason_by_view.get((cam, v))
             if not d.success and reason is None:
-                reason = "detection failed — skip this frame or replace the image"
+                reason = f"{d.status}: {d.reason}"
             # The detector's LOCAL (col, row) grid indices let the overlay draw the dot mesh
             # immediately on Preview — before any anchoring assigns a global index. Per-view
             # connectivity is identical whichever indexing is used.
@@ -3704,6 +3705,7 @@ def joint_resolve_grid():
                         None if gi is None else np.asarray(gi, dtype=int).tolist()
                     ),
                     "resolved": gi is not None,
+                    "status": d.status,
                     "reason": reason,
                     "candidates": candidates,
                 }
@@ -4023,8 +4025,12 @@ def joint_model():
             rec.joint_model_dir_for_source(source, board), "pinhole"
         )
         jr = rec.load_joint(jp)
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return jsonify({"exists": False})
+    except ValueError as exc:
+        # Present but refused (made by an older PIVTOOLs, a stale contract, unreadable):
+        # the user needs the refusal's sentence, not a silent "no model".
+        return jsonify({"exists": False, "error": str(exc)}), 200
     meta = jr.board_meta or {}
     try:
         excluded = rec.parse_excluded_views(
@@ -4198,8 +4204,23 @@ def self_cal_result():
         record = rec.load_stereo(
             model_dir, model_type=_model_type_arg(request.args.get, board, stereo=True)
         )
-    except (FileNotFoundError, ValueError, IndexError):
+    except FileNotFoundError:
         return jsonify({"exists": False, "has_self_calibration": False}), 200
+    except (ValueError, IndexError) as exc:
+        # A refused record (made by an older PIVTOOLs, a stale contract) or a bad
+        # source index: say why, never pass it off as "no model". ``success: false``
+        # is what the GUI reads to show ``error``.
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "exists": False,
+                    "has_self_calibration": False,
+                    "error": str(exc),
+                }
+            ),
+            200,
+        )
     try:
         payload = _self_cal_payload(record)
     except ValueError as exc:

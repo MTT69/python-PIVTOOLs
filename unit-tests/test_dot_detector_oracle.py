@@ -17,6 +17,7 @@ import tifffile
 import yaml
 
 from pivtools_core.image_handling.readers.im7_reader import read_im7
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration.detection.dots import detect_dots
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
@@ -25,6 +26,16 @@ MANIFEST = json.loads(str(ORACLE["manifest"]))
 # A port of the same floating-point operations in the same order gives the same numbers; this bound only allows
 # for a different BLAS summation order between machines.
 ORACLE_TOL_PX = 1e-9
+
+
+def _board(name: str) -> dict:
+    """The view's board drawing: a shipped preset, or a board that ships with no preset
+    (kept as a test fixture)."""
+    if name in boards.SHIPPED_PRESETS:
+        return boards.load_preset(name)
+    return yaml.safe_load(
+        (FIXTURES / "dot_boards" / f"{name}.yaml").read_text(encoding="utf-8")
+    )
 
 
 def _image(root: Path, row: dict) -> np.ndarray:
@@ -47,10 +58,7 @@ def test_the_port_reproduces_the_research_detector_on_a_real_view(
 ):
     img = _image(real_calibration_data, row)
     assert img.ndim == 2, f"{row['id']}: image shape {img.shape}"
-    board = yaml.safe_load(
-        (FIXTURES / "dot_boards" / f"{row['board']}.yaml").read_text(encoding="utf-8")
-    )
-    det = detect_dots(img, board)
+    det = detect_dots(img, _board(row["board"]))
     assert (det.status, det.reason, det.anchored) == (
         row["status"],
         row["reason"],

@@ -26,6 +26,7 @@ from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, a
 from pivtools_gui.calibration.camera_model import PolynomialModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.pipeline import view_outcomes
 from pivtools_gui.calibration.record import (
     format_excluded_views,
     load_joint,
@@ -35,22 +36,30 @@ from pivtools_gui.calibration.record import (
 
 # The synthetic projects around principal point (640, 512) with a 1280x1024-ish sensor.
 _IMAGE_SIZE = (1280, 1024)
-# Tolerance on comparing two solve-stage RMS values (px). OpenCV >= 4.14 solves with a
-# parallel Jacobian, so identical calls differ in the last digits: here the final RMS
-# (about 2.4e-4 px) varies by about 1e-6 px run to run, enough to flip an exact
-# comparison between stages that differ by about the same amount.
-_RMS_COMPARE_TOL_PX = 1e-4
+# Relative tolerance on comparing two solve-stage RMS values. OpenCV >= 4.14 solves with
+# a parallel Jacobian, so identical calls differ in the last digits. Measured on 4.14.0
+# over 200 runs at each of 1, 4 and 20 threads: the final RMS sits at 2.36e-4 to
+# 2.41e-4 px, and the alternation RMS exceeds it by at most 1.1e-6 px (single-threaded
+# it is 1.9e-6 px below, every run). 1e-2 of the final RMS (about 2.4e-6 px) clears
+# that jitter by a factor of two and still fails a stage that is 1% out of order.
+_RMS_COMPARE_REL_TOL = 1e-2
 
 
 def _image_size_by_cam(detections) -> dict:
     return {c: _IMAGE_SIZE for c in detections}
 
 
-def test_dotboard_joint_pinhole_end_to_end(tmp_path):
+def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
     """A clicked dotboard spec -> one shared released board, jointly solved across 3 cameras.
 
     Noise-free synthetic projected with a pinhole (no distortion), so the joint solve must
     reproject to sub-pixel and every camera must agree on the one shared board by construction.
+
+    Runs on one OpenCV thread. On this noise-free board the final RMS sits on a convergence
+    floor (about 2.4e-4 px), not on noise, and the parallel bundle sometimes undercuts it:
+    10 of 200 runs at 4 threads and 10 of 200 at 20 threads ended at 1.6e-5 px, below the
+    alternation stage, which breaks the stage-order check under any tolerance. Single-
+    threaded that happened in 0 of 200 runs (OpenCV 4.14.0).
     """
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
@@ -87,7 +96,7 @@ def test_dotboard_joint_pinhole_end_to_end(tmp_path):
 
     # Stage rms and the board mode actually run travel with the driver result.
     assert res.info["effective_board_release"] == "full3d"
-    assert res.info["rms_after_alternation"] <= res.rms_px + _RMS_COMPARE_TOL_PX
+    assert res.info["rms_after_alternation"] <= res.rms_px * (1 + _RMS_COMPARE_REL_TOL)
     assert res.info["n_released"] <= res.n_board_dots
     assert res.pose_diversity is not None and res.pose_diversity.degenerate is False
     assert res.excluded_views == []  # every view detected and anchored
@@ -186,12 +195,19 @@ def _drop_anchor(spec, cam: int, view: int):
     return spec
 
 
+CLICK_REASON = (
+    "fiducials not found: click the origin, a dot along +x and a dot along +y"
+)
+
+
 def _failed_dotboard() -> DetectionResult:
     return DetectionResult(
         success=False,
         board_type="dotboard",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        status="needs_clicks",
+        reason=CLICK_REASON,
     )
 
 
@@ -232,6 +248,11 @@ def test_dotboard_joint_reports_excluded_view(tmp_path, detected):
     assert parse_excluded_views(jr.board_meta["excluded_views"]) == [
         (_DROP_CAM, _DROP_VIEW + 1)
     ]
+    # the record says why each view of each camera was or was not usable
+    outcomes = view_outcomes(jr.board_meta["view_diagnostics"][f"cam{_DROP_CAM}"])
+    expected = ("ok", "") if detected else ("needs_clicks", CLICK_REASON)
+    assert outcomes[_DROP_VIEW] == expected
+    assert sorted(jr.board_meta["view_diagnostics"]) == [f"cam{c}" for c in cams]
 
 
 def test_dotboard_joint_polynomial_excluded_view_is_per_camera(tmp_path):
@@ -258,8 +279,35 @@ def test_dotboard_joint_polynomial_excluded_view_is_per_camera(tmp_path):
 
     assert res.excluded_views == [(_DROP_CAM, _DROP_VIEW + 1)]
     for cam, p in zip(res.cameras, res.paths, strict=True):
-        stored = parse_excluded_views(load_mono(p).board_meta["excluded_views"])
+        meta = load_mono(p).board_meta
+        stored = parse_excluded_views(meta["excluded_views"])
         assert stored == ([(_DROP_CAM, _DROP_VIEW + 1)] if cam == _DROP_CAM else [])
+        status = [st for st, _ in view_outcomes(meta["view_diagnostics"])]
+        assert status[_DROP_VIEW] == ("needs_clicks" if cam == _DROP_CAM else "ok")
+
+
+def test_a_camera_with_no_usable_view_is_refused_naming_each_views_reason(tmp_path):
+    detections, _truth, pixel_of = _make_dataset(0)
+    detections[2] = [_failed_dotboard() for _ in detections[2]]
+    with pytest.raises(ValueError) as info:
+        run_joint_from_spec(
+            detections,
+            _image_size_by_cam(detections),
+            source=tmp_path,
+            board="dotboard",
+            model_type="pinhole",
+            spacing_mm=SPACING,
+            dt=1.0,
+            datum_camera=1,
+            datum_view=0,
+            spec=_spec(pixel_of),
+            cameras=sorted(detections),
+            n_views=_N_VIEWS,
+        )
+    msg = str(info.value)
+    assert "camera 2" in msg
+    assert f"view 1 needs_clicks: {CLICK_REASON}" in msg
+    assert f"view {_N_VIEWS} needs_clicks" in msg
 
 
 @pytest.mark.parametrize("views", [[], [(2, 5)], [(2, 5), (3, 1)], [(10, 12)]], ids=str)

@@ -1,7 +1,7 @@
 """Synthetic stepped-board views for the stepped calibrator's tests, detected by the dot detector.
 
 Each view is a `dot_board_render.render_board` image of the LaVision 309-15-3 preset seen by a pinhole camera with
-no distortion, through `stepped_calibrate.detect_stepped_view`. The render returns the camera matrix and the pose of
+no distortion, through the dot-board detector. The render returns the camera matrix and the pose of
 the board frame (DaVis's world frame for this preset) in that camera, which is the truth a calibration recovers.
 Views are cached per process: a detection takes a few seconds.
 """
@@ -16,7 +16,10 @@ from dot_board_render import Render, render_board
 
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.stepped_calibrate import detect_stepped_view
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    DotBoardParams,
+)
 
 PRESET = "lavision-309-15-3"
 SIZE = (1200, 1000)  # (W, H): about 38 px pitch and 7.6 px dots at the default fill
@@ -46,7 +49,7 @@ def view(side: str, tilt: tuple, seed: int) -> View:
     """The view of `side` at board tilt `tilt`, rendered with noise seed `seed` and detected."""
     b = board()
     r = render_board(b, size=SIZE, tilt_deg=tilt, seed=seed, side=side)
-    return View(r.image, detect_stepped_view(r.image, b), r)
+    return View(r.image, DotBoardDetector(DotBoardParams(b)).detect(r.image), r)
 
 
 def views(side: str, tilts: tuple, seed0: int) -> list:

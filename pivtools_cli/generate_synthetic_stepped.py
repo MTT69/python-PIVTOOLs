@@ -154,7 +154,7 @@ def back_face_points_mm(
     +(T - step): the lattice behind the front peaks lands at z = T - step (camera 2's
     pockets, its 'trough') and the lattice behind the front troughs at z = T (the
     back outer plane, camera 2's 'peak'). Negated, these are the back side's heights in
-    the stepped calibrator's board frame (``stepped_calibrate._board_points_mm``).
+    the stepped calibrator's board frame (``dot_board.board_frame_points``).
 
     Returns (peak-lattice (Np, 3), trough-lattice (Nt, 3)) of the back face.
     """

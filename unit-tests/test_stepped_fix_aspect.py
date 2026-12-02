@@ -62,15 +62,7 @@ def _reprojected(v, K: np.ndarray):
     d = v.detection
     cam = (v.truth.R @ d.board_local_points.T).T + v.truth.t
     px = (K @ cam.T).T
-    out = dataclasses.replace(d, image_points=px[:, :2] / px[:, 2:])
-    out.status, out.reason, out.lattice, out.level, out.anchored = (
-        d.status,
-        d.reason,
-        d.lattice,
-        d.level,
-        d.anchored,
-    )
-    return out
+    return dataclasses.replace(d, image_points=px[:, :2] / px[:, 2:])
 
 
 def test_square_pixels_enforced_even_when_truth_is_not_square():

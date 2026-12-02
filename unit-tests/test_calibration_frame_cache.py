@@ -287,23 +287,26 @@ def test_display_path_accepts_a_read_only_frame(tmp_path, reads):
 def test_the_real_detectors_accept_a_read_only_frame(tmp_path, reads):
     """Same gate for the detection path: OpenCV is handed the cached array
     directly by ChArUco's `_to_gray_u8`, which passes a uint8 2D input straight
-    through. Detection is expected to FAIL to find a board in this noise -- what
-    is being asserted is that it does not raise on a non-writeable input.
+    through. Detection is expected to refuse this noise -- what is being
+    asserted is that it does not raise on a non-writeable input.
     """
+    from pivtools_gui.calibration import boards
     from pivtools_gui.calibration.detection.charuco import (
         CharucoBoardDetector,
         CharucoParams,
     )
-    from pivtools_gui.calibration.detection.dotboard import (
-        DotboardDetector,
-        DotboardParams,
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardDetector,
+        DotBoardParams,
+        detector_board,
     )
 
     _write_frame(tmp_path / "calib00001.tif", 100, size=256)
     arr = CL.read_calibration_frame_at(normalize_uint8=True, **_kwargs(tmp_path))
     assert not arr.flags.writeable
 
-    DotboardDetector(DotboardParams(dot_spacing_mm=5.0)).detect(arr)
+    board = detector_board(boards.preset_board("lavision-qr7-560-21.2"))
+    DotBoardDetector(DotBoardParams(board)).detect(arr)
     CharucoBoardDetector(CharucoParams()).detect(arr)
 
 

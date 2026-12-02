@@ -137,49 +137,46 @@ _STEPPED_PEAK_COLOR = (80 / 255, 140 / 255, 1.0)  # GUI rgba(80,140,255)
 _STEPPED_TROUGH_COLOR = (1.0, 120 / 255, 120 / 255)  # GUI rgba(255,120,120)
 
 
-def _draw_stepped_grid_networks(ax, level_data, level_a_face) -> bool:
-    """Draw one grid network per stepped face (peak=blue, trough=red), like the GUI.
+# Each level of a two-level dot board: its face, as the stepped clicks name it, and colour.
+_LEVEL_FACES = {
+    0: ("near level (peak)", _STEPPED_PEAK_COLOR),
+    1: ("far level (trough)", _STEPPED_TROUGH_COLOR),
+}
 
-    A stepped board carries two interleaved grids; a single network across both bridges
-    peak<->trough dots with spurious diagonals (the artefact this fixes). Each level's own
-    ``centers`` + ``grid_indices`` give a clean within-face network. ``level_a_face``
-    ('peak'|'trough') labels which face level 'a' is for this pose (from ``pose_levels``);
-    None defaults to 'peak' (matching the GUI's no-pose-level default). Returns False when
-    there is no usable two-level data so the caller falls back to the single network.
+
+def _draw_level_networks(ax, detection: "DetectionResult") -> bool:
+    """Draw one grid network per level of a two-level dot board, like the GUI.
+
+    A stepped board carries two interleaved lattices, one per level; a single network
+    across both bridges near and far dots with spurious diagonals. Each (level, lattice)
+    group is drawn as its own network from the detection's ``level`` and ``lattice``
+    labels and drawing indices: the near level (level 0, raised toward the camera) blue,
+    the far level red. Returns False, drawing nothing, when the detection does not carry
+    two levels (a flat board, or a detector without level labels), so the caller draws
+    the single network.
     """
-    if not level_data:
+    if detection.level is None or detection.lattice is None:
         return False
-    a_is_peak = level_a_face != "trough"
-    colors = {"a": _STEPPED_PEAK_COLOR, "b": _STEPPED_TROUGH_COLOR}
-    faces = {"a": "peak", "b": "trough"}
-    if not a_is_peak:  # level 'a' is the trough face -> swap, so peak stays blue
-        colors = {"a": _STEPPED_TROUGH_COLOR, "b": _STEPPED_PEAK_COLOR}
-        faces = {"a": "trough", "b": "peak"}
-    drew = False
-    for key in ("a", "b"):
-        lv = level_data.get(key)
-        if not lv:
-            continue
-        centers, gidx = lv.get("centers"), lv.get("grid_indices")
-        if centers is None or gidx is None:
-            continue
-        c = np.asarray(centers, np.float64).reshape(-1, 2)
-        g = np.asarray(gidx).reshape(-1, 2)
-        if len(c) == 0 or len(c) != len(g):
-            continue
-        _draw_grid_network(ax, c, g, color=colors[key])
+    level = np.asarray(detection.level).reshape(-1)
+    if len(set(level.tolist())) < 2:
+        return False
+    lattice = np.asarray(detection.lattice).reshape(-1)
+    pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
+    gi = np.asarray(detection.grid_indices).reshape(-1, 2)
+    for lv, name in sorted(set(zip(level.tolist(), lattice.tolist(), strict=True))):
+        keep = (level == lv) & (lattice == name)
+        face, colour = _LEVEL_FACES[lv]
+        _draw_grid_network(ax, pts[keep], gi[keep], color=colour)
         ax.scatter(
-            c[:, 0],
-            c[:, 1],
-            color=[colors[key]],
+            pts[keep, 0],
+            pts[keep, 1],
+            color=[colour],
             s=12,
             zorder=5,
-            label=f"{faces[key]} ({len(c)})",
+            label=f"{face}, lattice {name} ({int(keep.sum())})",
         )
-        drew = True
-    if drew:
-        ax.legend(fontsize=8, loc="upper right")
-    return drew
+    ax.legend(fontsize=8, loc="upper right")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -188,13 +185,12 @@ def _draw_stepped_grid_networks(ax, level_data, level_a_face) -> bool:
 
 
 def write_detection_figure(
-    image, detection: "DetectionResult", output_path, title=None, level_a_face=None
+    image, detection: "DetectionResult", output_path, title=None
 ) -> None:
     """Detected features + grid-index labels on the image, plus the grid network.
 
-    ``level_a_face`` ('peak'|'trough'|None): for a stepped board, the face of level 'a'
-    in this pose, so the grid network is drawn as two separate per-face networks
-    (peak=blue, trough=red) instead of one network bridging both faces.
+    A two-level dot board's network is drawn per level (near blue, far red) from the
+    detection's level labels instead of one network bridging both levels.
     """
     try:
         gray = _to_uint8_gray(image)
@@ -279,12 +275,8 @@ def write_detection_figure(
         ax1.set_yticks([])
 
         ax2 = fig.add_subplot(gs[0, 1])
-        # Stepped board -> two per-face networks (peak=blue, trough=red); else one network.
-        drew_stepped = (
-            _draw_stepped_grid_networks(ax2, detection.level_data, level_a_face)
-            if n
-            else False
-        )
+        # Two-level board -> one network per level (near blue, far red); else one network.
+        drew_stepped = _draw_level_networks(ax2, detection) if n else False
         if not drew_stepped:
             if gi is not None and n:
                 _draw_grid_network(ax2, pts, gi)
@@ -1491,7 +1483,6 @@ def write_stepped_figures(
     spacing,
     datum_index,
     datum_detection,
-    pose_levels=None,
     prefix="",
 ) -> None:
     """All single-camera proof figures for a STEPPED (dual-level) fit.
@@ -1516,19 +1507,11 @@ def write_stepped_figures(
 
     if images is not None:
         for pose_idx, det in zip(used_pose_indices, used_detections, strict=True):
-            # pose_levels labels level 'a's face per pose (position-aligned to the original
-            # detections); pass it so the network is split peak(blue)/trough(red).
-            level_a_face = (
-                pose_levels[pose_idx]
-                if pose_levels is not None and 0 <= pose_idx < len(pose_levels)
-                else None
-            )
             write_detection_figure(
                 images[pose_idx],
                 det,
                 figd / f"{prefix}detection_{pose_idx:02d}.png",
                 title=f"{prefix}pose {pose_idx}",
-                level_a_face=level_a_face,
             )
         write_world_frame_figure(
             images[datum_index],

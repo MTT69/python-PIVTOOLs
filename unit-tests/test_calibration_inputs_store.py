@@ -193,6 +193,88 @@ def test_missing_sidecar_raises_and_try_load_is_none(tmp_path):
     assert not inputs_path(tmp_path).exists()
 
 
+def _labelled_dot_detection() -> DetectionResult:
+    """A stepped dot-board view as the dot detector labels it: lattice, level, anchored."""
+    return DetectionResult(
+        success=True,
+        board_type="stepped",
+        image_points=np.array([[10.0, 20.0], [30.5, 40.25], [50.0, 60.0]]),
+        board_local_points=np.array([[0.0, 0.0, 0.0], [7.5, 7.5, -3.0], [15, 0, 0]]),
+        grid_indices=np.array([[0, 0], [0, 0], [1, 0]]),
+        spacing_mm=15.0,
+        lattice=np.array(["A", "B", "A"]),
+        level=np.array([0, 1, 0]),
+        anchored=True,
+    )
+
+
+def _needs_clicks_detection() -> DetectionResult:
+    return DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        grid_indices=np.empty((0, 2), int),
+        status="needs_clicks",
+        reason="fiducials not found: click the origin, a dot along +x and a dot along +y",
+        lattice=np.empty(0, dtype="<U1"),
+        level=np.empty(0, int),
+        anchored=False,
+    )
+
+
+def test_a_dot_detections_status_reason_and_labels_round_trip(tmp_path):
+    dets = {1: [_labelled_dot_detection(), _needs_clicks_detection()]}
+    save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
+    ok, clicks = load_inputs(tmp_path).detections[1]
+    assert (ok.status, ok.reason, ok.anchored) == ("ok", "", True)
+    assert ok.lattice.tolist() == ["A", "B", "A"]
+    assert ok.level.tolist() == [0, 1, 0]
+    assert (clicks.success, clicks.status, clicks.anchored) == (
+        False,
+        "needs_clicks",
+        False,
+    )
+    assert clicks.reason == dets[1][1].reason
+    assert clicks.lattice.shape == (0,) and clicks.level.shape == (0,)
+
+
+def test_a_detector_without_labels_reads_back_without_them(tmp_path):
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="charuco",
+        detections={1: [_good_detection(charuco=True), _failed_detection()]},
+    )
+    good, failed = load_inputs(tmp_path).detections[1]
+    assert (good.status, failed.status) == ("ok", "refused")
+    assert good.lattice is None and good.level is None and good.anchored is None
+
+
+@pytest.mark.parametrize("field", ["status", "reason", "labels_json"])
+def test_a_stored_detection_without_its_status_or_labels_is_refused(
+    tmp_path, monkeypatch, field
+):
+    """A detection stored before views carried a status is from an older PIVTOOLs."""
+    write_one = INP._detection_to_dict
+
+    def _older_writer(camera, view, d):
+        out = write_one(camera, view, d)
+        del out[field]
+        return out
+
+    monkeypatch.setattr(INP, "_detection_to_dict", _older_writer)
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_labelled_dot_detection()]},
+    )
+    monkeypatch.undo()
+    with pytest.raises(InputsCorrupt, match="older PIVTOOLs, please recalibrate"):
+        try_load_inputs(tmp_path)
+
+
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.
 _GARBAGE_BYTES = b"this is not a MAT file at all" * 8
 _TRUNCATE_TO_BYTES = 200

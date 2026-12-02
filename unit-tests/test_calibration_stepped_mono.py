@@ -17,11 +17,14 @@ import pytest
 import stepped_scenes as S
 
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
-from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardDetector,
+    DotBoardParams,
+)
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
 from pivtools_gui.calibration.record import load_mono, save_mono
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
-    detect_stepped_view,
     stepped_click_record,
 )
 
@@ -149,7 +152,7 @@ def _clicked(v, board):
     )
     pitch = float(board["pitch_mm"])
     clicks["origin_mm"] = [i * pitch, j * pitch]
-    return detect_stepped_view(v.image, board, clicks), clicks
+    return DotBoardDetector(DotBoardParams(board)).detect(v.image, clicks), clicks
 
 
 @pytest.mark.parametrize(
@@ -162,7 +165,10 @@ def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, s
     for s_ in board["sides"].values():
         for lv in s_["levels"]:
             lv["fiducials"] = []
-    assert detect_stepped_view(views[0].image, board).status == NEEDS_CLICKS
+    assert (
+        DotBoardDetector(DotBoardParams(board)).detect(views[0].image).status
+        == NEEDS_CLICKS
+    )
     clicked = [_clicked(v, board) for v in views]
     for (d, clicks), v in zip(clicked, views, strict=True):
         assert clicks["side"] == side
@@ -180,22 +186,6 @@ def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, s
     assert record.world_frame.mode == "clicks"
     _check_intrinsics(record.camera_model, views[0].truth, FOCAL_REL_TOL)
     _check_pose(record.camera_model, views[0].truth)
-
-
-def test_a_back_view_of_a_board_drawn_on_the_front_only_is_refused_by_name():
-    """A custom board has no drawn back side: clicks seen from behind are refused with a reason, not an exception."""
-    v = S.view("back", S.BACK_TILTS[0], 30)
-    board = S.board()
-    del board["sides"]["back"]
-    for lv in board["sides"]["front"]["levels"]:
-        lv["fiducials"] = []
-    d, clicks = _clicked(v, board)
-    assert clicks["side"] == "back"
-    assert d.status == REFUSED
-    assert not d.success
-    assert d.reason == (
-        "a custom board has no drawn back side; use a preset, or put both cameras on the front"
-    )
 
 
 def _anchored_points(v, image_points):
@@ -224,13 +214,26 @@ def test_polynomial3d_fits_the_datum_planes_in_the_board_frame():
     assert np.sqrt(np.mean(err**2)) < FIT_RMS_PX
 
 
+def _needs_clicks(d):
+    """``d`` as a view the detector could not label without clicks: no dots, a reason."""
+    return dataclasses.replace(
+        d,
+        success=False,
+        status=NEEDS_CLICKS,
+        reason="fiducials not found: click",
+        image_points=np.zeros((0, 2)),
+        board_local_points=np.zeros((0, 3)),
+        grid_indices=np.zeros((0, 2), int),
+        lattice=np.zeros(0, "<U1"),
+        level=np.zeros(0, int),
+        anchored=False,
+    )
+
+
 def test_a_view_that_is_not_ok_is_left_out_of_the_fit():
     views = _front()
     dets = [v.detection for v in views]
-    refused = dataclasses.replace(dets[2], success=False, image_points=np.zeros((0, 2)))
-    refused.status, refused.reason = NEEDS_CLICKS, "fiducials not found: click"
-    refused.lattice = np.zeros(0, "<U1")
-    refused.level = np.zeros(0, int)
+    refused = _needs_clicks(dets[2])
     record = calibrate_stepped_mono(
         detections=[dets[0], dets[1], refused, None],
         board=S.board(),
@@ -242,8 +245,7 @@ def test_a_view_that_is_not_ok_is_left_out_of_the_fit():
 
 def test_a_datum_that_is_not_ok_is_refused_with_its_reason():
     dets = [v.detection for v in _front()]
-    refused = dataclasses.replace(dets[0], success=False, image_points=np.zeros((0, 2)))
-    refused.status, refused.reason = NEEDS_CLICKS, "fiducials not found: click"
+    refused = _needs_clicks(dets[0])
     with pytest.raises(ValueError, match="fiducials not found"):
         calibrate_stepped_mono(
             detections=[refused, *dets[1:]], board=S.board(), image_size=S.SIZE
@@ -258,9 +260,9 @@ def test_a_datum_showing_one_level_is_refused():
         image_points=d.image_points[keep],
         board_local_points=d.board_local_points[keep],
         grid_indices=d.grid_indices[keep],
+        lattice=d.lattice[keep],
+        level=d.level[keep],
     )
-    one.status, one.reason = d.status, d.reason
-    one.lattice, one.level = np.asarray(d.lattice)[keep], np.asarray(d.level)[keep]
     with pytest.raises(ValueError, match="both levels"):
         calibrate_stepped_mono(detections=[one], board=S.board(), image_size=S.SIZE)
 
@@ -270,8 +272,6 @@ def test_the_gate_removes_shifted_dots_and_reports_them():
     clean = _calibrate(views)
     d = views[1].detection
     shifted = dataclasses.replace(d, image_points=d.image_points.copy())
-    shifted.status, shifted.reason = d.status, d.reason
-    shifted.lattice, shifted.level = d.lattice, d.level
     shifted.image_points[[5, 40, 80], 0] += GATE_SHIFT_PX
     gated = calibrate_stepped_mono(
         detections=[views[0].detection, shifted, views[2].detection],
