@@ -29,6 +29,8 @@ from pivtools_gui.calibration import record as REC
 @pytest.fixture
 def client(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
+    # The board comes from the source's settings file; these routes only need its name.
+    monkeypatch.setattr(V, "_request_board", lambda get: ("charuco", False))
     monkeypatch.setattr(
         V,
         "_stereo_locators",
@@ -49,11 +51,7 @@ def client(tmp_path, monkeypatch):
 def _joint_model(client) -> dict:
     return client.get(
         "/calibration/joint/model",
-        query_string={
-            "source_path_idx": 0,
-            "board": "charuco",
-            "model_type": "pinhole",
-        },
+        query_string={"source_path_idx": 0, "model_type": "pinhole"},
     ).get_json()
 
 
