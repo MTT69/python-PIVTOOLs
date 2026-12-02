@@ -271,6 +271,8 @@ class Tagged:
         The entry a fresh config writes, when the template has one (an infill pass).
     in_template : bool
         Whether a fresh config writes the entry.
+    nullable : bool
+        Whether ``null`` is a legal value (nothing chosen yet).
     """
 
     tag: str
@@ -279,6 +281,7 @@ class Tagged:
     removed: Mapping[str, str] = field(default_factory=dict)
     template: Any = NO_TEMPLATE
     in_template: bool = True
+    nullable: bool = False
 
 
 Spec = Union[Field, Block, Tagged]
@@ -591,6 +594,8 @@ class Validator:
         return out
 
     def _tagged(self, spec: Tagged, value: Any, path: str) -> Any:
+        if value is None and spec.nullable:
+            return None
         if not isinstance(value, dict):
             self.add(path, f"must be a mapping, got {_shown(value)}")
             return value

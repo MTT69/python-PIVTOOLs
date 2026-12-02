@@ -99,6 +99,8 @@ exclude = ["tests*", "manual_tools*", "logs*", "env*"]
     "lib/*.dll"
 ]
 pivtools_gui = ["static/**/*", "templates/**/*"]
+# The shipped calibration-board presets, read by pivtools_gui.calibration.boards.
+"pivtools_gui.calibration.boards" = ["*.yaml"]
 
 [tool.pytest.ini_options]
 testpaths = ["unit-tests"]

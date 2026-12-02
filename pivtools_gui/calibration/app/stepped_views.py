@@ -502,7 +502,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
             ),
         )
     params = c2._board_params(
-        _settings(data).get("methods") or {},
+        _settings(data),
         "stepped",
         data.get("board_params"),
         sidecar=side.board_params,
@@ -653,9 +653,7 @@ def detect_sequence():
     datum_frame_idx = int(data.get("datum_frame_idx", start_frame_idx))
     image_format = data.get("image_format")
     image_type = data.get("image_type")
-    params = c2._board_params(
-        _settings(data).get("methods") or {}, "stepped", data.get("board_params")
-    )
+    params = c2._board_params(_settings(data), "stepped", data.get("board_params"))
 
     # The frames that exist, per camera: an absent num_frames means "to the last frame",
     # and a window past the last frame is refused rather than detected as load failures.
@@ -1327,9 +1325,10 @@ def generate_model():
     also takes ``stereo_config`` ('auto'|'same_side'|'transmission') and an optional
     ``assumed_poses`` map ``{"<cam>": [frame_idx, ...]}`` of poses whose level was
     assumed (datum) rather than user-verified. ``model_type`` ('pinhole' or
-    'polynomial3d') is the request's, else for stereo the sequence's source file's
-    ``methods.stepped_stereo.model_type``; the file keeps none for the mono fit, so a
-    mono request must name it. Returns ``{job_id}``; poll for the result.
+    'polynomial3d') is the request's, else for stereo the pinhole (stereo is pinhole
+    only); a mono request must name it. A stereo fit's ``fix_k2`` is the sequence's
+    source file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
+    (``cs.fit_knobs``). Returns ``{job_id}``; poll for the result.
     """
     data = request.get_json() or {}
     stereo = bool(data.get("stereo", False))
@@ -1344,8 +1343,7 @@ def generate_model():
             jsonify(
                 {
                     "error": "model_type is required for a mono stepped fit (pinhole "
-                    "or polynomial3d): the settings file keeps a stepped model type "
-                    "for the stereo fit only"
+                    "or polynomial3d)"
                 }
             ),
             400,
@@ -1405,18 +1403,19 @@ def generate_model():
         source = get_config().get_calibration_source(int(entry["source_idx"]))
     except (ValueError, IndexError) as exc:
         return jsonify({"error": f"calibration source not configured ({exc})"}), 400
-    if model_type is None:
-        # A stereo request with no model type: the sequence's own source file's,
-        # refused when the file is absent (the settings gate checks the request's
-        # source, so a refused file here is re-raised to be answered as one).
+    fix_k2 = False
+    if stereo:
+        # The stereo fit knobs come from the sequence's own source file, refused when
+        # the file is absent (the settings gate checks the request's source, so a
+        # refused file here is re-raised to be answered as one). A stereo request
+        # with no model type fits the stereo pinhole.
         try:
             stored = cs.require_stored_settings(source)
         except cs.CalibrationSettingsMissing as exc:
             return jsonify({"error": str(exc)}), 400
-        model_type = str(stored["methods"]["stepped_stereo"]["model_type"])
-        problem = _model_type_problem(model_type, stereo)
-        if problem is not None:
-            return jsonify({"error": problem}), 400
+        if model_type is None:
+            model_type = cs.STEREO_MODEL_TYPE
+        fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
     # A live sequence whose detections were saved must still BE the saved set: if another
     # tab or session re-detected this camera set meanwhile, the clicks merged below would be
     # attached to detections this solve did not use. (A sequence that was never saved --
@@ -1546,7 +1545,7 @@ def generate_model():
                     datum_index=datum_index,
                     stereo_config=str(data.get("stereo_config", "auto")),
                     model_type=model_type,
-                    fix_k2=bool(data.get("fix_k2", False)),
+                    fix_k2=fix_k2,
                     distortion_model=_MODEL,
                     images1=i1,
                     images2=i2,

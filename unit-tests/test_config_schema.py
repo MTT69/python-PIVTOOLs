@@ -753,7 +753,7 @@ def test_normalised_document_does_not_change_its_input(template):
         ),
         (["images", "image_type"], "LaVision_Set", "lavision_set"),
         (["masking", "predictor_fill"], "NEAREST", "nearest"),
-        (["calibration", "active"], "Stereo_Charuco", "stereo_charuco"),
+        (["calibration", "active"], "Stereo", "stereo"),
         (["infilling", "final_pass", "method"], "Nearest", "nearest"),
         (["ensemble_piv", "type"], ["STD", "Single", "std"], ["std", "single", "std"]),
         (["logging", "level"], "debug", "DEBUG"),

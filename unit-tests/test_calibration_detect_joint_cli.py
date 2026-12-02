@@ -2,7 +2,8 @@
 
 Exercised: ``_global_grid_spec_from_cfg`` (the headless reader that turns the
 ``global_grid`` block into a ``GlobalGridSpec``) and ``detect_joint_command``'s
-image-free guard rails (unknown board, missing cameras, model-fidelity checks).
+image-free guard rails (a board the CLI does not detect, missing cameras, the
+pinhole model-fidelity checks).
 The image-driven end-to-end solves were deleted 2026-07-29 — they depended on a
 ``stereo_charuco`` synthetic set that was never generated (see git history to
 recover them if it ever is); the dotboard click path is covered at the resolver
@@ -11,18 +12,14 @@ level in ``test_calibration_global_grid``.
 
 from __future__ import annotations
 
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
+from fixtures.calibration_boards import charuco_board, stepped_board
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_core import calibration_settings as cs
-
-_SYN = Path(__file__).parent / "synthetic_calibration"
-_STEREO_CHARUCO = _SYN / "stereo_charuco"
-
 
 # ---------------------------------------------------------------------------
 # _global_grid_spec_from_cfg — config block -> GlobalGridSpec
@@ -126,11 +123,11 @@ class _FakeConfig:
     camera_count = 2
 
     def __init__(self):
-        self.calibration = {"active": "charuco"}
+        self.calibration = {"active": "planar"}
 
 
-def _write_settings(src, fit=None):
-    """The settings sidecar the command reads (replaces the old config block)."""
+def _write_settings(src, fit=None, board=None):
+    """The settings sidecar the command reads: a ChArUco board unless ``board``."""
     cs.save_settings(
         src,
         {
@@ -143,16 +140,9 @@ def _write_settings(src, fit=None):
             },
             "rig": {"dt": 1.0},
             "fit": fit or {},
-            "methods": {
-                "charuco": {
-                    "squares_h": 10,
-                    "squares_v": 7,
-                    "square_size": 0.030,
-                    "marker_ratio": 0.5,
-                    "aruco_dict": "DICT_4X4_1000",
-                    "min_corners": 6,
-                }
-            },
+            "board": board
+            or charuco_board(squares_h=10, squares_v=7, square_size=0.030),
+            "methods": {"charuco": {"min_corners": 6}},
         },
     )
 
@@ -160,7 +150,6 @@ def _write_settings(src, fit=None):
 def _args(source, **overrides):
     base = dict(
         source=str(source),
-        board=None,
         cameras=None,
         image_format=None,
         n_views=None,
@@ -184,19 +173,22 @@ def _install(monkeypatch, cfg):
 # from git history — the guard tests below run without images and stay.
 
 
-def test_detect_joint_rejects_unknown_board(monkeypatch):
+def test_detect_joint_rejects_a_stepped_board(tmp_path, monkeypatch):
+    """The settings board is a stepped one, which the CLI does not detect."""
     cfg = _FakeConfig()
     _install(monkeypatch, cfg)
-    with pytest.raises(SystemExit, match="board must be dotboard|charuco"):
-        cli.detect_joint_command(_args(_STEREO_CHARUCO, board="stepped", cameras="1,2"))
+    _write_settings(tmp_path, board=stepped_board())
+    with pytest.raises(SystemExit, match="detects charuco and dotboard boards"):
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
 
 
-def test_detect_joint_requires_cameras(monkeypatch):
+def test_detect_joint_requires_cameras(tmp_path, monkeypatch):
     """No sidecar coords and no ``--cameras`` -> the rig is undefined and the solve refuses."""
     cfg = _FakeConfig()
     _install(monkeypatch, cfg)
+    _write_settings(tmp_path)
     with pytest.raises(SystemExit, match="set the rig cameras"):
-        cli.detect_joint_command(_args(_STEREO_CHARUCO, board="charuco"))
+        cli.detect_joint_command(_args(tmp_path))
 
 
 # The model-fidelity guards (these fire before any image is loaded, so no source is needed).
@@ -207,7 +199,7 @@ def test_detect_joint_rejects_non_standard_distortion(tmp_path, monkeypatch):
     _install(monkeypatch, cfg)
     _write_settings(tmp_path, fit={"distortion_model": "rational"})
     with pytest.raises(SystemExit, match="DaVis pinhole only"):
-        cli.detect_joint_command(_args(tmp_path, board="charuco", cameras="1,2"))
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2", model_type="pinhole"))
 
 
 def test_detect_joint_requires_fixed_aspect(tmp_path, monkeypatch):
@@ -215,13 +207,12 @@ def test_detect_joint_requires_fixed_aspect(tmp_path, monkeypatch):
     _install(monkeypatch, cfg)
     _write_settings(tmp_path, fit={"fix_aspect_ratio": False})
     with pytest.raises(SystemExit, match="fix_aspect_ratio"):
-        cli.detect_joint_command(_args(tmp_path, board="charuco", cameras="1,2"))
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2", model_type="pinhole"))
 
 
 def test_detect_joint_rejects_bad_board_release(tmp_path, monkeypatch):
     cfg = _FakeConfig()
     _install(monkeypatch, cfg)
+    _write_settings(tmp_path)
     with pytest.raises(SystemExit, match="board_release must be"):
-        cli.detect_joint_command(
-            _args(tmp_path, board="charuco", cameras="1,2", board_release="bogus")
-        )
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2", board_release="bogus"))

@@ -19,6 +19,7 @@ from .config_schema import (
 )
 from .config_schema.spec import (
     MASK_RECTANGULAR_SIDES,
+    STEREO_CALIBRATION_METHOD,
     VIDEO_FRAME_SIZES,
 )
 from .image_handling.path_utils import CONTAINER_IMAGE_TYPES
@@ -619,17 +620,15 @@ class Config:
     def is_stereo_setup(self) -> bool:
         """Return True if this is a stereo PIV setup.
 
-        Determined by calibration.active being one of the stereo methods the GUI's
-        "Set as Active" buttons write: 'stereo_dotboard', 'stereo_charuco' or
-        'stereo_stepped'.
+        Determined by calibration.active being the Stereo tab's method,
+        ``STEREO_CALIBRATION_METHOD``, whatever board the calibration used.
 
         Returns
         -------
         bool
             True if stereo calibration is active
         """
-        active = self.active_calibration_method
-        return active in ("stereo_dotboard", "stereo_charuco", "stereo_stepped")
+        return self.active_calibration_method == STEREO_CALIBRATION_METHOD
 
     @property
     def camera_folders(self):

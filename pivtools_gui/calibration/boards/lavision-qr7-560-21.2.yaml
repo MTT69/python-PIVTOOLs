@@ -1,0 +1,26 @@
+schema_version: 1
+id: lavision-qr7-560-21.2
+name: QR7-560-21.2 (2)
+kind: flat
+source: DaVis CalibrationPlates.xml v1.1, plate 'QR7-560-21.2 (2)'
+mark: {form: dot, diameter_mm: 10.6, polarity: null}
+polarity_observed: dark dots on a bright board (seen in the images, not stated by the plate file; a detector should find this itself)
+pitch_mm: 21.2
+step_mm: 0.0
+plate: {width_mm: 560.0, height_mm: 360.0, thickness_mm: 6.0}
+davis: {IsGrooveOrientationShifted: '1', HasDiagonalPattern: '0', AreColorsInverted: '0'}
+sides:
+  front:
+    levels:
+    - lattice: A
+      nx: 21
+      ny: 15
+      offset_mm: [0.0, 0.0]
+      n_marks: 315
+      fiducials:
+      - form: opencircle
+        index: [10.0, 7.0]
+      - form: opencircle
+        index: [12.0, 7.0]
+      - form: opencircle
+        index: [10.0, 6.0]

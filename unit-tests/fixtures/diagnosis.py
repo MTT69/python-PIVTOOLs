@@ -194,7 +194,7 @@ class FakeCalibrationConfig:
         self.camera_numbers = list(range(1, camera_count + 1))
         self.time_resolved = time_resolved
         # The blueprint's helpers also read the calibration pointer block.
-        self.calibration = {"active": "dotboard"}
+        self.calibration = {"active": "planar"}
 
     def get_calibration_source(self, idx: int) -> Path:
         """The one configured calibration source, for any index."""

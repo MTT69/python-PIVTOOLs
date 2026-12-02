@@ -26,6 +26,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fixtures.calibration_boards import dot_board
 from fixtures.configs import config_document, make_test_config  # noqa: E402
 from fixtures.lavision import (  # noqa: E402
     build_labelled_set,
@@ -68,6 +69,8 @@ RUN_DARK_ID = "dark_20261117_120000"
 # A calibration is taken at another exposure with its own dark (A3 Q3).
 CAL_DARK_ID = "dark_20261117_090000"
 BOARD = "scale_factor"
+# The calibration method whose model BOARD names.
+METHOD = "scale_factor"
 
 
 @pytest.fixture(autouse=True)
@@ -375,7 +378,7 @@ def test_the_gui_apply_route_returns_the_refusal(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
     resp = app.test_client().post(
-        "/calibration/apply", json={"board": BOARD, "stereo": False}
+        "/calibration/apply", json={"method": METHOD, "stereo": False}
     )
     body = resp.get_json()
     assert resp.status_code == 400
@@ -401,7 +404,7 @@ def test_the_cli_apply_refuses_before_writing(tmp_path, monkeypatch):
         cli.runio, "calibrate_mono_run", lambda *a, **k: pytest.fail("applied")
     )
     args = SimpleNamespace(
-        board=BOARD,
+        method=METHOD,
         source=str(source),
         camera=None,
         dt=None,
@@ -865,7 +868,7 @@ def test_the_warning_reaches_the_gui_apply_response(tmp_path, monkeypatch):
     monkeypatch.setattr(V.c2runio, "calibrate_mono_run", lambda *a, **k: ["B1.mat"])
     monkeypatch.setattr(V.c2runio, "stamp_unit", lambda unit, pointer: None)
     client = _client(V)
-    resp = client.post("/calibration/apply", json={"board": BOARD, "stereo": False})
+    resp = client.post("/calibration/apply", json={"method": METHOD, "stereo": False})
     body = resp.get_json()
     assert resp.status_code == 200 and body["success"] is True, body
     assert body["warnings"] == [_NOT_COMPARED]
@@ -906,7 +909,7 @@ def _cli_apply_args(source: Path):
     from types import SimpleNamespace
 
     return SimpleNamespace(
-        board=BOARD,
+        method=METHOD,
         source=str(source),
         camera=None,
         dt=None,
@@ -945,7 +948,9 @@ def test_gui_apply_answers_a_refused_run_with_400(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _piv_config(tmp_path, run))
     monkeypatch.setattr(V, "_source_path", lambda idx: source)
     before = _jobs("calibration_apply")
-    resp = _client(V).post("/calibration/apply", json={"board": BOARD, "stereo": False})
+    resp = _client(V).post(
+        "/calibration/apply", json={"method": METHOD, "stereo": False}
+    )
     assert resp.status_code == 400
     assert resp.get_json() == {"success": False, "error": refusal}
     assert _jobs("calibration_apply") == before
@@ -968,8 +973,8 @@ def test_cli_apply_exits_1_with_the_reader_text(tmp_path, monkeypatch, capsys):
         [
             "pivtools-cli",
             "apply-calibration",
-            "--board",
-            BOARD,
+            "--method",
+            METHOD,
             "--source",
             str(source),
             "--all-paths",
@@ -989,11 +994,12 @@ def _stereo_calibration(tmp_path: Path, notes=None) -> Path:
     REC.save_stereo(
         _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
     )
+    save_settings(source, {"board": dot_board()})
     return source
 
 
 def _self_cal_body() -> dict:
-    return {"board": "dotboard", "camera_pair": [1, 2], "base_path_idx": 0}
+    return {"method": "stereo", "camera_pair": [1, 2], "base_path_idx": 0}
 
 
 def test_gui_self_cal_answers_a_refused_run_with_400(tmp_path, monkeypatch):
@@ -1015,7 +1021,6 @@ def _cli_self_cal_args(source: Path):
     from types import SimpleNamespace
 
     return SimpleNamespace(
-        board="dotboard",
         source=str(source),
         camera_pair="1,2",
         base_path_idx=0,
