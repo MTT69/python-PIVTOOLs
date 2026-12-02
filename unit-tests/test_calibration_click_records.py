@@ -1,0 +1,283 @@
+"""The user's three clicks on a view: the world frame, converted for the dot detector.
+
+The clicks mean the WORLD frame: the origin dot, a dot along +X and a dot along +Y, with +Y up the board's front face
+(DaVis's board frame) and +Z = X x Y out of the front face. The dot detector reads its y click along the drawing's
+second index, which runs DOWN the drawing, so the click layer (``click_records``) tells it the y click runs against
+that index. Pinned here, on renders whose truth is every mark's drawing position:
+
+- a view labelled from world-frame clicks, seen from the front and from the back, puts every dot at its true board
+  position relative to the clicked origin, turned as the user turned the frame;
+- a mirrored click set on a board with one face is refused, never labelled;
+- a preset view that needs clicks keeps every mark: the clicked lattice has no edge;
+- a re-detection that moves a click onto another dot is refused by naming the click.
+"""
+
+from __future__ import annotations
+
+import copy
+
+import numpy as np
+import pytest
+from dot_board_render import render_board
+
+from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration.boards import load_preset
+from pivtools_gui.calibration.detection.dot_board import board_frame_points
+from pivtools_gui.calibration.detection.dots import OK
+
+# A detected centre is the same mark as a truth centre within this distance; neighbouring marks are tens of pixels
+# apart on these renders.
+SAME_MARK_PX = 2.0
+# Board-frame positions are whole pitches and lattice offsets: equal up to float rounding.
+POSITION_TOL_MM = 1e-9
+MIN_RECALL = 0.9
+# The user's frame unturned about Z: +X along the board's x, +Y along its y.
+IDENTITY_TURN = ((1, 0), (0, 1))
+
+
+def _custom_flat_board() -> dict:
+    """A custom flat dot board: pitch and dot diameter, no size and no fiducials."""
+    return {
+        "kind": "flat",
+        "pitch_mm": 10.0,
+        "step_mm": 0.0,
+        "mark": {"form": "dot", "diameter_mm": 4.0, "polarity": None},
+        "sides": {
+            "front": {
+                "levels": [
+                    {
+                        "lattice": "A",
+                        "offset_mm": [0.0, 0.0],
+                        "nx": None,
+                        "ny": None,
+                        "fiducials": [],
+                    }
+                ]
+            }
+        },
+    }
+
+
+def _row(r, index, lattice="A") -> int:
+    for n, (i, lat) in enumerate(zip(r.index.tolist(), r.lattice, strict=True)):
+        if tuple(i) == tuple(index) and lat == lattice:
+            return n
+    raise AssertionError(f"the render does not show {lattice}{tuple(index)}")
+
+
+def _request(r, origin, x_axis, y_axis, *, lattice="A", level=None) -> dict:
+    """World-frame clicks on the truth pixels of three drawing labels, as the GUI sends them."""
+    origin_entry = {"px": r.px[_row(r, origin, lattice)].tolist()}
+    if level is not None:
+        origin_entry["level"] = level
+    return {
+        "origin": origin_entry,
+        "x_axis": {"px": r.px[_row(r, x_axis, lattice)].tolist()},
+        "y_axis": {"px": r.px[_row(r, y_axis, lattice)].tolist()},
+        "origin_mm": None,
+    }
+
+
+def _assert_positions(det, r, board, side, origin, lattice="A", turn=IDENTITY_TURN):
+    """Every detected dot sits at its truth board position relative to the clicked origin, turned by ``turn``.
+
+    ``turn`` maps a board-frame offset (x, y) to the user's frame (X, Y); z is unchanged.
+    """
+    truth = board_frame_points(board, side, r.index, r.lattice, r.level)
+    rel = truth - truth[_row(r, origin, lattice)]
+    expected = np.column_stack([rel[:, :2] @ np.asarray(turn).T, rel[:, 2]])
+    det_origin = det.board_local_points[
+        np.argmin(np.hypot(*(det.image_points - r.px[_row(r, origin, lattice)]).T))
+    ]
+    dist = np.hypot(
+        *(det.image_points[:, None, :] - r.px[None, :, :]).transpose(2, 0, 1)
+    )
+    k = dist.argmin(axis=1)
+    assert (dist[np.arange(len(k)), k] < SAME_MARK_PX).all()
+    np.testing.assert_allclose(
+        det.board_local_points - det_origin, expected[k], rtol=0, atol=POSITION_TOL_MM
+    )
+    assert len(k) >= MIN_RECALL * len(r.px), f"returned {len(k)} of {len(r.px)} marks"
+
+
+def _detect(image, board, request, stepped=False):
+    return CR.detect_clicked(image, board, CR.check_click_request(request, stepped))
+
+
+# ---------------------------------------------------------------------------
+# The world-frame convention, front and back
+# ---------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def custom_front():
+    board = _custom_flat_board()
+    r = render_board(board, size=(1400, 1100), extent={"A": (16, 12)}, seed=4)
+    return board, r
+
+
+def test_world_clicks_with_y_up_the_front_face_put_every_dot_in_place(custom_front):
+    """+Y clicked UP the board (drawing j decreasing), as DaVis's world frame has it."""
+    board, r = custom_front
+    request = _request(r, (3, 9), (8, 9), (3, 4))
+    assert CR.click_side(CR.check_click_request(request, False)) == "front"
+    det = _detect(r.image, board, request)
+    assert det.status == OK, det.reason
+    _assert_positions(det, r, board, "front", (3, 9))
+
+
+def test_the_clicked_origin_is_index_zero_of_an_unbounded_lattice(custom_front):
+    """The origin on the drawing's bottom row: every dot above it is counted up from it, none dropped."""
+    board, r = custom_front
+    det = _detect(r.image, board, _request(r, (3, 11), (8, 11), (3, 6)))
+    assert det.status == OK, det.reason
+    at = {tuple(i): n for n, i in enumerate(det.grid_indices.tolist())}
+    assert (0, 0) in at and (5, 0) in at and (0, -5) in at
+    assert det.diagnostics["dropped_off_drawing"] == 0
+
+
+def test_a_frame_turned_about_z_turns_the_positions(custom_front):
+    """+X clicked up the board and +Y to its left: a quarter turn of the board frame, still right-handed."""
+    board, r = custom_front
+    det = _detect(r.image, board, _request(r, (8, 9), (8, 4), (3, 9)))
+    assert det.status == OK, det.reason
+    _assert_positions(det, r, board, "front", (8, 9), turn=[[0, 1], [-1, 0]])
+
+
+@pytest.fixture(scope="module")
+def stepped_back():
+    board = load_preset("lavision-309-15-3")
+    r = render_board(
+        board, size=(1200, 1000), tilt_deg=(10.0, 14.0, -5.0), seed=30, side="back"
+    )
+    return board, r
+
+
+def test_world_clicks_on_the_back_face_put_every_dot_in_place(stepped_back):
+    """Seen from behind, the front-face frame turns clockwise on the image: the clicks say which face."""
+    board, r = stepped_back
+    # The back's near level is lattice B. +X along +i, +Y up the front face (j decreasing).
+    request = _request(r, (9, 9), (12, 9), (9, 6), lattice="B", level=0)
+    assert CR.click_side(CR.check_click_request(request, True)) == "back"
+    det = _detect(r.image, board, request, stepped=True)
+    assert det.status == OK, det.reason
+    assert det.diagnostics["side"] == "back"
+    assert set(det.level.tolist()) == {0, 1}
+    _assert_positions(det, r, board, "back", (9, 9), lattice="B")
+
+
+# ---------------------------------------------------------------------------
+# Mirrored click sets are refused
+# ---------------------------------------------------------------------------
+
+
+def test_a_mirrored_click_set_on_a_one_sided_board_is_refused(custom_front):
+    """+Y clicked DOWN the board: X x Y points into the board, a mirrored frame."""
+    board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 4), (8, 4), (3, 9)), False)
+    with pytest.raises(CR.ClicksRefused) as info:
+        CR.detect_clicked(r.image, board, request)
+    assert str(info.value) == CR.MIRRORED_CLICKS
+
+
+def test_a_mirrored_click_set_on_a_flat_preset_is_refused():
+    board = load_preset("lavision-qr7-560-21.2")
+    r = render_board(board, size=(1600, 1200), bright=False, rings_as_dots=True, seed=1)
+    request = CR.check_click_request(_request(r, (2, 5), (4, 5), (2, 7)), False)
+    with pytest.raises(CR.ClicksRefused, match="mirrored frame"):
+        CR.detect_clicked(r.image, board, request)
+
+
+def test_nearly_collinear_clicks_are_refused_naming_them(custom_front):
+    _board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 4), (8, 4), (11, 4)), False)
+    with pytest.raises(
+        CR.ClicksRefused, match=r"the \+X and \+Y clicks are nearly in line"
+    ):
+        CR.click_side(request)
+
+
+# ---------------------------------------------------------------------------
+# A preset view that needs clicks keeps every mark
+# ---------------------------------------------------------------------------
+
+
+def test_a_preset_view_that_needs_clicks_keeps_every_mark():
+    """QR7 with its rings unreadable: clicked near the board's bottom-left corner, every mark keeps its place."""
+    board = load_preset("lavision-qr7-560-21.2")
+    r = render_board(board, size=(1600, 1200), bright=False, rings_as_dots=True, seed=1)
+    det = _detect(r.image, board, _request(r, (2, 12), (4, 12), (2, 10)))
+    assert det.status == OK, det.reason
+    assert det.diagnostics["dropped_off_drawing"] == 0
+    _assert_positions(det, r, board, "front", (2, 12))
+
+
+# ---------------------------------------------------------------------------
+# Stored labels: a re-detection that moves a click onto another dot is refused
+# ---------------------------------------------------------------------------
+
+
+def test_a_click_that_lands_on_another_dot_after_a_redetection_is_refused():
+    stored = {
+        "origin": {"px": [10.0, 10.0], "index": [0, 0], "lattice": "A", "level": 0},
+        "x_axis": {"px": [60.0, 10.0], "index": [5, 0], "lattice": "A", "level": 0},
+        "y_axis": {"px": [10.0, -40.0], "index": [0, -5], "lattice": "A", "level": 0},
+        "origin_mm": None,
+    }
+    assert CR.relabel_refusal(stored, copy.deepcopy(stored)) is None
+    moved = copy.deepcopy(stored)
+    moved["x_axis"]["index"] = [4, 0]
+    assert CR.relabel_refusal(stored, moved) == (
+        "the +X click now lands on a different dot; re-click"
+    )
+    moved["origin"]["lattice"] = "B"
+    assert CR.relabel_refusal(stored, moved) == (
+        "the origin click now lands on a different dot; re-click"
+    )
+
+
+# ---------------------------------------------------------------------------
+# The request shape
+# ---------------------------------------------------------------------------
+
+GOOD = {
+    "origin": {"px": [1.0, 2.0]},
+    "x_axis": {"px": [5.0, 2.0]},
+    "y_axis": {"px": [1.0, -3.0]},
+    "origin_mm": None,
+}
+
+
+@pytest.mark.parametrize(
+    "edit, stepped, field",
+    [
+        ({"x_axis": {"px": [1.0]}}, False, "x_axis.px"),
+        ({"y_axis": None}, False, "y_axis"),
+        ({"origin": {"px": [1.0, 2.0], "level": 2}}, True, "origin.level"),
+        ({"origin": {"px": [1.0, 2.0]}}, True, "origin.level"),
+        ({"origin": {"px": [1.0, 2.0], "level": 1}}, False, "origin.level"),
+        ({"origin_mm": [1.0]}, False, "origin_mm"),
+    ],
+)
+def test_a_malformed_click_request_is_a_caller_error_naming_the_field(
+    edit, stepped, field
+):
+    with pytest.raises(ValueError, match=field.replace(".", r"\.")):
+        CR.check_click_request({**GOOD, **edit}, stepped)
+
+
+def test_a_click_request_without_origin_mm_is_a_caller_error():
+    request = {k: v for k, v in GOOD.items() if k != "origin_mm"}
+    with pytest.raises(ValueError, match="clicks lack origin_mm"):
+        CR.check_click_request(request, False)
+
+
+def test_the_detector_is_told_the_y_click_runs_up_the_drawing(custom_front):
+    board, r = custom_front
+    request = CR.check_click_request(_request(r, (3, 9), (8, 9), (3, 4)), False)
+    assert CR.detector_clicks(request, board) == {
+        "origin": request["origin"]["px"],
+        "x_axis": request["x_axis"]["px"],
+        "y_axis": request["y_axis"]["px"],
+        "y_axis_along": "-j",
+    }

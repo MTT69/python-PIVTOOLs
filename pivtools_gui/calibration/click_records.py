@@ -1,0 +1,188 @@
+"""calibration.click_records — the user's three clicks on a view, as the world frame means them.
+
+The user clicks the origin dot, a dot along +X and a dot along +Y of the WORLD frame: +Y up
+the board's front face and +Z = X x Y out of it, as DaVis has it for a LaVision plate (the
+board frame, :func:`~.detection.dot_board.board_frame_points`), up to a turn about Z. Seen
+from the front, +Y turns counter-clockwise from +X on the image; seen from the back, the
+board frame is mirrored on the image and +Y turns clockwise. So the turn of the clicks on
+the image says which face the camera sees.
+
+A view the board's fiducials cannot label is labelled from its clicks on the drawing's
+lattices with no extent: the origin dot is index (0, 0) of its level's lattice and every
+other dot is counted from it, so no dot is lost off the edge of a drawing the clicks do not
+place. The world position of the origin dot is the record's ``origin_mm``, applied by the
+frame, never by the labels.
+
+A click request, as the GUI sends it per (camera, view)::
+
+    {"origin": {"px": [x, y], "level": 0 | 1},   # level: stepped boards only, 0 = the
+     "x_axis": {"px": [x, y]},                   # level nearer the camera (peak), 1 = the
+     "y_axis": {"px": [x, y]},                   # farther (trough)
+     "origin_mm": [X, Y] | None}
+
+Pixels are image-down with (0, 0) the centre of the top-left pixel. The stored record has
+the same shape, with each role carrying the label of the dot it snapped to:
+``{px, index, lattice, level}``.
+"""
+
+from __future__ import annotations
+
+import copy
+from typing import Any, Mapping, Optional
+
+import numpy as np
+
+from .detection.base import DetectionResult
+from .detection.dot_board import (
+    BACK_SIDE,
+    FRONT_SIDE,
+    DotBoardDetector,
+    DotBoardParams,
+)
+from .detection.dots.fiducials import is_number
+
+CLICK_ROLES = ("origin", "x_axis", "y_axis")
+ROLE_NAMES = {"origin": "origin", "x_axis": "+X", "y_axis": "+Y"}
+LABEL_FIELDS = ("index", "lattice", "level")
+# The two levels of a stepped board, by the detector's name for the one the origin is on.
+CLICKED_LEVEL_NAMES = ("peak", "trough")
+# The detector reads the y click along the drawing's -j: +Y of the board frame runs up the
+# drawing, against its second index.
+WORLD_Y_ALONG = "-j"
+# Minimum |sin| of the angle between the clicked +X and +Y image directions for their turn
+# to be read (about 3 degrees); nearer collinear, its sign is noise.
+CHIRALITY_MIN_SIN = 0.05
+
+MIRRORED_CLICKS = (
+    "the clicks make a mirrored frame: +Y turns clockwise from +X on the image, so "
+    "+X x +Y points into the board, and this board's drawing has no back face for the "
+    "camera to be seeing; click +Y on the other side of the origin"
+)
+
+
+class ClicksRefused(ValueError):
+    """The clicks cannot label the view; the message says which click and why."""
+
+
+def _px(value: Any, field: str) -> list:
+    if not (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(is_number(v) for v in value)
+    ):
+        raise ValueError(f"clicks {field} must be two finite numbers, got {value!r}")
+    return [float(value[0]), float(value[1])]
+
+
+def check_click_request(request: Mapping[str, Any], stepped: bool) -> dict:
+    """The validated click request; ``ValueError`` naming the first malformed field.
+
+    ``origin.level`` is required on a stepped board (0 or 1) and refused on a flat one.
+    """
+    if not isinstance(request, Mapping):
+        raise ValueError(
+            f"clicks must be a mapping of origin, x_axis, y_axis and origin_mm, got "
+            f"{type(request).__name__}"
+        )
+    out: dict = {}
+    for role in CLICK_ROLES:
+        entry = request.get(role)
+        if not isinstance(entry, Mapping):
+            raise ValueError(f"clicks {role} must be a mapping with px, got {entry!r}")
+        out[role] = {"px": _px(entry.get("px"), f"{role}.px")}
+    level = request["origin"].get("level")
+    if stepped:
+        if level not in (0, 1) or isinstance(level, bool):
+            raise ValueError(
+                "clicks origin.level must be 0 (the level nearer the camera) or 1 (the "
+                f"farther) on a stepped board, got {level!r}"
+            )
+        out["origin"]["level"] = int(level)
+    elif level not in (None, 0) or isinstance(level, bool):
+        raise ValueError(
+            f"clicks origin.level must be absent on a flat board, got {level!r}"
+        )
+    if "origin_mm" not in request:
+        raise ValueError(
+            "clicks lack origin_mm (null for the world origin on the origin dot)"
+        )
+    om = request["origin_mm"]
+    out["origin_mm"] = None if om is None else _px(om, "origin_mm")
+    return out
+
+
+def click_side(request: Mapping[str, Any]) -> str:
+    """The face of the board the camera sees, from the turn of the clicks on the image.
+
+    In image-down pixels a counter-clockwise turn from +X to +Y has a negative cross
+    product: the front. Clockwise: the back. Nearly in line: ``ClicksRefused``.
+    """
+    o, x, y = (np.asarray(request[r]["px"], dtype=np.float64) for r in CLICK_ROLES)
+    vx, vy = x - o, y - o
+    cross = float(vx[0] * vy[1] - vx[1] * vy[0])
+    if abs(cross) < CHIRALITY_MIN_SIN * float(np.linalg.norm(vx) * np.linalg.norm(vy)):
+        raise ClicksRefused(
+            "the +X and +Y clicks are nearly in line on the image; click +Y along the "
+            "other grid line from the origin"
+        )
+    return FRONT_SIDE if cross < 0.0 else BACK_SIDE
+
+
+def clicked_board(board: Mapping[str, Any]) -> dict:
+    """The drawing a clicked view is labelled on: its lattices with no extent.
+
+    Every level keeps its lattice and offset; its size, missing sites and fiducials, and
+    the drawing's ``origin_index``, are dropped, so the clicked origin is index (0, 0) of
+    its lattice and no dot falls off the drawing.
+    """
+    out = copy.deepcopy(dict(board))
+    out.pop("origin_index", None)
+    for side in out["sides"].values():
+        for level in side["levels"]:
+            level.update(nx=None, ny=None, missing=[], fiducials=[])
+    return out
+
+
+def detector_clicks(request: Mapping[str, Any], board: Mapping[str, Any]) -> dict:
+    """The dot detector's click record for a checked click request on ``board``.
+
+    The face comes from :func:`click_side`. A back-face turn on a drawing with no back face
+    is a mirrored click set (``ClicksRefused`` with ``MIRRORED_CLICKS``).
+    """
+    side = click_side(request)
+    if side not in board["sides"]:
+        raise ClicksRefused(MIRRORED_CLICKS)
+    out = {role: list(request[role]["px"]) for role in CLICK_ROLES}
+    out["y_axis_along"] = WORLD_Y_ALONG
+    if board["kind"] == "stepped":
+        out["clicked_level"] = CLICKED_LEVEL_NAMES[request["origin"]["level"]]
+        out["side"] = side
+    return out
+
+
+def detect_clicked(
+    image: np.ndarray, board: Mapping[str, Any], request: Mapping[str, Any]
+) -> DetectionResult:
+    """Detect one view labelled from its clicks on the board's :func:`clicked_board`."""
+    plain = clicked_board(board)
+    return DotBoardDetector(DotBoardParams(plain)).detect(
+        image, detector_clicks(request, board)
+    )
+
+
+def relabel_refusal(
+    stored: Mapping[str, Any], fresh: Mapping[str, Any]
+) -> Optional[str]:
+    """Why a re-detection's labels of the stored clicks are refused, or None when they hold.
+
+    Each click must land on the dot with the label it was stored with; the first that does
+    not is named.
+    """
+    for role in CLICK_ROLES:
+        was = {k: stored[role][k] for k in LABEL_FIELDS}
+        now = {k: fresh[role][k] for k in LABEL_FIELDS}
+        if was != now:
+            return (
+                f"the {ROLE_NAMES[role]} click now lands on a different dot; re-click"
+            )
+    return None
