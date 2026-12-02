@@ -180,7 +180,7 @@ calibration:
   # former scale_factor dt=0.0057553 s, px_per_mm=13.653 (now lives in the source's settings sidecar)
   calibration_sources: []
   source_idx: 0
-  active: charuco
+  active: planar
 filters: []
 preprocessing:
   gain_normalisation: false

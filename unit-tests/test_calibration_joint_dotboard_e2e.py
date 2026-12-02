@@ -35,22 +35,30 @@ from pivtools_gui.calibration.record import (
 
 # The synthetic projects around principal point (640, 512) with a 1280x1024-ish sensor.
 _IMAGE_SIZE = (1280, 1024)
-# Tolerance on comparing two solve-stage RMS values (px). OpenCV >= 4.14 solves with a
-# parallel Jacobian, so identical calls differ in the last digits: here the final RMS
-# (about 2.4e-4 px) varies by about 1e-6 px run to run, enough to flip an exact
-# comparison between stages that differ by about the same amount.
-_RMS_COMPARE_TOL_PX = 1e-4
+# Relative tolerance on comparing two solve-stage RMS values. OpenCV >= 4.14 solves with
+# a parallel Jacobian, so identical calls differ in the last digits. Measured on 4.14.0
+# over 200 runs at each of 1, 4 and 20 threads: the final RMS sits at 2.36e-4 to
+# 2.41e-4 px, and the alternation RMS exceeds it by at most 1.1e-6 px (single-threaded
+# it is 1.9e-6 px below, every run). 1e-2 of the final RMS (about 2.4e-6 px) clears
+# that jitter by a factor of two and still fails a stage that is 1% out of order.
+_RMS_COMPARE_REL_TOL = 1e-2
 
 
 def _image_size_by_cam(detections) -> dict:
     return {c: _IMAGE_SIZE for c in detections}
 
 
-def test_dotboard_joint_pinhole_end_to_end(tmp_path):
+def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
     """A clicked dotboard spec -> one shared released board, jointly solved across 3 cameras.
 
     Noise-free synthetic projected with a pinhole (no distortion), so the joint solve must
     reproject to sub-pixel and every camera must agree on the one shared board by construction.
+
+    Runs on one OpenCV thread. On this noise-free board the final RMS sits on a convergence
+    floor (about 2.4e-4 px), not on noise, and the parallel bundle sometimes undercuts it:
+    10 of 200 runs at 4 threads and 10 of 200 at 20 threads ended at 1.6e-5 px, below the
+    alternation stage, which breaks the stage-order check under any tolerance. Single-
+    threaded that happened in 0 of 200 runs (OpenCV 4.14.0).
     """
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
@@ -87,7 +95,7 @@ def test_dotboard_joint_pinhole_end_to_end(tmp_path):
 
     # Stage rms and the board mode actually run travel with the driver result.
     assert res.info["effective_board_release"] == "full3d"
-    assert res.info["rms_after_alternation"] <= res.rms_px + _RMS_COMPARE_TOL_PX
+    assert res.info["rms_after_alternation"] <= res.rms_px * (1 + _RMS_COMPARE_REL_TOL)
     assert res.info["n_released"] <= res.n_board_dots
     assert res.pose_diversity is not None and res.pose_diversity.degenerate is False
     assert res.excluded_views == []  # every view detected and anchored

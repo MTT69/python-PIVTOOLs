@@ -68,7 +68,6 @@ def one_view_fails(env, monkeypatch):
 def _gen(client, **extra):
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": FRAME_TOTAL,
         "datum_frame": 1,
@@ -80,7 +79,7 @@ def _gen(client, **extra):
 
 
 def _load(client, **query):
-    q = {"source_path_idx": 0, "board": "dotboard", **query}
+    q = {"source_path_idx": 0, **query}
     return client.get("/calibration/model", query_string=q).get_json()
 
 

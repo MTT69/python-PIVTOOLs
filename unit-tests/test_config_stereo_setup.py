@@ -1,7 +1,8 @@
 """Config.is_stereo_setup — which ``calibration.active`` values mean stereo data.
 
-Statistics, plotting, the video maker, merging and transforms branch on this property, so
-every stereo method the GUI can make active must be recognised, including stepped stereo.
+Statistics, plotting, the video maker, merging and transforms branch on this property.
+``calibration.active`` is ``planar``, ``stereo`` or ``scale_factor``; only ``stereo``
+makes the setup stereo, whatever board the calibration used.
 """
 
 from __future__ import annotations
@@ -12,10 +13,14 @@ from fixtures.refusals import issues_at_read, write_without
 
 from pivtools_cli.cli import create_default_config
 from pivtools_core.config import Config
+from pivtools_core.config_schema.spec import (
+    CALIBRATION_ACTIVE_METHODS,
+    STEREO_CALIBRATION_METHOD,
+)
 
-# The values the GUI "Set as Active" buttons write (gui/src/components/setup/Calibration.tsx).
-STEREO_METHODS = ("stereo_dotboard", "stereo_charuco", "stereo_stepped")
-MONO_METHODS = ("dotboard", "charuco", "scale_factor")
+# The values the GUI "Set as Active" buttons write.
+STEREO_METHODS = ("stereo",)
+MONO_METHODS = ("planar", "scale_factor")
 
 
 def _config_with_active(tmp_path, active: str) -> Config:
@@ -23,6 +28,11 @@ def _config_with_active(tmp_path, active: str) -> Config:
     return Config(
         path=str(make_test_config(tmp_path, {"calibration": {"active": active}}))
     )
+
+
+def test_the_methods_are_the_three_tabs():
+    assert set(CALIBRATION_ACTIVE_METHODS) == set(STEREO_METHODS + MONO_METHODS)
+    assert STEREO_CALIBRATION_METHOD == "stereo"
 
 
 @pytest.mark.parametrize("active", STEREO_METHODS)
@@ -36,12 +46,12 @@ def test_mono_methods_are_not_stereo(tmp_path, active):
 
 
 def test_cli_template_names_gui_active_values(tmp_path):
-    """The template comment lists the active values the GUI writes, not stale spellings."""
+    """The template comment lists the active values the GUI writes, not old ids."""
     path = tmp_path / "config.yaml"
     create_default_config(str(path))
     text = path.read_text(encoding="utf-8")
-    assert "stereo_stepped" in text
-    assert "stepped_stereo" not in text
+    for old in ("stereo_stepped", "stereo_dotboard", "stereo_charuco"):
+        assert old not in text
     for method in STEREO_METHODS + MONO_METHODS:
         assert method in text
 
@@ -60,10 +70,30 @@ def test_blank_active_raises(tmp_path, active):
     assert [issue.path for issue in issues_at_read(path)] == ["calibration.active"]
 
 
-@pytest.mark.parametrize("active", ["stereo_charcuo", "stepped_stereo", "stepped"])
+@pytest.mark.parametrize("active", ["stereo_charcuo", "stepped", "plannar"])
 def test_unknown_active_raises(tmp_path, active):
-    """A misspelt or retired id is refused at read naming the methods, not read as mono."""
+    """A misspelt id is refused at read naming the methods, not read as mono."""
     path = make_refused_test_config(tmp_path, None, {"calibration": {"active": active}})
     issues = issues_at_read(path)
     assert [issue.path for issue in issues] == ["calibration.active"]
     assert all(method in issues[0].message for method in STEREO_METHODS + MONO_METHODS)
+
+
+@pytest.mark.parametrize(
+    "old, new",
+    [
+        ("dotboard", "planar"),
+        ("charuco", "planar"),
+        ("stereo_dotboard", "stereo"),
+        ("stereo_charuco", "stereo"),
+        ("stereo_stepped", "stereo"),
+    ],
+)
+def test_an_old_active_id_is_refused_with_its_new_name(tmp_path, old, new):
+    """The board is now in the calibration source's settings.yaml, so the active id
+    names only the method; the hint says which one replaces the old id."""
+    path = make_refused_test_config(tmp_path, None, {"calibration": {"active": old}})
+    (issue,) = issues_at_read(path)
+    assert issue.path == "calibration.active"
+    assert f"'{new}'" in issue.hint
+    assert "settings.yaml" in issue.hint

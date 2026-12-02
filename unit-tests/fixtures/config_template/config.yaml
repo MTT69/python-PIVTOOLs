@@ -220,12 +220,11 @@ calibration:
   # `pivtools-cli init-settings` or via the GUI calibration tab.
   calibration_sources: []
   source_idx: 0              # which calibration_sources entry the calibration commands use
-  # Which saved model downstream code should use. Stored values are the GUI tab
-  # ids: charuco | dotboard | scale_factor | stereo_charuco | stereo_dotboard |
-  # stereo_stepped. The three stereo_* values make Config.is_stereo_setup true.
-  # Required: a missing or blank value raises. Calibration routes/commands reject
-  # an unknown id, and so does Config.is_stereo_setup.
-  active: charuco
+  # Which saved model downstream code should use, by GUI calibration tab:
+  # planar | stereo | scale_factor. stereo makes Config.is_stereo_setup true.
+  # The board comes from the calibration source's settings.yaml.
+  # Required: a missing or blank value raises.
+  active: planar
 filters: []
 preprocessing:
   # gain_normalisation: per-frame laser-gain divide (two-pass regression against

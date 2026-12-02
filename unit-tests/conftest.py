@@ -41,6 +41,26 @@ def make_figures(request):
 
 
 @pytest.fixture
+def single_opencv_thread():
+    """Run OpenCV on one thread for the test, then restore the previous thread count.
+
+    OpenCV >= 4.14 solves calibrations with a parallel Jacobian, so the same call can
+    end slightly apart run to run (about 1e-6 px in RMS, 1e-8 in a rotation entry), and
+    a few tests on noise-free synthetics sit right at that jitter. One thread makes the
+    solve deterministic. A test that uses this says in its docstring, with the measured
+    numbers, what the jitter did to it.
+    """
+    import cv2
+
+    previous = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        yield
+    finally:
+        cv2.setNumThreads(previous)
+
+
+@pytest.fixture
 def output_dir():
     """Return (and create) the test output directory."""
     d = Path(__file__).resolve().parent / "test_output"

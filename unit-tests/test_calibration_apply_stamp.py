@@ -45,7 +45,7 @@ STALE = {
     "calibration_sources": [r"E:\Synthetic\calibration_charuco\stereo"],
     "source": r"E:\Synthetic\calibration_charuco\stereo",
     "source_idx": 0,
-    "active": "stereo_charuco",
+    "active": "stereo",
 }
 
 
@@ -62,7 +62,7 @@ def test_stamps_the_newest_snapshot(tmp_path):
     stamped = runio.stamp_applied_calibration(base, pointer)
 
     assert stamped == new
-    assert _read(new)["calibration"]["active"] == "charuco"
+    assert _read(new)["calibration"]["active"] == "planar"
     # The older snapshots belong to earlier runs and must not be touched.
     assert _read(old)["calibration"] == STALE
     assert _read(mid)["calibration"] == STALE
@@ -83,7 +83,7 @@ def test_corrects_a_stale_stereo_pointer(tmp_path):
         "calibration_sources": [planar],
         "source": planar,
         "source_idx": 0,
-        "active": "charuco",
+        "active": "planar",
     }
 
 
@@ -118,13 +118,14 @@ def test_no_snapshot_warns_and_returns_none(tmp_path, caplog):
     assert "not stamped" in caplog.text
 
 
-def test_stereo_active_name_is_fused_and_not_double_prefixed():
-    """Apply carries a bare board + a stereo flag; config stores the fused name."""
-    assert runio.active_method_name("charuco", False) == "charuco"
-    assert runio.active_method_name("charuco", True) == "stereo_charuco"
-    assert runio.active_method_name("dotboard", True) == "stereo_dotboard"
-    # Callers may pass an already-fused name (config's `active` is a valid --board).
-    assert runio.active_method_name("stereo_stepped", True) == "stereo_stepped"
+def test_the_stamped_active_is_the_method_the_apply_used():
+    """Apply carries a board + a stereo flag; config stores the method, the board
+    being in the stamped source's settings.yaml."""
+    assert runio.active_method_name("charuco", False) == "planar"
+    assert runio.active_method_name("stepped", False) == "planar"
+    assert runio.active_method_name("charuco", True) == "stereo"
+    assert runio.active_method_name("stepped", True) == "stereo"
+    assert runio.active_method_name("scale_factor", False) == "scale_factor"
 
 
 def test_stamp_unit_skips_explicit_units_without_a_base(tmp_path, caplog):

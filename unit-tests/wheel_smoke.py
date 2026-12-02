@@ -1,12 +1,13 @@
 """Wheel/sdist smoke test — run against an INSTALLED pivtools in a clean env.
 
-Proves the four things a broken wheel gets wrong:
+Proves the five things a broken wheel gets wrong:
   1. the dependency closure imports (cv2, matplotlib, scipy, dask ...),
   2. both C libraries ship in the wheel and load via ctypes
      (on Windows this also proves libomp.dll was bundled),
   3. the CPU ISA-floor check passes on this machine,
   4. the config layer round-trips: Config() fails loudly without config.yaml,
-     and `pivtools-cli init` creates one that Config() then loads.
+     and `pivtools-cli init` creates one that Config() then loads,
+  5. the calibration-board preset YAMLs ship and load.
 
 Must not assume anything about the cwd — cibuildwheel runs tests outside the
 project directory. Exits non-zero on any failure.
@@ -81,5 +82,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as td:
         )
     finally:
         os.chdir(orig_cwd)  # Windows: cannot delete the tempdir while cwd is inside it
+
+# --- 5. calibration-board presets ship as package data ---------------------
+from pivtools_gui.calibration import boards  # noqa: E402
+
+presets = boards.list_presets()  # loads and validates every shipped file
+if [p["id"] for p in presets] != list(boards.SHIPPED_PRESETS):
+    raise SystemExit(f"FAIL: shipped board presets are {presets}")
+print(f"board presets OK: {', '.join(boards.SHIPPED_PRESETS)}")
 
 print("SMOKE OK")

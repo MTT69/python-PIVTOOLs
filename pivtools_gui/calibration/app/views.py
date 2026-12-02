@@ -50,6 +50,10 @@ from pivtools_core.config_schema.calibration_sidecar import (
     INTERPOLATORS,
     PLANAR_MODEL_TYPES,
 )
+from pivtools_core.config_schema.spec import (
+    SCALE_FACTOR_CALIBRATION_METHOD,
+    STEREO_CALIBRATION_METHOD,
+)
 from pivtools_core.coordinate_utils import extract_coordinates, get_num_coordinate_runs
 from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
@@ -60,6 +64,7 @@ from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
 from pivtools_core.run_manifest import require_finished_run
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
@@ -212,21 +217,62 @@ FRAME_TOTAL_FROM_SETTING = "n_views setting"
 FRAME_TOTAL_FROM_SIDECAR = "inputs.mat cache"
 
 
+REQUEST_BOARD_REFUSED = (
+    "the request names a board ({board!r}), and the board is chosen in the calibration "
+    "source's settings.yaml (its board block): a request names its calibration method "
+    "instead ('method': planar | stereo | scale_factor)"
+)
+
+
 def _cfg() -> dict:
     return c2._cfg2(get_config())
 
 
-def _request_board(get: Callable[[str], Any]) -> Tuple[str, Optional[bool]]:
-    """``(board, active_stereo)`` for a request.
+def _request_board(get: Callable[[str], Any]) -> Tuple[str, bool]:
+    """``(board, method_stereo)`` for a request.
 
-    An explicit request ``board`` wins and ``active_stereo`` is None (the route's own
-    ``stereo`` flag decides). Otherwise both come from ``calibration.active`` via
-    ``parse_active_method``, which raises when the key is missing or unknown.
+    The method is the request's ``method`` (the tab asking), else
+    ``calibration.active``; ``parse_active_method`` raises when both are missing or
+    the value is not a method. The board is the detection backend of the request
+    source's settings ``board`` block (``runio.active_board``), the scale factor's
+    own for that method. ``method_stereo`` is whether the method is the stereo one; a
+    route's own ``stereo`` flag, when sent, decides instead.
+
+    Raises:
+        ValueError: The request names a ``board`` (the board is the settings
+            file's), or the method is missing or not a method.
+        CalibrationSettingsError: A planar or stereo method and no board chosen.
     """
-    board = get("board")
-    if board:
-        return board, None
-    return c2runio.parse_active_method(_cfg().get("active"))
+    method = _request_method(get)
+    settings = (
+        None if method == SCALE_FACTOR_CALIBRATION_METHOD else _stored_settings_for(get)
+    )
+    return c2runio.active_board(method, settings)
+
+
+def _request_method(get: Callable[[str], Any]) -> str:
+    """The calibration method a request acts on: its ``method``, else ``calibration.active``.
+
+    Raises:
+        ValueError: The request names a ``board`` (the board is the settings
+            file's), or the method is missing or not a method.
+    """
+    named = get("board")
+    if named not in (None, ""):
+        raise ValueError(REQUEST_BOARD_REFUSED.format(board=named))
+    return c2runio.parse_active_method(get("method") or _cfg().get("active"))
+
+
+def _stored_settings_for(get: Callable[[str], Any]) -> dict:
+    """The request source's settings as stored, the template when it has no file.
+
+    Read as stored (``cs.read_stored_settings``): the board and model type are read
+    to find a model, which needs no calibration image, so an unset image format or
+    type does not stop it. An unset or unknown source raises, as the board belongs
+    to the source.
+    """
+    stored = cs.read_stored_settings(_source_path(_source_idx(get)))
+    return stored if stored is not None else cs.default_settings()
 
 
 def _source_idx(get: Callable[[str], Any]) -> int:
@@ -288,33 +334,29 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
     return (settings or {}).get("rig") or {}
 
 
-def _methods(get: Callable[[str], Any]) -> dict:
-    return _settings_for(get).get("methods") or {}
-
-
 def _model_type_arg(
-    get: Callable[[str], Any], board: Optional[str] = None, stereo: bool = False
+    get: Callable[[str], Any], board: str, stereo: bool = False
 ) -> Optional[str]:
     """Requested record type for a model load, now that types have per-type files.
 
-    Explicit ``model_type`` request param first, else the board's configured
-    ``model_type`` (the GUI persists its selector there). For stereo loads a
-    mono-only configured type (``polynomial`` / ``scale_factor``) is dropped —
-    it names the mono fit, not the stereo record. ``None`` lets the resolver
-    pick the single record present (ambiguity raises, listing the types).
+    Explicit ``model_type`` request param first, else the type the source's settings
+    give the fit (:func:`_stored_model_type`). For stereo loads a mono-only type
+    (``polynomial`` / ``scale_factor``) is dropped — it names the mono fit, not the
+    stereo record. ``None`` lets the resolver pick the single record present
+    (ambiguity raises, listing the types).
     """
     mt = get("model_type")
-    configured = None
-    if not mt and board:
-        configured = _methods(get).get(board, {}).get("model_type")
+    configured = (
+        None if mt else _stored_model_type(_stored_settings_for(get), board, stereo)
+    )
     return _model_type_choice(mt, configured, stereo)
 
 
 def _model_type_choice(
     requested: Any, configured: Optional[str], stereo: bool
 ) -> Optional[str]:
-    """The record type to load: ``requested``, else ``configured`` (the board's
-    stored ``model_type``), dropped for a stereo load when it is mono-only.
+    """The record type to load: ``requested``, else ``configured`` (the settings'
+    type for the fit), dropped for a stereo load when it is mono-only.
     ``None`` lets the resolver pick the single record present."""
     mt = requested or configured
     if not mt:
@@ -325,12 +367,20 @@ def _model_type_choice(
     return mt
 
 
-def _stored_model_type(stored: Optional[dict], board: str) -> Optional[str]:
-    """The board's ``model_type`` in a settings file as ``runio.apply_settings``
-    reads it; None for no file (an image-less scale factor) or a board without one."""
-    if stored is None:
+def _stored_model_type(
+    stored: Optional[dict], board: str, stereo: bool
+) -> Optional[str]:
+    """The model type a settings file gives a fit, as ``runio.apply_settings`` reads it.
+
+    Stereo is the pinhole (``cs.STEREO_MODEL_TYPE``); planar is the settings' planar
+    type for its board (``cs.planar_model_type``). None for no file (an image-less
+    scale factor) or a scale factor, which stores no type.
+    """
+    if stored is None or board == c2runio.IMAGELESS_BOARD:
         return None
-    return (stored["methods"].get(board) or {}).get("model_type")
+    if stereo:
+        return cs.STEREO_MODEL_TYPE
+    return cs.planar_model_type(stored)
 
 
 def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
@@ -359,11 +409,12 @@ def _resolve_board(get: Callable[[str], Any], overrides: Optional[dict] = None):
     """Resolve (cfg, board, params, detector). Board params may be overridden per-call.
 
     ``cfg`` (the YAML calibration block) supplies only the ``active`` pointer;
-    board geometry comes from the source's settings sidecar + request overrides.
+    board geometry comes from the source's settings ``board`` block + request
+    overrides.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
-    params = c2._board_params(_methods(get), board, overrides)
+    params = c2._board_params(_settings_for(get), board, overrides)
     detector = c2._build_detector(board, params)
     return cfg, board, params, detector
 
@@ -373,8 +424,9 @@ def get_calibration_settings():
     """Per-source settings sidecar for the requested source.
 
     ``exists: false`` ships a seed built from the model records on disk (the
-    persisted YAML is presumed stale and never consulted); nothing is written
-    until the client saves. The stored file is returned as stored, its image
+    persisted YAML is presumed stale and never consulted), with
+    ``skipped_records`` naming each record the seed could not load and why;
+    nothing is written until the client saves. The stored file is returned as stored, its image
     format and type possibly unset (the blank file ``init-settings`` and a run
     import write), so the form can complete it. A file the sidecar schema
     refuses is answered by the settings gate before this runs, never reseeded.
@@ -386,7 +438,10 @@ def get_calibration_settings():
     existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
-    return jsonify({"exists": False, "settings": seed_settings(source)})
+    # Records the seed could not use (e.g. made by an older PIVTOOLs), one line each.
+    skipped: list = []
+    seed = seed_settings(source, skipped=skipped)
+    return jsonify({"exists": False, "settings": seed, "skipped_records": skipped})
 
 
 def _source_on_disk_error(source: Path) -> Optional[str]:
@@ -445,6 +500,28 @@ def reset_calibration_settings():
     logger.info("Reset calibration settings: %s kept as %s", path, kept)
     return jsonify(
         {"status": "success", "settings_file": str(path), "kept_as": str(kept)}
+    )
+
+
+@calibration_bp.route("/calibration/defaults", methods=["GET"])
+def get_calibration_defaults():
+    """What a new settings.yaml holds and the boards the Calibration tab offers.
+
+    ``settings`` is the template a new file is written from (``board`` null until
+    one is chosen); ``board_templates`` the custom board blocks by kind, their
+    dimensions null for the user to fill; ``presets`` the shipped board presets
+    (id, name, kind) each with the ``board`` block that selects it, its geometry
+    copied whole. Gated like every calibration route that is not a job poll.
+    """
+    return jsonify(
+        {
+            "settings": cs.default_settings(),
+            "board_templates": cs.board_templates(),
+            "presets": [
+                {**entry, "board": boards.preset_board(entry["id"])}
+                for entry in boards.list_presets()
+            ],
+        }
     )
 
 
@@ -1683,20 +1760,14 @@ def snap_fiducial():
 # ---------------------------------------------------------------------------
 
 
-def _fit_knobs(source_idx: int, board: str, data: dict) -> dict:
+def _fit_knobs(source_idx: int, n_views: int) -> dict:
     """Fit knobs for the mono/stereo Calibrator, read exactly as the CLI reads them.
 
-    ``calibration_cli`` takes ``distortion_model``, ``fix_aspect_ratio`` and
-    ``use_release_object`` from the sidecar's ``fit`` block and ``fix_k2`` from the
-    board's ``methods`` block. Until 2026-08-26 this route hard-coded the distortion model
-    and left the other two at the dataclass defaults, so a sidecar set through the CLI
-    calibrated differently on GUI regenerate. A ``fix_k2`` in the request still wins
-    (the stereo hooks send it); it falls back to the sidecar, never to a literal.
+    ``cs.fit_knobs`` on the source's settings: every knob from its ``fit`` block,
+    ``fix_k2`` reaching a fit of fewer than ``cs.FEW_VIEW_LIMIT`` views only. The
+    request carries no knob, so the GUI and the CLI calibrate a sidecar alike.
     """
-    knobs = cs.fit_knobs(_settings_idx(source_idx), board)
-    fix_k2 = data.get("fix_k2")
-    if fix_k2 is not None:
-        knobs["fix_k2"] = bool(fix_k2)
+    knobs = cs.fit_knobs(_settings_idx(source_idx), n_views)
     knobs["distortion_model"] = DistortionModel(knobs["distortion_model"])
     return knobs
 
@@ -1729,23 +1800,18 @@ def _persist_generate_inputs(
     update_inputs(model_dir, _mutate)
 
 
-def _mono_model_type(data: dict, board: str) -> str:
-    """Mono model type: the request's ``model_type``, else the settings sidecar's
-    ``methods.<board>.model_type`` (the CLI rule). An explicit ``null`` is an error, not
+def _mono_model_type(data: dict) -> str:
+    """Mono model type: the request's ``model_type``, else the settings' planar type
+    (``cs.planar_model_type``, the CLI rule). An explicit ``null`` is an error, not
     "use the default"."""
     if "model_type" in data:
         if data["model_type"] is None:
             raise ValueError(
                 "model_type is null -- send a model type, or omit the key to use the "
-                f"settings methods.{board}.model_type"
+                "settings methods.planar.model_type"
             )
         return str(data["model_type"])
-    mt = (_methods(data.get).get(board) or {}).get("model_type")
-    if not mt:
-        raise ValueError(
-            f"no model_type in the request and none in the settings methods.{board}"
-        )
-    return str(mt)
+    return cs.planar_model_type(_settings_for(data.get))
 
 
 def _generate_mono_camera(
@@ -1838,7 +1904,7 @@ def _generate_mono_camera(
         detector=detector,
         board_type=board,
         model_type=model_type,
-        **_fit_knobs(source_idx, board, data),
+        **_fit_knobs(source_idx, frame_total),
     )
     dets = list(cached) if cache_hit else _detect_parallel(board, params, imgs)
     record = calr.run_mono(
@@ -1944,7 +2010,7 @@ def generate_model():
     model_type = None
     if not stereo:  # stereo is pinhole only; model_type selects the mono fit
         try:
-            model_type = _mono_model_type(data, board)
+            model_type = _mono_model_type(data)
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
@@ -2034,7 +2100,7 @@ def generate_model():
             sc = StereoCalibrator(
                 detector=detector,
                 board_type=board,
-                **_fit_knobs(source_idx, board, data),
+                **_fit_knobs(source_idx, frame_total),
             )
             record = sc.run_stereo(
                 imgs1,
@@ -2248,12 +2314,18 @@ def _optical_axis_angle_deg(model1: CameraModel, model2: CameraModel) -> float:
 
 @calibration_bp.route("/calibration/model", methods=["GET"])
 def load_model():
-    """Return a summary of a saved model (mono or stereo) for the summary panel."""
-    board, active_stereo = _request_board(request.args.get)
+    """Return a summary of a saved model (mono or stereo) for the summary panel.
+
+    The method is checked first; a source that is not set answers ``exists: false``
+    (no model to show), and only then is the board read from the source's settings.
+    """
+    _request_method(request.args.get)
     try:
-        source = _source_path(_source_idx(request.args.get))
+        _source_path(_source_idx(request.args.get))
     except (ValueError, IndexError):
         return jsonify({"exists": False}), 200
+    board, active_stereo = _request_board(request.args.get)
+    source = _source_path(_source_idx(request.args.get))
     stereo_arg = request.args.get("stereo")
     stereo = (
         stereo_arg in ("1", "true", "True")
@@ -2477,7 +2549,7 @@ def _global_chain(data):
     physical point. Raises ``_GlobalChainError`` (with a user-facing message) on a
     missing datum, a missing model, or a broken chain.
     """
-    board = _request_board(data.get)[0]
+    method = _request_method(data.get)
     datum_camera = int(data.get("datum_camera", 1))
     datum_pixel = data.get("datum_pixel")
     datum_physical = data.get("datum_physical", [0.0, 0.0])
@@ -2503,9 +2575,12 @@ def _global_chain(data):
     try:
         # The model type a request leaves out comes from the settings file, read
         # by the mono apply's rule (runio.apply_settings), never the template.
-        stored = c2runio.apply_settings(source, board, False)
+        stored = c2runio.apply_settings(source, method, False)
+        board = c2runio.active_board(method, stored)[0]
         mtype = _model_type_choice(
-            data.get("model_type"), _stored_model_type(stored, board), stereo=False
+            data.get("model_type"),
+            _stored_model_type(stored, board, stereo=False),
+            stereo=False,
         )
         dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
         records = {cam: rec.load_mono(d, model_type=mtype) for cam, d in dirs.items()}
@@ -2689,7 +2764,7 @@ def _apply_units(data, full_cfg, source, board, stereo, stored):
                 "and the source has no settings.yaml to give rig.camera"
             )
     model_type = _model_type_choice(
-        get("model_type"), _stored_model_type(stored, board), stereo=stereo
+        get("model_type"), _stored_model_type(stored, board, stereo), stereo=stereo
     )
     return c2runio.plan_apply_units(
         full_cfg,
@@ -2870,9 +2945,11 @@ def apply_model():
     """
     data = request.get_json() or {}
     full_cfg = get_config()
-    board, active_stereo = _request_board(data.get)
+    method = _request_method(data.get)
     stereo = (
-        bool(data["stereo"]) if data.get("stereo") is not None else bool(active_stereo)
+        bool(data["stereo"])
+        if data.get("stereo") is not None
+        else method == STEREO_CALIBRATION_METHOD
     )
     # Light-sheet plane: request > 0.0 for mono (the board plane, a geometric
     # identity); stereo additionally defaults from the record's self-cal below.
@@ -2904,8 +2981,10 @@ def apply_model():
         # The settings file gives the model type (and for stereo the kernel and
         # camera pair) a request leaves out, so it is required whatever the
         # request, as the CLI applies require it; a scale factor made without
-        # calibration images may have none (runio.apply_settings).
-        stored = c2runio.apply_settings(source, board, stereo)
+        # calibration images may have none (runio.apply_settings). The board, and
+        # so the model folder, is the file's.
+        stored = c2runio.apply_settings(source, method, stereo)
+        board = c2runio.active_board(method, stored)[0]
         if stereo and not interpolator:
             interpolator = stored["rig"]["interpolator"]
         units = _apply_units(data, full_cfg, source, board, stereo, stored)
@@ -3278,7 +3357,7 @@ def _joint_setup(get: Callable[[str], Any]):
     # Request board_params override the sidecar (same contract as _resolve_board): the GUI's
     # live input wins over a debounce-lagged settings save, so a Detect click right after
     # typing the geometry doesn't read a stale sidecar.
-    params = c2._board_params(settings.get("methods") or {}, board, get("board_params"))
+    params = c2._board_params(settings, board, get("board_params"))
     spacing = c2._spacing_mm(board, params)
     return (
         cfg,
@@ -3724,9 +3803,7 @@ def joint_generate():
             datum_camera,
             datum_view,
         ) = _joint_setup(get)
-        model_type = get("model_type") or _methods(get).get(board, {}).get(
-            "model_type", "pinhole"
-        )
+        model_type = get("model_type") or cs.planar_model_type(_settings_for(get))
         if model_type not in PLANAR_MODEL_TYPES:
             raise ValueError(
                 f"joint: model_type must be {'|'.join(PLANAR_MODEL_TYPES)}, "
@@ -3950,8 +4027,12 @@ def joint_model():
             rec.joint_model_dir_for_source(source, board), "pinhole"
         )
         jr = rec.load_joint(jp)
-    except (FileNotFoundError, ValueError):
+    except FileNotFoundError:
         return jsonify({"exists": False})
+    except ValueError as exc:
+        # Present but refused (made by an older PIVTOOLs, a stale contract, unreadable):
+        # the user needs the refusal's sentence, not a silent "no model".
+        return jsonify({"exists": False, "error": str(exc)}), 200
     meta = jr.board_meta or {}
     try:
         excluded = rec.parse_excluded_views(
@@ -4047,8 +4128,8 @@ def joint_model():
 def _stereo_locators(get: Callable[[str], Any]):
     """(source, cam1, cam2, board, model_dir, self_cal_figdir) from request locators.
 
-    The board resolves like every other calibration route (request ``board``, else
-    the config's ``active`` board) and scopes the stereo model dir.
+    The board resolves like every other calibration route (the settings board of
+    the request source) and scopes the stereo model dir.
     """
     source = _source_path(_source_idx(get))
     board = _request_board(get)[0]
@@ -4125,8 +4206,23 @@ def self_cal_result():
         record = rec.load_stereo(
             model_dir, model_type=_model_type_arg(request.args.get, board, stereo=True)
         )
-    except (FileNotFoundError, ValueError, IndexError):
+    except FileNotFoundError:
         return jsonify({"exists": False, "has_self_calibration": False}), 200
+    except (ValueError, IndexError) as exc:
+        # A refused record (made by an older PIVTOOLs, a stale contract) or a bad
+        # source index: say why, never pass it off as "no model". ``success: false``
+        # is what the GUI reads to show ``error``.
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "exists": False,
+                    "has_self_calibration": False,
+                    "error": str(exc),
+                }
+            ),
+            200,
+        )
     try:
         payload = _self_cal_payload(record)
     except ValueError as exc:
