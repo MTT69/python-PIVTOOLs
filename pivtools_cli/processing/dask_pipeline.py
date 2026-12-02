@@ -23,8 +23,11 @@ from scipy.io import savemat
 from scipy.ndimage import median_filter as scipy_median
 
 from pivtools_cli.piv.piv_backend.factory import make_correlator_backend
+from pivtools_cli.piv.piv_backend.no_data import pixel_validity_map
 from pivtools_cli.processing.unique_scatter import scatter_unique
 from pivtools_core.config import Config
+from pivtools_core.config_schema.engine import odd_size_problem
+from pivtools_core.config_schema.spec import SPATIAL_FILTER_TYPES, TEMPORAL_FILTER_TYPES
 from pivtools_core.image_handling.load_images import MaskError
 
 logger = logging.getLogger(__name__)
@@ -72,8 +75,6 @@ def _save_intermediate_frame(
 # =============================================================================
 # FILTER HELPERS
 # =============================================================================
-
-TEMPORAL_FILTERS = {"time", "pod"}
 
 
 class _BatchProgress:
@@ -180,10 +181,13 @@ def apply_all_filters_slim(
     if filter_specs is None:
         filter_specs = []
 
-    # Validate input
+    # A block of another rank returned as it came would reach the correlator
+    # unfiltered and unmasked.
     if block.ndim != 4:
-        logger.warning(f"apply_all_filters_slim: Expected 4D block, got {block.ndim}D")
-        return block
+        raise ValueError(
+            "apply_all_filters_slim needs a 4-D block (pairs, 2 frames, H, W), "
+            f"got a {block.ndim}-D block of shape {block.shape}"
+        )
 
     N, C, H, W = block.shape
     logger.debug(f"Applying filters to block: shape={block.shape}")
@@ -273,13 +277,13 @@ def apply_all_filters_slim(
 
     # 3. Apply filters in user-defined order (spatial and temporal interleaved)
     for spec in filter_specs:
-        filter_type = spec.get("type")
+        filter_type = spec["type"]
 
-        if filter_type in TEMPORAL_FILTERS:
+        if filter_type in TEMPORAL_FILTER_TYPES:
             # Temporal filter (needs full batch)
             if filter_type == "pod":
-                eps_auto_psi = spec.get("eps_auto_psi", 0.01)
-                eps_auto_sigma = spec.get("eps_auto_sigma", 0.01)
+                eps_auto_psi = spec["eps_auto_psi"]
+                eps_auto_sigma = spec["eps_auto_sigma"]
                 block = pod_filter_batch(
                     block,
                     eps_auto_psi=eps_auto_psi,
@@ -300,20 +304,43 @@ def apply_all_filters_slim(
     return block
 
 
-def _normalize_kernel_size(size, default: Tuple[int, int] = (7, 7)) -> Tuple[int, int]:
-    """Normalize a filter kernel size to an odd-valued 2-tuple.
-
-    Handles all representations that may arrive from JSON, YAML, or config:
-    scalar int/float, list, or tuple.  Even values are bumped to the next odd.
-    """
-    if size is None:
-        size = default
+def _size_pair(size) -> Tuple[int, int]:
+    """A size as it arrives from JSON, YAML or config (one number, a list or a
+    tuple) as a pair of ints, in the order written (one number is used for both)."""
     if isinstance(size, (int, float)):
-        size = (int(size), int(size))
-    elif isinstance(size, list):
-        size = tuple(int(s) for s in size)
-    # Ensure odd
-    return tuple(s + (s + 1) % 2 for s in size)
+        return (int(size), int(size))
+    return tuple(int(s) for s in size)
+
+
+def _odd_kernel_pair(size) -> Tuple[int, int]:
+    """A filter kernel size as an odd (height, width) pair, raising on an even side.
+
+    The size is required: the schema puts one in every filter entry that has a
+    kernel, so there is no default here. The schema also refuses an even size
+    when config.yaml or a preview's filters are read; an even size reaching here
+    was handed in around the schema and is refused in the schema's words
+    (``odd_size_problem``), never rounded to odd.
+
+    Raises
+    ------
+    ValueError
+        When either side of the kernel is even.
+    """
+    pair = _size_pair(size)
+    problem = odd_size_problem(list(pair))
+    if problem:
+        raise ValueError(f"filter kernel size {problem}")
+    return pair
+
+
+def _clahe_tile_grid(tile_grid_size) -> Tuple[int, int]:
+    """OpenCV's ``createCLAHE`` ``tileGridSize`` for a config tile grid.
+
+    The config writes the grid [rows, columns], as every size in config.yaml is
+    [height, width]; OpenCV takes (columns, rows), so the pair is swapped. Counts
+    are used as written: a tile has no centre pixel, so an even count is legal."""
+    rows, columns = _size_pair(tile_grid_size)
+    return (columns, rows)
 
 
 def _gaussian_kernel_1d(size: int, sigma: float) -> np.ndarray:
@@ -428,13 +455,13 @@ def _apply_spatial_filters_numpy(
         block = block.astype(np.float32)
 
     for spec in filter_specs:
-        filter_type = spec.get("type")
+        filter_type = spec["type"]
 
         if filter_type == "gaussian":
             # FIR Gaussian kernel matching MATLAB fspecial('gaussian', size, sigma),
             # applied separably (the 2D kernel is an outer product by construction).
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            sigma = spec.get("sigma", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            sigma = spec["sigma"]
             ky = _gaussian_kernel_1d(size[0], sigma).astype(np.float32)
             kx = _gaussian_kernel_1d(size[1], sigma).astype(np.float32)
             for i in range(block.shape[0]):
@@ -448,14 +475,14 @@ def _apply_spatial_filters_numpy(
                     )
 
         elif filter_type == "median":
-            size = _normalize_kernel_size(spec.get("size"), default=(5, 5))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     block[i, j] = _median2d(block[i, j], size, mode="reflect")
 
         elif filter_type == "norm":
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             # Per-frame to avoid 3x block-size memory allocation
             for i in range(block.shape[0]):
@@ -474,8 +501,8 @@ def _apply_spatial_filters_numpy(
             # illumination gradients while preserving particle contrast.
             # Name kept as 'maxnorm' for config backward compatibility.
             # Matches MATLAB filter_maxnorm (minmaxfiltnd single-output = min).
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -491,8 +518,8 @@ def _apply_spatial_filters_numpy(
             # the min and max envelopes before subtracting/dividing. Gives a
             # more stable normalization that's less sensitive to single-pixel
             # noise spikes. Matches MATLAB filter_norm2.
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
-            max_gain = spec.get("max_gain", 1.0)
+            size = _odd_kernel_pair(spec["size"])
+            max_gain = spec["max_gain"]
             gain_floor = 1.0 / max_gain
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -511,7 +538,7 @@ def _apply_spatial_filters_numpy(
             # image first (removes noise), then extracts the local minimum
             # (background envelope), box-smooths it, and subtracts. Output
             # is clipped to >= 0. Matches MATLAB filter_ssmin.
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     frame = block[i, j]
@@ -540,7 +567,7 @@ def _apply_spatial_filters_numpy(
                     frame /= frame_mean
 
         elif filter_type == "lmax":
-            size = _normalize_kernel_size(spec.get("size"), default=(7, 7))
+            size = _odd_kernel_pair(spec["size"])
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
                     block[i, j] = _max2d(block[i, j], size, mode="reflect")
@@ -550,10 +577,8 @@ def _apply_spatial_filters_numpy(
             np.subtract(img_max, block, out=block)
 
         elif filter_type == "clahe":
-            clip_limit = spec.get("clip_limit", 2.0)
-            tile_size = _normalize_kernel_size(
-                spec.get("tile_grid_size"), default=(8, 8)
-            )
+            clip_limit = spec["clip_limit"]
+            tile_size = _clahe_tile_grid(spec["tile_grid_size"])
             clahe = cv2.createCLAHE(clipLimit=clip_limit, tileGridSize=tile_size)
             for i in range(block.shape[0]):
                 for j in range(block.shape[1]):
@@ -569,7 +594,12 @@ def _apply_spatial_filters_numpy(
                         )
 
         else:
-            logger.warning(f"Unknown spatial filter type: {filter_type}")
+            # Config.filters refuses an unknown type when the config is read; the
+            # GUI preview routes hand their filter list in directly.
+            raise ValueError(
+                f"Unknown spatial filter type {filter_type!r}. Must be one of "
+                f"{SPATIAL_FILTER_TYPES}."
+            )
 
     return block
 
@@ -607,7 +637,7 @@ def create_filter_pipeline(
     filter_specs = get_filter_specs(config)
 
     if filter_specs:
-        logger.debug(f"  Filters (in order): {[f.get('type') for f in filter_specs]}")
+        logger.debug(f"  Filters (in order): {[f['type'] for f in filter_specs]}")
     if pixel_mask is not None:
         logger.debug(f"  Pixel mask: {np.sum(pixel_mask)} masked pixels")
     if save_intermediate_base is not None:
@@ -693,7 +723,9 @@ def scatter_immutable_data(
         ensemble: Whether this is ensemble mode
 
     Returns:
-        Dict with 'cache' and 'masks' keys containing scattered futures
+        Dict of scattered futures: 'cache', 'masks' (vector masks per pass, or
+        None) and 'valid' (the camera's pixel validity map, True = data, or None
+        without a pixel mask)
     """
     logger.info("Scattering immutable data to workers...")
 
@@ -716,9 +748,17 @@ def scatter_immutable_data(
         mask_size = sum(m.nbytes for m in vector_masks) / 1024
         logger.info(f"  Scattered vector masks ({mask_size:.1f} KB)")
 
+    # Scatter the pixel validity map (the pixels the correlators may use)
+    scattered_valid = None
+    valid = pixel_validity_map(pixel_mask)
+    if valid is not None:
+        scattered_valid = scatter_unique(client, valid, broadcast=True)
+        logger.info(f"  Scattered pixel validity map ({valid.nbytes / 1024:.1f} KB)")
+
     return {
         "cache": scattered_cache,
         "masks": scattered_masks,
+        "valid": scattered_valid,
     }
 
 
@@ -733,6 +773,7 @@ def correlate_and_save_batch(
     config: Config,
     scattered_cache: dict,
     scattered_masks: Optional[List[np.ndarray]],
+    scattered_valid: Optional[np.ndarray],
     output_path: Path,
     runs_to_save: List[int],
     vector_format: str,
@@ -749,6 +790,7 @@ def correlate_and_save_batch(
         config: Configuration object
         scattered_cache: Pre-scattered correlator cache
         scattered_masks: Pre-scattered vector masks
+        scattered_valid: Pre-scattered pixel validity map, or None
         output_path: Directory for saving results
         runs_to_save: Which PIV runs to save
         vector_format: Format string for output files
@@ -765,6 +807,7 @@ def correlate_and_save_batch(
         start_img_idx,
         config,
         scattered_masks,
+        scattered_valid,
         scattered_cache,
         output_path,
         runs_to_save,
@@ -783,23 +826,18 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
     Args:
         r1, r2: Results from correlate_batch_for_accumulation containing:
             - corr_AA_sum, corr_BB_sum, corr_AB_sum: Correlation planes
-            - warp_A_sum, warp_B_sum: Warped image sums
+            - warp_A_sum, warp_B_sum: Warped image sums over the frames with data
+            - warp_A_count, warp_B_count: Per-pixel count of those frames
             - n_images: Image count
 
     Returns:
         Combined result with summed arrays
     """
-    # Keep first-pair images from whichever result has them (only one should)
-    first_pair_A = (
-        r1.get("first_pair_A")
-        if r1.get("first_pair_A") is not None
-        else r2.get("first_pair_A")
-    )
-    first_pair_B = (
-        r1.get("first_pair_B")
-        if r1.get("first_pair_B") is not None
-        else r2.get("first_pair_B")
-    )
+
+    # Only the worker that correlated batch 0 carries the predictors, the vector
+    # mask, the padding and the first-pair images; keep them from either side.
+    def either(key: str):
+        return r1.get(key) if r1.get(key) is not None else r2.get(key)
 
     return {
         "corr_AA_sum": r1["corr_AA_sum"] + r2["corr_AA_sum"],
@@ -807,18 +845,20 @@ def reduce_ensemble_results(r1: dict, r2: dict) -> dict:
         "corr_AB_sum": r1["corr_AB_sum"] + r2["corr_AB_sum"],
         "warp_A_sum": r1["warp_A_sum"] + r2["warp_A_sum"],
         "warp_B_sum": r1["warp_B_sum"] + r2["warp_B_sum"],
+        "warp_A_count": r1["warp_A_count"] + r2["warp_A_count"],
+        "warp_B_count": r1["warp_B_count"] + r2["warp_B_count"],
         "n_images": r1["n_images"] + r2["n_images"],
         "n_win_x": r1["n_win_x"],
         "n_win_y": r1["n_win_y"],
-        "smoothed_predictor": r1.get("smoothed_predictor"),
-        "padded_predictor": r1.get("padded_predictor"),
-        "vector_mask": r1.get("vector_mask"),
+        "smoothed_predictor": either("smoothed_predictor"),
+        "padded_predictor": either("padded_predictor"),
+        "vector_mask": either("vector_mask"),
         # Padding values for predictor field storage
-        "n_pre": r1.get("n_pre"),
-        "n_post": r1.get("n_post"),
+        "n_pre": either("n_pre"),
+        "n_post": either("n_post"),
         # First-pair warped images for diagnostic saving
-        "first_pair_A": first_pair_A,
-        "first_pair_B": first_pair_B,
+        "first_pair_A": either("first_pair_A"),
+        "first_pair_B": either("first_pair_B"),
     }
 
 
@@ -827,6 +867,8 @@ def reduce_warp_sums(r1: dict, r2: dict) -> dict:
     return {
         "warp_A_sum": r1["warp_A_sum"] + r2["warp_A_sum"],
         "warp_B_sum": r1["warp_B_sum"] + r2["warp_B_sum"],
+        "warp_A_count": r1["warp_A_count"] + r2["warp_A_count"],
+        "warp_B_count": r1["warp_B_count"] + r2["warp_B_count"],
         "n_images": r1["n_images"] + r2["n_images"],
     }
 
@@ -955,12 +997,15 @@ def correlate_worker_batches(
         precomputed_cache=cache,
         vector_masks=masks,
         active_pass_idx=pass_idx,
+        pixel_valid=pixel_validity_map(pixel_mask),
     )
 
     progress = _BatchProgress(progress_var_name)
 
     warp_A_total = None
     warp_B_total = None
+    count_A_total = None
+    count_B_total = None
     corr_totals = None
     n_total = 0
     metadata = {}
@@ -1029,9 +1074,13 @@ def correlate_worker_batches(
             if warp_A_total is None:
                 warp_A_total = lightweight["warp_A_sum"].copy()
                 warp_B_total = lightweight["warp_B_sum"].copy()
+                count_A_total = lightweight["warp_A_count"].copy()
+                count_B_total = lightweight["warp_B_count"].copy()
             else:
                 warp_A_total += lightweight["warp_A_sum"]
                 warp_B_total += lightweight["warp_B_sum"]
+                count_A_total += lightweight["warp_A_count"]
+                count_B_total += lightweight["warp_B_count"]
 
         n_total += lightweight["n_images"]
 
@@ -1056,6 +1105,8 @@ def correlate_worker_batches(
         return {
             "warp_A_sum": warp_A_total,
             "warp_B_sum": warp_B_total,
+            "warp_A_count": count_A_total,
+            "warp_B_count": count_B_total,
             "n_images": n_total,
         }
 
@@ -1066,11 +1117,15 @@ def correlate_worker_batches(
         result = corr_totals
         result["warp_A_sum"] = np.zeros_like(A_mean, dtype=np.float32)
         result["warp_B_sum"] = np.zeros_like(A_mean, dtype=np.float32)
+        result["warp_A_count"] = np.zeros(A_mean.shape, dtype=np.int32)
+        result["warp_B_count"] = np.zeros(A_mean.shape, dtype=np.int32)
     else:
         # Copy accumulated correlation buffers ONCE
         result = correlator.get_accumulated_correlation(pass_idx)
         result["warp_A_sum"] = warp_A_total
         result["warp_B_sum"] = warp_B_total
+        result["warp_A_count"] = count_A_total
+        result["warp_B_count"] = count_B_total
     result["n_images"] = n_total
     result["n_win_x"] = len(correlator.win_ctrs_x[pass_idx])
     result["n_win_y"] = len(correlator.win_ctrs_y[pass_idx])

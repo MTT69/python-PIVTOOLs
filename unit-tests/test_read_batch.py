@@ -43,11 +43,22 @@ def _clean_set_cache():
     clear_set_info_cache()
 
 
+def _tagged_frame(tag: int) -> np.ndarray:
+    """A 4 x 6 frame identified by ``tag`` at pixel (0, 0).
+
+    The last pixel is tag + 1 so the frame is not blank: ``load_images`` refuses
+    a frame with one value in every pixel (BlankPairError).
+    """
+    frame = np.full((4, 6), tag, "<u2")
+    frame[-1, -1] += 1
+    return frame
+
+
 def _time_resolved_set(tmp_path):
     """One-stream .set with 5 entries of distinct constant frames, and a config
     pairing consecutive entries (frame_stride 1 -> 4 pairs)."""
     set_file = build_raw16_set(tmp_path, [(4, 6)], name="batch")
-    payloads = [np.full((4, 6), 10 * (k + 1), "<u2").tobytes() for k in range(5)]
+    payloads = [_tagged_frame(10 * (k + 1)).tobytes() for k in range(5)]
     index = ims_index(6, 4, [len(p) for p in payloads])
     (tmp_path / "batch" / "Frame0-0.ims").write_bytes(index)
     (tmp_path / "batch" / "Frame0-1.ims").write_bytes(b"".join(payloads))

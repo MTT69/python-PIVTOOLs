@@ -279,6 +279,7 @@ def test_mono_generate_end_to_end(client, scene, tmp_path):
             "sequence_id": sid,
             "dt": 1.0,
             "stereo": False,
+            "model_type": "pinhole",
             "cameras": {"1": _spec(scene, 1)},
         },
     )
@@ -345,7 +346,13 @@ def test_generate_missing_fiducial_fails_loudly(client, scene):
     spec["fiducials"] = {"origin": scene["fiducials"][1]["origin"]}  # missing +X/+Y
     r = client.post(
         "/calibration/stepped/generate_model",
-        json={"sequence_id": sid, "dt": 1.0, "stereo": False, "cameras": {"1": spec}},
+        json={
+            "sequence_id": sid,
+            "dt": 1.0,
+            "stereo": False,
+            "model_type": "pinhole",
+            "cameras": {"1": spec},
+        },
     )
     assert r.status_code == 400 and "fiducial" in r.get_json()["error"]
 

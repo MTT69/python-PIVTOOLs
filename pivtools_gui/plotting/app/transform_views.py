@@ -12,8 +12,13 @@ import threading
 from flask import Blueprint, jsonify, request
 from loguru import logger
 
-from pivtools_core.config import PairingStrideError
+from pivtools_core.config import PairingStrideError, get_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.transforms import (
     VALID_TRANSFORMATIONS,
@@ -23,6 +28,9 @@ from pivtools_gui.transforms import (
 from ...utils import camera_number, location_from_body
 
 transform_bp = Blueprint("transform", __name__)
+
+
+gate_blueprint(transform_bp, lambda: get_config())
 
 
 def _processor_location(data: dict) -> dict:
@@ -134,6 +142,8 @@ def transform_frame():
                 400,
             )
 
+    except ConfigRefused:
+        raise  # the frame's list saved to config.yaml was refused: nothing written
     except ValueError as e:
         logger.warning(f"transform_frame: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
@@ -202,6 +212,8 @@ def clear_transform():
                 400,
             )
 
+    except ConfigRefused:
+        raise  # the frame's list saved to config.yaml was refused: nothing written
     except ValueError as e:
         logger.warning(f"clear_transform: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
@@ -379,6 +391,7 @@ def transform_all_frames():
 
 
 @transform_bp.route("/transform_all_frames/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def transform_all_frames_status(job_id):
     """
     Get transformation job status.

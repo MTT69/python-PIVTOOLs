@@ -23,10 +23,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fixtures.configs import make_test_config
 from fixtures.lavision import build_raw16_set, make_set_config
 
 from pivtools_core.config import Config
@@ -131,7 +131,8 @@ def test_set_shape_detection_pre_paired_uses_stride_two(tmp_path, _clean_set_cac
 
 
 def _make_im7_config(tmp_path, camera_count, camera_numbers, subfolders=False):
-    cfg = {
+    """The template config over a time-resolved .im7 recording in ``tmp_path``."""
+    overrides = {
         "paths": {
             "source_paths": [str(tmp_path)],
             "camera_count": camera_count,
@@ -148,9 +149,7 @@ def _make_im7_config(tmp_path, camera_count, camera_numbers, subfolders=False):
             "use_camera_subfolders": subfolders,
         },
     }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 def test_im7_shape_detection_time_resolved_high_camera(tmp_path):

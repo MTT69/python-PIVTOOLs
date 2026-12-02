@@ -16,9 +16,8 @@ here regardless of how it was calibrated.
 
 Config surface
 --------------
-The ``calibration:`` block in ``config.yaml`` is a POINTER ONLY. On every save,
-``Config._normalize_calibration_block`` reduces it to the pointer keys and logs the
-rest as stale, so anything else written there is discarded:
+The ``calibration:`` block in ``config.yaml`` is a POINTER ONLY. Any other key in
+it is refused when the config is read, naming the key:
 
     calibration:
       calibration_sources: []    # known calibration source dirs
@@ -49,6 +48,7 @@ import numpy as np
 
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
+from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS, PIV_TYPES
 from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
 from pivtools_core.image_handling.path_utils import (
     calibration_camera_folder,
@@ -183,36 +183,12 @@ def _source(cfg: dict, override=None) -> Path:
 
 
 def _resolve_datum_index(cfg: Dict[str, Any]) -> int:
-    """0-based datum view index, bridging the GUI's 1-based ``datum_frame``.
+    """0-based datum view index from the sidecar's 1-based ``rig.datum_frame``.
 
-    The CLI's native key is ``datum_index`` (0-based position into the loaded views);
-    the GUI persists ``datum_frame`` (1-based frame number, ``index = frame - 1``). A
-    config written by either tool must resolve the same way. Both present and disagreeing
-    is a real ambiguity, not something to guess past — raise. Neither present -> 0 (the
-    first loaded view is the datum).
+    ``cfg`` is :func:`_settings_cfg`'s flat view of a checked sidecar (or the
+    defaults template), where ``datum_frame`` is always an integer of at least 1.
     """
-    has_index = cfg.get("datum_index") is not None
-    has_frame = cfg.get("datum_frame") is not None
-    if has_index and has_frame:
-        idx = int(cfg["datum_index"])
-        frame_idx = int(cfg["datum_frame"]) - 1
-        if idx != frame_idx:
-            raise SystemExit(
-                f"calibration: datum_index={idx} and datum_frame={cfg['datum_frame']} "
-                f"(index {frame_idx}) disagree — set one, or make them consistent"
-            )
-        return idx
-    if has_index:
-        return int(cfg["datum_index"])
-    if has_frame:
-        idx = int(cfg["datum_frame"]) - 1
-        logger.info(
-            "calibration: datum_frame=%s (1-based) -> datum_index=%d",
-            cfg["datum_frame"],
-            idx,
-        )
-        return idx
-    return 0
+    return int(cfg["datum_frame"]) - 1
 
 
 def init_settings_command(args):
@@ -1279,7 +1255,9 @@ def apply_calibration_command(args):
     if stereo:
         # calibration.active names a stereo method and no --board was given: apply it as
         # the GUI's apply route would, through the stereo reconstruction.
-        return apply_stereo_command(_stereo_args_from_apply(args, board))
+        return apply_stereo_command(
+            _stereo_args_from_apply(args, board), command="apply-calibration"
+        )
     source = _source(cfg, args.source)
     # Light-sheet plane for a mono apply: flags > 0.0. Zero is the calibration-board
     # plane — a geometric identity, not a guessed default. No config source.
@@ -1287,11 +1265,19 @@ def apply_calibration_command(args):
     tx = float(args.tilt_x) if args.tilt_x is not None else 0.0
     ty = float(args.tilt_y) if args.tilt_y is not None else 0.0
     vector_glob = vector_glob_from_format(config.vector_format)
-    type_name = args.type_name or "instantaneous"
-    scfg = _settings_cfg(source)
+    # The model type, camera and result type come from the flags, else from the
+    # source's settings.yaml, which is required as apply-stereo requires it (a
+    # scale factor made without calibration images may have none:
+    # runio.apply_settings), and then only the flags name them.
+    try:
+        stored = runio.apply_settings(source, board, False)
+    except cs.CalibrationSettingsMissing as exc:
+        raise SystemExit(f"apply-calibration: {exc}") from exc
     # Which record to load when several model types coexist in the model dir.
     # None -> the single one present (ambiguity raises before any unit runs).
-    model_type = _mono_model_type(args, scfg, board)
+    model_type = _mono_model_type(
+        args, {} if stored is None else stored["methods"], board
+    )
 
     # Explicit dirs (flags only) -> one ad-hoc unit. Otherwise --all-paths derives
     # every base_path x camera from config (mirrors the GUI).
@@ -1311,7 +1297,21 @@ def apply_calibration_command(args):
             "apply-calibration: --camera needs an explicit --uncalibrated-dir "
             "(--all-paths applies every configured camera)"
         )
-    camera = args.camera if args.camera is not None else scfg.get("camera") or 1
+    type_name = runio.apply_type_name(args.type_name, stored)
+    if type_name is None and explicit is None:
+        raise SystemExit(
+            "apply-calibration: --all-paths needs the PIV result type to calibrate: "
+            "pass --type-name instantaneous or --type-name ensemble (the source has "
+            "no settings.yaml to give rig.piv_type)"
+        )
+    camera = None
+    if explicit is not None:
+        camera = runio.apply_camera(args.camera, stored)
+        if camera is None:
+            raise SystemExit(
+                "apply-calibration: --uncalibrated-dir applies one camera's model: "
+                "pass --camera (the source has no settings.yaml to give rig.camera)"
+            )
     units = runio.plan_apply_units(
         config,
         source,
@@ -1366,7 +1366,7 @@ def _stereo_args_from_apply(args, board: str) -> argparse.Namespace:
     (``apply-stereo --uncalibrated-dir-cam1/--uncalibrated-dir-cam2``), which
     ``apply-calibration``'s single ``--uncalibrated-dir`` cannot express, and ``--camera``
     names one camera of a pair. The stereo-only knobs take apply-stereo's defaults
-    (camera pair and interpolator from the sidecar).
+    (camera pair, model type and interpolator from the sidecar).
     """
     if not args.all_paths or args.uncalibrated_dir or args.camera is not None:
         raise SystemExit(
@@ -1392,17 +1392,34 @@ def _stereo_args_from_apply(args, board: str) -> argparse.Namespace:
     )
 
 
-def apply_stereo_command(args):
+def apply_stereo_command(args, *, command: str = "apply-stereo"):
+    """Apply a stereo calibration to every dataset (or the explicit dirs).
+
+    The camera pair, the model type and the cam2 resample kernel come from the
+    flags, else from the source's settings.yaml, which is required whatever the
+    flags (as the GUI stereo apply requires it): with no file they would come from
+    the defaults template. The file is read as stored, so an unset image format or
+    type does not stop this read; the planner's calibration frame check then refuses
+    it, as it needs the calibration images the file names.
+
+    ``command`` is the CLI command the user ran: ``apply-stereo``, or
+    ``apply-calibration`` when it dispatches here for a stereo
+    ``calibration.active``; refusals name it.
+    """
     config = get_config()
     cfg = _cfg2(config)
     board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
-    scfg = _settings_cfg(source)
-    pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
+    try:
+        stored = runio.apply_settings(source, board, True)
+    except cs.CalibrationSettingsMissing as exc:
+        raise SystemExit(f"{command}: {exc}") from exc
+    pair = args.camera_pair or stored["rig"]["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
-    type_name = args.type_name or "instantaneous"
+    type_name = runio.apply_type_name(args.type_name, stored)
+    interpolator = args.interpolator or stored["rig"]["interpolator"]
 
     # Explicit dirs (flags only) -> one ad-hoc unit; otherwise --all-paths derives every base path.
     explicit = None
@@ -1427,9 +1444,9 @@ def apply_stereo_command(args):
         type_name,
         camera_pair=[cam1, cam2],
         explicit=explicit,
-        model_type=_stereo_model_type(args, scfg, board),
+        model_type=_stereo_model_type(args, stored["methods"], board),
     )
-    _require_units(units, "apply-stereo")
+    _require_units(units, command)
     _print_frame_warnings(units[0]["frame_warnings"])
     # Laser-sheet plane: flags > the record's saved self-cal > 0.0 (an empty self_cal
     # already means sheet-at-datum). All stereo units share one record; no config source.
@@ -1438,15 +1455,6 @@ def apply_stereo_command(args):
     tx = float(args.tilt_x) if args.tilt_x is not None else rec0.sc_tilt_x
     ty = float(args.tilt_y) if args.tilt_y is not None else rec0.sc_tilt_y
     vector_glob = vector_glob_from_format(config.vector_format)
-    # --interpolator > the source's settings sidecar knob (defaulted there).
-    # argparse choices only constrain the flag — the sidecar value needs the
-    # same check so a typo'd rig.interpolator fails here, not mid-reconstruction.
-    interpolator = args.interpolator or scfg.get("interpolator") or "lanczos"
-    if interpolator not in ("linear", "cubic", "lanczos"):
-        raise SystemExit(
-            f"calibration: rig.interpolator must be linear|cubic|lanczos, "
-            f"got {interpolator!r} (fix it in {cs.settings_path(source)})"
-        )
     applied_pointer = runio.build_applied_pointer(source, board, True)
     total = 0
     for u in units:
@@ -1644,18 +1652,23 @@ def global_frame_command(args):
     per-camera shifts via the shared chain math, and writes ``world_offset_mm``
     into each camera's model record so apply emits the shared rig frame.
     Re-run after recalibrating any camera (regen clears the offset).
+
+    The settings file is required, and read as stored: it reads no calibration
+    image, so an unset image format or type does not stop it.
     """
     config = get_config()
     cfg = _cfg2(config)
     board, _ = _cli_board(args, cfg)
     source = _source(cfg, args.source)
-    scfg = _settings_cfg(source)
-    settings = cs.try_load_settings(source) or cs.default_settings()
-    gc = settings.get("global_coordinates") or {}
-    datum_camera = int(gc.get("datum_camera") or 1)
-    datum_pixel = gc.get("datum_pixel")
-    datum_physical = gc.get("datum_physical") or [0.0, 0.0]
-    overlap_pairs = gc.get("overlap_pairs") or []
+    try:
+        settings = cs.require_stored_settings(source)
+    except cs.CalibrationSettingsMissing as exc:
+        raise SystemExit(f"global-frame: {exc}") from exc
+    gc = settings["global_coordinates"]
+    datum_camera = gc["datum_camera"]
+    datum_pixel = gc["datum_pixel"]
+    datum_physical = gc["datum_physical"]
+    overlap_pairs = gc["overlap_pairs"]
     if not datum_pixel:
         raise SystemExit(
             "[calibration] no datum_pixel in the source's calibration settings "
@@ -1667,7 +1680,7 @@ def global_frame_command(args):
     for p in overlap_pairs:
         cams.add(int(p["camera_a"]))
         cams.add(int(p["camera_b"]))
-    model_type = _mono_model_type(args, scfg, board)
+    model_type = _mono_model_type(args, settings["methods"], board)
     dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
     records = {cam: rec.load_mono(d, model_type=model_type) for cam, d in dirs.items()}
     shifts = gc2.compute_camera_shifts(
@@ -1860,7 +1873,14 @@ def register_calibration_subparsers(subparsers):
         choices=["charuco", "dotboard", "stepped", "scale_factor"],
         help=_BOARD_HELP,
     )
-    p.add_argument("--camera", type=int, default=None)
+    p.add_argument(
+        "--camera",
+        type=int,
+        default=None,
+        help="camera whose model an explicit --uncalibrated-dir run applies "
+        "(default: rig.camera in the source's settings.yaml); --all-paths applies "
+        "every configured camera, so it takes no --camera",
+    )
     p.add_argument("--dt", type=float, default=None)
     p.add_argument(
         "--z-world",
@@ -1880,7 +1900,9 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--type-name",
         default=None,
-        help="PIV result type for --all-paths (default instantaneous)",
+        choices=PIV_TYPES,
+        help="PIV result type --all-paths calibrates, instantaneous or ensemble "
+        "(default: rig.piv_type in the source's settings.yaml)",
     )
     p.add_argument(
         "--model-type",
@@ -1913,8 +1935,10 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--interpolator",
         default=None,
-        choices=["cubic", "lanczos"],
-        help="stereo cam2 resample kernel (default: lanczos / settings.yaml)",
+        choices=INTERPOLATORS,
+        help="stereo cam2 resample kernel (default: rig.interpolator in the source's "
+        "settings.yaml, which apply-stereo always needs: it also gives the camera "
+        "pair and the model type)",
     )
     p.add_argument(
         "--uncalibrated-dir-cam1",
@@ -1935,7 +1959,9 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--type-name",
         default=None,
-        help="PIV result type for --all-paths (default instantaneous)",
+        choices=PIV_TYPES,
+        help="PIV result type --all-paths calibrates, instantaneous or ensemble "
+        "(default: rig.piv_type in the source's settings.yaml)",
     )
     p.add_argument(
         "--model-type",

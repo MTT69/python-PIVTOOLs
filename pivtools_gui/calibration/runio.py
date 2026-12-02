@@ -13,10 +13,8 @@ from __future__ import annotations
 
 import logging
 import math
-import os
 import pickle
 import threading
-import time
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Dict, List, Optional, Tuple
@@ -25,8 +23,15 @@ import numpy as np
 import scipy.io
 import yaml
 
-from pivtools_core.config import CALIBRATION_ACTIVE_METHODS, Config
+from pivtools_core.atomic_write import write_atomically
+from pivtools_core.calibration_settings import (
+    read_stored_settings,
+    require_stored_settings,
+)
+from pivtools_core.config import Config
+from pivtools_core.config_schema.spec import CALIBRATION_ACTIVE_METHODS
 from pivtools_core.paths import get_data_paths
+from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
 from pivtools_gui.utils.worker_pool import (
     get_max_workers,
     get_worker_payload,
@@ -50,6 +55,9 @@ logger = logging.getLogger(__name__)
 ENSEMBLE_FILE = "ensemble_result.mat"
 # How a refusal names the datasets an apply was asked to calibrate.
 APPLY_SELECTION = "the calibration apply dataset selection"
+# The one board whose mono model can be made without calibration images, so whose
+# source may have no settings file (apply_settings).
+IMAGELESS_BOARD = "scale_factor"
 
 
 class ApplyCancelled(Exception):
@@ -129,6 +137,56 @@ def resolve_dt(explicit_dt, model_dt) -> float:
     )
 
 
+def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, object]]:
+    """The source's settings file as an apply reads it, shared by the CLI and the GUI.
+
+    Read as stored (:func:`calibration_settings.read_stored_settings`): an apply
+    calibrates vectors, not calibration images, so an unset image format or type
+    does not stop this read (the planner's calibration frame check then refuses it,
+    as it needs the calibration images the file names). The file gives the values a
+    request or flag leaves out (model type, camera, stereo pair and kernel), so it
+    is required: with none they would come from the defaults template. The one
+    exception is a mono scale-factor apply, which may have no file: a scale factor
+    typed in without calibration images has none, which is how the frame check tells
+    it apart (``frame_match.IMAGELESS``), and its apply reads no value from the file.
+
+    Returns:
+        The checked document, or None for a mono scale-factor source with no file.
+
+    Raises:
+        CalibrationSettingsMissing: The file does not exist (any other apply).
+        OSError: The file exists but cannot be read.
+        CalibrationSettingsRefused: The schema refuses it.
+    """
+    if not stereo and board == IMAGELESS_BOARD:
+        return read_stored_settings(source)
+    return require_stored_settings(source)
+
+
+def apply_type_name(requested, stored: Optional[Dict[str, object]]) -> Optional[str]:
+    """The PIV result type an apply calibrates, shared by the CLI and the GUI.
+
+    The request's or flag's, else the settings file's ``rig.piv_type`` (what the
+    GUI's apply type selector saves). None when neither names one (a scale factor
+    with no file): only a config-derived apply needs it, to find the vectors; the
+    caller refuses it there.
+    """
+    if requested:
+        return str(requested)
+    return None if stored is None else str(stored["rig"]["piv_type"])
+
+
+def apply_camera(requested, stored: Optional[Dict[str, object]]) -> Optional[int]:
+    """The camera an explicit mono apply applies, shared by the CLI and the GUI.
+
+    The request's or flag's, else the settings file's ``rig.camera``. None when
+    neither names one (a scale factor with no file); the caller refuses it.
+    """
+    if requested is not None:
+        return int(requested)
+    return None if stored is None else int(stored["rig"]["camera"])
+
+
 def plan_apply_units(
     full_cfg,
     source,
@@ -159,7 +217,7 @@ def plan_apply_units(
     ``active_paths`` is a list of indices into ``full_cfg.base_paths``; None or an empty list
     means every configured base path, and a scalar raises (``0`` would otherwise read as
     "all"). ``camera_pair`` is ``(cam1, cam2)``, required for stereo. ``camera`` is the mono
-    camera for an explicit single-unit run (defaults ``full_cfg.camera_numbers[0]``). ``explicit``
+    camera for an explicit single-unit run (required there: :func:`apply_camera`). ``explicit``
     forces ONE ad-hoc unit, bypassing config derivation — ``{"uncal", "out"}`` (mono) or
     ``{"uncal1", "uncal2", "out"}`` (stereo). ``model_type`` picks the record when several
     types coexist in the model dir (None -> the single one present, ambiguity raises).
@@ -188,6 +246,11 @@ def plan_apply_units(
     where the downstream readers look for it; the 3C field it holds is in the shared
     world frame, so the pair's order does not change its content.
     """
+    if explicit is None and not type_name:
+        raise ValueError(
+            "a config-derived apply needs the PIV result type whose vectors it "
+            "calibrates (type_name: instantaneous or ensemble)"
+        )
     base_paths = full_cfg.base_paths
     nfp = full_cfg.num_frame_pairs
     if active_paths is not None and not isinstance(active_paths, (list, tuple)):
@@ -231,6 +294,7 @@ def plan_apply_units(
                     cameras=(cam1, cam2),
                 )
             ]
+            _require_finished_runs(units)
             _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
@@ -263,7 +327,11 @@ def plan_apply_units(
             )
     else:
         if explicit:
-            cam = int(camera) if camera is not None else int(full_cfg.camera_numbers[0])
+            if camera is None:
+                raise ValueError(
+                    "an explicit mono apply needs the camera whose model it applies"
+                )
+            cam = int(camera)
             record = rec.mono_record_for_camera(
                 rec.mono_model_dir_for_source(source, cam, board),
                 cam,
@@ -280,6 +348,7 @@ def plan_apply_units(
                     cameras=(cam,),
                 )
             ]
+            _require_finished_runs(units)
             _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
@@ -310,8 +379,36 @@ def plan_apply_units(
                         cameras=(int(cam),),
                     )
                 )
+    _require_finished_runs(units)
     _check_frames(full_cfg, source, units, base_indices)
     return units
+
+
+def _require_finished_runs(units: List[Dict]) -> None:
+    """Refuse the plan if any unit's uncalibrated vectors come from an unfinished run.
+
+    Every uncalibrated folder the plan reads (``uncal``, or ``uncal1`` and
+    ``uncal2`` for stereo) is checked with ``unfinished_run_reason``, the rule
+    behind ``require_finished_run``, before any job starts; all refused folders
+    are named together.
+
+    Raises:
+        UnfinishedRunError: a folder's run manifest says running or failed (a
+            ``ValueError``).
+    """
+    reasons = []
+    for unit in units:
+        for key in ("uncal", "uncal1", "uncal2"):
+            if key in unit:
+                reason = unfinished_run_reason(unit[key])
+                if reason is not None:
+                    reasons.append(f"{unit['label']}: {reason}")
+    if reasons:
+        joined = "\n  - ".join(reasons)
+        raise UnfinishedRunError(
+            f"Calibration not applied: {len(reasons)} input folder(s) hold an "
+            f"unfinished PIV run.\n  - {joined}"
+        )
 
 
 def _check_frames(
@@ -447,20 +544,13 @@ def stamp_applied_calibration(base: Path, pointer: Dict[str, object]) -> Optiona
         data = yaml.safe_load(f) or {}
     data["calibration"] = dict(pointer)
 
-    # Atomic write with the retry from Config.save(): base paths sit on OneDrive and
-    # external drives, where os.replace can transiently hit a lock held by a sync client.
-    tmp_path = str(snapshot) + ".tmp"
-    with open(tmp_path, "w", encoding="utf-8") as f:
-        yaml.dump(data, f, **_YAML_DUMP_KWARGS)
-    for attempt in range(5):
-        try:
-            os.replace(tmp_path, snapshot)
-            break
-        except PermissionError:
-            if attempt < 4:
-                time.sleep(0.1 * (attempt + 1))
-            else:
-                raise
+    # Atomic: base paths sit on OneDrive and external drives, where the replace can
+    # transiently hit a lock held by a sync client (the writer retries it).
+    def dump(path: Path) -> None:
+        with open(path, "w", encoding="utf-8") as f:
+            yaml.dump(data, f, **_YAML_DUMP_KWARGS)
+
+    write_atomically(snapshot, dump)
 
     logger.info(
         "stamped applied calibration into %s (source=%s, active=%s)",
@@ -563,10 +653,31 @@ def _frame_set_mismatch(
 
 
 def _as2d(a) -> np.ndarray:
+    """A loaded struct field as a float64 array, the precision the calibration runs in.
+
+    Widening the float32 fields PIV saves is exact; only the write rounds (``_saved``).
+    """
     arr = np.asarray(a)
     if arr.dtype == object:
         arr = arr.item()
     return np.asarray(arr, dtype=np.float64)
+
+
+def _saved(arr: np.ndarray) -> np.ndarray:
+    """A calibrated float field as written to disk: float32 (MATLAB ``single``).
+
+    Calibrated results are saved in the same float dtype as uncalibrated PIV results.
+    The calibration runs in float64, so the write rounds once (at most 2**-24 relative).
+    """
+    arr = np.asarray(arr)
+    if arr.dtype.kind != "f":
+        raise TypeError(f"expected a float field to save as float32, got {arr.dtype}")
+    return arr.astype(np.float32, copy=False)
+
+
+def _empty_field() -> np.ndarray:
+    """The placeholder written for a pass that holds no data."""
+    return np.array([], dtype=np.float32)
 
 
 def read_coordinates(coords_path: Path) -> Dict[int, Tuple[np.ndarray, np.ndarray]]:
@@ -716,6 +827,13 @@ def calibrate_ensemble_file(
             er["UU" + suf][i] = cu
             er["VV" + suf][i] = cv
             er["UV" + suf][i] = cuv
+    # One float dtype on disk: the calibrated fields and every passed-through float
+    # field (window centres, peak heights, ...) are written float32 alike.
+    for nm in names:
+        for i in range(er.shape[0]):
+            val = er[nm][i]
+            if isinstance(val, np.ndarray) and val.dtype.kind == "f":
+                er[nm][i] = _saved(val)
     scipy.io.savemat(
         str(out_path), {"ensemble_result": er}, oned_as="row", do_compression=True
     )
@@ -725,13 +843,13 @@ def _coords_struct(
     per_pass: Dict[int, Tuple[np.ndarray, np.ndarray]], n_passes: int
 ) -> np.ndarray:
     st = np.empty((n_passes,), dtype=[("x", object), ("y", object)])
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i in per_pass:
-            st["x"][i], st["y"][i] = per_pass[i]
+            x, y = per_pass[i]
+            st["x"][i], st["y"][i] = _saved(x), _saved(y)
         else:
-            st["x"][i] = empty
-            st["y"][i] = empty
+            st["x"][i] = _empty_field()
+            st["y"][i] = _empty_field()
     return st
 
 
@@ -742,14 +860,13 @@ def _vectors_struct(
     st = np.empty(
         (n_passes,), dtype=[("ux", object), ("uy", object), ("b_mask", object)]
     )
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i in per_pass:
             ux, uy, b = per_pass[i]
-            st["ux"][i], st["uy"][i] = ux, uy
-            st["b_mask"][i] = b if b is not None else empty
+            st["ux"][i], st["uy"][i] = _saved(ux), _saved(uy)
+            st["b_mask"][i] = b if b is not None else _empty_field()
         else:
-            st["ux"][i] = st["uy"][i] = st["b_mask"][i] = empty
+            st["ux"][i] = st["uy"][i] = st["b_mask"][i] = _empty_field()
     return st
 
 
@@ -846,13 +963,12 @@ def _stereo_frame_task(
         (n_passes,),
         dtype=[("ux", object), ("uy", object), ("uz", object), ("b_mask", object)],
     )
-    empty = np.array([], dtype=np.float64)
     for i in range(n_passes):
         if i == p:
-            st["ux"][i], st["uy"][i], st["uz"][i] = U, V, Wc
+            st["ux"][i], st["uy"][i], st["uz"][i] = _saved(U), _saved(V), _saved(Wc)
             st["b_mask"][i] = bmask
         else:
-            st["ux"][i] = st["uy"][i] = st["uz"][i] = st["b_mask"][i] = empty
+            st["ux"][i] = st["uy"][i] = st["uz"][i] = st["b_mask"][i] = _empty_field()
     scipy.io.savemat(
         str(out_path), {"piv_result": st}, oned_as="row", do_compression=True
     )

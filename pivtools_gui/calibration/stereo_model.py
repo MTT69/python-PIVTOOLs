@@ -44,6 +44,8 @@ from loguru import logger
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
+from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
+
 from .apply import local_jacobians
 from .camera_model import CameraModel, DistortionModel, fit_intrinsics
 from .detection.base import BoardDetector, DetectionResult
@@ -554,8 +556,10 @@ def _interpolate_field(
         q = np.column_stack([query_px[:, 1], query_px[:, 0]])
         return interp(q)
 
-    if method not in ("cubic", "lanczos"):
-        raise ValueError(f"interpolator must be linear|cubic|lanczos, got {method!r}")
+    if method not in INTERPOLATORS:
+        raise ValueError(
+            f"interpolator must be {'|'.join(INTERPOLATORS)}, got {method!r}"
+        )
 
     flag = cv2.INTER_CUBIC if method == "cubic" else cv2.INTER_LANCZOS4
     m = query_px.shape[0]

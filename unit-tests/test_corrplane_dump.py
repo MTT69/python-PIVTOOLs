@@ -156,6 +156,17 @@ class TestNpzWriter:
         assert np.array_equal(p["planes"], result.passes[0].debug_dump["planes"])
         assert np.array_equal(p["nan_reason"], result.passes[0].nan_reason)
 
+    def test_npz_carries_every_dump_key(self, tmp_path, clean_pair):
+        """The writer saves every per-pass dump key, so the inspector can explain each
+        window's reason."""
+        result = _run_with_dump(tmp_path, clean_pair)
+        out = save_corr_plane_dump(result, tmp_path / "res", 1, "B%05d.mat")
+        with np.load(out) as npz:
+            for key in DUMP_KEYS:
+                assert np.array_equal(
+                    npz[f"pass0_{key}"], result.passes[0].debug_dump[key]
+                ), key
+
     def test_no_payload_writes_nothing(self, tmp_path, clean_pair):
         config = make_config(tmp_path, clean_pair)
         result = run_correlator(config, clean_pair)  # flag off

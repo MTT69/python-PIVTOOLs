@@ -46,6 +46,10 @@ from flask import Blueprint, Response, jsonify, request
 from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
+from pivtools_core.config_schema.calibration_sidecar import (
+    INTERPOLATORS,
+    PLANAR_MODEL_TYPES,
+)
 from pivtools_core.coordinate_utils import extract_coordinates, get_num_coordinate_runs
 from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
@@ -55,6 +59,7 @@ from pivtools_core.image_handling.calibration_loader import (
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
+from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
@@ -86,8 +91,16 @@ from pivtools_gui.calibration.joint import (
 )
 from pivtools_gui.calibration.joint_driver import run_joint_from_spec
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
+from pivtools_gui.calibration.settings_gate import (
+    answers_on_a_refused_settings_file,
+    gate_settings,
+)
 from pivtools_gui.calibration.settings_seed import seed_settings
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
     camera_number,
@@ -98,6 +111,12 @@ from pivtools_gui.utils import (
 from pivtools_gui.utils.worker_pool import get_max_workers
 
 calibration_bp = Blueprint("calibration", __name__)
+
+
+gate_blueprint(calibration_bp, lambda: get_config())
+gate_settings(calibration_bp, lambda params: _source_path(_source_idx(params.get)))
+
+
 logger = logging.getLogger(__name__)
 
 
@@ -285,14 +304,33 @@ def _model_type_arg(
     pick the single record present (ambiguity raises, listing the types).
     """
     mt = get("model_type")
+    configured = None
     if not mt and board:
-        mt = _methods(get).get(board, {}).get("model_type")
+        configured = _methods(get).get(board, {}).get("model_type")
+    return _model_type_choice(mt, configured, stereo)
+
+
+def _model_type_choice(
+    requested: Any, configured: Optional[str], stereo: bool
+) -> Optional[str]:
+    """The record type to load: ``requested``, else ``configured`` (the board's
+    stored ``model_type``), dropped for a stereo load when it is mono-only.
+    ``None`` lets the resolver pick the single record present."""
+    mt = requested or configured
     if not mt:
         return None
     mt = str(mt)
     if stereo and mt not in rec.STEREO_MODEL_TYPES:
         return None
     return mt
+
+
+def _stored_model_type(stored: Optional[dict], board: str) -> Optional[str]:
+    """The board's ``model_type`` in a settings file as ``runio.apply_settings``
+    reads it; None for no file (an image-less scale factor) or a board without one."""
+    if stored is None:
+        return None
+    return (stored["methods"].get(board) or {}).get("model_type")
 
 
 def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
@@ -336,17 +374,16 @@ def get_calibration_settings():
 
     ``exists: false`` ships a seed built from the model records on disk (the
     persisted YAML is presumed stale and never consulted); nothing is written
-    until the client saves. A present-but-corrupt sidecar is an error, never
-    silently reseeded.
+    until the client saves. The stored file is returned as stored, its image
+    format and type possibly unset (the blank file ``init-settings`` and a run
+    import write), so the form can complete it. A file the sidecar schema
+    refuses is answered by the settings gate before this runs, never reseeded.
     """
     try:
         source = _source_path(_source_idx(request.args.get))
     except (ValueError, IndexError) as e:
         return jsonify({"error": str(e)}), 400
-    try:
-        existing = cs.try_load_settings(source)
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
     return jsonify({"exists": False, "settings": seed_settings(source)})
@@ -378,15 +415,48 @@ def _source_on_disk_error(source: Path) -> Optional[str]:
     return None
 
 
+@calibration_bp.route("/calibration/settings/reset", methods=["POST"])
+@answers_on_a_refused_settings_file
+def reset_calibration_settings():
+    """Reset settings: set the source's refused settings.yaml aside, whole.
+
+    The file is renamed to ``settings.refused-<date>.yaml`` beside it
+    (:func:`~pivtools_core.calibration_settings.set_aside_refused_settings`), so
+    the next ``GET /calibration/settings`` reseeds the form from the model records
+    on disk; nothing is written until the user saves. Models and images are kept.
+    Answers 409 when the file reads (nothing to reset) and 404 when there is none.
+    """
+    data = request.get_json(force=True) or {}
+    try:
+        source = _source_path(_source_idx(data.get))
+    except (ValueError, IndexError) as e:
+        return jsonify({"error": str(e)}), 400
+    path = cs.settings_path(source)
+    try:
+        kept = cs.set_aside_refused_settings(source)
+    except cs.CalibrationSettingsMissing as e:
+        return jsonify({"error": str(e)}), 404
+    except FileExistsError as e:
+        return jsonify({"error": str(e)}), 409
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 409
+    except OSError as e:
+        return jsonify({"error": f"Could not set {path} aside: {e}"}), 500
+    logger.info("Reset calibration settings: %s kept as %s", path, kept)
+    return jsonify(
+        {"status": "success", "settings_file": str(path), "kept_as": str(kept)}
+    )
+
+
 @calibration_bp.route("/calibration/settings", methods=["POST"])
 def save_calibration_settings():
     """Deep-merge a partial settings payload into the source's sidecar.
 
-    Unknown TOP-LEVEL blocks are rejected — a typo'd block name would be
-    written and then ignored forever, the silent-staleness class this store
-    exists to kill. Keys nested inside known blocks stay open: the deliberately
-    untemplated knobs (``fit.use_release_object``, ``methods.<board>.fix_k2``)
-    are legal precisely because they are absent from the template.
+    The merged file is checked against the sidecar schema before it is written:
+    an unknown, misspelt or removed key at any depth, or a value of the wrong
+    type or range, is a refused save (``CalibrationSettingsRefused``, answered
+    400 CONFIG_REFUSED) and the file is unchanged. The first save of a source
+    writes the record seed and the payload together, or nothing.
 
     Every save reconciles ``image.camera_subfolders`` with the configured camera
     count (empty at one camera, at most one entry per camera otherwise), so the
@@ -396,14 +466,6 @@ def save_calibration_settings():
     partial = data.get("settings")
     if not isinstance(partial, dict):
         return jsonify({"error": "settings must be a mapping"}), 400
-    unknown = set(partial) - set(cs.default_settings())
-    if unknown:
-        return (
-            jsonify(
-                {"error": "unknown settings block(s): " + ", ".join(sorted(unknown))}
-            ),
-            400,
-        )
     try:
         source = _source_path(_source_idx(data.get))
     except (ValueError, IndexError) as e:
@@ -412,14 +474,15 @@ def save_calibration_settings():
     if on_disk_error is not None:
         return jsonify({"error": on_disk_error}), 400
     try:
-        if not cs.settings_path(source).exists():
-            # First save for this source: persist the record-recovered seed as
-            # the base, THEN merge the client partial over it. Without this the
-            # seed shown by GET (dt, geometry, camera_pair from the newest
-            # records) would be discarded whenever the first POST is partial —
-            # the whole migration path for existing datasets rides on it.
-            cs.save_settings(source, seed_settings(source))
-        merged = cs.save_settings(source, partial)
+        # A first save for this source merges the client partial over the
+        # record-recovered seed, written in the same save. Without it the seed
+        # shown by GET (dt, geometry, camera_pair from the newest records) would
+        # be discarded whenever the first POST is partial: the whole migration
+        # path for existing datasets rides on it. save_settings decides "first"
+        # under its lock, so two first saves at once both keep their blocks.
+        merged = cs.save_settings(
+            source, partial, base_when_absent=lambda: seed_settings(source)
+        )
         # Camera-subfolder invariant (mirrors /update_config for config.yaml): a
         # single camera resolves at the source root and a multi-camera rig has at
         # most one entry per camera. Stale entries from a previous session must not
@@ -436,7 +499,7 @@ def save_calibration_settings():
                 camera_count,
             )
             merged = cs.save_settings(source, {"image": {"camera_subfolders": pruned}})
-    except (ValueError, PermissionError) as e:
+    except PermissionError as e:
         return jsonify({"error": str(e)}), 400
     return jsonify({"status": "success", "settings": merged})
 
@@ -2433,9 +2496,24 @@ def _global_chain(data):
         cams.add(int(p["camera_b"]))
     try:
         source = _source_path(_source_idx(data.get))
+    except (ValueError, IndexError) as exc:
+        # An unset, unparsable or out-of-range source index, named as the stepped
+        # generate names it: not a missing model.
+        raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
+    try:
+        # The model type a request leaves out comes from the settings file, read
+        # by the mono apply's rule (runio.apply_settings), never the template.
+        stored = c2runio.apply_settings(source, board, False)
+        mtype = _model_type_choice(
+            data.get("model_type"), _stored_model_type(stored, board), stereo=False
+        )
         dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
-        mtype = _model_type_arg(data.get, board)
         records = {cam: rec.load_mono(d, model_type=mtype) for cam, d in dirs.items()}
+    except cs.CalibrationSettingsRefused:
+        # A ValueError, answered CONFIG_REFUSED by the app's handler, naming the file.
+        raise
+    except cs.CalibrationSettingsMissing as exc:
+        raise _GlobalChainError(str(exc)) from exc
     except (FileNotFoundError, ValueError, IndexError) as exc:
         raise _GlobalChainError(
             f"missing mono model — calibrate each camera first ({exc})"
@@ -2532,12 +2610,17 @@ def _required_camera_pair(get: Callable[[str], Any]) -> List[int]:
             "camera_pair is required for stereo: none in the request and no settings "
             "sidecar for this source names rig.camera_pair"
         )
+    return _camera_pair_list(pair)
+
+
+def _camera_pair_list(pair: Any) -> List[int]:
+    """A camera pair as a request or settings file gives it (a list, or "a,b")."""
     if isinstance(pair, str):
         pair = pair.split(",")
     return [int(pair[0]), int(pair[1])]
 
 
-def _apply_units(data, full_cfg, source, board, stereo, type_name):
+def _apply_units(data, full_cfg, source, board, stereo, stored):
     """Resolve apply units for a Flask request — thin wrapper over ``runio.plan_apply_units``.
 
     Translates the request body into the shared planner's args: an explicit
@@ -2546,9 +2629,17 @@ def _apply_units(data, full_cfg, source, board, stereo, type_name):
     from config across ``active_paths`` x cameras. The planner does the config derivation +
     per-unit model load (so the CLI's ``--all-paths`` apply uses the identical logic).
 
+    ``stored`` is the source's settings file as :func:`runio.apply_settings` reads it
+    (None for a mono scale factor with no file): a request with no ``model_type``
+    takes the board's, one with no ``type_name`` the file's ``rig.piv_type``, an
+    explicit mono request with no ``camera`` the file's ``rig.camera``, and a stereo
+    request with no ``camera_pair`` the file's ``rig.camera_pair``, as the CLI
+    applies do (``runio.apply_type_name``, ``runio.apply_camera``).
+
     Raises ``_ApplyRequestError`` (a 400) for a partial explicit override — it must never
-    fall through to applying every dataset — for a non-list ``active_paths`` (a scalar
-    ``0`` would read as "all"), and for a stereo request with no camera pair.
+    fall through to applying every dataset — for a non-list ``active_paths`` (a
+    scalar ``0`` would read as "all"), and for a result type or explicit camera that
+    neither the request nor the file names.
     """
     get = data.get
     keys = _EXPLICIT_KEYS_STEREO if stereo else _EXPLICIT_KEYS_MONO
@@ -2577,12 +2668,29 @@ def _apply_units(data, full_cfg, source, board, stereo, type_name):
         raise _ApplyRequestError(
             f"active_paths must be a list of base-path indices, got {active_paths!r}"
         )
+    type_name = c2runio.apply_type_name(get("type_name"), stored)
+    if type_name is None and explicit is None:
+        raise _ApplyRequestError(
+            "type_name is required: the request names no PIV result type "
+            "(instantaneous or ensemble) and the source has no settings.yaml to "
+            "give rig.piv_type"
+        )
+    camera = None
     camera_pair = None
     if stereo:
-        try:
-            camera_pair = _required_camera_pair(get)
-        except ValueError as exc:
-            raise _ApplyRequestError(str(exc)) from exc
+        camera_pair = _camera_pair_list(
+            get("camera_pair") or stored["rig"]["camera_pair"]
+        )
+    elif explicit is not None:
+        camera = c2runio.apply_camera(get("camera"), stored)
+        if camera is None:
+            raise _ApplyRequestError(
+                "camera is required for an explicit apply: the request names none "
+                "and the source has no settings.yaml to give rig.camera"
+            )
+    model_type = _model_type_choice(
+        get("model_type"), _stored_model_type(stored, board), stereo=stereo
+    )
     return c2runio.plan_apply_units(
         full_cfg,
         source,
@@ -2591,9 +2699,9 @@ def _apply_units(data, full_cfg, source, board, stereo, type_name):
         type_name,
         active_paths=active_paths,
         camera_pair=camera_pair,
-        camera=get("camera"),
+        camera=camera,
         explicit=explicit,
-        model_type=_model_type_arg(get, board, stereo=stereo),
+        model_type=model_type,
     )
 
 
@@ -2651,6 +2759,8 @@ def calibration_set_datum():
             num_frame_pairs=full_cfg.num_frame_pairs,
             **location,
         )
+        # An unfinished PIV run's coordinates are not rewritten (a ValueError, 400).
+        require_finished_run(paths["data_dir"])
         coords_path = Path(paths["data_dir"]) / "coordinates.mat"
         if not coords_path.exists():
             return (
@@ -2771,12 +2881,13 @@ def apply_model():
     ty = float(data.get("tilt_y", 0.0))
     # Stereo cam2 resample kernel (validated up front, before the worker starts).
     interpolator = data.get("interpolator")
-    if interpolator not in ("linear", "cubic", "lanczos", None, ""):
+    if interpolator not in (*INTERPOLATORS, None, ""):
         return (
             jsonify(
                 {
                     "success": False,
-                    "error": f"interpolator must be linear|cubic|lanczos, got {interpolator!r}",
+                    "error": f"interpolator must be {'|'.join(INTERPOLATORS)}, "
+                    f"got {interpolator!r}",
                 }
             ),
             200,
@@ -2787,26 +2898,23 @@ def apply_model():
     vector_glob = data.get("vector_glob") or vector_glob_from_format(
         full_cfg.vector_format
     )
-    type_name = data.get("type_name") or "instantaneous"
 
     try:
         source = _source_path(_source_idx(data.get))
+        # The settings file gives the model type (and for stereo the kernel and
+        # camera pair) a request leaves out, so it is required whatever the
+        # request, as the CLI applies require it; a scale factor made without
+        # calibration images may have none (runio.apply_settings).
+        stored = c2runio.apply_settings(source, board, stereo)
         if stereo and not interpolator:
-            # Settings-sidecar knob (load_settings layers its default under the stored
-            # value); a missing sidecar raises rather than assuming a kernel. The
-            # sidecar value gets the same membership check as a request value — a
-            # typo'd rig.interpolator must fail here, not inside the worker. Mono apply
-            # never resamples, so it does not read the knob.
-            try:
-                interpolator = cs.load_settings(source)["rig"]["interpolator"]
-            except FileNotFoundError as exc:
-                return jsonify({"success": False, "error": str(exc)}), 200
-            if interpolator not in ("linear", "cubic", "lanczos"):
-                raise ValueError(
-                    f"rig.interpolator in the settings sidecar must be "
-                    f"linear|cubic|lanczos, got {interpolator!r}"
-                )
-        units = _apply_units(data, full_cfg, source, board, stereo, type_name)
+            interpolator = stored["rig"]["interpolator"]
+        units = _apply_units(data, full_cfg, source, board, stereo, stored)
+    except cs.CalibrationSettingsRefused:
+        # A ValueError, but answered CONFIG_REFUSED by the app's handler, naming
+        # the file: never this route's plain error envelope.
+        raise
+    except cs.CalibrationSettingsMissing as exc:
+        return jsonify({"success": False, "error": str(exc)}), 200
     except _ApplyRequestError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except (PivrawError, CalibrationFrameMismatch) as exc:
@@ -3057,12 +3165,14 @@ def apply_model():
 
 
 @calibration_bp.route("/calibration/apply/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def apply_status(job_id):
     """Poll an apply job's status (same shape as the v1 vector-job status)."""
     return _job_status_response(job_id)
 
 
 @calibration_bp.route("/calibration/apply/cancel/<job_id>", methods=["POST"])
+@answers_on_a_refused_config
 def apply_cancel(job_id):
     """Request a cooperative cancel of a running apply job.
 
@@ -3617,9 +3727,10 @@ def joint_generate():
         model_type = get("model_type") or _methods(get).get(board, {}).get(
             "model_type", "pinhole"
         )
-        if model_type not in ("pinhole", "polynomial"):
+        if model_type not in PLANAR_MODEL_TYPES:
             raise ValueError(
-                f"joint: model_type must be pinhole|polynomial, got {model_type!r}"
+                f"joint: model_type must be {'|'.join(PLANAR_MODEL_TYPES)}, "
+                f"got {model_type!r}"
             )
         board_release = get("board_release") or gg.get("board_release", "full3d")
         spec = _joint_spec(get, gg, board)
@@ -3760,6 +3871,7 @@ def joint_generate():
 
 
 @calibration_bp.route("/calibration/joint/generate/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def joint_generate_status(job_id):
     """Poll a joint-generate job's status (same shape as the apply job)."""
     return _job_status_response(job_id)
@@ -4174,6 +4286,7 @@ def self_cal_run():
 
 
 @calibration_bp.route("/calibration/self_cal/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def self_cal_status(job_id):
     """Poll a self-calibration job (convergence history + figure list on completion)."""
     return _job_status_response(job_id)

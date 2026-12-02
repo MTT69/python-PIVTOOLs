@@ -16,14 +16,22 @@ import scipy.io
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core.config import CalibrationSourceError
 
 _NUM_FRAME_PAIRS = 10
 
 
 class _FakeConfig:
+    """A config with result folders and no calibration source."""
+
+    calibration: dict = {}
+
     def __init__(self, base):
         self.base_paths = [str(base)]
         self.num_frame_pairs = _NUM_FRAME_PAIRS
+
+    def get_calibration_source(self, idx):
+        raise CalibrationSourceError("No calibration source set yet.")
 
 
 def _write_coords(path, runs, with_z=False):

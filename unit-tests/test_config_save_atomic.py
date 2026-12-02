@@ -7,6 +7,7 @@ the first ``os.replace`` consume the file out from under the second, which then
 fails with ``FileNotFoundError``.
 """
 
+import os
 import shutil
 import threading
 from pathlib import Path
@@ -75,8 +76,7 @@ def test_concurrent_saves_leave_no_temp_files(config_copy: Path) -> None:
     for thread in threads:
         thread.join()
 
-    leftovers = list(config_copy.parent.glob("*.tmp"))
-    assert not leftovers, f"orphaned temp files: {[p.name for p in leftovers]}"
+    assert sorted(os.listdir(config_copy.parent)) == ["config.yaml"]
 
 
 def test_save_cleans_up_temp_file_when_write_fails(
@@ -93,5 +93,4 @@ def test_save_cleans_up_temp_file_when_write_fails(
     with pytest.raises(RuntimeError, match="simulated dump failure"):
         cfg.save()
 
-    leftovers = list(config_copy.parent.glob("*.tmp"))
-    assert not leftovers, f"orphaned temp files: {[p.name for p in leftovers]}"
+    assert sorted(os.listdir(config_copy.parent)) == ["config.yaml"]

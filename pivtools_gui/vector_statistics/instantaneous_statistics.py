@@ -14,7 +14,6 @@ Pattern matches: planar_calibration_production.py
 import concurrent.futures
 import logging
 import pickle
-import re
 from datetime import datetime
 from functools import partial
 from pathlib import Path
@@ -35,7 +34,12 @@ from pivtools_gui.utils.worker_pool import (
 matplotlib.use("Agg")
 
 from pivtools_core.config import get_config, reload_config
-from pivtools_core.paths import get_data_paths
+from pivtools_core.paths import get_data_paths, list_vector_files
+from pivtools_core.run_manifest import (
+    MANIFEST_NAME,
+    read_manifest,
+    require_finished_run,
+)
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
     load_coords_from_directory,
@@ -335,8 +339,9 @@ class VectorStatisticsProcessor:
     - Frame-level parallelism using ProcessPoolExecutor
     """
 
-    # Valid statistics that can be requested (maps to output fields)
-    # Note: Some have mean_ and inst_ variants from frontend
+    # Statistics that can be requested, each with the output fields it writes. The
+    # names are the config's ``statistics.enabled_methods`` keys exactly: the
+    # statistics route saves every one of them there.
     VALID_STATISTICS = {
         # Mean statistics
         "mean_velocity": ["ux", "uy"],
@@ -355,16 +360,6 @@ class VectorStatisticsProcessor:
         "inst_vorticity": ["vorticity"],
         "inst_divergence": ["divergence"],
         "inst_gamma": ["gamma1", "gamma2"],
-        # Legacy/config names (for backwards compatibility)
-        "reynolds_stress": ["uv"],  # Legacy - maps to mean_stresses
-        "normal_stress": ["uu", "vv"],  # Legacy - maps to mean_stresses
-        "inst_fluctuations": ["u_prime", "v_prime"],  # Legacy - maps to inst_stresses
-        "fluctuating_velocity": ["u_prime", "v_prime"],  # Legacy
-        "tke": ["tke"],
-        "vorticity": ["vorticity"],
-        "divergence": ["divergence"],
-        "gamma1": ["gamma1"],
-        "gamma2": ["gamma2"],
     }
 
     # Statistics computable from an UNCALIBRATED run. The quality channels
@@ -373,54 +368,6 @@ class VectorStatisticsProcessor:
     # the only statistics an uncalibrated target may request, and conversely
     # they cannot be computed from a calibrated one.
     DIAGNOSTIC_STATISTICS = {"correlation_quality"}
-
-    # Map frontend/config names to internal processing names
-    # Identity mappings for new frontend keys + legacy mappings for backward compat
-    STAT_NAME_MAPPING = {
-        # Mean/time-averaged (identity mappings - these ARE the canonical names now)
-        "mean_velocity": "mean_velocity",
-        "mean_vorticity": "mean_vorticity",
-        "mean_divergence": "mean_divergence",
-        "mean_tke": "mean_tke",
-        "mean_stresses": "mean_stresses",  # New canonical name for stress tensor
-        "correlation_quality": "correlation_quality",
-        # Instantaneous (identity mappings)
-        "inst_velocity": "inst_velocity",
-        "inst_stresses": "inst_stresses",  # New canonical name for per-frame stresses
-        "inst_vorticity": "inst_vorticity",
-        "inst_divergence": "inst_divergence",
-        "inst_gamma": "inst_gamma",
-        # Legacy/backward compat mappings (old config keys -> new canonical names)
-        "reynolds_stress": "mean_stresses",  # Legacy -> mean_stresses
-        "normal_stress": "mean_stresses",  # Legacy -> mean_stresses
-        "inst_fluctuations": "inst_stresses",  # Legacy -> inst_stresses
-        "fluctuating_velocity": "inst_stresses",  # Legacy -> inst_stresses
-        "tke": "mean_tke",
-        "vorticity": "mean_vorticity",
-        "divergence": "mean_divergence",
-        "gamma1": "gamma1",
-        "gamma2": "gamma2",
-    }
-
-    @classmethod
-    def normalize_stat_names(cls, requested: list) -> set:
-        """
-        Normalize frontend statistic names to internal names.
-
-        Args:
-            requested: List of statistic names from frontend or config
-
-        Returns:
-            Set of normalized internal statistic names
-        """
-        normalized = set()
-        for name in requested:
-            if name in cls.STAT_NAME_MAPPING:
-                normalized.add(cls.STAT_NAME_MAPPING[name])
-            else:
-                # Unknown name - keep as-is (will be validated later)
-                normalized.add(name)
-        return normalized
 
     def __init__(
         self,
@@ -469,7 +416,14 @@ class VectorStatisticsProcessor:
             the uncalibrated statistics tree; without it ``stats_dir`` would
             resolve to the calibrated tree and px-unit results would overwrite
             the m/s ones.
+
+        Raises
+        ------
+        UnfinishedRunError
+            ``data_dir`` is a PIV output folder whose run manifest says
+            running or failed (a ValueError).
         """
+        require_finished_run(data_dir)
         self.data_dir = Path(data_dir)
         self.base_dir = Path(base_dir)
         self.num_frame_pairs = num_frame_pairs
@@ -529,7 +483,10 @@ class VectorStatisticsProcessor:
         Parameters
         ----------
         requested_statistics : list, optional
-            List of statistic names to compute. If None, compute all.
+            Statistic names to compute. None or empty computes those
+            ``statistics.enabled_methods`` enables in the config given at
+            construction; with no config, or none enabled, the run fails
+            naming that setting.
         save_figures : bool
             Whether to save visualization figures
         progress_callback : callable, optional
@@ -546,37 +503,27 @@ class VectorStatisticsProcessor:
         try:
             logger.info(f"[Statistics] Starting for {self.cam_folder}")
 
-            # Determine which statistics to compute
-            # Keep original requested names for logging, but also track normalized names
-            if requested_statistics is None or len(requested_statistics) == 0:
-                # Try config-based defaults first
-                if (
-                    self._config is not None
-                    and hasattr(self._config, "statistics_enabled_list")
-                    and self._config.statistics_enabled_list
-                ):
-                    requested_statistics = list(self._config.statistics_enabled_list)
-                    logger.info(
-                        f"[Statistics] Using config-based statistics: {requested_statistics}"
-                    )
-                else:
-                    # Hardcoded fallback when config is unavailable
-                    requested_statistics = [
-                        "mean_velocity",
-                        "mean_vorticity",
-                        "mean_divergence",
-                        "mean_stresses",
-                        "mean_tke",
-                    ]
+            # Determine which statistics to compute: the request, else the config.
+            if not requested_statistics:
+                if self._config is None:
+                    return {
+                        "success": False,
+                        "error": "no statistics requested and no config to read "
+                        "statistics.enabled_methods from",
+                    }
+                requested_statistics = list(self._config.statistics_enabled_list)
+                if not requested_statistics:
+                    return {
+                        "success": False,
+                        "error": "no statistics requested and none enabled in "
+                        "statistics.enabled_methods: enable at least one",
+                    }
+                logger.info(
+                    f"[Statistics] Using config-based statistics: {requested_statistics}"
+                )
 
-            # Keep original names for reference
-            original_stats = set(requested_statistics)
-
-            # Normalize to internal names for processing
-            active_stats = self.normalize_stat_names(requested_statistics)
-
-            logger.info(f"[Statistics] Requested statistics: {original_stats}")
-            logger.info(f"[Statistics] Normalized to: {active_stats}")
+            active_stats = set(requested_statistics)
+            logger.info(f"[Statistics] Requested statistics: {active_stats}")
 
             # Unrecognised names are matched by nothing downstream, so they
             # would otherwise be dropped in silence — a stale config key or a
@@ -599,6 +546,8 @@ class VectorStatisticsProcessor:
                     "success": False,
                     "error": f"Data directory not found: {self.data_dir}",
                 }
+
+            frame_files = self._require_every_vector_file()
 
             # Find valid runs using centralized utility
             first_file = self.data_dir / (self.vector_format % 1)
@@ -702,6 +651,7 @@ class VectorStatisticsProcessor:
             # Phase 2: Compute instantaneous statistics (if requested)
             if should_save_inst:
                 self._compute_instantaneous_statistics(
+                    frame_files,
                     valid_runs,
                     mean_results,
                     coords_x_list,
@@ -752,39 +702,18 @@ class VectorStatisticsProcessor:
             return {"success": False, "error": str(e)}
 
     def _determine_calc_flags(self, active_stats: set) -> dict:
-        """Determine which calculations are needed based on requested statistics.
-
-        Supports both new canonical names (mean_tke, mean_stresses, etc.) and
-        legacy names (tke, reynolds_stress, normal_stress, etc.) for backward compatibility.
-        """
-        # Mean stresses - check for new name or legacy names
-        calc_stresses = (
-            "mean_stresses" in active_stats
-            or "reynolds_stress" in active_stats
-            or "normal_stress" in active_stats
-        )
-
-        # Mean TKE - check both new and legacy names
-        calc_mean_tke = "mean_tke" in active_stats or "tke" in active_stats
+        """Determine which calculations are needed based on requested statistics."""
+        calc_stresses = "mean_stresses" in active_stats
+        calc_mean_tke = "mean_tke" in active_stats
 
         # Second moments needed for stresses or tke
         calc_second_moments = calc_stresses or calc_mean_tke
 
-        # Mean vorticity/divergence - check both new and legacy names
-        calc_mean_vorticity = (
-            "mean_vorticity" in active_stats or "vorticity" in active_stats
-        )
-        calc_mean_divergence = (
-            "mean_divergence" in active_stats or "divergence" in active_stats
-        )
+        calc_mean_vorticity = "mean_vorticity" in active_stats
+        calc_mean_divergence = "mean_divergence" in active_stats
 
-        # Instantaneous statistics - check both new and legacy names
         save_inst_velocity = "inst_velocity" in active_stats
-        calc_inst_stresses = (
-            "inst_stresses" in active_stats
-            or "inst_fluctuations" in active_stats
-            or "fluctuating_velocity" in active_stats
-        )
+        calc_inst_stresses = "inst_stresses" in active_stats
         calc_inst_vorticity = "inst_vorticity" in active_stats
         calc_inst_divergence = "inst_divergence" in active_stats
         calc_inst_gamma = "inst_gamma" in active_stats
@@ -808,8 +737,8 @@ class VectorStatisticsProcessor:
             "calc_inst_stresses": calc_inst_stresses,
             "calc_inst_vorticity": calc_inst_vorticity,
             "calc_inst_divergence": calc_inst_divergence,
-            "calc_gamma1": calc_inst_gamma or "gamma1" in active_stats,
-            "calc_gamma2": calc_inst_gamma or "gamma2" in active_stats,
+            "calc_gamma1": calc_inst_gamma,
+            "calc_gamma2": calc_inst_gamma,
             "gamma_radius": self.gamma_radius,
             "calc_corr_quality": calc_corr_quality,
             # Granular save flags for separate mean vs inst control
@@ -823,17 +752,11 @@ class VectorStatisticsProcessor:
         """Check if any instantaneous (per-frame) statistics are requested."""
         # Statistics that require per-frame processing
         inst_stats = {
-            # New canonical names (frontend inst_* names)
             "inst_velocity",
             "inst_stresses",
             "inst_vorticity",
             "inst_divergence",
             "inst_gamma",
-            # Legacy/config names for backward compat
-            "inst_fluctuations",
-            "fluctuating_velocity",
-            "gamma1",
-            "gamma2",
         }
         return bool(active_stats & inst_stats)
 
@@ -893,8 +816,10 @@ class VectorStatisticsProcessor:
         """Process statistics for a single run."""
         # Load vectors for this run
         arr_run = load_vectors_from_directory(self.data_dir, config, runs=[run_num])
-        # Shape: (N_files, 1, 3_or_4, H, W)
-        arr_run = np.array(arr_run)[:, 0, :, :, :]  # (N_files, 3_or_4, H, W)
+        # Shape: (N_files, 1, 3_or_4, H, W). Accumulate in float64 whatever the file
+        # dtype: the one-pass variance E[u^2] - E[u]^2 below cancels catastrophically
+        # in float32 (39 % rms error at U = 40 px, sigma = 0.1 px, N = 5000).
+        arr_run = np.asarray(arr_run, dtype=np.float64)[:, 0, :, :, :]
 
         stereo = arr_run.shape[1] >= 4
 
@@ -978,8 +903,53 @@ class VectorStatisticsProcessor:
 
         return result
 
+    def _require_every_vector_file(self) -> list[Path]:
+        """The run's vector files, in frame order; refuse a folder missing any.
+
+        Statistics over the frames present would quietly average a subset. The
+        count is ``num_frame_pairs``, which must equal the pair count the run
+        recorded in its manifest when the folder has one (an uncalibrated PIV
+        folder; calibrated and merged folders carry none).
+
+        Raises:
+            ValueError: ``num_frame_pairs`` differs from the run's recorded pair
+                count, or a vector file is missing. The message names the folder
+                and both numbers.
+        """
+        manifest_path = self.data_dir / MANIFEST_NAME
+        if manifest_path.exists():
+            written = read_manifest(manifest_path)["n_pairs"]
+            if written != self.num_frame_pairs:
+                raise ValueError(
+                    f"{self.data_dir} holds a run of {written} frame pairs (its "
+                    f"{MANIFEST_NAME}), but num_frame_pairs is {self.num_frame_pairs}, "
+                    "so statistics would average a different set of frames. Set "
+                    f"num_frame_pairs to {written}."
+                )
+        found = list_vector_files(
+            self.data_dir, self.vector_format, self.num_frame_pairs
+        )
+        if len(found) != self.num_frame_pairs:
+            present = {p.name for p in found}
+            missing = [
+                name
+                for name in (
+                    self.vector_format % i for i in range(1, self.num_frame_pairs + 1)
+                )
+                if name not in present
+            ]
+            raise ValueError(
+                f"{self.data_dir} holds {len(found)} of the {self.num_frame_pairs} "
+                f"vector files of its run (missing {missing[:5]}"
+                f"{' and more' if len(missing) > 5 else ''}), so statistics would "
+                "average a subset of the frames. Restore the missing files or re-run "
+                "PIV into the folder."
+            )
+        return found
+
     def _compute_instantaneous_statistics(
         self,
+        frame_files: list[Path],
         valid_runs: list,
         mean_results: dict,
         coords_x_list: list,
@@ -1014,16 +984,6 @@ class VectorStatisticsProcessor:
         for idx, run_num in enumerate(valid_runs):
             if idx < len(coords_x_list) and idx < len(coords_y_list):
                 coords_dict[run_num] = (coords_x_list[idx], coords_y_list[idx])
-
-        # Find all frame files
-        glob_pattern = re.sub(r"%[0-9]*[diuoxXfFeEgG]", "*", self.vector_format)
-        frame_files = sorted(list(self.data_dir.glob(glob_pattern)))
-
-        if not frame_files:
-            logger.warning(
-                "[Statistics] No frame files found for instantaneous processing"
-            )
-            return
 
         n_frames = len(frame_files)
         logger.info(f"[Statistics] Processing {n_frames} frames with parallelism...")
@@ -1134,6 +1094,7 @@ class VectorStatisticsProcessor:
                 f"correlation quality requires uncalibrated vector data, "
                 f"but {uncal_dir} does not exist"
             )
+        require_finished_run(uncal_dir)
 
         files = discover_frame_files(uncal_dir)
         logger.info(
@@ -1352,12 +1313,8 @@ class VectorStatisticsProcessor:
                     res["tke"], "Mean_TKE", "m^2/s^2", cmap="viridis", symmetric=False
                 )
 
-            # Full stress tensor - new combined option or legacy names
-            if (
-                "mean_stresses" in active_stats
-                or "reynolds_stress" in active_stats
-                or "normal_stress" in active_stats
-            ):
+            # Full stress tensor
+            if "mean_stresses" in active_stats:
                 # Normal stresses (diagonal)
                 if "uu" in res:
                     save_field(

@@ -26,6 +26,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fixtures.configs import config_document, make_test_config  # noqa: E402
 from fixtures.lavision import (  # noqa: E402
     build_labelled_set,
     build_raw16_set,
@@ -37,8 +38,10 @@ from fixtures.pivraw import copy_case, edit_run_yaml, edit_sidecar  # noqa: E402
 from pivtools_core.calibration_settings import (  # noqa: E402
     load_settings,
     save_settings,
+    settings_path,
 )
 from pivtools_core.config import Config  # noqa: E402
+from pivtools_core.config_schema import ConfigRefused  # noqa: E402
 from pivtools_core.image_handling.calibration_loader import (  # noqa: E402
     get_calibration_frame_count,
     read_calibration_frame_at,
@@ -126,8 +129,8 @@ def _calibration(tmp_path: Path, notes=None, n_images: int = 2) -> Path:
 
 
 def _piv_config(tmp_path: Path, run: Path) -> Config:
-    """A config whose one PIV source is the .pivraw ``run``."""
-    cfg = {
+    """The template config with the .pivraw ``run`` as its one PIV source."""
+    overrides = {
         "paths": {
             "base_paths": [str(tmp_path / "results")],
             "source_paths": [str(run)],
@@ -144,9 +147,7 @@ def _piv_config(tmp_path: Path, run: Path) -> Config:
             "pair_stride": 2,
         },
     }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(cfg, default_flow_style=False), encoding="utf-8")
-    return Config(path=str(path))
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 def _plan(cfg: Config, source: Path, **kwargs):
@@ -173,15 +174,27 @@ class _CalConfig:
 _PIVRAW_REFUSAL = r"'pivraw' is not a calibration image type"
 
 
+_PIVRAW_SETTINGS_REFUSAL = r"image\.image_type: 'pivraw' is not one of"
+
+
 def test_settings_naming_pivraw_are_refused(tmp_path):
+    """A save naming pivraw writes nothing; a file edited to name it is not read."""
     run = copy_case(tmp_path, DF_CLEAN)
+    pivraw = {"image": {"image_format": "Camera%d.pivraw", "image_type": "pivraw"}}
+    with pytest.raises(ConfigRefused, match=_PIVRAW_SETTINGS_REFUSAL):
+        save_settings(run, pivraw)
+    assert not settings_path(run).exists()
     save_settings(
-        run, {"image": {"image_format": "Camera%d.pivraw", "image_type": "pivraw"}}
+        run, {"image": {"image_format": "%05d.tif", "image_type": "standard"}}
     )
-    with pytest.raises(ValueError, match=_PIVRAW_REFUSAL) as exc:
+    text = settings_path(run).read_text(encoding="utf-8")
+    settings_path(run).write_text(
+        text.replace("image_type: standard", "image_type: pivraw"), encoding="utf-8"
+    )
+    with pytest.raises(ConfigRefused, match=_PIVRAW_SETTINGS_REFUSAL) as exc:
         load_settings(run)
     assert "settings.yaml" in str(exc.value)
-    with pytest.raises(ValueError, match=_PIVRAW_REFUSAL):
+    with pytest.raises(ConfigRefused, match=_PIVRAW_SETTINGS_REFUSAL):
         get_calibration_frame_count(2, _CalConfig(run), 0)
 
 
@@ -458,7 +471,7 @@ def _exported_config(root: Path, notes) -> Config:
         folder = export / f"Camera{cam}"
         folder.mkdir(parents=True)
         (folder / "image_note.json").write_text(json.dumps(note), encoding="utf-8")
-    cfg = {
+    overrides = {
         "paths": {
             "base_paths": [str(root / "results")],
             "source_paths": [str(export)],
@@ -472,9 +485,7 @@ def _exported_config(root: Path, notes) -> Config:
             "num_images": 2,
         },
     }
-    path = root / "config.yaml"
-    path.write_text(yaml.dump(cfg, default_flow_style=False), encoding="utf-8")
-    return Config(path=str(path))
+    return Config(path=str(make_test_config(root, overrides)))
 
 
 def test_an_exported_run_is_compared_note_to_note(tmp_path):
@@ -799,17 +810,23 @@ def test_davis_against_plain_applies_with_a_warning_both_ways(tmp_path):
         ),
         REC.mono_model_dir_for_source(cal_set, 1, BOARD),
     )
-    cfg = {
-        "paths": {
-            "base_paths": [str(tmp_path / "results")],
-            "source_paths": [str(tmp_path / "tiffs")],
-            "camera_count": 1,
-            "camera_numbers": [1],
-        },
-        "images": {"image_format": ["B%05d_A.tif", "B%05d_B.tif"], "num_images": 2},
-    }
+    # tmp_path/config.yaml is the .set config above, so this one has its own name.
+    doc = config_document(
+        {
+            "paths": {
+                "base_paths": [str(tmp_path / "results")],
+                "source_paths": [str(tmp_path / "tiffs")],
+                "camera_count": 1,
+                "camera_numbers": [1],
+            },
+            "images": {
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "num_images": 2,
+            },
+        }
+    )
     path = tmp_path / "tiff_config.yaml"
-    path.write_text(yaml.dump(cfg, default_flow_style=False), encoding="utf-8")
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
     (unit,) = _plan(Config(path=str(path)), cal_set)
     assert unit["frame_warnings"] == (
         "The calibration (DaVis .set recording) and the PIV images (images with no "

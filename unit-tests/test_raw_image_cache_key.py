@@ -7,31 +7,32 @@ frames 3 and 4), so a key without them serves the old preset's frames.
 """
 
 import pytest
-import yaml
+from fixtures.configs import make_test_config
 
 from pivtools_core.config import Config
 from pivtools_gui.app import make_raw_cache_key
 
 
 def _config(tmp_path) -> Config:
-    cfg = {
-        "paths": {
-            "source_paths": [str(tmp_path / "src")],
-            "camera_count": 1,
-            "camera_numbers": [1],
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "source_paths": [str(tmp_path / "src")],
+                "camera_count": 1,
+                "camera_numbers": [1],
+            },
+            "images": {
+                "image_type": "standard",
+                "image_format": ["B%05d.tif"],
+                "num_images": 10,
+                "start_index": 1,
+                "pairing_preset": "time_resolved",
+                "frame_stride": 1,
+                "pair_stride": 1,
+            },
         },
-        "images": {
-            "image_type": "standard",
-            "image_format": ["B%05d.tif"],
-            "num_images": 10,
-            "start_index": 1,
-            "pairing_preset": "time_resolved",
-            "frame_stride": 1,
-            "pair_stride": 1,
-        },
-    }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(cfg, default_flow_style=False), encoding="utf-8")
+    )
     return Config(path=str(path))
 
 

@@ -18,12 +18,19 @@ from loguru import logger
 from pivtools_core.config import PairingStrideError, get_config
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths
+from pivtools_gui.config_gate import (
+    answers_on_a_refused_config,
+    gate_blueprint,
+)
 
 from ...services.job_manager import job_manager
 from ...utils import camera_number
 from ..vector_merger import VectorMerger
 
 merging_bp = Blueprint("merging", __name__)
+
+
+gate_blueprint(merging_bp, lambda: get_config())
 
 
 @merging_bp.route("/merge_vectors/constraints", methods=["GET"])
@@ -285,6 +292,7 @@ def merge_all_frames():
 
 
 @merging_bp.route("/merge_vectors/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
 def merge_status(job_id: str):
     """
     Get vector merging job status with timing information.

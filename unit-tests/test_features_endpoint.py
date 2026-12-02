@@ -22,6 +22,7 @@ from flask import Flask
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_gui.app as gui_app  # noqa: E402
+from pivtools_core.features import ACQUISITION_ENV_VAR  # noqa: E402
 
 
 @pytest.fixture
@@ -32,7 +33,7 @@ def client():
 
 
 def test_acquisition_runs_offered_when_env_var_is_1(client, monkeypatch):
-    monkeypatch.setenv(gui_app.ACQUISITION_ENV_VAR, "1")
+    monkeypatch.setenv(ACQUISITION_ENV_VAR, "1")
     response = client.get("/backend/features")
     assert response.status_code == 200
     assert response.get_json() == {"acquisition_runs": True}
@@ -41,9 +42,9 @@ def test_acquisition_runs_offered_when_env_var_is_1(client, monkeypatch):
 @pytest.mark.parametrize("value", [None, "", "0", "true", "yes"])
 def test_acquisition_runs_hidden_otherwise(client, monkeypatch, value):
     if value is None:
-        monkeypatch.delenv(gui_app.ACQUISITION_ENV_VAR, raising=False)
+        monkeypatch.delenv(ACQUISITION_ENV_VAR, raising=False)
     else:
-        monkeypatch.setenv(gui_app.ACQUISITION_ENV_VAR, value)
+        monkeypatch.setenv(ACQUISITION_ENV_VAR, value)
     response = client.get("/backend/features")
     assert response.status_code == 200
     assert response.get_json() == {"acquisition_runs": False}

@@ -1,25 +1,25 @@
 """
-Correctness tests for the fused symmetric warp C kernel (libfusedwarp).
-
-Tests both interpolation modes:
-  - mode 0: bicubic (Keys a=-0.75, 4x4) — compared against cv2.INTER_CUBIC
-  - mode 1: Lanczos-3 (windowed sinc, 6x6) — compared against numpy reference
+Implementation tests for the fused symmetric warp C kernel (libfusedwarp), both
+interpolation modes (0: bicubic Keys a=-0.75, 1: Lanczos-3, 2: Lanczos-4).
 
 Test classes:
-  - TestSyntheticCorrectness: grid-pattern images + Poiseuille predictor (in-memory)
+  - TestScalarSimdEquivalence: optimised path against the scalar reference path
+  - TestBatchMatchesSinglePair: batch entry against the single-pair entry
+  - TestUnknownModeRejected: an interp_mode outside {0, 1, 2} returns an error code
 
-Pass criteria (relative to image value range):
-  - mean_err  < 0.1% of range  (catches systematic bugs)
-  - p99.9_err < 5%  of range   (allows bicubic ringing at sharp edges)
+Correctness against an exact float64 reference (non-zero dy, polynomial reproduction)
+is in ``test_acc_fused_warp_exact.py``.
 """
 
 import ctypes
 import sys
 from pathlib import Path
 
-import cv2
 import numpy as np
 import pytest
+
+from pivtools_cli.piv.piv_backend.c_error_codes import ERROR_BAD_INTERP_MODE
+from pivtools_core.config import WARP_KERNEL_MODES
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -29,7 +29,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 _LIB_EXT = ".dll" if sys.platform.startswith("win") else ".so"
 _LIB_PATH = _PROJECT_ROOT / "pivtools_cli" / "lib" / f"libfusedwarp{_LIB_EXT}"
 
-INTERP_NAMES = {0: "bicubic", 1: "lanczos3"}
+INTERP_NAMES = {mode: name for name, mode in WARP_KERNEL_MODES.items()}
+INTERP_MODES = sorted(INTERP_NAMES)
+INTERP_IDS = [INTERP_NAMES[m] for m in INTERP_MODES]
 
 
 # ---------------------------------------------------------------------------
@@ -96,10 +98,20 @@ def fused_warp_lib():
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
-def call_kernel(
-    lib, img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, interp_mode=0, round_shifts=0
+def run_kernel(
+    lib,
+    img_a,
+    img_b,
+    pred_dy,
+    pred_dx,
+    ctrs_y,
+    ctrs_x,
+    interp_mode=0,
+    round_shifts=0,
+    out_fill=0.0,
 ):
-    """Call the C kernel and return (out_a, out_b)."""
+    """Call the C kernel; return (return code, out_a, out_b). The outputs start
+    filled with ``out_fill``."""
     H, W = img_a.shape
     nPY, nPX = pred_dy.shape
 
@@ -110,8 +122,8 @@ def call_kernel(
     ctrs_y = np.ascontiguousarray(ctrs_y, dtype=np.float32)
     ctrs_x = np.ascontiguousarray(ctrs_x, dtype=np.float32)
 
-    out_a = np.zeros((H, W), dtype=np.float32)
-    out_b = np.zeros((H, W), dtype=np.float32)
+    out_a = np.full((H, W), out_fill, dtype=np.float32)
+    out_b = np.full((H, W), out_fill, dtype=np.float32)
 
     c_float_p = ctypes.POINTER(ctypes.c_float)
     ret = lib.fused_symmetric_warp(
@@ -130,13 +142,22 @@ def call_kernel(
         ctypes.c_int(interp_mode),
         ctypes.c_int(round_shifts),
     )
+    return ret, out_a, out_b
+
+
+def call_kernel(
+    lib, img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, interp_mode=0, round_shifts=0
+):
+    """Call the C kernel and return (out_a, out_b); raise on a non-zero code."""
+    ret, out_a, out_b = run_kernel(
+        lib, img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, interp_mode, round_shifts
+    )
     if ret != 0:
         raise RuntimeError(f"C kernel returned error code {ret}")
-
     return out_a, out_b
 
 
-def call_kernel_batch(
+def run_kernel_batch(
     lib,
     imgs_a,
     imgs_b,
@@ -147,8 +168,10 @@ def call_kernel_batch(
     interp_mode=0,
     shared_predictor=1,
     round_shifts=0,
+    out_fill=0.0,
 ):
-    """Call the batch C kernel and return (outs_a, outs_b), each (N, H, W).
+    """Call the batch C kernel; return (return code, outs_a, outs_b), each output
+    (N, H, W) and starting filled with ``out_fill``.
 
     imgs_* are (N, H, W). pred_* are (nPY, nPX) when shared_predictor=1, else
     (N, nPY, nPX).
@@ -163,8 +186,8 @@ def call_kernel_batch(
     ctrs_y = np.ascontiguousarray(ctrs_y, dtype=np.float32)
     ctrs_x = np.ascontiguousarray(ctrs_x, dtype=np.float32)
 
-    outs_a = np.zeros((N, H, W), dtype=np.float32)
-    outs_b = np.zeros((N, H, W), dtype=np.float32)
+    outs_a = np.full((N, H, W), out_fill, dtype=np.float32)
+    outs_b = np.full((N, H, W), out_fill, dtype=np.float32)
 
     c_float_p = ctypes.POINTER(ctypes.c_float)
     ret = lib.fused_symmetric_warp_batch(
@@ -185,130 +208,48 @@ def call_kernel_batch(
         ctypes.c_int(shared_predictor),
         ctypes.c_int(round_shifts),
     )
+    return ret, outs_a, outs_b
+
+
+def call_kernel_batch(
+    lib,
+    imgs_a,
+    imgs_b,
+    pred_dy,
+    pred_dx,
+    ctrs_y,
+    ctrs_x,
+    interp_mode=0,
+    shared_predictor=1,
+    round_shifts=0,
+):
+    """Call the batch C kernel and return (outs_a, outs_b); raise on a non-zero code."""
+    ret, outs_a, outs_b = run_kernel_batch(
+        lib,
+        imgs_a,
+        imgs_b,
+        pred_dy,
+        pred_dx,
+        ctrs_y,
+        ctrs_x,
+        interp_mode,
+        shared_predictor,
+        round_shifts,
+    )
     if ret != 0:
         raise RuntimeError(f"C batch kernel returned error code {ret}")
-
     return outs_a, outs_b
 
 
-def _lanczos3_warp_numpy(img, map_y, map_x):
-    """Vectorized Lanczos-3 image warp with BORDER_CONSTANT=0.
+def max_abs_diff_same_nan(x: np.ndarray, y: np.ndarray) -> float:
+    """Largest |x - y| over pixels with data, after requiring NaN at the same pixels.
 
-    Loops over the 6x6 stencil (36 iterations) but each iteration is
-    fully vectorized over all output pixels.
+    The warp writes NaN where a sample point leaves the frame (no data), so two runs
+    agree only if their NaN patterns agree and their finite values do.
     """
-    H, W = img.shape
-
-    def _lanczos_kernel(t):
-        at = np.abs(t)
-        result = np.zeros_like(at)
-        small = at < 1e-6
-        result[small] = 1.0
-        mid = (~small) & (at < 3.0)
-        pi_t = np.pi * at[mid]
-        pi_t_a = pi_t / 3.0
-        result[mid] = (np.sin(pi_t) / pi_t) * (np.sin(pi_t_a) / pi_t_a)
-        return result
-
-    fy_floor = np.floor(map_y)
-    fx_floor = np.floor(map_x)
-    dy = map_y - fy_floor
-    dx = map_x - fx_floor
-    iy_base = fy_floor.astype(np.int32) - 2
-    ix_base = fx_floor.astype(np.int32) - 2
-
-    out = np.zeros((H, W), dtype=np.float64)
-    for m in range(6):
-        wy = _lanczos_kernel(dy - (m - 2))
-        rows = iy_base + m
-        row_valid = (rows >= 0) & (rows < H)
-        for n in range(6):
-            wx = _lanczos_kernel(dx - (n - 2))
-            cols = ix_base + n
-            col_valid = (cols >= 0) & (cols < W)
-            valid = row_valid & col_valid
-            r = np.clip(rows, 0, H - 1)
-            c = np.clip(cols, 0, W - 1)
-            vals = img[r, c].astype(np.float64)
-            vals = np.where(valid, vals, 0.0)
-            out += wy * wx * vals
-    return out.astype(np.float32)
-
-
-def reference_warp(img_a, img_b, pred_dy, pred_dx, ctrs_y, ctrs_x, interp_mode=0):
-    """Reference warp matching the C kernel's behaviour.
-
-    Predictor upsampling: ALWAYS bicubic (cv2.INTER_CUBIC + BORDER_REPLICATE).
-    Image warping: mode 0 -> cv2 bicubic, mode 1 -> numpy Lanczos-3.
-
-    Convention:
-        map_A = im_mesh - delta/2   (sample backward from A)
-        map_B = im_mesh + delta/2   (sample forward  from B)
-    """
-    H, W = img_a.shape
-    nPY = len(ctrs_y)
-    nPX = len(ctrs_x)
-
-    # Step 1: Upsample predictor to dense (H, W) — ALWAYS bicubic
-    pix_y = np.arange(H, dtype=np.float32)
-    pix_x = np.arange(W, dtype=np.float32)
-    pred_frac_y = np.interp(pix_y, ctrs_y, np.arange(nPY, dtype=np.float32))
-    pred_frac_x = np.interp(pix_x, ctrs_x, np.arange(nPX, dtype=np.float32))
-    pred_frac_x = pred_frac_x.astype(np.float32)
-    pred_frac_y = pred_frac_y.astype(np.float32)
-    map_y_pred, map_x_pred = np.meshgrid(pred_frac_y, pred_frac_x, indexing="ij")
-
-    dense_dy = cv2.remap(
-        pred_dy.astype(np.float32),
-        map_x_pred,
-        map_y_pred,
-        cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-    dense_dx = cv2.remap(
-        pred_dx.astype(np.float32),
-        map_x_pred,
-        map_y_pred,
-        cv2.INTER_CUBIC,
-        borderMode=cv2.BORDER_REPLICATE,
-    )
-
-    # Step 2: Build symmetric coordinate maps
-    yy, xx = np.meshgrid(
-        np.arange(H, dtype=np.float32),
-        np.arange(W, dtype=np.float32),
-        indexing="ij",
-    )
-    half_dy = dense_dy / 2.0
-    half_dx = dense_dx / 2.0
-    map_a_y = yy - half_dy
-    map_a_x = xx - half_dx
-    map_b_y = yy + half_dy
-    map_b_x = xx + half_dx
-
-    # Step 3: Warp images (mode-dependent)
-    if interp_mode == 0:
-        out_a = cv2.remap(
-            img_a.astype(np.float32),
-            map_a_x,
-            map_a_y,
-            cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-        out_b = cv2.remap(
-            img_b.astype(np.float32),
-            map_b_x,
-            map_b_y,
-            cv2.INTER_CUBIC,
-            borderMode=cv2.BORDER_CONSTANT,
-            borderValue=0,
-        )
-    else:
-        out_a = _lanczos3_warp_numpy(img_a.astype(np.float32), map_a_y, map_a_x)
-        out_b = _lanczos3_warp_numpy(img_b.astype(np.float32), map_b_y, map_b_x)
-
-    return out_a, out_b
+    np.testing.assert_array_equal(np.isnan(x), np.isnan(y))
+    has_data = ~np.isnan(x)
+    return float(np.max(np.abs(x[has_data] - y[has_data])))
 
 
 def make_grid_image(H, W, spacing=16):
@@ -350,85 +291,6 @@ def make_window_centres(H, W, nPY, nPX):
     return ctrs_y, ctrs_x
 
 
-def evaluate_errors(err_a, err_b, img_range):
-    """Compute error stats and pass/fail against relative thresholds.
-
-    Pass criteria (relative to image value range):
-      - mean_err  < 0.1% of range   (catches systematic bugs)
-      - p99.9_err < 5%  of range    (allows bicubic ringing at sharp edges)
-    """
-    all_err = np.concatenate([err_a.ravel(), err_b.ravel()])
-    max_err = float(all_err.max())
-    mean_err = float(all_err.mean())
-    p999_err = float(np.percentile(all_err, 99.9))
-    passed = (mean_err < img_range * 0.001) and (p999_err < img_range * 0.05)
-    return max_err, mean_err, p999_err, passed
-
-
-# ---------------------------------------------------------------------------
-# Test class: synthetic grid images + Poiseuille predictor
-# ---------------------------------------------------------------------------
-class TestSyntheticCorrectness:
-    """C kernel vs reference on synthetic grid images with Poiseuille predictor."""
-
-    @pytest.mark.parametrize("interp_mode", [0, 1], ids=["bicubic", "lanczos3"])
-    @pytest.mark.parametrize(
-        "H, W, nPY, nPX",
-        [
-            (512, 512, 8, 8),
-            (1000, 1000, 16, 16),
-        ],
-        ids=["512x512_8x8", "1000x1000_16x16"],
-    )
-    def test_correctness(self, fused_warp_lib, interp_mode, H, W, nPY, nPX):
-        ctrs_y, ctrs_x = make_window_centres(H, W, nPY, nPX)
-        pred_dy, pred_dx = make_poiseuille_predictor(
-            nPY,
-            nPX,
-            ctrs_y,
-            ctrs_x,
-            u_max=5.0,
-            H=H,
-        )
-        img_a = make_grid_image(H, W)
-        img_b = make_grid_image(H, W, spacing=20)
-
-        c_out_a, c_out_b = call_kernel(
-            fused_warp_lib,
-            img_a,
-            img_b,
-            pred_dy,
-            pred_dx,
-            ctrs_y,
-            ctrs_x,
-            interp_mode=interp_mode,
-        )
-        ref_out_a, ref_out_b = reference_warp(
-            img_a,
-            img_b,
-            pred_dy,
-            pred_dx,
-            ctrs_y,
-            ctrs_x,
-            interp_mode=interp_mode,
-        )
-
-        err_a = np.abs(c_out_a - ref_out_a)
-        err_b = np.abs(c_out_b - ref_out_b)
-        img_range = max(img_a.max() - img_a.min(), 1.0)
-        max_err, mean_err, p999_err, passed = evaluate_errors(
-            err_a,
-            err_b,
-            img_range,
-        )
-
-        mode_name = INTERP_NAMES[interp_mode]
-        assert passed, (
-            f"{H}x{W} grid={nPY}x{nPX} [{mode_name}]: "
-            f"max={max_err:.2f}  mean={mean_err:.4f}  p99.9={p999_err:.2f}"
-        )
-
-
 # ---------------------------------------------------------------------------
 # Scalar-vs-SIMD equivalence
 # ---------------------------------------------------------------------------
@@ -443,7 +305,7 @@ class TestScalarSimdEquivalence:
     into false-positive failures.
     """
 
-    @pytest.mark.parametrize("interp_mode", [0, 1], ids=["bicubic", "lanczos3"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
     @pytest.mark.parametrize("pattern", ["grid", "checkerboard"])
     def test_equivalence(self, fused_warp_lib, interp_mode, pattern):
         H = W = 256
@@ -487,7 +349,9 @@ class TestScalarSimdEquivalence:
         finally:
             fused_warp_lib.fused_warp_set_impl(1)  # restore default
 
-        max_d = float(max(np.max(np.abs(opt_a - ref_a)), np.max(np.abs(opt_b - ref_b))))
+        max_d = max(
+            max_abs_diff_same_nan(opt_a, ref_a), max_abs_diff_same_nan(opt_b, ref_b)
+        )
         # 1e-3 on 0..255 data (~4e-6 relative) absorbs FMA/reassociation; today's
         # interior split is exact (0.0), the headroom is for the SIMD path.
         assert max_d < 1e-3, (
@@ -520,7 +384,7 @@ class TestBatchMatchesSinglePair:
     path is correctly plumbed through the batch call sites.
     """
 
-    @pytest.mark.parametrize("interp_mode", [0, 1], ids=["bicubic", "lanczos3"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
     @pytest.mark.parametrize(
         "shared_predictor", [1, 0], ids=["shared_pred", "per_image_pred"]
     )
@@ -572,13 +436,297 @@ class TestBatchMatchesSinglePair:
                 ctrs_x,
                 interp_mode,
             )
-            d = float(
-                max(
-                    np.max(np.abs(outs_a[k] - ref_a)), np.max(np.abs(outs_b[k] - ref_b))
-                )
+            d = max(
+                max_abs_diff_same_nan(outs_a[k], ref_a),
+                max_abs_diff_same_nan(outs_b[k], ref_b),
             )
             pred_kind = "shared" if shared_predictor else "per-image"
             assert d == 0.0, (
                 f"batch[{pred_kind}]/{INTERP_NAMES[interp_mode]} slot {k}: "
                 f"batch vs single-pair max|Δ|={d:.3e}"
             )
+
+
+# ---------------------------------------------------------------------------
+# Unknown interp_mode: refused, never warped with another kernel
+# ---------------------------------------------------------------------------
+
+
+# Pre-filled into the outputs; a refused call must leave every pixel at this value.
+OUTPUT_SENTINEL = -12345.0
+
+
+class TestUnknownModeRejected:
+    """Both entry points return ERROR_BAD_INTERP_MODE for an interp_mode outside
+    {0, 1, 2} and leave the outputs untouched. Before this check any non-zero mode
+    silently ran Lanczos-3."""
+
+    @pytest.mark.parametrize("bad_mode", [-1, 3, 99])
+    def test_single_pair(self, fused_warp_lib, bad_mode):
+        H = W = 64
+        nPY = nPX = 4
+        ctrs_y, ctrs_x = make_window_centres(H, W, nPY, nPX)
+        pred_dy, pred_dx = make_poiseuille_predictor(
+            nPY, nPX, ctrs_y, ctrs_x, u_max=2.0, H=H
+        )
+        img = make_grid_image(H, W, spacing=8)
+        ret, out_a, out_b = run_kernel(
+            fused_warp_lib,
+            img,
+            img,
+            pred_dy,
+            pred_dx,
+            ctrs_y,
+            ctrs_x,
+            bad_mode,
+            out_fill=OUTPUT_SENTINEL,
+        )
+        assert ret == ERROR_BAD_INTERP_MODE
+        assert np.all(out_a == OUTPUT_SENTINEL) and np.all(out_b == OUTPUT_SENTINEL)
+
+    @pytest.mark.parametrize("bad_mode", [-1, 3, 99])
+    def test_batch(self, fused_warp_lib, bad_mode):
+        N, H, W = 2, 64, 64
+        nPY = nPX = 4
+        ctrs_y, ctrs_x = make_window_centres(H, W, nPY, nPX)
+        pred_dy, pred_dx = make_poiseuille_predictor(
+            nPY, nPX, ctrs_y, ctrs_x, u_max=2.0, H=H
+        )
+        imgs = np.stack([make_grid_image(H, W, spacing=8)] * N)
+        ret, outs_a, outs_b = run_kernel_batch(
+            fused_warp_lib,
+            imgs,
+            imgs,
+            pred_dy,
+            pred_dx,
+            ctrs_y,
+            ctrs_x,
+            bad_mode,
+            out_fill=OUTPUT_SENTINEL,
+        )
+        assert ret == ERROR_BAD_INTERP_MODE
+        assert np.all(outs_a == OUTPUT_SENTINEL) and np.all(outs_b == OUTPUT_SENTINEL)
+
+
+# ---------------------------------------------------------------------------
+# The Lanczos weight tables are built once per process, on first use
+# ---------------------------------------------------------------------------
+_FIRST_USE_RACE = r"""
+import ctypes, sys, threading
+import numpy as np
+lib = ctypes.CDLL(sys.argv[1])
+fp = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+lib.fused_symmetric_warp.argtypes = [fp] * 6 + [ctypes.c_int] * 4 + [fp, fp] + [ctypes.c_int] * 2
+lib.fused_symmetric_warp.restype = ctypes.c_int
+rng = np.random.default_rng(1)
+H = W = 96
+img = (rng.random((H, W)) * 255).astype(np.float32)
+ctrs = np.array([10.0, 50.0, 85.0], np.float32)
+pdy = rng.uniform(-3, 3, (3, 3)).astype(np.float32)
+pdx = rng.uniform(-3, 3, (3, 3)).astype(np.float32)
+n_threads, mode = int(sys.argv[2]), int(sys.argv[3])
+outs = [[np.zeros((H, W), np.float32), np.zeros((H, W), np.float32)] for _ in range(n_threads)]
+codes = [None] * n_threads
+start = threading.Barrier(n_threads)
+def work(k):
+    start.wait()
+    codes[k] = lib.fused_symmetric_warp(img, img, outs[k][0], outs[k][1], pdy, pdx,
+                                        H, W, 3, 3, ctrs, ctrs, mode, 0)
+threads = [threading.Thread(target=work, args=(k,)) for k in range(n_threads)]
+for t in threads: t.start()
+for t in threads: t.join()
+ref = [np.zeros((H, W), np.float32), np.zeros((H, W), np.float32)]
+assert lib.fused_symmetric_warp(img, img, ref[0], ref[1], pdy, pdx, H, W, 3, 3,
+                                ctrs, ctrs, mode, 0) == 0
+assert codes == [0] * n_threads, codes
+for a, b in outs:
+    assert np.array_equal(a, ref[0], equal_nan=True)
+    assert np.array_equal(b, ref[1], equal_nan=True)
+print("ok")
+"""
+
+
+@pytest.mark.parametrize("interp_mode", [1, 2], ids=["lanczos3", "lanczos4"])
+def test_first_lanczos_calls_from_many_threads_agree(interp_mode):
+    """Eight Python threads make the process's first Lanczos warp call at once (ctypes
+    releases the GIL, so the calls overlap); each must get the same result as a later
+    serial call, i.e. every caller sees the complete weight table."""
+    import subprocess
+
+    if not _LIB_PATH.is_file():
+        pytest.skip(f"libfusedwarp{_LIB_EXT} not found at {_LIB_PATH}")
+    run = subprocess.run(
+        [sys.executable, "-c", _FIRST_USE_RACE, str(_LIB_PATH), "8", str(interp_mode)],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    assert run.returncode == 0 and run.stdout.strip() == "ok", run.stdout + run.stderr
+
+
+# ---------------------------------------------------------------------------
+# No data: sample points outside the frame and NaN (masked) input pixels
+# ---------------------------------------------------------------------------
+# Stencil of each kernel: first tap offset from floor(position), number of taps.
+STENCIL = {0: (-1, 4), 1: (-2, 6), 2: (-3, 8)}
+# Uniform half-shifts used below [px]; any non-integer values do.
+NO_DATA_HALF_DY, NO_DATA_HALF_DX = 0.375, -0.625
+
+
+def _one_node_predictor(half_dy: float, half_dx: float):
+    """A one-node predictor grid: every pixel gets exactly (2*half_dy, 2*half_dx).
+
+    With a single centre the Keys weights are exactly (0, 1, 0, 0), so the dense
+    displacement is the node value with no rounding, at every pixel of any frame.
+    """
+    pred_dy = np.full((1, 1), 2.0 * half_dy, np.float32)
+    pred_dx = np.full((1, 1), 2.0 * half_dx, np.float32)
+    ctrs = np.zeros(1, np.float32)
+    return pred_dy, pred_dx, ctrs
+
+
+def _sample_points(H: int, W: int, sign: float):
+    """Float32 sample coordinates of frame A (sign -1) or B (sign +1)."""
+    yy, xx = np.meshgrid(
+        np.arange(H, dtype=np.float32), np.arange(W, dtype=np.float32), indexing="ij"
+    )
+    return (
+        yy + np.float32(sign * NO_DATA_HALF_DY),
+        xx + np.float32(sign * NO_DATA_HALF_DX),
+    )
+
+
+def _outside_frame(fy, fx, H, W):
+    return ~((fy >= 0) & (fy <= H - 1) & (fx >= 0) & (fx <= W - 1))
+
+
+class TestNoDataOutsideFrameAndUnderMask:
+    """A warp sample has no data (NaN) when its sample point is outside the frame or
+    its stencil covers a NaN input pixel; every other sample is unchanged."""
+
+    @pytest.mark.parametrize("impl", [0, 1], ids=["scalar", "simd"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_constant_image_is_reproduced_up_to_the_frame_edge(
+        self, fused_warp_lib, interp_mode, impl
+    ):
+        """Taps past the edge of a sample point inside the frame take the edge pixel, so
+        a constant image stays constant in the edge band (zero fill dimmed it), and the
+        sample points outside the frame are NaN."""
+        H, W = 40, 56
+        img = np.full((H, W), 100.0, np.float32)
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        try:
+            fused_warp_lib.fused_warp_set_impl(impl)
+            out_a, out_b = call_kernel(
+                fused_warp_lib, img, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+        finally:
+            fused_warp_lib.fused_warp_set_impl(1)
+        for out, sign in ((out_a, -1.0), (out_b, 1.0)):
+            outside = _outside_frame(*_sample_points(H, W, sign), H, W)
+            assert outside.any() and (~outside).any()
+            np.testing.assert_array_equal(np.isnan(out), outside)
+            # Normalised weights: a constant comes back to float32 round-off.
+            assert np.max(np.abs(out[~outside] / 100.0 - 1.0)) < 1e-6
+
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_nan_pixel_reaches_exactly_its_stencil_footprint(
+        self, fused_warp_lib, interp_mode
+    ):
+        """One NaN input pixel (a masked pixel) makes NaN every output whose stencil
+        covers it (taps x taps outputs) and no other; the outputs it does not reach are
+        bit-identical to the warp of the image without it. A build with fast-math would
+        let the NaN vanish from the weighted sum or leak past its footprint."""
+        H, W = 64, 72
+        rng = np.random.default_rng(7)
+        img = (rng.random((H, W)) * 200.0 + 20.0).astype(np.float32)
+        holed = img.copy()
+        nan_y, nan_x = 30, 41
+        holed[nan_y, nan_x] = np.nan
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        ref_a, _ = call_kernel(
+            fused_warp_lib, img, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+        )
+        out_a, out_b = call_kernel(
+            fused_warp_lib, holed, img, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+        )
+        first, taps = STENCIL[interp_mode]
+        fy, fx = _sample_points(H, W, -1.0)
+        row0 = np.floor(fy).astype(int) + first
+        col0 = np.floor(fx).astype(int) + first
+        covers = (
+            (row0 <= nan_y)
+            & (nan_y < row0 + taps)
+            & (col0 <= nan_x)
+            & (nan_x < col0 + taps)
+        )
+        outside = _outside_frame(fy, fx, H, W)
+        assert covers.sum() == taps * taps
+        np.testing.assert_array_equal(np.isnan(out_a), covers | outside)
+        np.testing.assert_array_equal(out_a[~covers], ref_a[~covers])
+        # Frame B saw no NaN input: only its own out-of-frame points are NaN.
+        np.testing.assert_array_equal(
+            np.isnan(out_b), _outside_frame(*_sample_points(H, W, 1.0), H, W)
+        )
+
+    @pytest.mark.parametrize("impl", [0, 1], ids=["scalar", "simd"])
+    @pytest.mark.parametrize("interp_mode", INTERP_MODES, ids=INTERP_IDS)
+    def test_pixels_with_the_stencil_inside_are_unchanged_by_the_frame_edge(
+        self, fused_warp_lib, interp_mode, impl
+    ):
+        """A frame cut out of a larger one warps, at every pixel whose stencil stays
+        inside the cut, bit-identically to the larger frame: the edge rule touches only
+        the edge band."""
+        big_h, big_w, margin = 96, 104, 16
+        rng = np.random.default_rng(11)
+        big = (rng.random((big_h, big_w)) * 200.0 + 20.0).astype(np.float32)
+        cut = np.ascontiguousarray(big[margin:-margin, margin:-margin])
+        H, W = cut.shape
+        pred_dy, pred_dx, ctrs = _one_node_predictor(NO_DATA_HALF_DY, NO_DATA_HALF_DX)
+        try:
+            fused_warp_lib.fused_warp_set_impl(impl)
+            big_a, big_b = call_kernel(
+                fused_warp_lib, big, big, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+            cut_a, cut_b = call_kernel(
+                fused_warp_lib, cut, cut, pred_dy, pred_dx, ctrs, ctrs, interp_mode
+            )
+        finally:
+            fused_warp_lib.fused_warp_set_impl(1)
+        first, taps = STENCIL[interp_mode]
+        for big_out, cut_out, sign in ((big_a, cut_a, -1.0), (big_b, cut_b, 1.0)):
+            fy, fx = _sample_points(H, W, sign)
+            r0 = np.floor(fy).astype(int) + first
+            c0 = np.floor(fx).astype(int) + first
+            inside = (r0 >= 0) & (r0 + taps <= H) & (c0 >= 0) & (c0 + taps <= W)
+            assert inside.sum() > 0.5 * H * W
+            np.testing.assert_array_equal(
+                cut_out[inside], big_out[margin:-margin, margin:-margin][inside]
+            )
+
+
+# Compiler flags that let the compiler assume no NaN (or reassociate past one). The
+# no-data pixels travel as NaN from the warp to the correlator's window preparation,
+# so any of these silently breaks them.
+FAST_MATH_FLAGS = (
+    "-ffast-math",
+    "-Ofast",
+    "-ffinite-math-only",
+    "-fno-honor-nans",
+    "/fp:fast",
+)
+
+
+def test_build_never_enables_fast_math():
+    """No string in setup.py (the compile flags) names a fast-math flag."""
+    import ast
+
+    tree = ast.parse((_PROJECT_ROOT / "setup.py").read_text(encoding="utf-8"))
+    strings = [
+        node.value
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and isinstance(node.value, str)
+    ]
+    offending = [s for s in strings if any(flag in s for flag in FAST_MATH_FLAGS)]
+    assert not offending, f"fast-math flag in setup.py: {offending}"

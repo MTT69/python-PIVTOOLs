@@ -36,16 +36,31 @@ from typing import (
 )
 
 from ..calibration_settings import NON_CALIBRATION_IMAGE_TYPES
+from ..config_schema.spec import (
+    IMAGE_TYPE_CINE,
+    IMAGE_TYPE_LAVISION_IM7,
+    IMAGE_TYPE_LAVISION_SET,
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
+)
 from .path_utils import (
+    FAMILY_CINE,
+    FAMILY_IM7,
+    FAMILY_IMS,
+    FAMILY_PIVRAW,
+    FAMILY_RASTER,
+    FAMILY_SET,
     RASTER_EXTENSIONS,
-    _detect_ab_pair_pattern,
-    _suggest_pattern,
-    _suggest_pattern_for_role,
+    detect_ab_pair_pattern,
     format_to_glob,
     is_calibration_output_dir,
+    is_fixed_pattern,
     normalise_source_path,
+    numbered_pattern,
     start_index_explains_failure,
     start_index_hint_message,
+    suggest_pattern,
+    suggest_pattern_for_role,
 )
 from .readers.davis_attr import LabelledCamera, camera_list_text, streams_text
 from .readers.set_reader import (
@@ -76,27 +91,31 @@ SCAN_HARD_STOP_FACTOR = 10
 # Folder names listed in a ``found`` sentence before the rest collapse to "and N more".
 FOUND_MAX_NAMES = 5
 
+# The extensions of each image family (path_utils FAMILY_*).
 FAMILY_EXTS: Dict[str, Tuple[str, ...]] = {
-    "set": (".set",),
-    "ims": (".ims",),
-    "im7": (".im7",),
-    "cine": (".cine",),
-    "pivraw": (".pivraw",),
-    "raster": RASTER_EXTENSIONS,  # exactly what the validator globs
+    FAMILY_SET: (".set",),
+    FAMILY_IMS: (".ims",),
+    FAMILY_IM7: (".im7",),
+    FAMILY_CINE: (".cine",),
+    FAMILY_PIVRAW: (".pivraw",),
+    FAMILY_RASTER: RASTER_EXTENSIONS,  # exactly what the validator globs
 }
+# The extension, without its dot, an .im7 pattern is written with
+# (path_utils.suggest_pattern's forced_ext).
+_IM7_PATTERN_EXT = FAMILY_EXTS[FAMILY_IM7][0].lstrip(".")
 TYPE_FAMILY: Dict[str, str] = {
-    "lavision_set": "set",
-    "lavision_im7": "im7",
-    "cine": "cine",
-    "pivraw": "pivraw",
-    "standard": "raster",
+    IMAGE_TYPE_LAVISION_SET: FAMILY_SET,
+    IMAGE_TYPE_LAVISION_IM7: FAMILY_IM7,
+    IMAGE_TYPE_CINE: FAMILY_CINE,
+    IMAGE_TYPE_PIVRAW: FAMILY_PIVRAW,
+    IMAGE_TYPE_STANDARD: FAMILY_RASTER,
 }
 IMAGE_TYPE_LABELS: Dict[str, str] = {
-    "standard": "Standard (TIFF/PNG/JPG)",
-    "cine": "Phantom CINE",
-    "pivraw": "PIVTOOLS Acquisition (.pivraw)",
-    "lavision_set": "LaVision recording (.set + .ims folder)",
-    "lavision_im7": "LaVision images (.im7)",
+    IMAGE_TYPE_STANDARD: "Standard (TIFF/PNG/JPG)",
+    IMAGE_TYPE_CINE: "Phantom CINE",
+    IMAGE_TYPE_PIVRAW: "PIVTOOLS Acquisition (.pivraw)",
+    IMAGE_TYPE_LAVISION_SET: "LaVision recording (.set + .ims folder)",
+    IMAGE_TYPE_LAVISION_IM7: "LaVision images (.im7)",
 }
 # The closed vocabulary a suggestion's ``apply`` may write to the GUI form.
 APPLY_FIELDS: FrozenSet[str] = frozenset(
@@ -137,7 +156,7 @@ _PAIR_STREAMS = 2
 # What read_set_info raises for a recording that is present but unreadable:
 # a missing or short index/data file, a declared-but-unsupported layout, or
 # malformed decoder / manifest XML. Not a catch-all for reader bugs.
-_UNREADABLE_RECORDING = (OSError, ValueError, ET.ParseError)
+UNREADABLE_RECORDING = (OSError, ValueError, ET.ParseError)
 
 
 class Suggestion(TypedDict):
@@ -199,6 +218,8 @@ class SourceScan:
     subdirs_truncated: bool  # listed held more than SCAN_MAX_SUBDIRS subfolders
     listed_is_companion: bool  # listed is a DaVis ``.set`` data folder
     companion_of: Optional[Path]  # the ``.set`` whose data folder ``listed`` is
+    # natural-sorted ``.set`` files in listed left out for having no data folder
+    sets_without_data_folder: Tuple[str, ...]
     truncated: bool
     errors: Tuple[str, ...]
 
@@ -230,7 +251,8 @@ class _Listing:
     is_companion: bool
     truncated: bool
     subdirs_truncated: bool
-    error: Optional[str]
+    sets_without_folder: Tuple[str, ...]
+    errors: Tuple[str, ...]
 
 
 def natural_key(name: str) -> Tuple:
@@ -284,11 +306,71 @@ def make_suggestion(
     return Suggestion(id=rule_id, message=message, apply=apply, label=label)
 
 
+def _is_stream_file(lower_name: str) -> bool:
+    """True for a lower-cased name that marks a DaVis data folder (manifest or first frame)."""
+    return lower_name == _STREAMSET_XML or bool(
+        _DAVIS_FIRST_FRAME_RE.fullmatch(lower_name)
+    )
+
+
+def _no_data_folder(set_path: Path) -> str:
+    return f"no data folder {set_path.stem}/ beside it"
+
+
+def not_a_recording_reason(set_path: Path) -> Optional[str]:
+    """Why ``set_path`` is not a recording, or None when it is one.
+
+    A ``.set`` is a recording only beside a folder ``<stem>/`` holding a
+    ``StreamSet.xml`` or a ``<prefix>-0.ims``. DaVis project files
+    (``Properties.set``), the ``camera1.set`` beside an ``.im7`` export folder and
+    a recording copied without its data folder are not.
+
+    Raises
+    ------
+    OSError
+        When the data folder exists but cannot be listed (permissions, I/O), so
+        the caller reports it instead of treating the file as a non-recording.
+    """
+    folder = set_path.with_suffix("")
+    try:
+        with os.scandir(folder) as it:
+            streams = any(
+                not entry.name.startswith(".") and _is_stream_file(entry.name.lower())
+                for entry in it
+            )
+    except (FileNotFoundError, NotADirectoryError):
+        return _no_data_folder(set_path)
+    if streams:
+        return None
+    return (
+        f"its folder {folder.name}/ holds no frame streams (StreamSet.xml or *-0.ims)"
+    )
+
+
+def is_recording(set_path: Path) -> bool:
+    """True when ``set_path`` is a recording (``not_a_recording_reason`` is None).
+
+    Raises
+    ------
+    OSError
+        As ``not_a_recording_reason``.
+    """
+    return not_a_recording_reason(set_path) is None
+
+
 def _list_dir(directory: Path) -> _Listing:
-    """List one directory (no recursion), skipping dot entries, honouring the caps."""
+    """List one directory (no recursion), skipping dot entries, honouring the caps.
+
+    A ``.set`` file is listed only when it is a recording (``is_recording``); one
+    left out for having no data folder is named in ``sets_without_folder``. A
+    data folder that cannot be listed leaves its ``.set`` out and is reported in
+    ``errors``.
+    """
     names: List[str] = []
     ext_counts: Dict[str, int] = {}
     dirs: List[str] = []
+    no_folder: List[str] = []
+    errors: List[str] = []
     companion = False
     truncated = False
     subdirs_truncated = False
@@ -304,7 +386,7 @@ def _list_dir(directory: Path) -> _Listing:
                     truncated = True
                     break
                 lower = entry.name.lower()
-                if lower == _STREAMSET_XML or _DAVIS_FIRST_FRAME_RE.fullmatch(lower):
+                if _is_stream_file(lower):
                     companion = True
                 if entry.is_dir():
                     if is_calibration_output_dir(Path(entry.path)):
@@ -316,6 +398,20 @@ def _list_dir(directory: Path) -> _Listing:
                     continue
                 if family_of(entry.name) is None:
                     continue
+                if lower.endswith(_SET_SUFFIX):
+                    set_path = Path(entry.path)
+                    try:
+                        reason = not_a_recording_reason(set_path)
+                    except OSError as exc:
+                        errors.append(
+                            f"could not list {set_path.with_suffix('').as_posix()}: "
+                            f"{exc.strerror}"
+                        )
+                        continue
+                    if reason == _no_data_folder(set_path):
+                        no_folder.append(entry.name)
+                    if reason is not None:
+                        continue
                 if len(names) < SCAN_MAX_ENTRIES:
                     names.append(entry.name)
                     ext = os.path.splitext(lower)[1]
@@ -336,7 +432,8 @@ def _list_dir(directory: Path) -> _Listing:
             False,
             False,
             False,
-            f"could not list {directory.as_posix()}: {exc.strerror}",
+            (),
+            (f"could not list {directory.as_posix()}: {exc.strerror}",),
         )
     return _Listing(
         tuple(sorted(names, key=natural_key)),
@@ -345,7 +442,8 @@ def _list_dir(directory: Path) -> _Listing:
         companion,
         truncated,
         subdirs_truncated,
-        None,
+        tuple(sorted(no_folder, key=natural_key)),
+        tuple(errors),
     )
 
 
@@ -400,18 +498,17 @@ def scan_source(path: Union[str, Path]) -> SourceScan:
         listed = None
 
     truncated = False
-    root = _Listing((), {}, (), False, False, False, None)
+    root = _Listing((), {}, (), False, False, False, (), ())
     subdirs: List[SubdirInfo] = []
     companion_of: Optional[Path] = None
     if listed is not None:
         root = _list_dir(listed)
         truncated = root.truncated
-        if root.error:
-            errors.append(root.error)
+        errors.extend(root.errors)
         for name in root.subdir_names:
             sub = _list_dir(listed / name)
-            if sub.error:
-                errors.append(sub.error)
+            # A .set's data folder is also a subfolder, so its failure is listed once.
+            errors.extend(e for e in sub.errors if e not in errors)
             truncated = truncated or sub.truncated
             subdirs.append(
                 SubdirInfo(
@@ -422,8 +519,8 @@ def scan_source(path: Union[str, Path]) -> SourceScan:
                     truncated=sub.truncated,
                 )
             )
-        if listed.name:
-            candidate = listed.with_name(listed.name + ".set")
+        if listed.name and root.is_companion:
+            candidate = listed.with_name(listed.name + _SET_SUFFIX)
             candidate_stat = _probe(candidate, errors)
             if candidate_stat is not None and stat.S_ISREG(candidate_stat.st_mode):
                 companion_of = candidate
@@ -442,12 +539,13 @@ def scan_source(path: Union[str, Path]) -> SourceScan:
         subdirs_truncated=root.subdirs_truncated,
         listed_is_companion=root.is_companion,
         companion_of=companion_of,
+        sets_without_data_folder=root.sets_without_folder,
         truncated=truncated,
         errors=tuple(errors),
     )
 
 
-def _plural(count: int, noun: str) -> str:
+def plural(count: int, noun: str) -> str:
     """``1 folder`` / ``3 folders``."""
     return f"{count} {noun}" if count == 1 else f"{count} {noun}s"
 
@@ -521,7 +619,7 @@ def scan_sentence(scan: SourceScan) -> str:
         # Files, not frame streams: one DaVis 11.4 stream file holds A and B.
         parts.append(
             f"{scan.listed.as_posix()} is the data folder of "
-            f"{scan.companion_of.as_posix()} ({_plural(len(prefixes), 'stream file')})."
+            f"{scan.companion_of.as_posix()} ({plural(len(prefixes), 'stream file')})."
         )
     else:
         if not scan.exists:
@@ -542,9 +640,23 @@ def scan_sentence(scan: SourceScan) -> str:
                 clauses.append(_folders_clause(scan.subdirs, scan.subdirs_truncated))
             body = "; ".join(clauses) if clauses else "no images here and no folders"
             parts.append(f"In {scan.listed.as_posix()}: {body}.")
+    parts.extend(_sets_without_folder_sentences(scan.sets_without_data_folder))
     for error in scan.errors:
         parts.append(f"{error[:1].upper()}{error[1:]}.")
     return " ".join(parts)
+
+
+def _sets_without_folder_sentences(names: Sequence[str]) -> List[str]:
+    """The sentence naming ``.set`` files left out for having no data folder."""
+    if not names:
+        return []
+    if len(names) == 1:
+        reason = _no_data_folder(Path(names[0]))
+        return [f"{names[0]} is not a recording: {reason}."]
+    return [
+        f"{_names_text(names)} are not recordings: no data folder of the same name "
+        "beside them."
+    ]
 
 
 def pass_sentence(
@@ -590,7 +702,7 @@ def streams_sentence(set_name: str, streams: Sequence[StreamInfo]) -> str:
             else f"{first['width']}\u00d7{first['height']}"
         )
         items.append(f"{label}: {size} {first['decoder']}")
-    return f"{set_name}: {_plural(len(streams), 'stream')} \u2014 {', '.join(items)}."
+    return f"{set_name}: {plural(len(streams), 'stream')} \u2014 {', '.join(items)}."
 
 
 def recording_notes(info: SetInfo) -> str:
@@ -700,7 +812,10 @@ def found_for(
     from (or why there is none). Any other valid source reports what loaded.
     Everything else reports what is on disk.
     """
-    if ctx.image_type == "lavision_set" and scan.path.suffix.lower() == _SET_SUFFIX:
+    if (
+        ctx.image_type == IMAGE_TYPE_LAVISION_SET
+        and scan.path.suffix.lower() == _SET_SUFFIX
+    ):
         companion = scan.path.with_suffix("")
         if streams:
             # The stream table was just read from the same cached SetInfo.
@@ -728,7 +843,11 @@ def loaded_sentence(ctx: DiagnosisContext, result: Mapping[str, Any]) -> Optiona
     fmt = result.get("format_detected")
     if not (result.get("valid") and fmt and "found_count" in result):
         return None
-    unit = {"set": "entries", "cine": "frames", "pivraw": "frames"}.get(fmt, f".{fmt}")
+    unit = {
+        FAMILY_SET: "entries",
+        FAMILY_CINE: "frames",
+        FAMILY_PIVRAW: "frames",
+    }.get(fmt, f".{fmt}")
     head = _pass_head(ctx.camera_count, result["found_count"], unit)
     size = result.get("image_size")
     if size is None:
@@ -770,18 +889,18 @@ def _is_set_file(path: Path) -> bool:
     return path.suffix.lower() == _SET_SUFFIX
 
 
-def _ordered_set_names(scan: SourceScan) -> List[str]:
-    """``.set`` names at the listed folder, recordings with a data folder first."""
-    names = [n for n in scan.root_names if _is_set_file(Path(n))]
-    # The sort is stable, so natural order holds within each group.
-    names.sort(key=lambda n: not (scan.listed / n).with_suffix("").is_dir())
-    return names
+def _recording_names(scan: SourceScan) -> List[str]:
+    """Recording ``.set`` names at the listed folder, in natural order.
+
+    The scan lists a ``.set`` only when it is a recording (``is_recording``).
+    """
+    return [n for n in scan.root_names if _is_set_file(Path(n))]
 
 
 def rule_set_in_folder(inp: RuleInput) -> List[Suggestion]:
     """The source is a folder holding ``.set`` files (or a missing ``.set`` beside some)."""
     scan = inp.scan
-    if inp.ctx.image_type != "lavision_set" or scan.listed is None:
+    if inp.ctx.image_type != IMAGE_TYPE_LAVISION_SET or scan.listed is None:
         return []
     folder_target = scan.exists and scan.is_dir
     missing_set = (
@@ -793,7 +912,7 @@ def rule_set_in_folder(inp: RuleInput) -> List[Suggestion]:
     if not (folder_target or missing_set):
         return []
     out: List[Suggestion] = []
-    for name in _ordered_set_names(scan)[:SET_SUGGESTIONS_MAX]:
+    for name in _recording_names(scan)[:SET_SUGGESTIONS_MAX]:
         file = scan.listed / name
         out.append(
             make_suggestion(
@@ -814,8 +933,8 @@ def rule_set_companion(inp: RuleInput) -> List[Suggestion]:
     if set_file is None or not scan.exists or _is_set_file(scan.path):
         return []
     apply: Dict[str, Any] = {"source_path": str(set_file)}
-    if inp.ctx.image_type != "lavision_set":
-        apply["image_type"] = "lavision_set"
+    if inp.ctx.image_type != IMAGE_TYPE_LAVISION_SET:
+        apply["image_type"] = IMAGE_TYPE_LAVISION_SET
     return [
         make_suggestion(
             "set_companion",
@@ -827,7 +946,7 @@ def rule_set_companion(inp: RuleInput) -> List[Suggestion]:
     ]
 
 
-def _and_join(items: Sequence[Any]) -> str:
+def and_join(items: Sequence[Any]) -> str:
     """``2`` / ``2 and 3`` / ``1, 2 and 3``."""
     texts = [str(i) for i in items]
     return texts[0] if len(texts) == 1 else f"{', '.join(texts[:-1])} and {texts[-1]}"
@@ -851,7 +970,7 @@ def _runs(numbers: Sequence[int]) -> List[str]:
 
 def _cameras(count: int) -> str:
     """``1 camera`` / ``3 cameras``."""
-    return _plural(count, "camera")
+    return plural(count, "camera")
 
 
 def set_streams_message(
@@ -886,7 +1005,7 @@ def set_streams_message(
         noun = "A/B pair" if len(pair_cams) == 1 else "A/B pairs"
         clauses.append(
             f"{'camera' if len(pair_cams) == 1 else 'cameras'} "
-            f"{_and_join(_runs(pair_cams))} = {noun} ({', '.join(pair_streams)})"
+            f"{and_join(_runs(pair_cams))} = {noun} ({', '.join(pair_streams)})"
         )
     body = "; ".join(clauses)
     body = body[0].upper() + body[1:]
@@ -895,11 +1014,11 @@ def set_streams_message(
         tail = f"Set {_cameras(k)}."
     else:
         noun = "camera" if len(process) == 1 else "cameras"
-        tail = f"Set {_cameras(k)} and process {noun} {_and_join(process)}."
-    return f"{_plural(len(streams), 'stream')} = {_cameras(k)}. {body}. {tail}"
+        tail = f"Set {_cameras(k)} and process {noun} {and_join(process)}."
+    return f"{plural(len(streams), 'stream')} = {_cameras(k)}. {body}. {tail}"
 
 
-def _stream_candidates(
+def stream_candidates(
     shapes: Sequence[Tuple[int, int]], pair_reader: bool
 ) -> List[Tuple[int, Tuple[Tuple[int, ...], ...]]]:
     """Camera counts with a unique valid split, best first.
@@ -927,7 +1046,7 @@ def rule_set_streams(inp: RuleInput) -> List[Suggestion]:
         return []
     try:
         info = read_set_info(scan.path)
-    except _UNREADABLE_RECORDING:
+    except UNREADABLE_RECORDING:
         # ``found`` already reports why (apply_diagnosis read the same container
         # for the stream table). Anything else is a reader bug and propagates, so
         # it is logged and named in ``found`` rather than swallowed here.
@@ -993,7 +1112,7 @@ def _labelled_suggestions(
         + "; ".join(
             f"{c.number} = {c.describe()}, {streams_text(c.frames)}" for c in cameras
         )
-        + f". Set {_cameras(k)} and process {noun} {_and_join(process)}."
+        + f". Set {_cameras(k)} and process {noun} {and_join(process)}."
     )
     return [_set_streams_suggestion(inp, k, process, change_count, message)]
 
@@ -1010,7 +1129,7 @@ def _count_suggestions(
     shapes = [f.shape for f in info.frames]
     candidates = [
         (k, split)
-        for k, split in _stream_candidates(shapes, ctx.pair_reader)
+        for k, split in stream_candidates(shapes, ctx.pair_reader)
         if sum(len(g) == _PAIR_STREAMS for g in split) > more_pairs_than
     ]
     out: List[Suggestion] = []
@@ -1050,10 +1169,10 @@ def _set_streams_suggestion(
         apply["camera_count"] = camera_count
         label = f"Use {_cameras(camera_count)}"
         if process != list(range(1, camera_count + 1)):
-            label += f", process {_and_join(process)}"
+            label += f", process {and_join(process)}"
     else:
         noun = "camera" if len(process) == 1 else "cameras"
-        label = f"Process {noun} {_and_join(process)}"
+        label = f"Process {noun} {and_join(process)}"
     return make_suggestion(
         "set_streams",
         message,
@@ -1066,7 +1185,7 @@ def _set_streams_suggestion(
 _FAMILY_TYPE: Dict[str, str] = {family: t for t, family in TYPE_FAMILY.items()}
 # Families a camera subfolder can hold. Container formats (.set, .cine, .pivraw)
 # never use one.
-_FOLDER_FAMILIES = ("raster", "im7")
+_FOLDER_FAMILIES = (FAMILY_RASTER, FAMILY_IM7)
 # Entries read from the nearest existing ancestor when looking for a path_case match.
 _CASE_SCAN_MAX = SCAN_MAX_ENTRIES * SCAN_HARD_STOP_FACTOR
 
@@ -1091,7 +1210,7 @@ def _per_camera_container_pattern(
         return files[0]
     if len(files) < 2:
         return None
-    pattern = _suggest_pattern(files).pattern
+    pattern = suggest_pattern(files).pattern
     if pattern is None:
         return None
     try:
@@ -1139,9 +1258,9 @@ def format_apply(
     """
     if not names:
         return None
-    if image_type == "standard":
+    if image_type == IMAGE_TYPE_STANDARD:
         if not ctx.calibration:
-            pair = _detect_ab_pair_pattern(list(names))
+            pair = detect_ab_pair_pattern(list(names))
             if pair is not None:
                 fragment: Dict[str, Any] = {
                     "image_format": [pair["pattern_a"], pair["pattern_b"]]
@@ -1149,12 +1268,12 @@ def format_apply(
                 if ctx.pairing_preset != pair["mode"]:
                     fragment["pairing_preset"] = pair["mode"]
                 return fragment
-        pattern = _suggest_pattern(list(names)).pattern
-    elif image_type == "lavision_im7":
-        pattern = _suggest_pattern(list(names), "im7").pattern
-    elif image_type == "cine":
+        pattern = suggest_pattern(list(names)).pattern
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
+        pattern = suggest_pattern(list(names), _IM7_PATTERN_EXT).pattern
+    elif image_type == IMAGE_TYPE_CINE:
         pattern = cine_pattern(names, folder, ctx.camera_count, ctx.camera_numbers)
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         pattern = pivraw_pattern(names, folder, ctx.camera_count, ctx.camera_numbers)
     else:
         return None
@@ -1240,7 +1359,7 @@ def _folder_variants(
             apply.update(camera_count=1, camera_numbers=[1])
         return [(apply, f"Use {names[0]}/ as the source")]
     main: Dict[str, Any] = {}
-    if image_type == "lavision_im7" and not ctx.use_camera_subfolders:
+    if image_type == IMAGE_TYPE_LAVISION_IM7 and not ctx.use_camera_subfolders:
         main["use_camera_subfolders"] = True
     if names != _effective_subfolders(ctx, k):
         main["camera_subfolders"] = names
@@ -1301,19 +1420,22 @@ def rule_picked_file(inp: RuleInput) -> List[Suggestion]:
     if not (scan.exists and not scan.is_dir):
         return []
     family = family_of(scan.path.name)
-    if family == "set":
-        if ctx.image_type == "lavision_set":
+    if family == FAMILY_SET:
+        if ctx.image_type == IMAGE_TYPE_LAVISION_SET:
             return []
         return [
             make_suggestion(
                 "picked_file",
                 f"{scan.path.name} is a LaVision recording. Switch the image type "
                 "to match.",
-                f"Switch to {IMAGE_TYPE_LABELS['lavision_set']}",
-                {"image_type": "lavision_set"},
+                f"Switch to {IMAGE_TYPE_LABELS[IMAGE_TYPE_LAVISION_SET]}",
+                {"image_type": IMAGE_TYPE_LAVISION_SET},
             )
         ]
-    if family not in _FOLDER_FAMILIES and family not in ("cine", "pivraw"):
+    if family not in _FOLDER_FAMILIES and family not in (
+        IMAGE_TYPE_CINE,
+        IMAGE_TYPE_PIVRAW,
+    ):
         return []  # ``.ims`` belongs to set_companion; anything else is not an image
     folder = scan.path.parent
     image_type = _FAMILY_TYPE[family]
@@ -1337,27 +1459,70 @@ def rule_picked_file(inp: RuleInput) -> List[Suggestion]:
     ]
 
 
+@dataclass(frozen=True)
+class TypeEvidence:
+    """The image files that decide which image type a folder holds.
+
+    ``ext_counts`` counts them per extension; ``in_camera_folders`` is True when
+    they were summed over the folder's camera folders because it holds none of
+    its own; ``truncated`` means a count stopped at the scan cap (a lower bound).
+    """
+
+    ext_counts: Mapping[str, int]
+    in_camera_folders: bool
+    truncated: bool
+
+    @property
+    def family_counts(self) -> Dict[str, int]:
+        """Files per image family, families with none left out."""
+        counts = {f: _family_count(self.ext_counts, f) for f in FAMILY_EXTS}
+        return {f: n for f, n in counts.items() if n > 0}
+
+
+def type_evidence(scan: SourceScan) -> TypeEvidence:
+    """The files that decide ``scan``'s image type.
+
+    Root files decide when there are any (``.ims`` ignored: they are a
+    recording's frames, typed by its ``.set``). Otherwise the ``.im7`` and raster
+    files of the camera folders are summed.
+    """
+    ims = set(FAMILY_EXTS[FAMILY_IMS])
+    root = {e: n for e, n in scan.root_ext_counts.items() if e not in ims and n > 0}
+    if root:
+        capped = (
+            scan.truncated and sum(scan.root_ext_counts.values()) >= SCAN_MAX_ENTRIES
+        )
+        return TypeEvidence(root, in_camera_folders=False, truncated=capped)
+    folder_exts = {e for f in _FOLDER_FAMILIES for e in FAMILY_EXTS[f]}
+    counts: Dict[str, int] = {}
+    truncated = False
+    for d in scan.subdirs:
+        if d.camera_number is None:
+            continue
+        held = {e: n for e, n in d.ext_counts.items() if e in folder_exts and n > 0}
+        for ext, n in held.items():
+            counts[ext] = counts.get(ext, 0) + n
+        truncated = truncated or (d.truncated and bool(held))
+    return TypeEvidence(counts, in_camera_folders=bool(counts), truncated=truncated)
+
+
+def type_evidence_text(evidence: TypeEvidence) -> str:
+    """``3 .im7 files, 2 .tif files``: the counts, ``+`` on a capped count."""
+    return _ext_counts_text(evidence.ext_counts, evidence.truncated, files=True)
+
+
 def _dominant_family(scan: SourceScan) -> Optional[Tuple[str, bool]]:
     """The largest image family as ``(family, only_in_camera_folders)``, else None.
 
-    Root files decide when there are any (``.ims`` ignored). Otherwise camera folders
-    are summed per family. A tie for the largest gives None.
+    Counted over ``type_evidence``. A tie for the largest gives None.
     """
-    root = {
-        f: _family_count(scan.root_ext_counts, f) for f in FAMILY_EXTS if f != "ims"
-    }
-    folders = {
-        f: sum(_family_count(d.ext_counts, f) for d in _qualifying_folders(scan, f))
-        for f in _FOLDER_FAMILIES
-    }
-    for totals, in_folders in ((root, False), (folders, True)):
-        present = {f: n for f, n in totals.items() if n > 0}
-        if not present:
-            continue
-        top = max(present.values())
-        leaders = [f for f, n in present.items() if n == top]
-        return (leaders[0], in_folders) if len(leaders) == 1 else None
-    return None
+    evidence = type_evidence(scan)
+    present = evidence.family_counts
+    if not present:
+        return None
+    top = max(present.values())
+    leaders = [f for f, n in present.items() if n == top]
+    return (leaders[0], evidence.in_camera_folders) if len(leaders) == 1 else None
 
 
 def rule_wrong_type(inp: RuleInput) -> List[Suggestion]:
@@ -1376,8 +1541,8 @@ def rule_wrong_type(inp: RuleInput) -> List[Suggestion]:
         f"{scan.path.as_posix()} mostly holds {_family_exts_text(family)} "
         f"files{found_in}, but the image type is {IMAGE_TYPE_LABELS[ctx.image_type]}."
     )
-    if family == "set":
-        ordered = _ordered_set_names(scan)
+    if family == FAMILY_SET:
+        ordered = _recording_names(scan)
         return [
             make_suggestion(
                 "wrong_type",
@@ -1478,7 +1643,7 @@ def rule_camera_folders(inp: RuleInput) -> List[Suggestion]:
     message = (
         f"No file matching {', '.join(_configured_patterns(ctx)) or 'the pattern'} "
         f"sits directly in {scan.path.as_posix()}, but "
-        f"{_plural(len(names), 'camera folder')} ({_names_text(names)}) hold "
+        f"{plural(len(names), 'camera folder')} ({_names_text(names)}) hold "
         f"{_family_exts_text(family)} files."
     )
     variants = _folder_variants(scan, ctx, ctx.image_type, folders)
@@ -1550,15 +1715,15 @@ def rule_flat_with_subfolders(inp: RuleInput) -> List[Suggestion]:
     if not (scan.exists and scan.is_dir) or inp.camera_path.exists():
         return []
     expects_folders = (
-        ctx.image_type == "lavision_im7" and ctx.use_camera_subfolders
-    ) or (ctx.image_type == "standard" and ctx.camera_count > 1)
+        ctx.image_type == IMAGE_TYPE_LAVISION_IM7 and ctx.use_camera_subfolders
+    ) or (ctx.image_type == IMAGE_TYPE_STANDARD and ctx.camera_count > 1)
     if not expects_folders:
         return []
     matches = _root_matches(scan, ctx)
     if not matches or _qualifying_folders(scan, TYPE_FAMILY[ctx.image_type]):
         return []
     shown = ", ".join(matches[:FOUND_MAX_NAMES])
-    if ctx.image_type == "lavision_im7":
+    if ctx.image_type == IMAGE_TYPE_LAVISION_IM7:
         apply: Dict[str, Any] = {"use_camera_subfolders": False}
         label = "Turn off camera subfolders"
     else:
@@ -1596,13 +1761,13 @@ def pattern_reason(
     Mirrors ``format_apply``: standard on Setup tries an A/B pair first, so a pair
     means a pattern exists. Container types never take a derived pattern.
     """
-    if not names or image_type not in ("standard", "lavision_im7"):
+    if not names or image_type not in (IMAGE_TYPE_STANDARD, IMAGE_TYPE_LAVISION_IM7):
         return None
-    if image_type == "standard":
-        if not calibration and _detect_ab_pair_pattern(list(names)) is not None:
+    if image_type == IMAGE_TYPE_STANDARD:
+        if not calibration and detect_ab_pair_pattern(list(names)) is not None:
             return None
-        return _suggest_pattern(list(names)).reason
-    return _suggest_pattern(list(names), "im7").reason
+        return suggest_pattern(list(names)).reason
+    return suggest_pattern(list(names), _IM7_PATTERN_EXT).reason
 
 
 def _pattern_label(fragment: Mapping[str, Any]) -> str:
@@ -1610,31 +1775,67 @@ def _pattern_label(fragment: Mapping[str, Any]) -> str:
     return "Use " + " / ".join(f'"{p}"' for p in fragment["image_format"])
 
 
+def _numbered_pattern(ctx: DiagnosisContext) -> str:
+    """The configured numbered pattern, which the images are counted with (``path_utils.numbered_pattern``).
+
+    A fixed frame's file (a standard A/B pattern with no ``%`` field) is one
+    file, so frame B's pattern is the numbered one when frame A is fixed. Empty
+    when no pattern is configured.
+    """
+    return (
+        numbered_pattern(ctx.image_type, ctx.image_format) if ctx.image_format else ""
+    )
+
+
+def _keeping_fixed_frame(
+    fragment: Dict[str, Any], configured: List[str], numbered: str
+) -> Dict[str, Any]:
+    """``fragment`` with a single derived pattern put in place of ``numbered`` only.
+
+    With a fixed frame configured, one pattern derived from the numbered files
+    replaces the numbered pattern and the fixed file stays; an A/B pair derived
+    from the files replaces both, as it does without a fixed frame.
+    """
+    if len(fragment["image_format"]) != 1 or not any(
+        is_fixed_pattern(p) for p in configured
+    ):
+        return fragment
+    (pattern,) = fragment["image_format"]
+    return {
+        **fragment,
+        "image_format": [pattern if p == numbered else p for p in configured],
+    }
+
+
 def rule_pattern(inp: RuleInput) -> List[Suggestion]:
-    """No file in the camera folder matches the first configured pattern.
+    """No file in the camera folder matches the configured numbered pattern.
 
     Fires when the folder holds files of the configured family and none matches
-    ``format_to_glob(primary)``, or the primary pattern is empty. The suggestion is
-    the pattern (or A/B pair, or CINE / PIVRAW ``%d`` pattern) derived from the real
-    names.
+    ``format_to_glob(numbered)``, or the numbered pattern
+    (:func:`_numbered_pattern`) is empty. The suggestion is the
+    pattern (or A/B pair, or CINE / PIVRAW ``%d`` pattern) derived from the real
+    names; a fixed frame's file is kept beside a single derived pattern.
     """
     ctx = inp.ctx
-    if ctx.image_type == "lavision_set":
+    if ctx.image_type == IMAGE_TYPE_LAVISION_SET:
         return []
     names = _family_names(inp)
     if not names:
         return []
     configured = _configured_patterns(ctx)
-    primary = ctx.image_format[0] if ctx.image_format else ""
-    if primary and primary.strip():
-        glob = format_to_glob(primary)
+    numbered = _numbered_pattern(ctx)
+    if numbered and numbered.strip():
+        glob = format_to_glob(numbered)
         if any(fnmatch.fnmatchcase(n, glob) for n in names):
             return []
     fragment = format_apply(names, ctx.image_type, inp.camera_path, ctx)
-    if fragment is None or fragment["image_format"] == configured:
+    if fragment is None:
+        return []
+    fragment = _keeping_fixed_frame(fragment, configured, numbered)
+    if fragment["image_format"] == configured:
         return []
     shown = ", ".join(names[:FOUND_MAX_NAMES])
-    wanted = f'"{primary}"' if primary.strip() else "an empty pattern"
+    wanted = f'"{numbered}"' if numbered.strip() else "an empty pattern"
     return [
         make_suggestion(
             "pattern",
@@ -1656,7 +1857,7 @@ def role_pattern_suggestion(
 
     None when no pattern can be made, or when it equals the configured one.
     """
-    pattern = _suggest_pattern_for_role(list(names), role).pattern
+    pattern = suggest_pattern_for_role(list(names), role).pattern
     if pattern is None or pattern == patterns[index]:
         return None
     image_format = list(patterns)
@@ -1686,12 +1887,12 @@ def rule_start_index(inp: RuleInput) -> List[Suggestion]:
     the scan's capped sample may miss the lowest-numbered file.
     """
     ctx = inp.ctx
-    primary = ctx.image_format[0] if ctx.image_format else ""
+    numbered = _numbered_pattern(ctx)
     found = inp.detected_start_index
-    if found is None or inp.expected_count is None or not primary.strip():
+    if found is None or inp.expected_count is None or not numbered.strip():
         return []
     if not start_index_explains_failure(
-        inp.camera_path, primary, found, ctx.start_index, inp.expected_count
+        inp.camera_path, numbered, found, ctx.start_index, inp.expected_count
     ):
         return []
     return [start_index_suggestion(found, ctx.start_index)]
@@ -1767,7 +1968,7 @@ def _unfinished(exc: BaseException) -> str:
 def _targets_set_file(ctx: DiagnosisContext) -> bool:
     """True when the context's source is a ``.set`` recording (its streams are shown)."""
     source = Path(normalise_source_path(str(ctx.source_path)))
-    return ctx.image_type == "lavision_set" and _is_set_file(source)
+    return ctx.image_type == IMAGE_TYPE_LAVISION_SET and _is_set_file(source)
 
 
 def _scan_once(path: Path, scan_cache: Optional[Dict[str, SourceScan]]) -> SourceScan:
@@ -1814,7 +2015,7 @@ def apply_diagnosis(
         scan = _scan_once(ctx.source_path, scan_cache)
         streams_error: Optional[str] = None
         if (
-            ctx.image_type == "lavision_set"
+            ctx.image_type == IMAGE_TYPE_LAVISION_SET
             and scan.exists
             and not scan.is_dir
             and _is_set_file(scan.path)

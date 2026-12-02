@@ -51,6 +51,7 @@ from fixtures.pivraw import (  # noqa: E402
     expected_frames,
     write_piv_config,
 )
+from fixtures.refusals import issues_at_read, write_unvalidated  # noqa: E402
 
 from pivtools_core.config import Config  # noqa: E402
 from pivtools_core.image_handling.load_images import (  # noqa: E402
@@ -477,10 +478,9 @@ def test_out_of_range_frame_raises(idx):
 # ---------------------------------------------------------------------------
 
 
-def test_type_detection_agrees_between_config_and_path_utils(tmp_path):
+def test_stated_type_agrees_with_path_utils_detection(tmp_path):
     run = copy_case(tmp_path, DF_CLEAN)
     cfg = Config(path=str(write_piv_config(tmp_path, run, 2, 4)))
-    cfg.data["images"].pop("image_type")
     assert cfg.image_type == "pivraw" == infer_image_type("Camera%d.pivraw")
     assert cfg.is_container_format and cfg.is_single_camera_container
     assert not cfg.is_multi_camera_container
@@ -492,6 +492,17 @@ def test_type_detection_agrees_between_config_and_path_utils(tmp_path):
         == ""
     )
     assert get_reader("Camera1.pivraw") is read_pivraw_pair
+
+
+def test_a_config_without_image_type_is_refused_at_read(tmp_path):
+    """The type is never guessed from the pattern: a config without it is refused."""
+    run = copy_case(tmp_path, DF_CLEAN)
+    doc = yaml.safe_load(
+        write_piv_config(tmp_path, run, 2, 4).read_text(encoding="utf-8")
+    )
+    del doc["images"]["image_type"]
+    issues = issues_at_read(write_unvalidated(tmp_path, doc))
+    assert [issue.path for issue in issues] == ["images.image_type"]
 
 
 def test_shape_comes_from_sidecar_without_decoding(tmp_path, monkeypatch):

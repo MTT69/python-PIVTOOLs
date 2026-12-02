@@ -20,12 +20,14 @@ from scipy.io import loadmat
 from pivtools_core.config import get_config
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths, list_vector_files
+from pivtools_core.run_manifest import require_finished_run, unfinished_run_reason
 from pivtools_core.vector_loading import (
     PEAK_STACK_VAR,
     find_non_empty_run,
     get_plottable_vars,
     load_result_mat,
 )
+from pivtools_gui.config_gate import gate_blueprint
 from pivtools_gui.vector_statistics.correlation_quality import (
     load_timeseries_mat,
     plot_nan_reasons,
@@ -50,6 +52,9 @@ from .shared_utils import (
 )
 
 vector_plot_bp = Blueprint("vector_plot", __name__)
+
+
+gate_blueprint(vector_plot_bp, lambda: get_config())
 
 
 def _nan_safe(v):
@@ -526,6 +531,7 @@ def check_all_vars():
             use_stereo=params.get("use_stereo", False),
             stereo_camera_pair=ensemble_pair,
         )
+        require_finished_run(ens_paths["data_dir"])
         ensemble_file = Path(ens_paths["data_dir"]) / "ensemble_result.mat"
         result["ensemble"] = get_plottable_vars(
             ensemble_file, var_name="ensemble_result"
@@ -904,6 +910,13 @@ def check_available_data():
             if not data_dir.exists():
                 return result
 
+            # A running or failed PIV run is not offered for viewing; the reason
+            # rides along so the source can be shown as unavailable, and why.
+            unfinished = unfinished_run_reason(data_dir)
+            if unfinished is not None:
+                result["unfinished"] = unfinished
+                return result
+
             if is_ensemble:
                 ensemble_file = data_dir / "ensemble_result.mat"
                 if ensemble_file.exists():
@@ -1165,7 +1178,9 @@ def get_uncalibrated_image():
         if idx is None:
             raise ValueError("Index parameter required")
 
-        paths = validate_and_get_paths(params)
+        # The Run PIV tab's live preview of the run in progress: it reads the
+        # folder while its manifest says running, by design.
+        paths = validate_and_get_paths(params, live_run_preview=True)
         data_dir = Path(paths["data_dir"])
         vector_fmt = cfg.vector_format
         mat_path = data_dir / (vector_fmt % idx)

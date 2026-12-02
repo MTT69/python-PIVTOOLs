@@ -15,13 +15,15 @@ Usage:
 
 import sys
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
 import tifffile
-import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from fixtures.configs import make_test_config
 
 from pivtools_core.config import Config
 from pivtools_core.image_handling.load_images import load_images
@@ -44,13 +46,19 @@ def _write_tiff_rig(source: Path, shapes: dict, num_pairs: int) -> None:
                 tifffile.imwrite(folder / f"B{idx:05d}_{frame}.tif", img)
 
 
-def _make_config(tmp_path: Path, shapes: dict = CAM_SHAPES) -> Config:
-    """Two-camera standard TIFF config over a synthetic rig in ``tmp_path``."""
+def _make_config(
+    tmp_path: Path, shapes: dict = CAM_SHAPES, blocks: Optional[dict] = None
+) -> Config:
+    """Two-camera standard TIFF config over a synthetic rig in ``tmp_path``.
+
+    ``blocks`` replaces or adds whole top-level override blocks (a test's own
+    ``masking`` or ``ensemble_piv`` settings); the template fills the rest.
+    """
     source = tmp_path / "source"
     base = tmp_path / "output"
     base.mkdir()
     _write_tiff_rig(source, shapes, NUM_PAIRS)
-    cfg = {
+    overrides = {
         "calibration": {"active": "scale_factor"},
         "paths": {
             "source_paths": [str(source)],
@@ -86,9 +94,8 @@ def _make_config(tmp_path: Path, shapes: dict = CAM_SHAPES) -> Config:
         "filters": [],
         "masking": {"enabled": False},
     }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+    overrides.update(blocks or {})
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 def test_each_camera_reports_its_own_shape(tmp_path):
@@ -147,12 +154,16 @@ def test_instantaneous_runs_both_cameras_in_one_process(tmp_path):
     from pivtools_core.instantaneous import run_instantaneous_piv
     from pivtools_core.vector_loading import read_mat_contents
 
-    cfg = _make_config(tmp_path)
-    cfg.data["masking"] = {
-        "enabled": True,
-        "mode": "rectangular",
-        "rectangular": {"top": 4, "bottom": 0, "left": 0, "right": 0},
-    }
+    cfg = _make_config(
+        tmp_path,
+        blocks={
+            "masking": {
+                "enabled": True,
+                "mode": "rectangular",
+                "rectangular": {"top": 4, "bottom": 0, "left": 0, "right": 0},
+            }
+        },
+    )
     source = cfg.source_paths[0]
 
     client = Client(
@@ -201,14 +212,21 @@ def test_ensemble_runs_both_cameras_in_one_process(tmp_path):
     from pivtools_core.ensemble import run_ensemble_piv
     from pivtools_core.vector_loading import load_coords_from_directory
 
-    cfg = _make_config(tmp_path)
-    cfg.data["ensemble_piv"] = {
-        "window_size": [[32, 32]],
-        "overlap": [50],
-        "type": ["std"],
-        "runs": [1],
-        "fit_method": "kspace",
-    }
+    cfg = _make_config(
+        tmp_path,
+        blocks={
+            "ensemble_piv": {
+                "window_size": [[32, 32]],
+                "overlap": [50],
+                "type": ["std"],
+                "runs": [1],
+                "fit_method": "kspace",
+            },
+            # No ensemble outlier test, as in the run this test was written on:
+            # random-noise frames hold no flow for a median test to judge.
+            "ensemble_outlier_detection": {"methods": []},
+        },
+    )
     source = cfg.source_paths[0]
 
     client = Client(
@@ -256,8 +274,18 @@ def test_correlator_cache_refuses_another_cameras_frames(tmp_path):
 def test_ensemble_correlator_refuses_another_cameras_frames(tmp_path):
     from pivtools_cli.piv.piv_backend.cpu_ensemble import EnsembleCorrelatorCPU
 
-    cfg = _make_config(tmp_path)
-    cfg.data["ensemble_piv"] = {"window_size": [[32, 32]], "overlap": [50]}
+    # One pass: "std" and saving pass 1 are what an absent type and runs meant.
+    cfg = _make_config(
+        tmp_path,
+        blocks={
+            "ensemble_piv": {
+                "window_size": [[32, 32]],
+                "overlap": [50],
+                "type": ["std"],
+                "runs": [1],
+            }
+        },
+    )
     correlator = EnsembleCorrelatorCPU(cfg, camera=2)
     cam1_batch = load_images(1, cfg, batch_size=1)[:1].compute()
     with pytest.raises(ValueError, match=r"built for 96 x 64 frames.*64 x 96"):

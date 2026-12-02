@@ -5,7 +5,9 @@ from pathlib import Path
 # Add parent directory to path so pivtools_gui can be imported
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
+import argparse
 import os
+import socket
 import threading
 import time
 import webbrowser
@@ -29,21 +31,37 @@ from flask_compress import Compress
 from flask_cors import CORS
 from loguru import logger
 
+from pivtools_cli.piv.save_results import get_output_path
 from pivtools_cli.preprocessing.preprocess import apply_filters_to_batch
 from pivtools_cli.run_import import RunImportConflict, import_run
+from pivtools_core.calibration_settings import CalibrationSettingsRefused
 from pivtools_core.config import (
     ActivePathsError,
     Config,
+    ConfigUpdateRefused,
     PairingStrideError,
     get_config,
     reload_config,
 )
+from pivtools_core.config_schema import (
+    ConfigRefused,
+    defaults_for,
+    normalised_document,
+    refusal_text,
+)
+from pivtools_core.config_schema.spec import TEMPORAL_FILTER_TYPES
+from pivtools_core.features import acquisition_runs_offered
 from pivtools_core.fft_sizes import BUILT_FFT_SIZES, SINGLE_MODE_WINDOW_SIZES
 from pivtools_core.image_handling.load_images import (
+    ImageFormatError,
     MaskError,
+    checked_numbered_pattern,
     create_piv_frame_reader,
+    fixed_frame_files,
     is_colour_pair,
     load_mask_for_camera,
+    missing_fixed_frame_files,
+    pair_file_names,
     read_pair,
 )
 from pivtools_core.image_handling.path_utils import (
@@ -53,7 +71,20 @@ from pivtools_core.image_handling.path_utils import (
 )
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import count_vector_files_by_name, get_data_paths
-from pivtools_core.validation import later_loop_findings, validate_memory_for_images
+from pivtools_core.run_errors import CodeVersionChanged
+from pivtools_core.run_manifest import (
+    MANIFEST_NAME,
+    STATUS_COMPLETE,
+    STATUS_FAILED,
+    clear_run_output,
+    read_manifest,
+)
+from pivtools_core.validation import (
+    fixed_frame_notes,
+    later_loop_findings,
+    validate_memory_for_images,
+    validate_pair_files,
+)
 
 # Calibration is calibration (the legacy v1 `calibration` package was retired — its
 # shared leaves relocated to pivtools_gui/services, calibration/detection, and
@@ -66,6 +97,7 @@ from pivtools_gui.plotting.app.plotting_views import vector_plot_bp
 
 # Transform endpoints (per-file storage with backup/restore, used by frontend)
 from pivtools_gui.plotting.app.transform_views import transform_bp
+from pivtools_gui.source_picker.views import source_picker_bp
 from pivtools_gui.utils import (
     camera_number,
     encode_display_frame,
@@ -89,31 +121,33 @@ app.config["COMPRESS_MIN_SIZE"] = 500
 dask_config.set(scheduler="threads")
 
 
-# Configure loguru logging level from config
 def configure_logging():
-    """Configure loguru to use the log level from config.yaml."""
+    """Configure loguru to use the log level from config.yaml.
+
+    Called by :func:`main` at startup, never at import, so importing the app reads
+    no config. A refused config.yaml leaves loguru at its default level and logs
+    the refusal: the GUI still starts, and shows the same refusal when it reads
+    the config.
+    """
     try:
         cfg = get_config()
-        log_level = cfg.log_level  # e.g., "INFO", "DEBUG", "WARNING"
-        # Remove default handler and add one with the configured level
-        logger.remove()
-        logger.add(
-            lambda msg: print(msg, end=""),  # Console output
-            level=log_level,
-            format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
-            colorize=True,
+    except ConfigRefused as refusal:
+        logger.warning(
+            "The log level stays at its default until config.yaml is fixed.\n"
+            + refusal_text(refusal.issues)
         )
-        logger.debug(f"Loguru configured with level: {log_level}")
-    except FileNotFoundError:
-        # Fresh workspace: no config.yaml yet. main() creates one via
-        # ensure_config_exists() and calls configure_logging() again.
-        pass
-    except Exception as e:
-        # If config isn't readable, keep default loguru config
-        logger.warning(f"Could not configure logging from config: {e}")
+        return
+    log_level = cfg.log_level  # e.g., "INFO", "DEBUG", "WARNING"
+    # Remove default handler and add one with the configured level
+    logger.remove()
+    logger.add(
+        lambda msg: print(msg, end=""),  # Console output
+        level=log_level,
+        format="<green>{time:YYYY-MM-DD HH:mm:ss}</green> | <level>{level: <8}</level> | <cyan>{name}</cyan>:<cyan>{function}</cyan>:<cyan>{line}</cyan> - <level>{message}</level>",
+        colorize=True,
+    )
+    logger.debug(f"Loguru configured with level: {log_level}")
 
-
-configure_logging()
 
 # Create API blueprint with /backend prefix
 api_bp = Blueprint("api", __name__, url_prefix="/backend")
@@ -127,6 +161,7 @@ app.register_blueprint(calibration_stepped_bp, url_prefix="/backend")
 app.register_blueprint(video_maker_bp, url_prefix="/backend/video")
 app.register_blueprint(statistics_bp, url_prefix="/backend")
 app.register_blueprint(merging_bp, url_prefix="/backend")
+app.register_blueprint(source_picker_bp, url_prefix="/backend")
 # --- In-memory stores ---
 processed_store = {"processed": {}}
 processing = False
@@ -621,6 +656,54 @@ def _source_path_idx_error(idx: object, n_sources: int) -> Optional[str]:
     return None
 
 
+def _normalised_change(document: dict) -> dict:
+    """``document`` as the schema normalises it, or the change refused unsaved.
+
+    Raises
+    ------
+    ConfigUpdateRefused
+        Every issue the schema finds in ``document``, answered as the 400
+        CONFIG_REFUSED body (``errors.py``).
+    """
+    try:
+        return normalised_document(document)
+    except ConfigRefused as refused:
+        raise ConfigUpdateRefused(refused.issues) from refused
+
+
+def _apply_preview_overrides(
+    cfg: Config, filters: Optional[list], masking: Optional[dict]
+) -> None:
+    """Put a preview request's filters and masking into ``cfg.data``, checked as a run reads them.
+
+    A preview runs the request's settings, not config.yaml's, so they pass the
+    same schema the file does: ``cfg.data`` becomes the normalised document
+    (filter names lower-cased as a run reads them), and a filter missing a
+    parameter, an unknown filter or a bad masking value is refused before any
+    image is read. Nothing is saved.
+
+    Parameters
+    ----------
+    cfg : Config
+        The route's own Config, never the shared one.
+    filters : list or None
+        The request's filter list; None keeps config.yaml's.
+    masking : dict or None
+        Masking keys merged over config.yaml's; None keeps them.
+
+    Raises
+    ------
+    ConfigUpdateRefused
+        Every issue the overrides cause, answered as the 400 CONFIG_REFUSED body
+        (``errors.py``).
+    """
+    if filters is not None:
+        cfg.data["filters"] = filters
+    if masking is not None:
+        recursive_update(cfg.data["masking"], masking)
+    cfg.data = _normalised_change(cfg.data)
+
+
 @api_bp.route("/filter", methods=["POST"])
 def filter_images_endpoint():
     global processing
@@ -640,21 +723,13 @@ def filter_images_endpoint():
     if idx_error:
         return jsonify({"error": idx_error}), 400
 
-    if filters is not None:
-        cfg.data["filters"] = filters
-
+    _apply_preview_overrides(cfg, filters, masking)
     if masking is not None:
-        if "masking" not in cfg.data:
-            cfg.data["masking"] = {}
-        recursive_update(cfg.data["masking"], masking)
         logger.info(f"Preview masking config: {cfg.data['masking']}")
 
-    # Use batch size from config
-    batch_length = cfg.data.get("batches", {}).get("size", 30)
+    # The schema holds batches.size to an integer >= 1.
+    batch_length = cfg.data["batches"]["size"]
     batch_len_reason = "config.batches.size"
-
-    if batch_length < 1:
-        batch_length = 1
 
     batch_start, batch_end = compute_batch_window(
         start_idx, batch_length, cfg.num_frame_pairs
@@ -800,7 +875,7 @@ def filter_single_frame():
     cfg = Config()
     camera = camera_number(data.get("camera"))
     frame_idx = int(data.get("frame_idx", 1))
-    filters = data.get("filters", [])
+    filters = data.get("filters", None)
     source_path_idx = data.get("source_path_idx", 0)
     idx_error = _source_path_idx_error(source_path_idx, len(cfg.source_paths))
     if idx_error:
@@ -810,9 +885,11 @@ def filter_single_frame():
         display_bounds = parse_display_bounds(data.get("vmin"), data.get("vmax"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
+    _apply_preview_overrides(cfg, filters, None)
+    filters = cfg.data["filters"]
 
     # Check if any batch filters are present (should use /filter endpoint instead)
-    batch_filters = [f for f in filters if f.get("type") in ("time", "pod")]
+    batch_filters = [f for f in filters if f["type"] in TEMPORAL_FILTER_TYPES]
     if batch_filters:
         return (
             jsonify(
@@ -839,13 +916,10 @@ def filter_single_frame():
 
         if filters or mask is not None:
             # Single-frame preview: exclude temporal filters (need multiple frames)
-            from pivtools_cli.processing.dask_pipeline import (
-                TEMPORAL_FILTERS,
-                apply_all_filters_slim,
-            )
+            from pivtools_cli.processing.dask_pipeline import apply_all_filters_slim
 
             single_frame_specs = [
-                f for f in filters if f.get("type") not in TEMPORAL_FILTERS
+                f for f in filters if f["type"] not in TEMPORAL_FILTER_TYPES
             ]
             arr = apply_all_filters_slim(
                 arr, filter_specs=single_frame_specs, pixel_mask=mask
@@ -870,7 +944,8 @@ def filter_single_frame():
         return jsonify(response)
 
     except (*PAIR_COUNT_ERRORS, MaskError) as e:
-        # No pair count, or a refused mask: the message names the cause and the fix.
+        # No pair count, or a refused mask or margin: the message names the
+        # cause and the fix.
         return jsonify({"error": str(e)}), 400
     except Exception as e:
         logger.error(f"Error processing single frame: {e}")
@@ -921,6 +996,18 @@ def get_status():
     return jsonify({"processing": processing})
 
 
+def _adds_a_finding(read_error: Optional[Exception], container: bool) -> bool:
+    """Whether a failed first or last pair read is reported as its own finding.
+
+    A missing file of a per-frame type (standard rasters, .im7) is already a
+    finding of ``validate_pair_files``, which names it; any other read failure,
+    and every container failure, is reported.
+    """
+    if read_error is None:
+        return False
+    return container or not isinstance(read_error, FileNotFoundError)
+
+
 @api_bp.route("/validate_files", methods=["POST"])
 def validate_files():
     """
@@ -942,6 +1029,8 @@ def validate_files():
     - status: "ok" or "error"
     - color_detected: True if images are color (will be converted)
     - found / suggestions / streams: the source diagnosis
+    - notes: facts about how the images are read, each fixed frame's file
+      first (``validation.fixed_frame_notes``)
     """
     data = request.get_json() or {}
     source_path_idx = data.get("source_path_idx", 0)
@@ -1002,7 +1091,10 @@ def validate_files():
                 if isinstance(cfg.image_format, (list, tuple))
                 else [cfg.image_format]
             )
-            format_str = patterns[0]  # Primary pattern for generic validation
+            # The images are counted with the pattern that carries the frame
+            # number; a fixed frame's pattern names one file.
+            format_str = checked_numbered_pattern(cfg)
+            fixed_patterns = {name for _, name in fixed_frame_files(cfg)}
 
             # Create a frame reader function for preview generation
             read_frame = create_piv_frame_reader(camera_path, camera_num, cfg)
@@ -1021,7 +1113,7 @@ def validate_files():
                     camera_path=camera_path,
                     pattern=pattern,
                     image_type=image_type,
-                    expected_count=num_images,
+                    expected_count=1 if pattern in fixed_patterns else num_images,
                     zero_based_indexing=(cfg.start_index == 0),
                     role=role,
                     patterns=patterns,
@@ -1032,9 +1124,10 @@ def validate_files():
                 pattern_result["pattern"] = pattern
                 pattern_validations.append(pattern_result)
 
-            # Check A/B count consistency (warn if counts differ by >10%)
+            # Check A/B count consistency (warn if counts differ by >10%); a
+            # fixed frame is one file by design.
             ab_count_warning = None
-            if len(pattern_validations) == 2:
+            if len(pattern_validations) == 2 and not fixed_patterns:
                 count_a = pattern_validations[0].get("found_count", 0)
                 count_b = pattern_validations[1].get("found_count", 0)
                 if (
@@ -1129,6 +1222,12 @@ def validate_files():
             loop_errors = later_loop_findings(
                 cfg, cfg.source_paths[source_path_idx], camera_num
             )
+            # The run's own frame-file check for this dataset and camera: every
+            # file each pair opens, so a frame missing between the first and last
+            # pair fails here as it fails the run.
+            pair_file_errors = validate_pair_files(
+                cfg, paths=[source_path_idx], cameras=[camera_num]
+            )
 
             # `found_count` is the real int count for standard/im7/.set/.cine; a
             # container whose count cannot be read fails validation with the
@@ -1142,13 +1241,16 @@ def validate_files():
             # Setup-only findings, appended after the core text (never replacing
             # it). Pair reads and per-pattern failures only add information when
             # the core passed; a core failure already names the cause.
+            # A per-frame type's missing file is named by the run's own check
+            # (pair_file_errors), so a pair read that failed only because a file
+            # is missing adds no finding of its own: one finding per missing file.
             findings = []
             if core_valid:
-                if first_frame_error is not None:
+                if _adds_a_finding(first_frame_error, cfg.is_container_format):
                     findings.append(
                         f"First pair could not be read: {first_frame_error}"
                     )
-                if last_frame_error is not None:
+                if _adds_a_finding(last_frame_error, cfg.is_container_format):
                     findings.append(
                         f"Last pair ({num_pairs}) could not be read: {last_frame_error}"
                     )
@@ -1158,13 +1260,20 @@ def validate_files():
                     if not pv.get("valid", True)
                 )
             findings.extend(loop_errors)
+            findings.extend(pair_file_errors)
             status = "ok" if core_valid and not findings else "error"
             if ab_count_warning and status == "error":
                 findings.append(ab_count_warning)
 
+            # With a fixed frame's file missing, every pair read fails on it and
+            # the core text says only that; pair_file_errors names the file once.
+            core_error = (
+                None
+                if missing_fixed_frame_files(cfg, camera_path)
+                else validation["error"]
+            )
             error_msg = (
-                "; ".join(part for part in [validation["error"], *findings] if part)
-                or None
+                "; ".join(part for part in [core_error, *findings] if part) or None
             )
             if (
                 status == "ok"
@@ -1211,7 +1320,10 @@ def validate_files():
                 "suggestions": validation["suggestions"],
                 "streams": validation["streams"],
                 "warnings": validation["warnings"],
-                "notes": validation["notes"],
+                # A fixed frame is said here, in place of the A/B count
+                # warning it has no use for, so a pattern that lost its field
+                # by a typo is seen.
+                "notes": [*fixed_frame_notes(cfg), *validation["notes"]],
                 "pivraw_alignment": validation["pivraw_alignment"],
                 "sample_files": (
                     []
@@ -1223,7 +1335,7 @@ def validate_files():
             }
 
         except Exception as e:
-            logger.error(f"Validation error for camera {camera_num}: {e}")
+            logger.exception(f"Validation error for camera {camera_num}: {e}")
             results[f"camera_{camera_num}"] = {
                 "status": "error",
                 "error": str(e),
@@ -1280,20 +1392,23 @@ def _normalize_dict_keys(obj):
 
 
 def _frame_pair_counts(cfg: Config) -> dict:
-    """``num_frame_pairs`` and ``per_loop_frame_pairs`` for a config response.
+    """The ``computed`` field of a config response: the pair counts, or why none.
 
-    A source with no pair count (:data:`PAIR_COUNT_ERRORS`: a ``.pivraw`` run
-    the reader refuses, strides the image type cannot be read with, or a
-    dataset selection naming no real dataset) gets nulls. The two config
-    routes must still answer (the GUI loads the config on mount, and the user
-    changes the source through it), so the counts are null and
-    ``pairing_error`` carries the refusal for the GUI to show. Every
-    route that reads pairs answers 400 with the same message instead.
+    ``{"num_frame_pairs", "per_loop_frame_pairs", "pairing_error"}``: two whole
+    numbers and a null error, or, for a source with no pair count
+    (:data:`PAIR_COUNT_ERRORS`: a ``.pivraw`` run the reader refuses, strides the
+    image type cannot be read with, or a dataset selection naming no real
+    dataset), two nulls and the refusal's text. The config routes must still
+    answer (the GUI loads the config on mount, and the user changes the source
+    through it), so the refusal travels here for the GUI to show; every route
+    that reads pairs answers 400 with the same message instead. The counts are
+    computed, not part of the config document, and are never posted back.
     """
     try:
         return {
             "num_frame_pairs": cfg.num_frame_pairs,
             "per_loop_frame_pairs": cfg.per_loop_frame_pairs,
+            "pairing_error": None,
         }
     except PAIR_COUNT_ERRORS as e:
         return {
@@ -1305,21 +1420,47 @@ def _frame_pair_counts(cfg: Config) -> dict:
 
 @api_bp.route("/config", methods=["GET"])
 def config_endpoint():
+    """The config document, with the computed pair counts beside it.
+
+    200 ``{"config": <document>, "computed": <counts>}``: ``config`` is every
+    section of config.yaml as the schema normalised it, keys as text, and holds
+    config keys only, so it can be posted back to ``update_config`` as it came;
+    ``computed`` is :func:`_frame_pair_counts`. A config.yaml the schema refuses
+    answers the CONFIG_REFUSED body (``errors.py``).
+    """
     cfg = get_config()
-    # Return full nested config as JSON, including computed properties
-    # Use deep copy to avoid mutating cfg.data (shallow copy shares nested dicts)
+    # Deep copy: the response must not share nested dicts with cfg.data.
     config_data = copy.deepcopy(cfg.data)
-    config_data["images"].update(_frame_pair_counts(cfg))
-    config_data["images"]["start_index"] = cfg.start_index
-    config_data["images"]["frame_stride"] = cfg.frame_stride
-    config_data["images"]["pair_stride"] = cfg.pair_stride
-    config_data["images"]["pairing_preset"] = cfg.pairing_preset
-    # Normalize image_format through property (handles empty lists → defaults)
+    # Normalize image_format through property (blank entries left out)
     config_data["images"]["image_format"] = list(cfg.image_format)
     # Normalize all keys to strings to prevent jsonify sort_keys TypeError
     # when YAML loads camera numbers as mixed int/str keys
     config_data = _normalize_dict_keys(config_data)
-    return jsonify(config_data)
+    return jsonify({"config": config_data, "computed": _frame_pair_counts(cfg)})
+
+
+@api_bp.route("/config/defaults", methods=["GET"])
+def config_defaults_endpoint():
+    """A new outlier test, infill method or filter, pre-filled from the schema.
+
+    Query: ``kind`` (``outlier``, ``infill`` or ``filter``) and ``method`` (the
+    test, infill method or filter type). 200: the entry
+    :func:`pivtools_core.config_schema.defaults_for` builds, ``{"type": ...,
+    <parameters>}`` for an outlier test or filter, ``{"method": ...,
+    "parameters": {...}}`` for an infill method. 400 for a missing or unknown
+    kind or method, naming the allowed values.
+    """
+    kind = request.args.get("kind")
+    method = request.args.get("method")
+    if not kind or not method:
+        return _bad_request(
+            "kind and method are required, e.g. ?kind=outlier&method=peak_mag"
+        )
+    try:
+        entry = defaults_for(kind, method)
+    except ValueError as e:
+        return _bad_request(str(e))
+    return jsonify(entry)
 
 
 def _bad_request(message: str) -> Tuple[Response, int]:
@@ -1344,7 +1485,9 @@ def import_run_endpoint():
     the reader refuses (``PivrawError``, via ``errors.py``), a malformed
     calibration ``settings.yaml`` or a config that does not validate; nothing
     is written then. 500 naming the file when a file cannot be read or
-    written; the config is unchanged, so the server is not reloaded.
+    written; the config is unchanged, so the server is not reloaded. The
+    GUI's own config.yaml failing the schema answers the refused-file
+    CONFIG_REFUSED body (``errors.py``), and nothing is imported.
     """
     global raw_image_cache, processed_store, FRAME_1_KEYS
     data = request.get_json(silent=True) or {}
@@ -1358,10 +1501,13 @@ def import_run_endpoint():
     if not isinstance(force, bool):
         return _bad_request("force must be true or false.")
 
+    # Read outside the try: a refused config.yaml is the refused-file answer,
+    # not an import failure.
+    config_path = Path(get_config().config_path)
     try:
         result = import_run(
             Path(run_dir.strip()),
-            Path(get_config().config_path),
+            config_path,
             base_path=(
                 Path(base_path.strip()) if base_path and base_path.strip() else None
             ),
@@ -1374,8 +1520,9 @@ def import_run_endpoint():
         )
     except PivrawError:
         raise  # errors.py answers 400 with the reader's message
+    except CalibrationSettingsRefused:
+        raise  # errors.py answers the refused-sidecar body naming the file
     except ValueError as e:
-        # Includes CalibrationSettingsError: a malformed settings.yaml, named.
         return _bad_request(str(e))
     except OSError as e:
         # import_run moves the config into place last, so it is unchanged.
@@ -1400,19 +1547,14 @@ def import_run_endpoint():
     return jsonify({"success": True, "summary": result.summary()})
 
 
-# Set to "1" where the GUI should offer .pivraw acquisition runs (Image Type
-# dropdown, "Import acquisition run"). The reader works either way; this only
-# keeps the type out of the GUI for everyone else. "1" means on, as PIVTOOLS_DEBUG.
-ACQUISITION_ENV_VAR = "PIVTOOLS_ACQUISITION"
-
-
 @api_bp.route("/features", methods=["GET"])
 def features_endpoint():
     """Optional image types the GUI offers, read from the backend's environment.
 
-    ``acquisition_runs`` is true only when ``PIVTOOLS_ACQUISITION`` is ``"1"``.
+    ``acquisition_runs`` is true only when ``PIVTOOLS_ACQUISITION`` is ``"1"``
+    (:func:`pivtools_core.features.acquisition_runs_offered`).
     """
-    return jsonify({"acquisition_runs": os.environ.get(ACQUISITION_ENV_VAR) == "1"})
+    return jsonify({"acquisition_runs": acquisition_runs_offered()})
 
 
 @api_bp.route("/fft_sizes", methods=["GET"])
@@ -1432,6 +1574,12 @@ def fft_sizes_endpoint():
             "single_mode_sizes": list(SINGLE_MODE_WINDOW_SIZES),
         }
     )
+
+
+# The pair listing's frame B when it has no file of its own: a pre-paired
+# .im7 holds A and B in one file, and a container read with frame_stride 0
+# holds B in A's entry.
+INTERNAL_FRAME_B = "(internal B)"
 
 
 @api_bp.route("/preview_frame_pairs", methods=["GET"])
@@ -1464,7 +1612,6 @@ def preview_frame_pairs():
     if cfg.is_container_format and not cfg.camera_numbers:
         return jsonify({"error": "No cameras selected for processing."}), 400
     format_str = img_format[0]
-    has_ab = len(img_format) == 2
     is_multi_loop = num_loops > 1
     pairs = []
 
@@ -1485,7 +1632,7 @@ def preview_frame_pairs():
                 "frame_b": (
                     f"{loop_label} frame {local_idx_b}"
                     if cfg.frame_stride > 0
-                    else "(internal B)"
+                    else INTERNAL_FRAME_B
                 ),
                 "loop": loop_idx,
                 "local_pair": local_pair,
@@ -1506,31 +1653,19 @@ def preview_frame_pairs():
                     container_name = format_str
                 if cfg.frame_stride == 0:
                     name_a = f"{container_name} frame {idx_a}"
-                    name_b = "(internal B)"
+                    name_b = INTERNAL_FRAME_B
                 else:
                     name_a = f"{container_name} frame {idx_a}"
                     name_b = f"{container_name} frame {idx_b}"
-            elif has_ab:
-                try:
-                    name_a = cfg.image_format[0] % idx_a
-                    name_b = cfg.image_format[1] % idx_a
-                except TypeError:
-                    name_a = cfg.image_format[0]
-                    name_b = cfg.image_format[1]
-            elif cfg.frame_stride == 0:
-                # Pre-paired standard files: same file, internal A+B
-                try:
-                    name_a = format_str % idx_a
-                except TypeError:
-                    name_a = format_str
-                name_b = "(internal B)"
             else:
+                # Per-frame files, named by the reader's own rule. A pre-paired
+                # .im7 is one file holding A and B.
                 try:
-                    name_a = format_str % idx_a
-                    name_b = format_str % idx_b
-                except TypeError:
-                    name_a = format_str
-                    name_b = format_str
+                    names = pair_file_names(cfg, idx_a, idx_b)
+                except ImageFormatError as e:
+                    return jsonify({"error": str(e)}), 400
+                name_a = names[0]
+                name_b = names[1] if len(names) == 2 else INTERNAL_FRAME_B
 
             pair_entry = {"pair": p, "frame_a": name_a, "frame_b": name_b}
 
@@ -1553,75 +1688,91 @@ def preview_frame_pairs():
     return jsonify(response)
 
 
+# Serialises update_config's read, merge, check and save. Each request merges onto a
+# copy of the shared config, so two requests at once would each save a copy without
+# the other's change; the GUI sends several saves at once (Config.save()'s docstring).
+_CONFIG_UPDATE_LOCK = threading.Lock()
+
+# Infill pass blocks a posted update replaces whole instead of merging into. A
+# pass's parameters belong to its method, so merging a new method's block into
+# the old one would keep the old method's parameters (refused as unknown keys).
+_REPLACED_INFILL_PASSES = {
+    section: ("mid_pass", "final_pass")
+    for section in ("infilling", "ensemble_infilling")
+}
+
+
 @api_bp.route("/update_config", methods=["POST"])
 def update_config():
-    global raw_image_cache, processed_store, FRAME_1_KEYS
+    """Merge a partial config into config.yaml, checked against the schema first.
+
+    Request JSON: any sections of config.yaml, partial. Mappings merge key by
+    key; lists and values replace (:func:`recursive_update`), except that
+    ``post_processing`` entries merge by ``type`` and a posted infill pass block
+    (``mid_pass``, ``final_pass`` under ``infilling`` or ``ensemble_infilling``)
+    replaces that pass whole. The merged document must pass
+    the schema as it stands: nothing posted is dropped, clipped or reset to make
+    it pass. The one change made to it is that ``paths.camera_subfolders`` is
+    cut to the camera count (none for one camera), since entries beyond it are
+    never read (``camera_subfolder_name``). Updates are applied one at a time,
+    each onto the config the one before saved.
+
+    200 ``{"status": "success", "updated": <the request, paths and calibration
+    as saved>}``, plus ``computed`` (:func:`_frame_pair_counts`) when the request
+    posted images or paths. 400 CONFIG_REFUSED (``errors.py``) with every issue
+    when the merged document fails the schema; nothing is written then.
+    """
     data = request.get_json() or {}
+    with _CONFIG_UPDATE_LOCK:
+        data = _merge_and_save_update(data)
+
     cfg = get_config()
+    response = {"status": "success", "updated": data}
+    # A paths change (source, cameras) re-pairs a .pivraw run too, so it carries
+    # the pair status even when no images key was posted: the GUI must never
+    # keep the count, or the refusal, of the previous source.
+    if "images" in data or "paths" in data:
+        response["computed"] = _frame_pair_counts(cfg)
 
-    # Guard: never persist a vector_format lacking a printf integer specifier.
-    # An empty/specifier-less value (e.g. ['']) makes every `vector_format % i`
-    # raise "not all arguments converted" deep in polling endpoints. A concurrent
-    # frontend save with stale state has wiped this key before; drop it here so no
-    # client/path can corrupt it, and surface the drop in the log.
-    import re
+    # Echo the saved camera state (camera_subfolders may be pruned), so the
+    # frontend context tracks the persisted config. Gated on "paths" in data
+    # because callers that sent no paths keys don't merge updated.paths.
+    if "paths" in data:
+        data["paths"]["camera_count"] = cfg.camera_count
+        data["paths"]["camera_numbers"] = cfg.data["paths"]["camera_numbers"]
+        data["paths"]["camera_subfolders"] = cfg.camera_subfolders
 
-    incoming_imgs = data.get("images")
-    if isinstance(incoming_imgs, dict) and "vector_format" in incoming_imgs:
-        vf = incoming_imgs["vector_format"]
-        vf_first = vf[0] if isinstance(vf, (list, tuple)) and vf else vf
-        if not (isinstance(vf_first, str) and re.search(r"%[0-9]*d", vf_first)):
-            logger.warning(
-                "Dropping invalid vector_format from config update "
-                f"(value={vf!r}); preserving existing {cfg.vector_format!r}"
-            )
-            del incoming_imgs["vector_format"]
+    # Echo the calibration block as saved, not as posted.
+    if "calibration" in data:
+        data["calibration"] = cfg.data["calibration"]
 
-    # Guard: num_images drives every frame-pair count. A null/blank/non-positive
-    # value used to be persisted, after which Config.num_frame_pairs raised
-    # TypeError and GET /backend/config returned 500 ("Cannot connect to backend").
-    # Refuse before anything is written so the previous value survives.
-    if isinstance(incoming_imgs, dict) and "num_images" in incoming_imgs:
-        n = incoming_imgs["num_images"]
-        if isinstance(n, bool) or not isinstance(n, int) or n <= 0:
-            return (
-                jsonify(
-                    {
-                        "error": (
-                            f"images.num_images must be a positive integer, got {n!r}. "
-                            "The previous value was kept."
-                        )
-                    }
-                ),
-                400,
-            )
+    return jsonify(response)
 
-    # Check if paths or image format are changing (these affect cache validity)
-    paths_changing = "paths" in data and (
-        "source_paths" in data.get("paths", {}) or "base_paths" in data.get("paths", {})
-    )
-    format_changing = "images" in data and "image_format" in data.get("images", {})
 
-    # Check if filters are changing (affects processed cache only)
-    filters_changing = "filters" in data
+def _merge_and_save_update(data: dict) -> dict:
+    """Merge ``data`` into the shared config, check it, save it and reload it.
 
-    # Thread-safe cache clearing
-    if paths_changing or format_changing:
-        logger.info("Clearing all image caches due to config change (paths or format)")
-        with cache_lock:
-            raw_image_cache.clear()
-            FRAME_1_KEYS.clear()
-        processed_store["processed"] = {}
-    elif filters_changing:
-        logger.info("Clearing processed image cache due to filter change")
-        processed_store["processed"] = {}
+    Called under :data:`_CONFIG_UPDATE_LOCK` by :func:`update_config`. The shared
+    config is not changed before the merged document passes the schema.
 
-    # No special handling needed for filters - save them as-is including batch_size
+    Returns
+    -------
+    dict
+        ``data`` with ``post_processing`` (when posted) as merged by type.
+
+    Raises
+    ------
+    ConfigUpdateRefused
+        The merged document fails the schema; nothing is written.
+    """
+    global raw_image_cache, processed_store, FRAME_1_KEYS
+    cfg = get_config()
 
     # Special handling: merge post_processing entries by type and deep-merge their settings
     incoming_pp = data.get("post_processing", None)
     if isinstance(incoming_pp, list):
-        current_pp = list(cfg.data.get("post_processing", []) or [])
+        # A copy: nothing in cfg.data changes before the merged document passes.
+        current_pp = copy.deepcopy(cfg.data.get("post_processing", []))
         # Build index by type for current entries
         idx_by_type = {}
         for i, entry in enumerate(current_pp):
@@ -1660,95 +1811,55 @@ def update_config():
         data = dict(data)
         data["post_processing"] = current_pp
 
-    # Store old camera_count to detect changes
-    old_camera_count = cfg.data["paths"].get("camera_count", 1)
-
-    # Check if camera_numbers was explicitly provided in the update
-    camera_numbers_provided = "camera_numbers" in data.get("paths", {})
-
-    recursive_update(cfg.data, data)
-
-    # Normalize camera keys in transforms.cameras to integers
-    transforms_cameras = cfg.data.get("transforms", {}).get("cameras")
-    if transforms_cameras and isinstance(transforms_cameras, dict):
-        normalized = {}
-        for k, v in transforms_cameras.items():
-            try:
-                int_key = int(k)
-                if int_key in normalized and isinstance(k, str):
-                    normalized[int_key] = v
-                elif int_key not in normalized:
-                    normalized[int_key] = v
-            except (ValueError, TypeError):
-                normalized[k] = v
-        cfg.data["transforms"]["cameras"] = normalized
-
-    # Handle camera_numbers based on camera_count changes
-    new_camera_count = cfg.data["paths"].get("camera_count", 1)
-
-    if new_camera_count != old_camera_count:
-        # Camera count changed
-        if not camera_numbers_provided:
-            # Only reset to default if user didn't explicitly provide camera_numbers
-            cfg.data["paths"]["camera_numbers"] = list(range(1, new_camera_count + 1))
-        else:
-            # User provided camera_numbers with new camera_count, just validate them
-            camera_numbers = cfg.data["paths"].get("camera_numbers", [])
-            valid_numbers = [n for n in camera_numbers if 1 <= n <= new_camera_count]
-            if not valid_numbers:
-                # If none are valid, use full range
-                valid_numbers = list(range(1, new_camera_count + 1))
-            cfg.data["paths"]["camera_numbers"] = valid_numbers
-    else:
-        # Camera count unchanged - validate existing camera_numbers
-        camera_numbers = cfg.data["paths"].get("camera_numbers", [])
-        valid_numbers = [n for n in camera_numbers if 1 <= n <= new_camera_count]
-        if not valid_numbers:
-            valid_numbers = list(range(1, new_camera_count + 1))
-        cfg.data["paths"]["camera_numbers"] = valid_numbers
+    merged = copy.deepcopy(cfg.data)
+    recursive_update(merged, data)
+    for section, passes in _REPLACED_INFILL_PASSES.items():
+        posted = data.get(section)
+        if not isinstance(posted, dict):
+            continue
+        for pass_name in passes:
+            if pass_name in posted:
+                merged[section][pass_name] = copy.deepcopy(posted[pass_name])
+    document = _normalised_change(merged)
 
     # Camera-subfolder invariant: a single-camera setup resolves images at the
     # source root, and a multi-camera setup has at most one subfolder entry per
     # camera. Stale entries from a previous session must not survive a count
     # change, so prune on every persist.
-    subfolders = cfg.data["paths"].get("camera_subfolders", [])
-    pruned = [] if new_camera_count == 1 else subfolders[:new_camera_count]
+    camera_count = document["paths"]["camera_count"]
+    subfolders = document["paths"]["camera_subfolders"]
+    pruned = [] if camera_count == 1 else subfolders[:camera_count]
     if pruned != subfolders:
         logger.info(
             f"Pruned camera_subfolders {subfolders!r} -> {pruned!r} "
-            f"for camera_count={new_camera_count}"
+            f"for camera_count={camera_count}"
         )
-    cfg.data["paths"]["camera_subfolders"] = pruned
+    document["paths"]["camera_subfolders"] = pruned
 
-    # cfg.save() (not a raw yaml.dump) so _normalize_calibration_block strips the
-    # calibration block to its pointer keys on every GUI-driven persist.
+    # Check if paths or image format are changing (these affect cache validity)
+    paths_changing = "paths" in data and (
+        "source_paths" in data["paths"] or "base_paths" in data["paths"]
+    )
+    format_changing = "images" in data and "image_format" in data["images"]
+
+    # Check if filters are changing (affects processed cache only)
+    filters_changing = "filters" in data
+
+    # Thread-safe cache clearing
+    if paths_changing or format_changing:
+        logger.info("Clearing all image caches due to config change (paths or format)")
+        with cache_lock:
+            raw_image_cache.clear()
+            FRAME_1_KEYS.clear()
+        processed_store["processed"] = {}
+    elif filters_changing:
+        logger.info("Clearing processed image cache due to filter change")
+        processed_store["processed"] = {}
+
+    cfg.data = document
     cfg.save()
     reload_config()
-
-    # Inject computed image properties into response so frontend stays in sync.
-    # A paths change (source, cameras) re-pairs a .pivraw run too, so it carries
-    # the pair status even when no images key was posted: the GUI must never
-    # keep the count, or the refusal, of the previous source.
-    cfg = get_config()
-    if "images" in data or "paths" in data:
-        data.setdefault("images", {}).update(_frame_pair_counts(cfg))
-
-    # Echo server-reconciled camera state so the frontend context tracks the
-    # persisted config (camera_numbers/camera_subfolders may differ from what
-    # the client sent after reconciliation above). Gated on "paths" in data
-    # because callers that sent no paths keys don't merge updated.paths.
-    if "paths" in data:
-        data["paths"]["camera_count"] = cfg.camera_count
-        data["paths"]["camera_numbers"] = cfg.data["paths"].get("camera_numbers", [])
-        data["paths"]["camera_subfolders"] = cfg.camera_subfolders
-
-    # Echo the PERSISTED calibration block, not the request's: save() strips
-    # non-pointer keys, and echoing a stripped key back as "updated" would tell
-    # the client it was persisted when it was dropped.
-    if "calibration" in data:
-        data["calibration"] = cfg.data.get("calibration", {})
-
-    return jsonify({"status": "success", "updated": data})
+    return data
 
 
 @api_bp.route("/run_piv", methods=["POST"])
@@ -1765,8 +1876,18 @@ def run_piv():
         "source_path_idx": 0,    // Index of source path (legacy, use active_paths)
         "base_path_idx": 0,      // Index of base path (legacy, use active_paths)
         "active_paths": [0, 1],  // List of path indices to process (optional)
-        "mode": "instantaneous"  // PIV mode: "instantaneous" or "ensemble"
+        "mode": "instantaneous", // PIV mode: "instantaneous" or "ensemble"
+        "allow_code_change": false  // ensemble resume: join passes computed
+                                    // by other code (optional)
     }
+
+    An ensemble resume whose saved passes came from other code (another
+    PIVTOOLs version, or another git commit of the checkout), without
+    ``allow_code_change``, starts nothing and answers 409 with
+    ``{"status": "code_version_changed", "error": <message>, "old": <code>,
+    "new": <code>}``, each code shown as ``0.7.0 (a1b2c3d)`` (version and short
+    commit) or ``0.7.0`` (no checkout): the GUI asks whether to continue and
+    re-sends the request with ``allow_code_change: true``.
     """
     data = request.get_json() or {}
 
@@ -1776,11 +1897,41 @@ def run_piv():
     base_path_idx = data.get("base_path_idx", 0)
     active_paths = data.get("active_paths")  # List of path indices to process
     mode = data.get("mode", "instantaneous")  # PIV mode: instantaneous or ensemble
+    allow_code_change = data.get("allow_code_change", False)
+    if not isinstance(allow_code_change, bool):
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": (
+                        "allow_code_change must be true or false, got "
+                        f"{allow_code_change!r}"
+                    ),
+                }
+            ),
+            400,
+        )
 
-    # The selection and pairing (PAIR_COUNT_ERRORS) and masks (MaskError) are
-    # checked before any job starts; each is a 400 with its message
-    # (errors.py), so the null pair count /config reports can never launch one.
-    require_piv_job_inputs(get_config(), active_paths)
+    # The PIV mode (ProcessingOptionError), the selection and pairing
+    # (PAIR_COUNT_ERRORS), masks (MaskError) and an ensemble resume's output
+    # folders (RunRefused) are checked before any job starts; each is a 400 with
+    # its message (errors.py), so the null pair count /config reports can never
+    # launch one. A resume refused only for a code
+    # change is the 409 the GUI asks "Continue?" about.
+    try:
+        require_piv_job_inputs(get_config(), active_paths, mode, allow_code_change)
+    except CodeVersionChanged as exc:
+        return (
+            jsonify(
+                {
+                    "status": "code_version_changed",
+                    "error": str(exc),
+                    "old": exc.old,
+                    "new": exc.new,
+                }
+            ),
+            409,
+        )
 
     # Get the runner and start the job
     runner = get_runner()
@@ -1790,9 +1941,12 @@ def run_piv():
         base_path_idx=base_path_idx,
         active_paths=active_paths,
         mode=mode,
+        allow_code_change=allow_code_change,
     )
 
-    return jsonify(result), 200 if result.get("status") == "started" else 500
+    # "busy": another PIV job is still running, so this one was not started.
+    status_code = {"started": 200, "busy": 409}.get(result.get("status"), 500)
+    return jsonify(result), status_code
 
 
 @api_bp.route("/piv_status", methods=["GET"])
@@ -1948,69 +2102,87 @@ def get_piv_logs():
         return jsonify({"error": f"Failed to read log file: {str(e)}"}), 500
 
 
-def get_ensemble_progress_from_logs(job_id: str, cfg) -> dict:
-    """Parse logs to determine ensemble progress."""
-    import re
+def _unit_states(cfg, active_paths: list, type_name: str) -> list:
+    """The run-manifest state of every (dataset, camera) unit of a job.
 
-    runner = get_runner()
-    status = runner.get_job_status(job_id)
+    In processing order: datasets in ``active_paths`` order and cameras within
+    each, as ``instantaneous.main`` and ``ensemble.main`` run them. ``status`` is
+    None for a unit whose folder holds no manifest (not started yet), otherwise
+    ``running``, ``complete`` or ``failed``; ``error`` is the failed unit's error
+    line; ``passes_completed`` is the saved ensemble passes (None for
+    instantaneous).
 
-    if not status:
-        return {"percent": 0, "error": "Job not found", "running": False}
+    Raises:
+        ManifestError: a unit's manifest is damaged (a 400 with its message).
+    """
+    states = []
+    for path_idx in active_paths:
+        for camera in cfg.camera_numbers:
+            # The writer's own folder derivation (the run plans its units with it).
+            data_dir = get_output_path(
+                cfg,
+                camera,
+                create=False,
+                use_uncalibrated=True,
+                piv_type=type_name,
+                base_path_idx=path_idx,
+            )
+            manifest_path = data_dir / MANIFEST_NAME
+            manifest = read_manifest(manifest_path) if manifest_path.exists() else None
+            states.append(
+                {
+                    "path_idx": path_idx,
+                    "camera": camera,
+                    "status": manifest["status"] if manifest else None,
+                    "error": manifest["error"] if manifest else None,
+                    "passes_completed": (
+                        manifest["passes_completed"] if manifest else None
+                    ),
+                }
+            )
+    return states
 
-    # Read the full log file for parsing
-    log_file = Path(status.get("log_file", ""))
-    log_text = ""
-    if log_file.exists():
-        # Realistic cause: the log was removed between exists() and open(). Python
-        # opens with read sharing on Windows, so a running job's log stays readable.
-        # Progress then reads as not started, the same as before the log exists.
-        try:
-            with open(log_file, "r", encoding="utf-8", errors="replace") as f:
-                log_text = f.read()
-        except OSError:
-            pass
 
-    # Parse pass progress: "======== PASS 2/4 ========"
-    pass_matches = re.findall(r"PASS (\d+)/(\d+)", log_text)
-    current_pass = 1
-    total_passes = cfg.ensemble_num_passes or 1
+def _ensemble_progress(cfg, active_paths: list) -> dict:
+    """Ensemble run progress from the units' run manifests, counted in passes.
 
-    if pass_matches:
-        # Get the last match (most recent pass)
-        current_pass = int(pass_matches[-1][0])
-        total_passes = int(pass_matches[-1][1])
-
-    # Parse batch progress within pass: "[Pass 2, Batch 5/10]" or similar patterns
-    batch_matches = re.findall(r"\[Pass \d+,?\s*Batch (\d+)/(\d+)\]", log_text)
-    current_batch = 0
-    total_batches = 1
-
-    if batch_matches:
-        # Get the last batch match
-        current_batch = int(batch_matches[-1][0])
-        total_batches = int(batch_matches[-1][1])
-
-    # Calculate overall progress
-    # Each completed pass counts 100, the current pass adds its batch fraction,
-    # and the sum is divided by the total number of passes.
-    pass_progress = (current_batch / total_batches) * 100 if total_batches > 0 else 0
-    overall_progress = ((current_pass - 1) * 100 + pass_progress) / total_passes
-
-    # Check if complete
-    is_running = status.get("running", True)
-    return_code = status.get("return_code")
-    if not is_running and return_code == 0:
-        overall_progress = 100
-
+    A complete unit counts all its passes, any other unit the passes its manifest
+    says are saved. The unit in flight is the first one neither complete nor
+    failed, so a failed dataset does not pin the position.
+    """
+    units = _unit_states(cfg, active_paths, "ensemble")
+    total_passes = cfg.ensemble_num_passes
+    done = sum(
+        total_passes if u["status"] == STATUS_COMPLETE else (u["passes_completed"] or 0)
+        for u in units
+    )
+    capacity = total_passes * len(units)
+    current = next(
+        (u for u in units if u["status"] not in (STATUS_COMPLETE, STATUS_FAILED)), None
+    )
+    datasets_complete = sum(
+        all(u["status"] == STATUS_COMPLETE for u in units if u["path_idx"] == p)
+        for p in active_paths
+    )
+    current_idx = current["path_idx"] if current else None
     return {
-        "percent": int(overall_progress),
+        "percent": int(100 * done / capacity) if capacity else 0,
         "mode": "ensemble",
-        "current_pass": current_pass,
+        "current_pass": (
+            min((current["passes_completed"] or 0) + 1, total_passes)
+            if current
+            else None
+        ),
         "total_passes": total_passes,
-        "current_batch": current_batch,
-        "total_batches": total_batches,
-        "running": is_running,
+        # Dataset units -- not frames, not cameras.
+        "processed": datasets_complete,
+        "total": len(active_paths),
+        "current_dataset_idx": current_idx,
+        "current_dataset_label": (
+            Path(cfg.base_paths[current_idx]).name if current else None
+        ),
+        "dataset_number": (active_paths.index(current_idx) + 1 if current else None),
+        "units": units,
     }
 
 
@@ -2077,12 +2249,15 @@ def _scan_dataset_progress(
     type_name,
     expected_names,
     per_dataset_expected,
+    ended_paths,
 ):
     """Count results across every selected dataset and find the one in flight.
 
     Datasets are processed sequentially in the order given -- ``instantaneous.py``
-    iterates ``config.active_paths`` -- so the first dataset that is not yet complete
-    is the one currently being written.
+    iterates ``config.active_paths`` -- so the first dataset that is neither complete
+    nor ended is the one currently being written. A dataset whose units all ended
+    (complete or failed, by their run manifests) is passed over: a failed dataset
+    keeps its partial file count, and the run has moved on to the next one.
 
     Parameters
     ----------
@@ -2100,6 +2275,8 @@ def _scan_dataset_progress(
         Result file names the run is expected to produce.
     per_dataset_expected : int
         ``num_pairs * len(camera_numbers)`` -- files expected for one whole dataset.
+    ended_paths : set of int
+        Base-path indices whose every unit's manifest says complete or failed.
 
     Returns
     -------
@@ -2129,7 +2306,7 @@ def _scan_dataset_progress(
         total_found += found_here
         if found_here >= per_dataset_expected:
             datasets_complete += 1
-        elif current_idx is None:
+        elif current_idx is None and path_idx not in ended_paths:
             current_idx = path_idx
             current_position = position
 
@@ -2149,14 +2326,6 @@ def get_uncalibrated_count():
     type_name = request.args.get("type", default="instantaneous")
     job_id = request.args.get("job_id")
 
-    # Ensemble reports progress by scraping the job log rather than counting files.
-    is_ensemble = cfg.data.get("processing", {}).get("ensemble", False)
-    if is_ensemble and job_id:
-        progress_data = get_ensemble_progress_from_logs(job_id, cfg)
-        return jsonify(progress_data)
-
-    base_paths = cfg.base_paths
-
     # active_paths is required: defaulting to dataset 0 is what pinned the progress
     # bar at 100% for the rest of a multi-dataset run. It is resolved as the job
     # resolves it, so an empty, non-integer or out-of-range selection is an
@@ -2164,6 +2333,14 @@ def get_uncalibrated_count():
     active_paths = job_paths(
         cfg, _query_selection(request.args.get("active_paths", ""))
     )
+
+    # Ensemble writes one result per unit, so its progress is the passes the units'
+    # run manifests say are saved, not a file count.
+    is_ensemble = cfg.data["processing"]["ensemble"]
+    if is_ensemble and job_id:
+        return jsonify(_ensemble_progress(cfg, active_paths))
+
+    base_paths = cfg.base_paths
 
     # Camera is part of the key because `files` is camera-specific.
     cache_key = (tuple(active_paths), type_name, cam)
@@ -2182,6 +2359,16 @@ def get_uncalibrated_count():
     vector_fmt = cfg.vector_format
     expected_names = {vector_fmt % i for i in range(1, num_pairs + 1)}
 
+    units = _unit_states(cfg, active_paths, type_name)
+    ended_paths = {
+        p
+        for p in active_paths
+        if all(
+            u["status"] in (STATUS_COMPLETE, STATUS_FAILED)
+            for u in units
+            if u["path_idx"] == p
+        )
+    }
     total_found_files, datasets_complete, current_idx, current_position = (
         _scan_dataset_progress(
             base_paths,
@@ -2191,6 +2378,7 @@ def get_uncalibrated_count():
             type_name,
             expected_names,
             per_dataset_expected,
+            ended_paths,
         )
     )
 
@@ -2227,6 +2415,7 @@ def get_uncalibrated_count():
         "dataset_number": current_position,
         "cameras": camera_numbers,
         "files": files,
+        "units": units,
     }
 
     # Cache the result
@@ -2303,9 +2492,15 @@ def check_output_exists():
 
 @api_bp.route("/clear_output", methods=["POST"])
 def clear_output():
-    """Clear output data for given paths/cameras."""
-    import shutil
+    """Clear output data for given paths/cameras.
 
+    Clears through ``run_manifest.clear_run_output``, the function behind the CLI
+    ``--overwrite``, so both empty a folder the same way (and both refuse a folder
+    a live run is writing). Every requested camera must be one of the config's
+    cameras (400 otherwise, before anything is deleted). Answers 200 when every
+    folder was cleared and 500 with ``status: "failed"`` and the errors when any
+    clear failed.
+    """
     data = request.get_json() or {}
     active_paths = data.get("active_paths", [])
     camera_numbers = data.get("camera_numbers", [])
@@ -2326,10 +2521,33 @@ def clear_output():
     if active_paths:
         active_paths = job_paths(cfg, active_paths)
 
+    # A camera is part of the folder path, so a value that is not one of the
+    # config's cameras (or not a camera number at all) is refused up front.
+    cameras = []
+    for raw in camera_numbers:
+        try:
+            cam = camera_number(raw)
+        except (TypeError, ValueError):
+            cam = None
+        if cam is None or cam not in cfg.camera_numbers:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": (
+                            f"camera {raw!r} is not one of this config's cameras "
+                            f"{cfg.camera_numbers}; nothing was cleared"
+                        ),
+                    }
+                ),
+                400,
+            )
+        cameras.append(cam)
+
     for path_idx in active_paths:
         base = cfg.base_paths[path_idx]
 
-        for cam_num in camera_numbers:
+        for cam_num in cameras:
             for type_name in types_to_clear:
                 try:
                     # Clear the uncalibrated tree that the PIV run writes to,
@@ -2342,9 +2560,7 @@ def clear_output():
                         use_uncalibrated=True,
                     )
                     data_dir = paths["data_dir"]
-                    if data_dir.exists():
-                        shutil.rmtree(data_dir)
-                        data_dir.mkdir(parents=True, exist_ok=True)
+                    if clear_run_output(data_dir):
                         cleared.append(str(data_dir))
                         logger.info(f"Cleared output directory: {data_dir}")
                 except Exception as e:
@@ -2353,13 +2569,20 @@ def clear_output():
                     )
                     logger.error(f"Error clearing output: {e}")
 
-    return jsonify(
-        {
-            "status": "cleared" if not errors else "partial",
-            "directories": cleared,
-            "errors": errors,
-        }
-    )
+    if errors:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "status": "failed",
+                    "error": "; ".join(errors),
+                    "directories": cleared,
+                    "errors": errors,
+                }
+            ),
+            500,
+        )
+    return jsonify({"status": "cleared", "directories": cleared, "errors": []})
 
 
 @api_bp.route("/memory_check", methods=["GET"])
@@ -2394,13 +2617,12 @@ def system_info():
         version = "unknown"
 
     # Dask config
+    processing = cfg.data["processing"]
     dask_info = {
-        "workers_per_node": cfg.data.get("processing", {}).get(
-            "dask_workers_per_node", 1
-        ),
-        "memory_limit": cfg.data.get("processing", {}).get("dask_memory_limit", "12GB"),
-        "backend": cfg.data.get("processing", {}).get("backend", "cpu"),
-        "omp_threads": cfg.data.get("processing", {}).get("omp_threads", 1),
+        "workers_per_node": processing["dask_workers_per_node"],
+        "memory_limit": processing["dask_memory_limit"],
+        "backend": processing["backend"],
+        "omp_threads": processing["omp_threads"],
     }
 
     # C library availability
@@ -2458,28 +2680,74 @@ def ensure_config_exists():
     create_default_config(config_path)
 
 
-def main():
-    """Run the PIVTOOLs GUI"""
+# The GUI server's port, and where it listens. By default only this machine can
+# open the GUI: a listener on every interface raises the Windows Firewall prompt
+# and opens the GUI (no login, a folder picker over this machine's folders) to
+# the whole network. ``--network`` is for running the GUI on a laptop against a
+# processing machine; that machine then needs Python allowed through its firewall.
+GUI_PORT = 5000
+LOCAL_HOST = "127.0.0.1"
+NETWORK_HOST = "0.0.0.0"
+
+
+def _network_addresses() -> str:
+    """This machine's name and IPv4 addresses, for a laptop's browser to open."""
+    name = socket.gethostname()
+    try:
+        addresses = [
+            a for a in socket.gethostbyname_ex(name)[2] if not a.startswith("127.")
+        ]
+    except OSError as exc:
+        return f"http://{name}:{GUI_PORT} (its addresses could not be listed: {exc})"
+    urls = [f"http://{name}:{GUI_PORT}"] + [f"http://{a}:{GUI_PORT}" for a in addresses]
+    return " or ".join(urls)
+
+
+def main(argv: Optional[list] = None) -> None:
+    """Run the PIVTOOLs GUI: on this machine only, or with ``--network`` for others."""
+    parser = argparse.ArgumentParser(
+        prog="pivtools-gui", description="Run the PIVTOOLs GUI."
+    )
+    parser.add_argument(
+        "--network",
+        action="store_true",
+        help=(
+            "let other machines on the network open the GUI (for a laptop using "
+            "this machine for processing). Anyone who can reach this machine can "
+            "then use the GUI, and Windows asks once to allow Python through "
+            "its firewall."
+        ),
+    )
+    args = parser.parse_args(argv)
+
     # Suppress Werkzeug startup logs (uses standard logging, not loguru)
     import logging
 
     logging.getLogger("werkzeug").setLevel(logging.ERROR)
 
-    # Ensure config.yaml exists before starting, then apply its log level —
-    # the import-time configure_logging() call is a no-op on a fresh workspace.
+    # Ensure config.yaml exists before starting, then apply its log level.
     ensure_config_exists()
     configure_logging()
 
+    local_url = f"http://localhost:{GUI_PORT}"
     print("Starting PIVTOOLs GUI...")
-    print("Open your browser to http://localhost:5000")
+    print(f"Open your browser to {local_url}")
+    if args.network:
+        print(f"From another machine, open {_network_addresses()}")
+        print(
+            "The GUI has no login: anyone on this network who can reach this "
+            "machine can use it."
+        )
 
     # Automatically open browser after a short delay
     def open_browser():
-        webbrowser.open("http://localhost:5000")
+        webbrowser.open(local_url)
 
     threading.Thread(target=open_browser, daemon=True).start()
 
-    app.run(host="0.0.0.0", port=5000, debug=False)
+    app.run(
+        host=NETWORK_HOST if args.network else LOCAL_HOST, port=GUI_PORT, debug=False
+    )
 
 
 if __name__ == "__main__":

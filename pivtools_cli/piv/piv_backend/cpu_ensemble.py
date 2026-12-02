@@ -13,7 +13,6 @@ import ctypes
 import logging
 import os
 import time
-import traceback
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from typing import List, Optional
@@ -22,13 +21,46 @@ import cv2
 import numpy as np
 from scipy.ndimage import gaussian_filter
 
-from pivtools_cli.piv.piv_backend.base import CrossCorrelator
+from pivtools_cli.piv.piv_backend.base import CrossCorrelator, pass_vector_mask
+from pivtools_cli.piv.piv_backend.c_error_codes import (
+    describe_c_error,
+    require_c_success,
+)
 from pivtools_cli.piv.piv_backend.lib_guard import require_cpu_supported
-from pivtools_core.config import Config
+from pivtools_cli.piv.piv_backend.no_data import require_finite_frames, write_no_data
+from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
+from pivtools_core.config import Config, warp_kernel_mode
+from pivtools_core.run_errors import EnsembleCorrelationError
 from pivtools_core.window_utils import (
     compute_window_centers,
     compute_window_centers_single_mode,
 )
+
+
+def _require_predictor(pass_idx: int, predictor_field: Optional[np.ndarray]) -> None:
+    """Raise when a later pass has no predictor to warp its images by.
+
+    Pass 1 correlates unwarped images; every later pass warps both frames by the
+    previous pass's field, and correlating them unwarped would report residuals
+    of an unwarped pass as a warped result.
+    """
+    if pass_idx > 0 and predictor_field is None:
+        raise ValueError(
+            f"Pass {pass_idx + 1}: no predictor from pass {pass_idx}; a later "
+            "pass warps its images by the previous pass's field and cannot run "
+            "unwarped"
+        )
+
+
+def _sum_with_data(frames: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Per-pixel sum of (N, H, W) frames over the frames with data, and that count.
+
+    A pixel is NaN in a frame where it has no data (outside the frame after the
+    warp, or under the mask); the mean image is the sum over the count.
+    """
+    has_data = ~np.isnan(frames)
+    total = np.where(has_data, frames, np.float32(0.0)).sum(axis=0, dtype=np.float32)
+    return total, has_data.sum(axis=0, dtype=np.int32)
 
 
 class EnsembleCorrelatorCPU(CrossCorrelator):
@@ -53,6 +85,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         precomputed_cache: Optional[dict] = None,
         vector_masks: Optional[List[np.ndarray]] = None,
         active_pass_idx: Optional[int] = None,
+        pixel_valid: Optional[np.ndarray] = None,
     ) -> None:
         """Build the ensemble correlator for one camera's image shape.
 
@@ -63,9 +96,17 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             built on the client for one camera; carries that camera's shape.
         :param vector_masks: Pre-computed vector masks for each pass
         :param active_pass_idx: If set, only allocate buffers for this pass
+        :param pixel_valid: (H, W) bool map of pixels with data
+            (``no_data.pixel_validity_map``), or None without a pixel mask. Pixels
+            without data are NaN in the frames this correlator warps and
+            correlates; the C correlator leaves them out of both windows.
         """
         super().__init__()
         self._require_one_shape_source(camera, precomputed_cache)
+        # Image-warp interp_mode; an unknown kernel name raises here, before any pair.
+        self._fused_interp_mode = warp_kernel_mode(
+            config.ensemble_image_warp_interpolation
+        )
 
         # Store config for interpolation settings
         self.config = config
@@ -78,35 +119,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         # Use the cached class attributes
         self.lib = EnsembleCorrelatorCPU._lib_corr
         self._fw_lib = EnsembleCorrelatorCPU._lib_fw
-        self.lib.bulkxcorr2d.restype = ctypes.c_ubyte
-        self.lib.bulkxcorr2d.argtypes = [
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            ctypes.c_bool,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkRatio (2026-07-13; zeros on the ensemble path)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-        ]
-
         # New ensemble accumulation function (Option C: window-parallel)
         self.lib.bulkxcorr2d_accumulate.restype = ctypes.c_ubyte
         self.lib.bulkxcorr2d_accumulate.argtypes = [
@@ -236,6 +248,12 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
 
         # Initialize vector masks
         self.vector_masks = vector_masks if vector_masks is not None else []
+        if pixel_valid is not None and pixel_valid.shape != (self.H, self.W):
+            raise ValueError(
+                f"the pixel validity map is {pixel_valid.shape} but the camera's "
+                f"images are {(self.H, self.W)}"
+            )
+        self.pixel_valid = pixel_valid
 
         # Pre-allocate correlation plane buffers (reused across batches).
         # When active_pass_idx is set, only allocate for that single pass —
@@ -266,11 +284,11 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             )
 
         # Disable OpenCV's internal threading — we manage parallelism ourselves
-        # via the thread pool below. Without this, each cv2.remap spawns its own
-        # threads, causing N_pool × N_opencv contention.
+        # (thread pool below, OpenMP in the C libraries); OpenCV threads on top
+        # would cause N_pool × N_opencv contention.
         cv2.setNumThreads(1)
 
-        # Reusable thread pool for GIL-releasing operations (cv2.remap).
+        # Reusable thread pool for GIL-releasing operations.
         # Sized to omp_threads — safe because the pool is idle while
         # bulkxcorr2d_accumulate runs (OpenMP) and vice versa.
         self._n_threads = max(1, int(config.omp_threads))
@@ -370,35 +388,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             ctypes.c_int,  # round_shifts
         ]
 
-        cls._lib_corr.bulkxcorr2d.restype = ctypes.c_ubyte
-        cls._lib_corr.bulkxcorr2d.argtypes = [
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,  # N_images (2026-07-13: was MISSING here — this
-            # binding was latent/dead but would have crashed if exercised)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            ctypes.c_bool,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.int32, flags="C_CONTIGUOUS"),
-            ctypes.c_int,
-            ctypes.c_int,
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-            np.ctypeslib.ndpointer(
-                dtype=np.float32, flags="C_CONTIGUOUS"
-            ),  # fPkRatio (2026-07-13)
-            np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS"),
-        ]
-
         # New ensemble accumulation function (Option C: window-parallel)
         cls._lib_corr.bulkxcorr2d_accumulate.restype = ctypes.c_ubyte
         cls._lib_corr.bulkxcorr2d_accumulate.argtypes = [
@@ -425,87 +414,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 dtype=np.float32, flags="C_CONTIGUOUS"
             ),  # fCorrelPlane_Sum (output)
         ]
-
-    def _run_correlation_kernel(
-        self, img1, img2, weight1, weight2, b_mask, common_args
-    ):
-        """
-        Wraps the heavy C arguments for bulkxcorr2d calls.
-
-        Parameters
-        ----------
-        img1 : np.ndarray
-            First image
-        img2 : np.ndarray
-            Second image
-        weight1 : np.ndarray
-            Weight for first image
-        weight2 : np.ndarray
-            Weight for second image
-        b_mask : np.ndarray
-            Mask array
-        common_args : tuple
-            Common arguments: (image_size, wx, wy, n_win, w_size, n_peaks,
-                             i_peak, pk_x, pk_y, pk_h, sx, sy, sxy, out_plane)
-
-        Returns
-        -------
-        tuple
-            (error_code, out_plane)
-        """
-        # Unpack common args
-        (
-            N,
-            img_size,
-            wx,
-            wy,
-            n_win,
-            w_size,
-            n_peaks,
-            i_peak,
-            pk_x,
-            pk_y,
-            pk_h,
-            sx,
-            sy,
-            sxy,
-            out_plane,
-        ) = common_args
-
-        # Clear output plane before use
-        out_plane.fill(0)
-
-        # Scratch for the fPkRatio output (2026-07-13): the ensemble path
-        # (bEnsemble=True) never writes it — discarded.
-        pk_ratio_scratch = np.zeros(
-            (int(N), int(n_win[0]), int(n_win[1])), dtype=np.float32
-        )
-
-        err = self.lib.bulkxcorr2d(
-            np.ascontiguousarray(img1),
-            np.ascontiguousarray(img2),
-            b_mask,
-            img_size,
-            N,
-            wx,
-            wy,
-            n_win,
-            weight1,
-            True,  # b_ensemble
-            weight2,
-            w_size,
-            n_peaks,
-            i_peak,
-            pk_x,
-            pk_y,
-            pk_h,
-            sx,
-            sy,
-            sxy,
-            pk_ratio_scratch,
-            out_plane,
-        )
-        return err, out_plane
 
     def _run_correlation_accumulate(
         self,
@@ -686,7 +594,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             window_type=config.ensemble_window_type,
             compute_window_fn=self._compute_window_centres_ensemble,
             first_pass_ksize=(1, 1),  # Ensemble uses (1, 1) for first pass
-            predictor_boundary_conditions=config.ensemble_predictor_boundary_conditions,
         )
 
     def _compute_window_centres_ensemble(
@@ -781,7 +688,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         self.win_weights_B = cache.get("win_weights_B", [])
         self.window_sizes_for_corr = cache.get("window_sizes_for_corr", [])
         self.padding_per_pass = cache.get("padding_per_pass", [])
-        self.predictor_bcs = cache["predictor_bcs"]
 
     def get_cache_data(self) -> dict:
         """Extract cache data for sharing across workers."""
@@ -806,7 +712,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             "win_weights_B": self.win_weights_B,
             "window_sizes_for_corr": self.window_sizes_for_corr,
             "padding_per_pass": self.padding_per_pass,
-            "predictor_bcs": self.predictor_bcs,
         }
 
     def correlate_batch(
@@ -894,6 +799,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         is_single_mode = runtype == "single"
 
         self._require_frame_shape(images)
+        _require_predictor(pass_idx, predictor_field)
         N, _, H, W = images.shape
 
         # Reuse pre-allocated correlation buffers
@@ -910,39 +816,28 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         # Store smoothed predictor (will be set during warping if pass > 0)
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Process each image batch
         try:
-            image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-            image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+            image_a_stack, image_b_stack = self._frames(images)
 
             # Warp images if predictor field is provided (pass > 0)
             with self._profile_section(pass_idx, "predictor_corrector"):
                 if pass_idx > 0:
-                    if predictor_field is None:
-                        logging.warning(
-                            f"Pass {pass_idx + 1}: predictor_field is None! "
-                            f"Cannot perform image warping. Correlating unwarped images."
-                        )
-                    else:
-                        delta_ab_pred = self._get_im_mesh(pass_idx, predictor_field)
-                        smoothed_predictor = delta_ab_pred
-                        logging.debug(
-                            f"Pass {pass_idx + 1}: Got smoothed predictor field "
-                            f"(shape: {delta_ab_pred.shape})"
-                        )
+                    delta_ab_pred = self._get_im_mesh(pass_idx, predictor_field)
+                    smoothed_predictor = delta_ab_pred
+                    logging.debug(
+                        f"Pass {pass_idx + 1}: Got smoothed predictor field "
+                        f"(shape: {delta_ab_pred.shape})"
+                    )
 
-                        # Apply vector mask to zero out masked vectors
-                        if vector_mask is not None:
-                            smoothed_predictor[vector_mask] = 0
+                    # Apply vector mask to zero out masked vectors
+                    if vector_mask is not None:
+                        smoothed_predictor[vector_mask] = 0
 
                 with self._profile_section(pass_idx, "pc_fused_warp"):
-                    if predictor_field is not None and pass_idx > 0:
+                    if pass_idx > 0:
                         images_a_prime, images_b_prime = self._fused_warp_batch(
                             image_a_stack, image_b_stack
                         )
@@ -954,8 +849,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             # Compute warp sums BEFORE padding (for accumulation in original image space)
             # This ensures warp sums have shape (H, W) not (H_padded, W_padded)
             with self._profile_section(pass_idx, "warp_sum"):
-                warp_A_sum = images_a_prime.sum(axis=0)
-                warp_B_sum = images_b_prime.sum(axis=0)
+                warp_A_sum, warp_A_count = _sum_with_data(images_a_prime)
+                warp_B_sum, warp_B_count = _sum_with_data(images_b_prime)
             logging.debug(
                 f"Pass {pass_idx}: warp_A_sum shape {warp_A_sum.shape} (expected {H}x{W})"
             )
@@ -971,14 +866,14 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                         images_b_prime, win_size, sum_window, pad_value=0.0
                     )
 
-        except Exception as e:
-            logging.error("Error preprocessing image: %s", e)
-            traceback.print_exc()
+        except Exception as exc:
+            raise EnsembleCorrelationError(
+                f"Pass {pass_idx + 1}: ensemble preprocessing failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
 
+        corr_size = self.window_sizes_for_corr[pass_idx]
         try:
-            corr_size = self.window_sizes_for_corr[pass_idx]
-            total_windows * corr_size[0] * corr_size[1]
-
             # Use pre-allocated buffers (cleared above when clear_buffers=True)
 
             # Create mask for C library
@@ -1008,24 +903,17 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                     mean_subtract=config.ensemble_window_mean_in_correlator,
                     per_pair_norm=config.ensemble_per_pair_normalization,
                 )
+        except Exception as exc:
+            raise EnsembleCorrelationError(
+                f"Pass {pass_idx + 1}: ensemble correlation failed: "
+                f"{type(exc).__name__}: {exc}"
+            ) from exc
+        require_c_success(error_code, pass_idx, "fused triple correlation")
 
-            # Reshape to (windows, corr_h, corr_w) for downstream processing
-            correl_AA_sum = correl_AA_sum.reshape(
-                total_windows, corr_size[0], corr_size[1]
-            )
-            correl_AB_sum = correl_AB_sum.reshape(
-                total_windows, corr_size[0], corr_size[1]
-            )
-            correl_BB_sum = correl_BB_sum.reshape(
-                total_windows, corr_size[0], corr_size[1]
-            )
-
-            if error_code != 0:
-                logging.error(f"Fused triple correlation error code: {error_code}")
-
-        except Exception as e:
-            logging.error("Error in correlation: %s", e)
-            traceback.print_exc()
+        # Reshape to (windows, corr_h, corr_w) for downstream processing
+        correl_AA_sum = correl_AA_sum.reshape(total_windows, corr_size[0], corr_size[1])
+        correl_AB_sum = correl_AB_sum.reshape(total_windows, corr_size[0], corr_size[1])
+        correl_BB_sum = correl_BB_sum.reshape(total_windows, corr_size[0], corr_size[1])
 
         # Copy buffers before returning - required because pre-allocated buffers
         # may be reused by subsequent correlation tasks before Dask finishes
@@ -1038,6 +926,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                     "corr_AB_sum": correl_AB_sum.copy(),
                     "warp_A_sum": warp_A_sum.copy(),
                     "warp_B_sum": warp_B_sum.copy(),
+                    "warp_A_count": warp_A_count.copy(),
+                    "warp_B_count": warp_B_count.copy(),
                     "n_images": N,
                     "n_win_x": n_win_x,
                     "n_win_y": n_win_y,
@@ -1060,6 +950,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 result = {
                     "warp_A_sum": warp_A_sum,
                     "warp_B_sum": warp_B_sum,
+                    "warp_A_count": warp_A_count,
+                    "warp_B_count": warp_B_count,
                     "n_images": N,
                     "n_win_x": n_win_x,
                     "n_win_y": n_win_y,
@@ -1137,21 +1029,17 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             - smoothed_predictor: Smoothed predictor field (for pass > 0)
         """
         self._require_frame_shape(images)
+        _require_predictor(pass_idx, predictor_field)
         N, _, H, W = images.shape
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Extract A and B frames
-        image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-        image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+        image_a_stack, image_b_stack = self._frames(images)
 
-        # Warp images if predictor field is provided (pass > 0)
-        if pass_idx > 0 and predictor_field is not None:
+        # Warp images by the previous pass's predictor (pass > 0)
+        if pass_idx > 0:
             delta_ab_pred = self._get_im_mesh(pass_idx, predictor_field)
             smoothed_predictor = delta_ab_pred
             logging.debug(
@@ -1173,8 +1061,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             images_b_prime = image_b_stack
 
         # Compute warp sums
-        warp_A_sum = images_a_prime.sum(axis=0)
-        warp_B_sum = images_b_prime.sum(axis=0)
+        warp_A_sum, warp_A_count = _sum_with_data(images_a_prime)
+        warp_B_sum, warp_B_count = _sum_with_data(images_b_prime)
 
         logging.debug(
             f"Pass {pass_idx} [warp-only]: warp_A_sum shape {warp_A_sum.shape}, "
@@ -1184,6 +1072,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         return {
             "warp_A_sum": warp_A_sum.copy(),
             "warp_B_sum": warp_B_sum.copy(),
+            "warp_A_count": warp_A_count.copy(),
+            "warp_B_count": warp_B_count.copy(),
             "n_images": N,
             "smoothed_predictor": smoothed_predictor,
             "padded_predictor": self.delta_ab_old.copy() if pass_idx > 0 else None,
@@ -1256,21 +1146,17 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         is_single_mode = runtype == "single"
 
         self._require_frame_shape(images)
+        _require_predictor(pass_idx, predictor_field)
         N, _, H, W = images.shape
         smoothed_predictor = None
 
-        vector_mask = (
-            self.vector_masks[pass_idx]
-            if self.vector_masks and pass_idx < len(self.vector_masks)
-            else None
-        )
+        vector_mask = pass_vector_mask(self.vector_masks, pass_idx)
 
         # Extract and convert images
-        image_a_stack = images[:, 0, :, :].astype(np.float32, copy=False)
-        image_b_stack = images[:, 1, :, :].astype(np.float32, copy=False)
+        image_a_stack, image_b_stack = self._frames(images)
 
-        # Warp images if predictor field is provided (pass > 0)
-        if pass_idx > 0 and predictor_field is not None:
+        # Warp images by the previous pass's predictor (pass > 0)
+        if pass_idx > 0:
             delta_ab_pred = self._get_im_mesh(pass_idx, predictor_field)
             smoothed_predictor = delta_ab_pred
 
@@ -1361,8 +1247,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         correl_AB_sum = correl_AB_sum.reshape(total_windows, corr_size[0], corr_size[1])
         correl_BB_sum = correl_BB_sum.reshape(total_windows, corr_size[0], corr_size[1])
 
-        if error_code != 0:
-            logging.error(f"Fused triple correlation error code: {error_code}")
+        require_c_success(error_code, pass_idx, "fused triple correlation")
 
         # Return correlation sums only (no warp sums needed - mean already subtracted)
         return {
@@ -1381,66 +1266,21 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             "first_pair_B": images_b_prime[0].copy() if is_first_batch else None,
         }
 
-    def _set_lib_arguments_ensemble(
-        self, config: Config, win_size: list, pass_idx: int, N: int
-    ):
+    def _frames(self, images: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        """Frames A and B of an (N, 2, H, W) batch as float32 copies, no-data pixels NaN.
+
+        Always copies: the warp sums, the mean-image subtraction and the NaN under
+        the mask write into them, and the caller's batch may be held by its worker
+        for the next pass. A non-finite pixel in the batch is refused
+        (``require_finite_frames``) before the mask's NaN are written.
         """
-        Set up arguments for the cross-correlation library call.
-
-        For single mode, win_size_arr should be SumWindow (the actual correlation size),
-        not the small window size.
-        """
-        n_win_y = len(self.win_ctrs_y[pass_idx])
-        n_win_x = len(self.win_ctrs_x[pass_idx])
-        total_windows = n_win_y * n_win_x
-
-        # Use actual correlation size (SumWindow for single mode)
-        corr_size = self.window_sizes_for_corr[pass_idx]
-        win_size_arr = np.ascontiguousarray(np.array(corr_size, dtype=np.int32))
-        n_windows = np.ascontiguousarray(np.array([n_win_y, n_win_x], dtype=np.int32))
-
-        if self.vector_masks and pass_idx < len(self.vector_masks):
-            b_mask = np.ascontiguousarray(
-                self.vector_masks[pass_idx].astype(np.float32)
-            )
-        else:
-            b_mask = np.ascontiguousarray(
-                np.zeros((n_win_y, n_win_x), dtype=np.float32)
-            )
-
-        n_peaks = config.ensemble_num_peaks
-        i_peak_finder = config.ensemble_peak_finder
-        b_ensemble = True
-        correl_plane_out = np.ascontiguousarray(
-            np.zeros(N * total_windows * corr_size[0] * corr_size[1], dtype=np.float32)
-        )
-
-        # The six peak outputs share one 1-element buffer. The C library writes
-        # fPkLocX..fSxy only under ``if (!bEnsemble)``, and this call passes
-        # b_ensemble = True, so they are never written in ensemble mode.
-        pk_loc_x = pk_loc_y = pk_height = sx = sy = sxy = np.ascontiguousarray(
-            np.zeros((1,), dtype=np.float32)
-        )
-        point_spread_a = np.zeros_like(correl_plane_out)
-        point_spread_b = np.zeros_like(correl_plane_out)
-
-        return (
-            win_size_arr,
-            n_windows,
-            b_mask,
-            n_peaks,
-            i_peak_finder,
-            b_ensemble,
-            pk_loc_x,
-            pk_loc_y,
-            pk_height,
-            sx,
-            sy,
-            sxy,
-            correl_plane_out,
-            point_spread_a,
-            point_spread_b,
-        )
+        frames = [
+            np.array(images[:, channel, :, :], dtype=np.float32) for channel in (0, 1)
+        ]
+        require_finite_frames(*frames)
+        for stack in frames:
+            write_no_data(stack, self.pixel_valid)
+        return frames[0], frames[1]
 
     def _fused_warp_batch(self, images_a, images_b):
         """Warp N image pairs using fused C kernel with self.delta_ab_old (shared predictor).
@@ -1479,7 +1319,9 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             1 if self.config.ensemble_predictor_rounding else 0,  # round_shifts
         )
         if ret != 0:
-            raise RuntimeError(f"fused_symmetric_warp_batch failed (ret={ret})")
+            raise RuntimeError(
+                f"fused_symmetric_warp_batch failed: code {ret}: {describe_c_error(ret)}"
+            )
 
         return out_a, out_b
 
@@ -1494,8 +1336,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
         n_win_y = len(self.win_ctrs_y[pass_idx])
         n_win_x = len(self.win_ctrs_x[pass_idx])
 
-        if predictor_field is None or pass_idx == 0:
-            predictor_field = np.zeros((n_win_y, n_win_x, 2), dtype=np.float32)
+        _require_predictor(pass_idx, predictor_field)
 
         # Pad predictor field using PREVIOUS pass padding values.
         # The interpolation maps (cached_dense_maps, cached_predictor_maps)
@@ -1514,10 +1355,10 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 predictor_field.shape[0] != expected_y
                 or predictor_field.shape[1] != expected_x
             ):
-                logging.warning(
-                    f"Pass {pass_idx}: Predictor shape mismatch! "
-                    f"Got {predictor_field.shape[:2]}, expected ({expected_y}, {expected_x}). "
-                    f"This may cause edge artifacts."
+                raise ValueError(
+                    f"Pass {pass_idx + 1}: the predictor's grid is "
+                    f"{tuple(predictor_field.shape[:2])}, but pass {pass_idx}'s "
+                    f"window grid is ({expected_y}, {expected_x})"
                 )
 
             # DEBUG: Log predictor edge values BEFORE padding
@@ -1544,10 +1385,12 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 predictor_field.shape[0] != expected_padded_y
                 or predictor_field.shape[1] != expected_padded_x
             ):
-                logging.error(
-                    f"Pass {pass_idx}: CRITICAL - Padded predictor shape mismatch! "
-                    f"Got {predictor_field.shape[:2]}, expected ({expected_padded_y}, {expected_padded_x}). "
-                    f"Padding: pre=({pre_y},{pre_x}), post=({post_y},{post_x})"
+                raise ValueError(
+                    f"Pass {pass_idx + 1}: the padded predictor's grid is "
+                    f"{tuple(predictor_field.shape[:2])}, but pass {pass_idx}'s "
+                    f"padded interpolation grid is ({expected_padded_y}, "
+                    f"{expected_padded_x}) (padding pre=({pre_y}, {pre_x}), "
+                    f"post=({post_y}, {post_x}))"
                 )
 
             # DEBUG: Log predictor edge values AFTER padding
@@ -1560,12 +1403,6 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 f"center=({predictor_field[predictor_field.shape[0] // 2, predictor_field.shape[1] // 2, 0]:.4f}, "
                 f"{predictor_field[predictor_field.shape[0] // 2, predictor_field.shape[1] // 2, 1]:.4f})"
             )
-
-            # --- Apply predictor boundary conditions ---
-            if self.predictor_bcs:
-                self._apply_predictor_boundary_conditions(
-                    predictor_field, self.win_ctrs_y_all[prev_pass], pass_idx
-                )
 
         self.delta_ab_old = np.zeros_like(predictor_field).astype(np.float32)
         delta_ab_pred = np.zeros((n_win_y, n_win_x, 2), dtype=np.float32)
@@ -1615,9 +1452,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             )
 
         # Predictor-to-window remap stays in Python (small grid, needed for output);
-        # fixed at bicubic, matching instantaneous (cpu_instantaneous.py)
-        interp_flag = cv2.INTER_CUBIC
-
+        # Keys a = -0.5, the same kernel as the C upsampling and as instantaneous.
         with self._profile_section(pass_idx, "pc_predictor_remap"):
             map_x, map_y = self.cached_predictor_maps[pass_idx]
             if map_x is None or map_y is None:
@@ -1626,12 +1461,8 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 )
 
             for d in range(2):
-                delta_ab_pred[..., d] = cv2.remap(
-                    self.delta_ab_old[..., d],
-                    map_x,
-                    map_y,
-                    interp_flag,
-                    borderMode=cv2.BORDER_REPLICATE,
+                delta_ab_pred[..., d] = keys_remap(
+                    self.delta_ab_old[..., d], map_x, map_y
                 )
 
             # Predictor rounding: the recorded per-window predictor must match
@@ -1654,7 +1485,7 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
                 f"{delta_ab_pred[delta_ab_pred.shape[0] // 2, delta_ab_pred.shape[1] // 2, 1]:.4f})"
             )
 
-        # Store window centres and interp mode for _fused_warp_batch
+        # Store window centres for _fused_warp_batch
         if pass_idx > 0:
             prev_pass = pass_idx - 1
             self._fused_ctrs_y = np.ascontiguousarray(
@@ -1670,10 +1501,5 @@ class EnsembleCorrelatorCPU(CrossCorrelator):
             self._fused_ctrs_x = np.ascontiguousarray(
                 self.win_ctrs_x_all[0], dtype=np.float32
             )
-
-        image_interp = getattr(
-            self.config, "ensemble_image_warp_interpolation", "cubic"
-        )
-        self._fused_interp_mode = 0 if image_interp == "cubic" else 1
 
         return delta_ab_pred

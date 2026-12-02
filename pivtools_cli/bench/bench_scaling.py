@@ -305,6 +305,7 @@ def _run_sliding_window(
             scattered_config,
             scattered["cache"],
             scattered["masks"],
+            scattered["valid"],
             output_path,
             runs_0based,
             vector_format,
@@ -327,6 +328,7 @@ def _run_sliding_window(
                 scattered_config,
                 scattered["cache"],
                 scattered["masks"],
+                scattered["valid"],
                 output_path,
                 runs_0based,
                 vector_format,
@@ -410,10 +412,10 @@ def run_single(
         )
         batch_size = config.batch_size
         n_pairs, workload_mode = workload_for(workers, batch_size, n_images)
-        config.data.setdefault("images", {})["num_images"] = n_pairs
+        config.data["images"]["num_images"] = n_pairs
         output_dir = os.path.join(tmpdir, "output")
         os.makedirs(output_dir, exist_ok=True)
-        config.data.setdefault("paths", {})["base_paths"] = [output_dir]
+        config.data["paths"]["base_paths"] = [output_dir]
 
         base_result.update(
             {
@@ -441,7 +443,7 @@ def run_single(
         cluster_startup = time.perf_counter() - t0
 
         try:
-            camera = (config.data.get("paths", {}).get("camera_numbers") or [1])[0]
+            camera = config.data["paths"]["camera_numbers"][0]
             source_path = Path(dataset)
             output_path = get_output_path(
                 config,

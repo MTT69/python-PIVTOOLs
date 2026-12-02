@@ -1,4 +1,4 @@
-"""POST /backend/update_config — camera state reconciliation.
+"""POST /backend/update_config — camera subfolders follow the camera count.
 
 Drives the REAL route handler with ``get_config``/``reload_config``
 monkeypatched (in the ``pivtools_gui.app`` namespace) to re-read a tmp
@@ -7,10 +7,12 @@ route sees the persisted disk state exactly as production does.
 
 Pins the camera-subfolder invariant introduced with the stale-``Cam1`` fix:
 ``paths.camera_subfolders`` is pruned on every persist ([] at count 1,
-truncated to count entries otherwise), and the response echoes the
-server-reconciled camera state under ``updated.paths`` whenever the request
-contained a paths key — the frontend merges that echo into its config
-context, keeping it in sync with disk.
+truncated to count entries otherwise), and the response echoes the saved
+camera state under ``updated.paths`` whenever the request contained a paths
+key — the frontend merges that echo into its config context, keeping it in
+sync with disk. The camera selection is never rewritten to fit the count: a
+count change carries its selection (``test_config_save_check.py`` has the
+refusal when it does not).
 
 Usage:
     pytest unit-tests/test_update_config_camera_reconciliation.py -v
@@ -21,6 +23,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from fixtures.configs import make_test_config
 from flask import Flask
 
 # Ensure production code is importable
@@ -28,31 +31,33 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_gui.app as A
 from pivtools_core.config import Config
+from pivtools_gui.errors import register_json_error_handlers
 
 
 def _write_yaml(path: Path, camera_count: int, camera_subfolders: list) -> None:
-    """Write a config.yaml with the paths/images keys the route touches."""
-    cfg = {
-        "paths": {
-            "base_paths": ["/tmp/results"],
-            "source_paths": ["/tmp/source"],
-            "camera_count": camera_count,
-            "camera_numbers": list(range(1, camera_count + 1)),
-            "camera_subfolders": list(camera_subfolders),
+    """Write ``path`` (a ``config.yaml``) with the paths/images keys the route touches."""
+    make_test_config(
+        path.parent,
+        {
+            "paths": {
+                "base_paths": ["/tmp/results"],
+                "source_paths": ["/tmp/source"],
+                "camera_count": camera_count,
+                "camera_numbers": list(range(1, camera_count + 1)),
+                "camera_subfolders": list(camera_subfolders),
+            },
+            "images": {
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "vector_format": ["%05d.mat"],
+                "image_type": "standard",
+                "num_images": 100,
+                "start_index": 1,
+                "frame_stride": 0,
+                "pair_stride": 1,
+                "num_loops": 1,
+            },
         },
-        "images": {
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "vector_format": ["%05d.mat"],
-            "image_type": "standard",
-            "num_images": 100,
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "num_loops": 1,
-        },
-    }
-    with open(path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
+    )
 
 
 @pytest.fixture
@@ -65,6 +70,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(A, "reload_config", lambda: None)
     app = Flask(__name__)
     app.register_blueprint(A.api_bp)
+    register_json_error_handlers(app)
     return app.test_client(), yaml_path
 
 
@@ -78,7 +84,10 @@ def test_switch_to_one_camera_clears_subfolders(env):
     client, yaml_path = env
     _write_yaml(yaml_path, camera_count=2, camera_subfolders=["Cam1", "Cam2"])
 
-    r = client.post("/backend/update_config", json={"paths": {"camera_count": 1}})
+    r = client.post(
+        "/backend/update_config",
+        json={"paths": {"camera_count": 1, "camera_numbers": [1]}},
+    )
     assert r.status_code == 200
 
     updated_paths = r.get_json()["updated"]["paths"]
@@ -96,7 +105,10 @@ def test_count_decrease_truncates_subfolders(env):
     client, yaml_path = env
     _write_yaml(yaml_path, camera_count=3, camera_subfolders=["A", "B", "C"])
 
-    r = client.post("/backend/update_config", json={"paths": {"camera_count": 2}})
+    r = client.post(
+        "/backend/update_config",
+        json={"paths": {"camera_count": 2, "camera_numbers": [1, 2]}},
+    )
     assert r.status_code == 200
 
     assert r.get_json()["updated"]["paths"]["camera_subfolders"] == ["A", "B"]

@@ -41,6 +41,7 @@ from flask import Flask
 from test_calibration_self_cal import _stereo_record
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_core.paths import get_data_paths
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
@@ -57,6 +58,10 @@ FRAMES_BEFORE_CANCEL = 3
 # Grid inside both stereo cameras' overlap (centred on the principal point of
 # test_calibration_self_cal's 1600x1200 pair).
 STEREO_GRID = GridSpec(origin_px=(600.0, 450.0), extent_px=(400.0, 300.0))
+# Calibrated results are saved as float32 (MATLAB single): the calibration runs in
+# float64 and the write rounds once, a relative error of at most 2**-24 (about 6e-8).
+# 1e-6 leaves headroom for that rounding and still catches any real scaling error.
+FLOAT32_RTOL = 1e-6
 
 
 def _wait(client, job_id: str) -> dict:
@@ -108,6 +113,20 @@ def chain(tmp_path, monkeypatch):
     yield app.test_client(), base, source, stamps
 
 
+# The image block of the stereo source's settings file: the frame check reads the
+# calibration images it names (none are on disk here).
+CALIBRATION_IMAGES = {"image_format": "calib%05d.tif", "image_type": "standard"}
+
+
+def save_stereo_source(source: Path) -> None:
+    """A dotboard stereo record for cameras 1 and 2, and the source's settings file,
+    which the stereo apply requires, naming the calibration images."""
+    REC.save_stereo(
+        _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
+    )
+    cs.save_settings(source, {"image": CALIBRATION_IMAGES})
+
+
 def _save_scale_factor_models(source: Path) -> None:
     for cam, (ppm, dt) in SCALE_FACTOR_RIG.items():
         rec = build_scale_factor_record(
@@ -128,7 +147,12 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
         write_vector_set(_uncal(base, cam), N_FRAMES)
 
     resp = client.post(
-        "/calibration/apply", json={"board": "scale_factor", "interpolator": "linear"}
+        "/calibration/apply",
+        json={
+            "board": "scale_factor",
+            "interpolator": "linear",
+            "type_name": TYPE_NAME,
+        },
     ).get_json()
     assert resp["success"] is True, resp
     status = _wait(client, resp["job_id"])
@@ -145,21 +169,33 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
             # x_dir right (col_sign +1), y_dir up (row_sign -1): v flips the image-down y.
             expect_u = k * BASE_UX_PX / ppm / 1000.0 / dt
             expect_v = -k * BASE_UY_PX / ppm / 1000.0 / dt
-            np.testing.assert_allclose(pr["ux"][2], expect_u, rtol=1e-9)
-            np.testing.assert_allclose(pr["uy"][2], expect_v, rtol=1e-9)
+            np.testing.assert_allclose(pr["ux"][2], expect_u, rtol=FLOAT32_RTOL)
+            np.testing.assert_allclose(pr["uy"][2], expect_v, rtol=FLOAT32_RTOL)
             assert pr["ux"][2].shape == pass_shape
+            assert pr["ux"][2].dtype == pr["uy"][2].dtype == np.float32
+            assert pr["ux"][0].dtype == np.float32, "empty passes are float32 too"
             assert pr["b_mask"][2].dtype == np.uint8
 
         coords = _read_struct(out / "coordinates.mat", "coordinates")
         assert coords["x"][0].size == 0
         assert coords["x"][2].shape == pass_shape
+        assert coords["x"][2].dtype == coords["y"][2].dtype == np.float32
+        assert coords["x"][0].dtype == np.float32
 
         er = _read_struct(out / "ensemble_result.mat", "ensemble_result")
         scale = 1.0 / (ppm**2 * dt**2 * 1e6)
-        np.testing.assert_allclose(er["UU"][2], ENSEMBLE_UU_PX2 * scale, rtol=1e-9)
-        np.testing.assert_allclose(er["VV"][2], ENSEMBLE_VV_PX2 * scale, rtol=1e-9)
+        np.testing.assert_allclose(
+            er["UU"][2], ENSEMBLE_UU_PX2 * scale, rtol=FLOAT32_RTOL
+        )
+        np.testing.assert_allclose(
+            er["VV"][2], ENSEMBLE_VV_PX2 * scale, rtol=FLOAT32_RTOL
+        )
         # The y flip (row_sign -1) negates the cross term.
-        np.testing.assert_allclose(er["UV"][2], -ENSEMBLE_UV_PX2 * scale, rtol=1e-9)
+        np.testing.assert_allclose(
+            er["UV"][2], -ENSEMBLE_UV_PX2 * scale, rtol=FLOAT32_RTOL
+        )
+        for name in er.dtype.names:
+            assert all(v.dtype == np.float32 for v in er[name]), name
 
 
 def test_scale_factor_apply_stamps_every_unit_once(chain):
@@ -169,7 +205,12 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
         write_vector_set(_uncal(base, cam), 2, with_ensemble=False)
 
     resp = client.post(
-        "/calibration/apply", json={"board": "scale_factor", "interpolator": "linear"}
+        "/calibration/apply",
+        json={
+            "board": "scale_factor",
+            "interpolator": "linear",
+            "type_name": TYPE_NAME,
+        },
     ).get_json()
     assert _wait(client, resp["job_id"])["status"] == "completed"
 
@@ -180,16 +221,39 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
 
 
 # ---------------------------------------------------------------------------
+# Stereo: a settings file whose calibration images are not named yet
+# ---------------------------------------------------------------------------
+
+
+def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
+    """The stereo knobs are read from the file as stored, but the frame check needs
+    the calibration images it names: an unset image format is refused, naming the
+    file and the key, before any job starts."""
+    client, base, source, _stamps = chain
+    save_stereo_source(source)
+    cs.save_settings(source, {"image": {"image_format": None, "image_type": None}})
+    write_stereo_vector_sets(
+        _uncal(base, 1), _uncal(base, 2), N_FRAMES, grid=STEREO_GRID
+    )
+    resp = client.post(
+        "/calibration/apply",
+        json={"board": "dotboard", "stereo": True, "dt": 1e-3},
+    ).get_json()
+    assert resp == {
+        "success": False,
+        "error": f"Calibration settings {cs.settings_path(source)} has "
+        "image.image_format unset. Set it in the GUI Calibration tab or in the file.",
+    }
+
+
+# ---------------------------------------------------------------------------
 # Stereo: real pinhole pair, cancel mid-run
 # ---------------------------------------------------------------------------
 
 
 def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypatch):
     client, base, source, stamps = chain
-    REC.save_stereo(
-        _stereo_record(),
-        REC.stereo_model_dir_for_source(source, 1, 2, "dotboard"),
-    )
+    save_stereo_source(source)
     write_stereo_vector_sets(
         _uncal(base, 1),
         _uncal(base, 2),
@@ -253,3 +317,8 @@ def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypat
     pr = _read_struct(out / "00001.mat", "piv_result")
     assert {"ux", "uy", "uz", "b_mask"} <= set(pr.dtype.names)
     assert np.isfinite(np.asarray(pr["ux"][-1], dtype=float)).any()
+    for name in ("ux", "uy", "uz"):
+        assert all(v.dtype == np.float32 for v in pr[name]), name
+    coords = _read_struct(out / "coordinates.mat", "coordinates")
+    assert all(v.dtype == np.float32 for v in coords["x"])
+    assert all(v.dtype == np.float32 for v in coords["y"])

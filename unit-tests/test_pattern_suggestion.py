@@ -26,9 +26,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fixtures.diagnosis import _inp, frame_names, make_ctx, touch  # noqa: E402
 
 from pivtools_core.image_handling.path_utils import (  # noqa: E402
-    _detect_ab_pair_pattern,
-    _suggest_pattern,
-    _suggest_pattern_for_role,
+    detect_ab_pair_pattern,
+    suggest_pattern,
+    suggest_pattern_for_role,
     validate_images_generic,
     validate_single_pattern,
 )
@@ -51,14 +51,14 @@ from pivtools_core.image_handling.source_diagnosis import (  # noqa: E402
 )
 def test_varying_run_is_the_frame_index(names, expected):
     """The run that changes between files is chosen, at its true width."""
-    suggestion = _suggest_pattern(sorted(names))
+    suggestion = suggest_pattern(sorted(names))
     assert suggestion.pattern == expected
     assert suggestion.reason is None
 
 
 def test_ab_pairs_give_both_patterns():
     names = sorted(frame_names("B%05d_A.tif", 1, 6) + frame_names("B%05d_B.tif", 1, 6))
-    ab = _detect_ab_pair_pattern(names)
+    ab = detect_ab_pair_pattern(names)
     assert ab is not None
     assert ab["pattern_a"] == "B%05d_A.tif"
     assert ab["pattern_b"] == "B%05d_B.tif"
@@ -69,17 +69,17 @@ def test_role_filter_digit_letter_suffix():
     names = sorted(
         frame_names("IMG%05dA.tif", 1, 5) + frame_names("IMG%05dB.tif", 1, 5)
     )
-    assert _suggest_pattern_for_role(names, "A").pattern == "IMG%05dA.tif"
-    assert _suggest_pattern_for_role(names, "B").pattern == "IMG%05dB.tif"
+    assert suggest_pattern_for_role(names, "A").pattern == "IMG%05dA.tif"
+    assert suggest_pattern_for_role(names, "B").pattern == "IMG%05dB.tif"
 
 
 def test_single_file_one_run_uses_it():
-    assert _suggest_pattern(["Cam_00007.tif"]).pattern == "Cam_%05d.tif"
-    assert _suggest_pattern(["img7.tif"]).pattern == "img%d.tif"
+    assert suggest_pattern(["Cam_00007.tif"]).pattern == "Cam_%05d.tif"
+    assert suggest_pattern(["img7.tif"]).pattern == "img%d.tif"
 
 
 def test_single_file_two_runs_is_ambiguous():
-    suggestion = _suggest_pattern(["Cam1_00001.tif"])
+    suggestion = suggest_pattern(["Cam1_00001.tif"])
     assert suggestion.pattern is None
     assert suggestion.reason == (
         "could not tell which number is the frame index in 'Cam1_00001.tif'"
@@ -91,12 +91,12 @@ def test_two_runs_varying_together_resolved_by_sort_order():
     names = ["a2_0001.tif", "a1_0002.tif", "a3_0003.tif"]
     # Sorted, the first run reads 1,2,3 (strictly increasing) while the 4-digit
     # run reads 2,1,3, so the first run is the frame index.
-    assert _suggest_pattern(sorted(names)).pattern == "a%d_0002.tif"
+    assert suggest_pattern(sorted(names)).pattern == "a%d_0002.tif"
 
 
 def test_two_runs_both_monotone_is_ambiguous():
     names = ["t1_img0001.tif", "t2_img0002.tif", "t3_img0003.tif"]
-    suggestion = _suggest_pattern(names)
+    suggestion = suggest_pattern(names)
     assert suggestion.pattern is None
     assert "t1_img0001.tif" in suggestion.reason
 
@@ -108,6 +108,7 @@ def _fake_frame(_idx):
 def test_set_suggestion_is_the_sibling_set_file(tmp_path):
     """A missing .set suggests the sibling recording as the source path."""
     (tmp_path / "recording.set").write_bytes(b"stub")
+    touch(tmp_path / "recording", ["Frame0-0.ims"])
     result = validate_images_generic(
         camera_path=tmp_path / "missing.set",
         camera=1,

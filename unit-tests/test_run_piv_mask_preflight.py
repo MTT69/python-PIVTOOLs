@@ -113,6 +113,20 @@ def test_run_piv_starts_when_every_mask_fits(tmp_path: Path, make_client: Any) -
     assert len(rig.runner.started) == 1
 
 
+def test_run_piv_refuses_an_unknown_mode_before_any_other_check(
+    tmp_path: Path, make_client: Any
+) -> None:
+    """Masking is on with no mask files, so a mode checked later would be the
+    mask error instead."""
+    rig = make_client(_make_config(tmp_path, FILE_MASKING))
+    response = rig.client.post("/backend/run_piv", json={"mode": "instant"})
+    assert response.status_code == 400
+    error = response.get_json()["error"]
+    assert "'instant'" in error
+    assert "instantaneous" in error and "ensemble" in error
+    assert rig.runner.started == []
+
+
 def test_run_piv_with_masking_off_checks_nothing(
     tmp_path: Path, make_client: Any
 ) -> None:
@@ -151,13 +165,14 @@ def test_run_piv_checks_only_the_datasets_the_job_will_process(
 def test_run_piv_refuses_strides_the_image_type_cannot_be_read_with(
     tmp_path: Path, make_client: Any
 ) -> None:
-    """The pairing check runs for every image type, not only .pivraw: a standard
-    TIFF config with a negative frame_stride is refused before launching."""
+    """The pairing check runs for every image type, not only .pivraw: a .cine
+    config read pre-paired (frame_stride 0), which the schema accepts but a .cine
+    cannot be read with, is refused before launching."""
     rig = make_client(_make_config(tmp_path, {"enabled": False, "mode": "file"}))
-    rig.cfg.data["images"]["frame_stride"] = -1
+    rig.cfg.data["images"].update(image_type="cine", frame_stride=0)
     response = rig.client.post("/backend/run_piv", json={"mode": "instantaneous"})
     assert response.status_code == 400
-    assert "images.frame_stride is -1" in response.get_json()["error"]
+    assert "images.frame_stride is 0 (pre-paired)" in response.get_json()["error"]
     assert rig.runner.started == []
 
 

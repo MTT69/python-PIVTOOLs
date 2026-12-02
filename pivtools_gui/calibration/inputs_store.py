@@ -36,7 +36,6 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import os
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -45,6 +44,8 @@ from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import numpy as np
 from scipy.io import loadmat, savemat
+
+from pivtools_core.atomic_write import write_atomically
 
 from .detection.base import DetectionResult
 from .detection.grid_detection import DETECTOR_VERSION
@@ -567,11 +568,8 @@ def _write_merged(
     model_dir.mkdir(parents=True, exist_ok=True)
     path = inputs_path(model_dir)
     # Atomic write: a concurrent reader (the live resolve_grid loop reads this file on every
-    # frame) must never see a half-written .mat. savemat to a temp file, then os.replace — an
-    # atomic rename on the same filesystem — so readers see either the old file or the new one.
-    tmp = path.with_name(path.name + ".tmp")
-    savemat(str(tmp), data, oned_as="row")
-    os.replace(tmp, path)
+    # frame) must never see a half-written .mat, so readers see either the old file or the new one.
+    write_atomically(path, lambda temp: savemat(temp, data, oned_as="row"))
     written = InputsRecord(
         path_type=str(path_type),
         board_type=str(board_type),

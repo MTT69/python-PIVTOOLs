@@ -29,7 +29,7 @@ def get_batch_size_for_filters(config: Config) -> int:
         return 1  # No preprocessing, no batching needed
 
     for filter_spec in config.filters:
-        filter_type = filter_spec.get("type")
+        filter_type = filter_spec["type"]
         if requires_batch(filter_type):
             # Time and POD filters need batches
             # Use batch size from config
@@ -98,4 +98,4 @@ def has_batch_filters(config: Config) -> bool:
     """Check if config contains batch filters (time, POD)."""
     if not config.filters:
         return False
-    return any(requires_batch(f.get("type")) for f in config.filters)
+    return any(requires_batch(f["type"]) for f in config.filters)

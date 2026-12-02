@@ -5,12 +5,19 @@ Three layers of evidence, mirroring the offline validation chain:
      DENSE covariance-propagation cross-check of the rank-2 mean-removal terms
      at toy size (the one genuinely new derivation of the promotion).
   2. Monte-Carlo referee: the analytic P against a seeded mini port of the
-     offline ``simulate_floor`` oracle (std + single chains, both kernels,
+     offline ``simulate_floor`` oracle (std + single chains, every kernel,
      hole on/off) at unit-test size. The tight 1024-pair gates (0.15-0.18 %
      worst per-cell median) ran offline; here the bar is 3 % at small n_pairs.
+     A second referee warps the noise with the production C warp
+     (libfusedwarp) instead of the Python taps, so the floor model is tied to
+     the kernel that actually runs.
   3. Grid plumbing: build_P_grid normalization/validation and bilinear
      interp_P node-exactness.
 """
+
+import ctypes
+import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -27,8 +34,9 @@ from pivtools_cli.piv.piv_backend.kspace_floor_psd import (
 from pivtools_cli.piv.piv_backend.single_pass_accumulator import (
     _linear_pair_envelope,
 )
+from pivtools_core.config import WARP_KERNEL_MODES
 
-KERNELS = ("lanczos", "cubic")
+KERNELS = ("lanczos3", "lanczos4", "cubic")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -175,9 +183,9 @@ class TestExactAlgebra:
         build_P_grid validation instead)."""
         env, w_B = _std_geometry()
         with pytest.raises(ValueError, match="2-D"):
-            build_P_grid(env, "lanczos", True, w_B.ravel())
+            build_P_grid(env, "lanczos3", True, w_B.ravel())
         with pytest.raises(ValueError, match="smaller than"):
-            build_P_grid(np.ones((32, 32)), "lanczos", True, np.ones((16, 16)))
+            build_P_grid(np.ones((32, 32)), "lanczos3", True, np.ones((16, 16)))
 
     def test_float32_weight_upcast(self):
         """Production weights arrive float32 (_window_weight_fun); float32 tap
@@ -187,12 +195,12 @@ class TestExactAlgebra:
         h = w = 64
         w_B64 = np.ones((h, w))
         env = _linear_pair_envelope(w_B64, w_B64, (h, w))
-        P64 = analytic_floor_single(0.5, 0.0, env, w_B64, "lanczos", True)
+        P64 = analytic_floor_single(0.5, 0.0, env, w_B64, "lanczos3", True)
         # only the WEIGHT is float32 in production (env is float64 from
         # _linear_pair_envelope); ones are exactly representable so the
         # upcast must reproduce the float64 result bit-for-bit
         P32 = analytic_floor_single(
-            0.5, 0.0, env, w_B64.astype(np.float32), "lanczos", True
+            0.5, 0.0, env, w_B64.astype(np.float32), "lanczos3", True
         )
         assert np.array_equal(P32, P64)
 
@@ -202,8 +210,8 @@ class TestExactAlgebra:
         env, w_B = _std_geometry()
         w = env.shape[1]
         cx = w // 2
-        P_fy = analytic_floor_single(0.0, 0.35, env, w_B, "lanczos", False)
-        P_f0 = analytic_floor_single(0.0, 0.0, env, w_B, "lanczos", False)
+        P_fy = analytic_floor_single(0.0, 0.35, env, w_B, "lanczos3", False)
+        P_f0 = analytic_floor_single(0.0, 0.0, env, w_B, "lanczos3", False)
         cut_fy = P_fy[:, cx]
         cut_f0 = P_f0[:, cx]
         assert np.ptp(cut_f0) < 1e-9 * cut_f0.max()  # flat at fy=0, no hole
@@ -255,9 +263,9 @@ class TestVsMonteCarlo:
         h, w = env.shape
         rng = np.random.default_rng(13)
         P_sim = simulate_floor(
-            0.0, env, _N_PAIRS, _IMG, h, w, rng, kernel="lanczos", fy=0.3
+            0.0, env, _N_PAIRS, _IMG, h, w, rng, kernel="lanczos3", fy=0.3
         )
-        P_ana = analytic_floor_single(0.0, 0.3, env, w_B, "lanczos", True)
+        P_ana = analytic_floor_single(0.0, 0.3, env, w_B, "lanczos3", True)
         assert _median_rel_dev(P_ana, P_sim) < _MC_TOL
 
     def test_no_window_mean(self):
@@ -273,10 +281,82 @@ class TestVsMonteCarlo:
             h,
             w,
             rng,
-            kernel="lanczos",
+            kernel="lanczos3",
             window_mean=False,
         )
-        P_ana = analytic_floor_single(0.25, 0.0, env, w_B, "lanczos", False)
+        P_ana = analytic_floor_single(0.25, 0.0, env, w_B, "lanczos3", False)
+        assert _median_rel_dev(P_ana, P_sim) < _MC_TOL
+
+
+_LIB_PATH = (
+    Path(__file__).resolve().parent.parent
+    / "pivtools_cli"
+    / "lib"
+    / f"libfusedwarp{'.dll' if sys.platform.startswith('win') else '.so'}"
+)
+# Border dropped after the C warp [px]: it has no data (NaN) outside the frame, the
+# Python taps wrap; 8 px clears the widest (8-tap) stencil.
+_C_WARP_BORDER = 8
+
+
+@pytest.fixture(scope="module")
+def fused_warp_lib():
+    assert _LIB_PATH.is_file(), f"libfusedwarp not built: {_LIB_PATH}"
+    lib = ctypes.CDLL(str(_LIB_PATH))
+    fp = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
+    ci = ctypes.c_int
+    lib.fused_symmetric_warp.argtypes = [fp] * 6 + [ci] * 4 + [fp, fp, ci, ci]
+    lib.fused_symmetric_warp.restype = ci
+    return lib
+
+
+def _c_warp_shift(lib, kernel):
+    """shift(img, fx, fy) through the production warp: a uniform predictor of
+    (2 fy, 2 fx) px samples frame B at (y + fy, x + fx), the same fractional
+    position the Python taps model."""
+    mode = WARP_KERNEL_MODES[kernel]
+
+    def shift(img, fx, fy):
+        n = img.shape[0] + 2 * _C_WARP_BORDER
+        noise = np.zeros((n, n), np.float32)
+        noise[_C_WARP_BORDER:-_C_WARP_BORDER, _C_WARP_BORDER:-_C_WARP_BORDER] = img
+        ctrs = np.array([0.0, n - 1.0], np.float32)
+        pdy = np.full((2, 2), 2.0 * fy, np.float32)
+        pdx = np.full((2, 2), 2.0 * fx, np.float32)
+        out_a = np.zeros_like(noise)
+        out_b = np.zeros_like(noise)
+        ret = lib.fused_symmetric_warp(
+            noise, noise, out_a, out_b, pdy, pdx, n, n, 2, 2, ctrs, ctrs, mode, 0
+        )
+        assert ret == 0, f"fused_symmetric_warp returned {ret}"
+        inner = slice(2 * _C_WARP_BORDER, n - 2 * _C_WARP_BORDER)
+        return out_b[inner, inner].astype(np.float64)
+
+    return shift
+
+
+class TestVsProductionWarp:
+    """The analytic floor against white noise warped by libfusedwarp itself."""
+
+    @pytest.mark.parametrize("kernel", KERNELS)
+    def test_std_chain(self, fused_warp_lib, kernel):
+        env, w_B = _std_geometry()
+        h, w = env.shape
+        rng = np.random.default_rng(15)
+        fx, fy = 0.25, 0.1
+        P_sim = simulate_floor(
+            fx,
+            env,
+            _N_PAIRS,
+            _IMG,
+            h,
+            w,
+            rng,
+            kernel=kernel,
+            fy=fy,
+            shift=_c_warp_shift(fused_warp_lib, kernel),
+        )
+        P_ana = analytic_floor_single(fx, fy, env, w_B, kernel, True)
         assert _median_rel_dev(P_ana, P_sim) < _MC_TOL
 
 
@@ -288,14 +368,14 @@ class TestVsMonteCarlo:
 class TestGridPlumbing:
     def test_build_normalization(self):
         env, w_B = _std_geometry(8, 8)
-        fs, P_grid = build_P_grid(env, "lanczos", True, w_B, n_fracs=3)
+        fs, P_grid = build_P_grid(env, "lanczos3", True, w_B, n_fracs=3)
         assert fs.shape == (3,)
         assert P_grid.shape == (3, 3, 8, 8)
         assert np.isclose(P_grid[0, 0].mean(), 1.0)
 
     def test_interp_node_exact(self):
         env, w_B = _std_geometry(8, 8)
-        fs, P_grid = build_P_grid(env, "lanczos", True, w_B, n_fracs=3)
+        fs, P_grid = build_P_grid(env, "lanczos3", True, w_B, n_fracs=3)
         # (fx, fy) exactly on grid nodes reproduces the stored planes
         for iy, fy in enumerate(fs):
             for ix, fx in enumerate(fs):
@@ -304,7 +384,7 @@ class TestGridPlumbing:
 
     def test_interp_bilinear_midpoint(self):
         env, w_B = _std_geometry(8, 8)
-        fs, P_grid = build_P_grid(env, "lanczos", True, w_B, n_fracs=3)
+        fs, P_grid = build_P_grid(env, "lanczos3", True, w_B, n_fracs=3)
         mid = 0.5 * (fs[0] + fs[1])
         out = interp_P(fs, P_grid, np.array([mid]), np.array([fs[0]]))
         expect = 0.5 * (P_grid[0, 0] + P_grid[0, 1])
@@ -312,12 +392,12 @@ class TestGridPlumbing:
 
     def test_interp_out_of_range_raises(self):
         env, w_B = _std_geometry(8, 8)
-        fs, P_grid = build_P_grid(env, "lanczos", True, w_B, n_fracs=3)
+        fs, P_grid = build_P_grid(env, "lanczos3", True, w_B, n_fracs=3)
         with pytest.raises(ValueError, match="outside the P grid"):
             interp_P(fs, P_grid, np.array([0.7]), np.array([0.0]))
 
     def test_interp_length_mismatch_raises(self):
         env, w_B = _std_geometry(8, 8)
-        fs, P_grid = build_P_grid(env, "lanczos", True, w_B, n_fracs=3)
+        fs, P_grid = build_P_grid(env, "lanczos3", True, w_B, n_fracs=3)
         with pytest.raises(ValueError, match="length mismatch"):
             interp_P(fs, P_grid, np.zeros(3), np.zeros(4))

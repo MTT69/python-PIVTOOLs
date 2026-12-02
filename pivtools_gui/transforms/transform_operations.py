@@ -20,8 +20,6 @@ Parametric transformations (require :factor suffix, e.g., "scale_velocity:1000")
 """
 
 import copy
-import os
-import tempfile
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -31,6 +29,7 @@ import numpy as np
 from loguru import logger
 from scipy.io import loadmat, savemat
 
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.vector_loading import is_run_valid
 
@@ -39,6 +38,9 @@ from pivtools_core.vector_loading import is_run_valid
 # =============================================================================
 
 COORDINATES_FILENAME = "coordinates.mat"
+
+# The frame .mat key holding the transformations applied to it since its backup.
+PENDING_KEY = "pending_transformations"
 LOADMAT_OPTIONS = {"struct_as_record": False, "squeeze_me": True}
 
 
@@ -84,6 +86,76 @@ def load_mat_for_transform(mat_file: Path) -> dict:
     return loadmat(str(mat_file), **LOADMAT_OPTIONS)
 
 
+def pending_transformations_to_saveable(names: List[str]) -> np.ndarray:
+    """``names`` as an object array, which savemat writes as a MATLAB cell array.
+
+    A plain list of strings is written as a char matrix, padding each name with
+    spaces to the longest one, so 'flip_ud' would read back as 'flip_ud   '. A
+    cell array keeps every name exactly as written.
+    """
+    cell = np.empty(len(names), dtype=object)
+    cell[:] = list(names)
+    return cell
+
+
+def _pending_names(value: Any, source: Any) -> List[str]:
+    """The names in a pending list as :data:`LOADMAT_OPTIONS` reads it back.
+
+    A cell array reads as an object array of str, or as the str itself when it
+    holds one name (``squeeze_me``); an empty one as an empty array. A list of
+    str is a list built in memory before it is saved.
+
+    Raises:
+        ValueError: ``value`` is a text array (the padded char matrix a plain
+            list of strings is saved as, which earlier PIVTOOLs versions wrote),
+            or anything else that is not a list of names. The message names
+            ``source`` and, for a text array, the fix.
+    """
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(n, str) for n in value):
+        return list(value)
+    if isinstance(value, np.ndarray):
+        if value.size == 0:
+            return []
+        if value.dtype == object and all(isinstance(n, str) for n in value.flat):
+            return [str(n) for n in value.flat]
+        if value.dtype.kind == "U":
+            raise ValueError(
+                f"{source}: {PENDING_KEY} is saved as a text array, which pads "
+                "the shorter names with spaces, so the transformations applied "
+                "to this frame cannot be read exactly. Press Clear Transforms "
+                "on this frame in the vector viewer, then apply the "
+                "transformations again."
+            )
+    raise ValueError(
+        f"{source}: {PENDING_KEY} must be a list of transformation names, got {value!r}"
+    )
+
+
+def read_pending_transformations(mat: Dict, mat_file: Path) -> List[str]:
+    """The transformations applied to a frame since its backup, exactly as saved.
+
+    Args:
+        mat: The frame's .mat as :func:`load_mat_for_transform` reads it.
+        mat_file: The file, for the messages.
+
+    Returns:
+        The names in order; empty when the frame holds none.
+
+    Raises:
+        ValueError: the list cannot be read exactly (:func:`_pending_names`), or
+            holds a name that is no transformation; the message names the file.
+    """
+    if PENDING_KEY not in mat:
+        return []
+    names = _pending_names(mat[PENDING_KEY], mat_file)
+    is_valid, error = validate_transformations(names, allow_empty=True)
+    if not is_valid:
+        raise ValueError(f"{mat_file}: {PENDING_KEY} holds {error}")
+    return names
+
+
 def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
     """
     Save mat file with compression using atomic write to prevent corruption.
@@ -95,24 +167,13 @@ def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
         mat_file: Path to save the .mat file
         mat_dict: Dictionary to save
     """
-    mat_file = Path(mat_file)
 
-    # Create temp file in same directory to ensure same filesystem (for atomic rename)
-    fd, tmp_path = tempfile.mkstemp(suffix=".mat.tmp", dir=mat_file.parent)
-    try:
-        os.close(fd)  # Close the file descriptor, we'll use savemat
-
+    def dump(path: Path) -> None:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", UserWarning)
-            savemat(tmp_path, mat_dict, oned_as="row", do_compression=True)
+            savemat(path, mat_dict, oned_as="row", do_compression=True)
 
-        # Atomic rename (on POSIX systems)
-        os.replace(tmp_path, mat_file)
-    except Exception:
-        # Clean up temp file on failure
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        raise
+    write_atomically(Path(mat_file), dump)
 
 
 def coords_to_structured_array(coords: np.ndarray) -> np.ndarray:
@@ -263,9 +324,10 @@ def mat_dict_to_saveable(mat: dict) -> dict:
         elif key in ("coordinates", "coordinates_original"):
             # Convert coordinate structs
             result[key] = coords_to_structured_array(value)
-        elif key == "pending_transformations":
-            # Keep as list (will be saved as cell array, which is fine for strings)
-            result[key] = list(value) if not isinstance(value, list) else value
+        elif key == PENDING_KEY:
+            result[key] = pending_transformations_to_saveable(
+                _pending_names(value, PENDING_KEY)
+            )
         else:
             # Keep other values as-is
             result[key] = value
@@ -838,6 +900,12 @@ class TransformCanonicalState:
             self.velocity_scale *= param
         elif base_name == "scale_coords" and param is not None:
             self.coord_scale *= param
+        else:
+            raise ValueError(
+                f"{transformation!r} is not a transformation "
+                f"(one of: {', '.join(VALID_TRANSFORMATIONS)}; "
+                f"{', '.join(PARAMETRIC_TRANSFORMS)} take ':factor')"
+            )
 
     def to_minimal_operations(self) -> List[str]:
         """Convert canonical state to minimal list of operations.
@@ -955,6 +1023,10 @@ def simplify_transformations(ops: List[str]) -> List[str]:
 
     Returns:
         Minimal equivalent list of transformations
+
+    Raises:
+        ValueError: a name that is no transformation, named in the message
+            (it would otherwise drop out of the list unapplied).
     """
     if not ops:
         return []
@@ -962,10 +1034,6 @@ def simplify_transformations(ops: List[str]) -> List[str]:
     # Build canonical state by applying all transforms
     state = TransformCanonicalState()
     for op in ops:
-        try:
-            state.apply_transform(op)
-        except ValueError:
-            # Unknown transform - log warning but continue
-            logger.warning(f"Unknown transformation during simplification: {op}")
+        state.apply_transform(op)
 
     return state.to_minimal_operations()

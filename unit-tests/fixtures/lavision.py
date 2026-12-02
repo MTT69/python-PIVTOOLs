@@ -8,11 +8,12 @@ import struct
 
 import numpy as np
 import pytest
-import yaml
 
 from pivtools_core.config import Config
 from pivtools_core.image_handling.readers import davis_attr
 from pivtools_core.image_handling.readers.set_reader import clear_set_info_cache
+
+from .configs import OUTPUT_FOLDER, make_test_config
 
 # Index layout as DaVis writes it (container-unknowns REPORT §1, measured on 20
 # real stream files): a 1024-byte header, then 20-byte entries.
@@ -321,7 +322,9 @@ def build_raw16_set(
         n_entries: entries written per stream.
         fill_with_index: when True, entry ``e`` (0-based) of stream ``k`` is filled
             with ``100*k + e`` (uint16) so a read identifies its source; otherwise
-            zeros.
+            zeros. The last pixel of every frame is that value + 1, so no frame is
+            constant: ``load_images`` refuses a constant frame (BlankPairError).
+            Read the tag at pixel (0, 0).
 
     Returns:
         Path: the .set file.
@@ -332,12 +335,11 @@ def build_raw16_set(
     set_dir.mkdir()
 
     for idx, (h, w) in enumerate(shapes):
-        payloads = [
-            np.full(
-                (h, w), 100 * idx + e if fill_with_index else 0, dtype="<u2"
-            ).tobytes()
-            for e in range(n_entries)
-        ]
+        payloads = []
+        for e in range(n_entries):
+            frame = np.full((h, w), 100 * idx + e if fill_with_index else 0, "<u2")
+            frame[-1, -1] += 1
+            payloads.append(frame.tobytes())
         index = ims_index(w, h, [len(p) for p in payloads])
         (set_dir / f"Frame{idx}-0.ims").write_bytes(index)
         (set_dir / f"Frame{idx}-1.ims").write_bytes(b"".join(payloads))
@@ -392,20 +394,26 @@ def build_labelled_set(
 
 
 def make_set_config(tmp_path, set_file, camera_count, camera_numbers, frame_stride=1):
-    """Write a minimal lavision_set config.yaml and load it as a Config."""
-    cfg = {
-        "paths": {
-            "source_paths": [str(set_file)],
-            "camera_count": camera_count,
-            "camera_numbers": list(camera_numbers),
+    """Write ``tmp_path/config.yaml`` reading ``set_file`` and load it as a Config.
+
+    The template supplies every key the recording does not set; output goes under
+    ``tmp_path/out``. Raises ``ConfigRefused`` when the config fails the schema.
+    """
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "source_paths": [str(set_file)],
+                "base_paths": [str(tmp_path / OUTPUT_FOLDER)],
+                "camera_count": camera_count,
+                "camera_numbers": list(camera_numbers),
+            },
+            "images": {
+                "image_format": [set_file.name],
+                "image_type": "lavision_set",
+                "frame_stride": frame_stride,
+                "start_index": 1,
+            },
         },
-        "images": {
-            "image_format": [set_file.name],
-            "image_type": "lavision_set",
-            "frame_stride": frame_stride,
-            "start_index": 1,
-        },
-    }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(config_path))
+    )
+    return Config(path=str(path))

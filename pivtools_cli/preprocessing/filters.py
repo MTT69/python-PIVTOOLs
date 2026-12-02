@@ -1,5 +1,4 @@
-# Filters that require batches of images to operate correctly
-BATCH_FILTERS = {"time", "pod"}
+from pivtools_core.config_schema.spec import TEMPORAL_FILTER_TYPES
 
 
 def requires_batch(filter_type: str) -> bool:
@@ -12,4 +11,4 @@ def requires_batch(filter_type: str) -> bool:
     Returns:
         bool: True if filter needs multiple images, False otherwise
     """
-    return filter_type in BATCH_FILTERS
+    return filter_type in TEMPORAL_FILTER_TYPES

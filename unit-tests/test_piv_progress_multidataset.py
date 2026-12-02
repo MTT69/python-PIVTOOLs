@@ -55,9 +55,16 @@ def _make_datasets(tmp_path, n):
     return bases
 
 
-def _scan(bases, active):
+def _scan(bases, active, ended=frozenset()):
     return _scan_dataset_progress(
-        bases, active, CAMERAS, NUM_PAIRS, TYPE_NAME, EXPECTED_NAMES, PER_DATASET
+        bases,
+        active,
+        CAMERAS,
+        NUM_PAIRS,
+        TYPE_NAME,
+        EXPECTED_NAMES,
+        PER_DATASET,
+        set(ended),
     )
 
 
@@ -194,6 +201,18 @@ def test_processing_order_is_honoured(tmp_path):
     _, _, idx, position = _scan(bases, [2, 0, 1])
 
     assert (idx, position) == (0, 2)
+
+
+def test_a_failed_dataset_does_not_pin_the_current_position(tmp_path):
+    """A failed dataset keeps its partial files; the run has moved on past it."""
+    bases = _make_datasets(tmp_path, 3)
+    _write_results(bases[0], CAMERAS[0], 2)
+
+    found, complete, idx, position = _scan(bases, [0, 1, 2], ended={0})
+
+    assert found == 2
+    assert complete == 0
+    assert (idx, position) == (1, 2)
 
 
 # --------------------------------------------------------------------------

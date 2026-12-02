@@ -1,15 +1,27 @@
+import copy
 import logging
-import math
 import os
 import re
 import shutil
-import tempfile
 import threading
-import time
 from pathlib import Path
 from typing import TYPE_CHECKING, List, Optional, Tuple
 
 import yaml
+
+from .atomic_write import write_atomically
+from .config_schema import (
+    ConfigRefused,
+    Issue,
+    normalised_document,
+    refusal_text,
+    yaml_syntax_issue,
+)
+from .config_schema.spec import (
+    MASK_RECTANGULAR_SIDES,
+    VIDEO_FRAME_SIZES,
+)
+from .image_handling.path_utils import CONTAINER_IMAGE_TYPES
 
 if TYPE_CHECKING:
     from .image_handling.readers.pivraw_reader import PivrawAlignment
@@ -36,25 +48,31 @@ TOOL_ALLOWED_TYPE_NAMES = {
 # Legacy alias for backward compatibility
 TOOL_ALLOWED_ENDPOINTS = TOOL_ALLOWED_SOURCE_ENDPOINTS
 
-# Every ``calibration.active`` id: the GUI calibration tab ids its "Set as Active" buttons
-# write (gui/src/components/setup/Calibration.tsx). ``runio.parse_active_method`` maps each
-# to its (board, stereo) pair.
-CALIBRATION_ACTIVE_METHODS = (
-    "charuco",
-    "dotboard",
-    "scale_factor",
-    "stereo_charuco",
-    "stereo_dotboard",
-    "stereo_stepped",
-)
+# The fused_warp.c interp_mode each image-warp kernel runs. The kernel names are
+# the schema's ``WARP_KERNELS``; this table is the one map from name to C mode,
+# for both correlators.
+WARP_KERNEL_MODES = {"cubic": 0, "lanczos3": 1, "lanczos4": 2}
 
-# Fill applied to masked vector windows before they enter the multi-pass predictor
-# (masking.predictor_fill). 'none' leaves the stored zeros (old behaviour). Single source
-# of truth: pivtools_cli/piv/piv_backend/infilling.py imports it.
-PREDICTOR_FILL_METHODS = ("harmonic", "nearest", "none")
+# The iPeakFinder code the C correlator takes for each peak finder the schema's
+# ``PEAK_FINDERS`` allows.
+PEAK_FINDER_CODES = {"gauss3": 3, "gauss4": 4, "gauss5": 5, "gauss6": 6}
 
 # Environment variable the GUI's PIV runner sets to choose a job's datasets.
 ACTIVE_PATHS_ENV = "PIV_ACTIVE_PATHS"
+
+MAX_MISSING_FRACTION = 0.25
+"""Largest fraction of a window's pixels that may have no data in either frame.
+
+A window with more missing pixels is not correlated: its vector is dropped with
+its own reason code. Below the limit the vector is reported at the window
+centre, although its valid pixels' centroid sits off the centre; in a velocity
+gradient that leaves a position bias of the gradient times the centroid shift,
+and fewer particles add noise. A quarter of the window bounds both. Fixed, not
+a setting.
+"""
+
+MAX_MISSING_PERCENT = f"{MAX_MISSING_FRACTION * 100:g} %"
+"""``MAX_MISSING_FRACTION`` as the percentage the messages and labels quote."""
 
 
 def _dataset_number(entry: object) -> Optional[int]:
@@ -73,68 +91,21 @@ def _dataset_number(entry: object) -> Optional[int]:
     return None
 
 
-_PREDICTOR_BC_KEYS = frozenset({"y_position", "ux", "uy", "edge"})
-_PREDICTOR_BC_EDGES = ("bottom", "top")
+def warp_kernel_mode(name: str) -> int:
+    """The fused-warp ``interp_mode`` for warp kernel ``name``.
 
-
-def _validate_predictor_boundary_conditions(raw, section: str) -> list:
-    """Validate a ``<section>.predictor_boundary_conditions`` list; raise on any bad entry.
-
-    Each entry is a dict with ``y_position`` (non-negative integer pixels from the
-    bottom or top edge of the image), optional ``ux``/``uy`` (pixels/frame,
-    default 0.0) and optional ``edge`` ('bottom' default, or 'top'). Unknown keys
-    are rejected so a typo cannot silently disable a wall condition.
+    Raises
+    ------
+    ValueError
+        If ``name`` is not in ``WARP_KERNEL_MODES``, naming the allowed values, so
+        an unmapped name never runs another kernel.
     """
-    where = f"{section}.predictor_boundary_conditions"
-    if not isinstance(raw, list):
-        raise ValueError(f"{where} must be a list, got {type(raw).__name__}")
-    validated = []
-    for i, bc in enumerate(raw):
-        if not isinstance(bc, dict):
-            raise ValueError(f"{where}[{i}] must be a mapping, got {bc!r}")
-        unknown = set(bc) - _PREDICTOR_BC_KEYS
-        if unknown:
-            raise ValueError(
-                f"{where}[{i}] has unknown key(s) {sorted(unknown)}; "
-                f"allowed: {sorted(_PREDICTOR_BC_KEYS)}"
-            )
-        y_pos = bc.get("y_position")
-        if (
-            isinstance(y_pos, bool)
-            or not isinstance(y_pos, (int, float))
-            or not math.isfinite(y_pos)
-            or float(y_pos) != int(y_pos)
-            or y_pos < 0
-        ):
-            raise ValueError(
-                f"{where}[{i}].y_position must be a non-negative integer, got {y_pos!r}"
-            )
-        comps = {}
-        for key in ("ux", "uy"):
-            val = bc.get(key, 0.0)
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-            ):
-                raise ValueError(
-                    f"{where}[{i}].{key} must be a finite number, got {val!r}"
-                )
-            comps[key] = float(val)
-        edge = bc.get("edge", "bottom")
-        if edge not in _PREDICTOR_BC_EDGES:
-            raise ValueError(
-                f"{where}[{i}].edge must be one of {_PREDICTOR_BC_EDGES}, got {edge!r}"
-            )
-        validated.append(
-            {
-                "y_position": int(y_pos),
-                "ux": comps["ux"],
-                "uy": comps["uy"],
-                "edge": edge,
-            }
+    if name not in WARP_KERNEL_MODES:
+        raise ValueError(
+            f"No image-warp interp_mode for kernel '{name}'. "
+            f"Known kernels: {tuple(WARP_KERNEL_MODES)}."
         )
-    return validated
+    return WARP_KERNEL_MODES[name]
 
 
 # Appended to the unset/blank calibration-source errors so the user knows what the
@@ -143,6 +114,66 @@ _CALIBRATION_SOURCE_PURPOSE = (
     "It is the folder that holds the calibration images and where calibration "
     "models are saved (a scale factor without images needs only the folder)."
 )
+
+
+class ConfigSyntaxError(ConfigRefused):
+    """config.yaml is not valid YAML, so there is no document to check.
+
+    A refused config like any other (one :class:`Issue`, caught wherever
+    :class:`ConfigRefused` is), but its message is the one line naming the file
+    and, when the parser reports one, the line and column: the schema's
+    per-key text has nothing to say about a file that does not parse.
+    """
+
+    def __init__(self, path: Path, error: yaml.YAMLError) -> None:
+        super().__init__([yaml_syntax_issue(str(path), error)])
+        self.args = (str(self.issues[0]),)
+
+    def __str__(self) -> str:
+        return str(self.issues[0])
+
+
+class ConfigUpdateRefused(ConfigRefused):
+    """A change to a valid config that the schema refuses: nothing was written.
+
+    Raised by :meth:`Config.save` and by the GUI's config update route, so a
+    change is refused before it reaches config.yaml. Caught wherever
+    :class:`ConfigRefused` is; told apart from a refused file because the
+    request, not the file, is at fault (the GUI answers 400 for this and 503
+    for a refused file). Its message says the change was not saved.
+    """
+
+    def __init__(self, issues: List[Issue]) -> None:
+        super().__init__(issues)
+        self.args = (refusal_text(self.issues, unsaved_change=True),)
+
+
+class ConfigChangedOnDisk(ConfigUpdateRefused):
+    """config.yaml changed on disk after this Config read or last saved it.
+
+    Raised by :meth:`Config.save` instead of writing, so a hand edit (or another
+    process's save) landing between a read and its save is never written over.
+    A refused change like a schema refusal (the GUI answers it 400 with the
+    CONFIG_REFUSED body), but the change is not at fault: reading the file again
+    and repeating the change saves it. The one issue names the file; the message
+    is one line, since there is no schema problem to list or manual section to
+    link.
+    """
+
+    def __init__(self, path: Path) -> None:
+        super().__init__(
+            [
+                Issue(
+                    str(path),
+                    "changed on disk since it was read",
+                    "reload and try again",
+                )
+            ]
+        )
+        self.args = (
+            f"{path} changed on disk since it was read; the change was not saved. "
+            "Reload and try again.",
+        )
 
 
 class CalibrationSourceError(ValueError):
@@ -180,23 +211,63 @@ class ActivePathsError(ValueError):
 # and the fix, so shape detection passes those through unchanged.
 _OWN_READER_IMAGE_TYPES = frozenset({"lavision_set", "lavision_im7", "pivraw", "cine"})
 
-_CONFIG = None  # singleton cache
+_CONFIG = None  # singleton cache, see get_config()
 _LOGGING_INITIALIZED = False  # Track if logging has been set up
 
-# Serialises the os.replace step of Config.save() across threads in this process.
-# Windows fails a replace with ERROR_ACCESS_DENIED when another thread is already
-# replacing the same destination, so threaded Flask requests collide without it.
+# Serialises Config.save() across threads in this process. Windows fails a replace
+# with ERROR_ACCESS_DENIED when another thread is already replacing the same
+# destination, so threaded Flask requests collide without it.
 _SAVE_REPLACE_LOCK = threading.Lock()
+
+
+def _file_signature(path) -> tuple[int, int]:
+    """``(st_mtime_ns, st_size)`` of ``path``: what :func:`get_config` compares to
+    tell whether config.yaml changed since it was read or saved.
+
+    One ``os.stat``, so it is cheap enough to take on every call. A save by this
+    process, another process or an editor changes the modification time; the size
+    also catches an edit landing within one tick of the file system's clock.
+    """
+    stat = os.stat(path)
+    return stat.st_mtime_ns, stat.st_size
 
 
 class Config:
     def __init__(self, path=None):
+        """Read config.yaml and check the whole file against the schema.
+
+        ``data`` is the schema's normalised document: enumerated names
+        case-folded, absent optional keys filled with their one default. Every
+        property reads its key from it directly.
+
+        Parameters
+        ----------
+        path : str or Path, optional
+            The file; None reads ``config.yaml`` in the working directory.
+
+        Raises
+        ------
+        ConfigSyntaxError
+            The file is not valid YAML: one line naming the file, line and column.
+        ConfigRefused
+            The document fails the schema, carrying every issue at once.
+        FileNotFoundError
+            No config.yaml in the working directory, when ``path`` is None.
+        """
         if path is None:
             path = self._get_config_path()
+        # Taken before the read: an edit landing during the read then shows as a
+        # change, and the next get_config() reads the file again.
+        self._file_signature = _file_signature(path)
         with open(path, "r", encoding="utf-8") as f:
-            self.data = yaml.safe_load(f)
-        if self.data is None:
-            self.data = {}
+            try:
+                document = yaml.safe_load(f)
+            except yaml.YAMLError as error:
+                raise ConfigSyntaxError(Path(path), error) from error
+        self.data = normalised_document(document)
+        # What config.yaml holds as far as this object knows: the document read
+        # here, then each one save() writes. A refused save puts data back to it.
+        self._saved_document = copy.deepcopy(self.data)
 
         # Auto-detected (H, W) per camera number. Cameras on one rig can differ
         # in sensor size or rotation, so there is no single image shape.
@@ -211,40 +282,11 @@ class Config:
         # Store the config path for saving
         self._config_path = path if path is not None else self._get_config_path()
 
-        self._refuse_legacy_pairing_keys()
-
-    # Keys of the pre-stride pairing model. They are no longer read anywhere, so a
-    # config still carrying them would run with stride defaults the user never chose.
-    _LEGACY_PAIRING_KEYS = ("time_resolved", "pairing_mode")
-
-    def _refuse_legacy_pairing_keys(self) -> None:
-        """Fail loudly on a config written for the old pairing model.
-
-        Forward-only: there is no migration. The message names the keys present
-        and the stride keys that replace them so the file can be rewritten.
-
-        Raises
-        ------
-        ValueError
-            When ``images`` holds ``time_resolved`` or ``pairing_mode``.
-        """
-        images = self.data.get("images") or {}
-        legacy = [k for k in self._LEGACY_PAIRING_KEYS if k in images]
-        if legacy:
-            raise ValueError(
-                f"config.yaml images.{', images.'.join(legacy)} belong to the old "
-                "pairing model and are no longer read. Remove them and set "
-                "images.start_index, images.frame_stride and images.pair_stride "
-                "(time-resolved: frame_stride 1, pair_stride 1; skip-frames: "
-                "frame_stride 1, pair_stride 2; pre-paired/A-B: frame_stride 0, "
-                "pair_stride 1), or regenerate the file with `pivtools-cli init`."
-            )
-
     def save(self):
         """Save current config state to YAML file.
 
-        Uses atomic write (write to temp file, then os.replace) to prevent
-        corruption from interrupted writes or cloud sync (e.g. OneDrive).
+        Written atomically (:func:`pivtools_core.atomic_write.write_atomically`)
+        to prevent corruption from interrupted writes or cloud sync (e.g. OneDrive).
 
         The Flask backend runs threaded, so several /backend/update_config
         requests can be inside this method at once. That produces two distinct
@@ -252,43 +294,76 @@ class Config:
 
         1. On the temp file. With one shared name derived from the config path,
            the first os.replace moves the file away and the second fails with
-           FileNotFoundError. Fixed by a unique name per writer (mkstemp); a lock
+           FileNotFoundError. Fixed by a unique name per writer (mkstemp in the
+           atomic writer); a lock
            would not help, because a concurrent CLI process collides the same way.
         2. On the destination. os.replace is atomic against interruption but not
            against a second concurrent replace of the same target -- Windows
            returns ERROR_ACCESS_DENIED (errno 13) for roughly 13% of replaces
-           under 8-way contention. Fixed by _SAVE_REPLACE_LOCK; the retry below
-           cannot carry this alone, because its budget is finite while the
-           collision rate is not small.
+           under 8-way contention. Fixed by _SAVE_REPLACE_LOCK; the writer's
+           replace retry cannot carry this alone, because its budget is finite
+           while the collision rate is not small.
 
         The retry is therefore left to do only what it was written for: absorb
         genuine external locks (OneDrive sync, another process), which no
         in-process lock can serialise.
+
+        The document is checked against the schema first, and what is written,
+        and held in ``data`` afterwards, is the schema's normalised document
+        (as :class:`Config` reads it). A document the schema refuses is not
+        written. Nor is any document when config.yaml changed on disk
+        since this object read or last saved it (:meth:`changed_on_disk`: its
+        modification time or size moved, or the file is gone), checked under the
+        replace lock just before the write; a write by another process inside
+        that last stat-to-replace gap is not caught, since the file system offers
+        no compare-and-swap. On any failure (a refusal, or the write itself failing)
+        ``data`` goes back to the document last read or written and the error is
+        raised, so a change that did not reach config.yaml never lingers in a
+        shared Config (the GUI's routes change ``data`` in place before saving).
+
+        Raises
+        ------
+        ConfigUpdateRefused
+            The schema refuses ``data``, carrying every issue; config.yaml is
+            unchanged.
+        ConfigChangedOnDisk
+            config.yaml changed on disk since it was read or last saved; it keeps
+            that change. A ``ConfigUpdateRefused``.
+        OSError
+            The write failed (``PermissionError`` once the atomic writer's retry
+            window for a held file is spent); config.yaml is unchanged.
         """
-        self._normalize_calibration_block()
-        config_path = Path(self._config_path)
-        fd, tmp_path = tempfile.mkstemp(
-            prefix=config_path.name + ".", suffix=".tmp", dir=config_path.parent
-        )
+
+        def dump(path: Path) -> None:
+            with open(path, "w", encoding="utf-8") as f:
+                yaml.dump(document, f, default_flow_style=False, sort_keys=False)
+
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                yaml.dump(self.data, f, default_flow_style=False, sort_keys=False)
-            # Retry os.replace to handle transient locks from OneDrive/cloud sync
+            try:
+                document = normalised_document(self.data)
+            except ConfigRefused as refused:
+                raise ConfigUpdateRefused(refused.issues) from refused
             with _SAVE_REPLACE_LOCK:
-                for attempt in range(5):
-                    try:
-                        os.replace(tmp_path, config_path)
-                        return
-                    except PermissionError:
-                        if attempt < 4:
-                            time.sleep(0.1 * (attempt + 1))
-                        else:
-                            raise
-        except Exception:
-            # Never leave a staged temp file behind next to the real config
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
+                if self.changed_on_disk():
+                    raise ConfigChangedOnDisk(Path(self._config_path))
+                write_atomically(Path(self._config_path), dump)
+                self._file_signature = _file_signature(self._config_path)
+        except BaseException:
+            # The atomic write leaves config.yaml as it was on any failure, so
+            # data goes back to match it: get_config() must never serve a change
+            # the file does not hold.
+            self.data = copy.deepcopy(self._saved_document)
             raise
+        self.data = document
+        self._saved_document = copy.deepcopy(document)
+
+    def changed_on_disk(self) -> bool:
+        """Whether config.yaml differs from what this object last read or wrote:
+        its modification time or size moved, or the file is gone."""
+        try:
+            return _file_signature(self._config_path) != self._file_signature
+        except FileNotFoundError:
+            return True
 
     def save_timestamped_copy(
         self, destination_dir: Path, timestamp: str = None
@@ -326,38 +401,6 @@ class Config:
 
         return dest_path
 
-    # The YAML calibration block is a pointer only. Everything else (image format,
-    # board geometry, dt, global coordinates, ...) lives in the per-source
-    # settings sidecar — see pivtools_core.calibration_settings.
-    _CALIBRATION_POINTER_KEYS = (
-        "calibration_sources",
-        "source",
-        "source_idx",
-        "active",
-    )
-
-    def _normalize_calibration_block(self):
-        """Strip the calibration block to its pointer keys on save.
-
-        Any non-pointer key found here predates the settings sidecar and is
-        stale by definition — drop it and log what was dropped at INFO.
-        """
-        cal = self.data.get("calibration")
-        if not isinstance(cal, dict):
-            return
-
-        dropped = [k for k in cal if k not in self._CALIBRATION_POINTER_KEYS]
-        if dropped:
-            logging.getLogger(__name__).info(
-                "Dropping stale calibration keys from config.yaml (calibration "
-                "state now lives in the per-source settings sidecar): %s",
-                ", ".join(sorted(dropped)),
-            )
-
-        self.data["calibration"] = {
-            k: cal[k] for k in self._CALIBRATION_POINTER_KEYS if k in cal
-        }
-
     def _get_config_path(self):
         """Path to config.yaml in the current working directory. No fallbacks."""
         cwd_config_path = Path.cwd() / "config.yaml"
@@ -392,7 +435,7 @@ class Config:
     @property
     def start_index(self):
         """Return the starting file/frame index (0 or 1)."""
-        return self.data.get("images", {}).get("start_index", 1)
+        return self.data["images"]["start_index"]
 
     @property
     def frame_stride(self):
@@ -402,7 +445,7 @@ class Config:
         1 = consecutive frames (1+2, or 3+4, etc.)
         N = custom gap (frame 1 paired with frame 1+N)
         """
-        return self.data.get("images", {}).get("frame_stride", 0)
+        return self.data["images"]["frame_stride"]
 
     @property
     def pair_stride(self):
@@ -412,7 +455,7 @@ class Config:
         2 = non-overlapping (skip: 1+2, 3+4, 5+6)
         N = custom gap
         """
-        return self.data.get("images", {}).get("pair_stride", 1)
+        return self.data["images"]["pair_stride"]
 
     @property
     def pairing_preset(self):
@@ -420,72 +463,34 @@ class Config:
 
         Values: 'time_resolved', 'skip_frames', 'ab_format', 'pre_paired', 'custom'
         """
-        return self.data.get("images", {}).get("pairing_preset", "ab_format")
+        return self.data["images"]["pairing_preset"]
 
     @property
-    def image_format(self):
-        """
-        Return image format as a tuple.
+    def image_format(self) -> Tuple[str, ...]:
+        """``images.image_format`` as a tuple, blank entries left out.
 
-        Always returns a tuple for consistency:
         - Single format: ("format",)
         - A/B pair: ("format_A", "format_B")
-        """
-        raw = self.data["images"].get("image_format")
-        if raw is None:
-            # Default
-            if self.time_resolved:
-                return ("B%05d.tif",)
-            else:
-                return ("B%05d_A.tif", "B%05d_B.tif")
 
-        if isinstance(raw, str):
-            return (raw,) if raw else ("B%05d_A.tif", "B%05d_B.tif")
-        elif isinstance(raw, (list, tuple)):
-            filtered = tuple(r for r in raw if r)
-            if not filtered:
-                # Empty list/tuple — fall back to defaults
-                if self.time_resolved:
-                    return ("B%05d.tif",)
-                else:
-                    return ("B%05d_A.tif", "B%05d_B.tif")
-            return filtered
-        else:
-            raise ValueError(f"Invalid image_format type: {type(raw)}")
+        Raises
+        ------
+        ValueError
+            Every entry is blank, naming the key.
+        """
+        raw = self.data["images"]["image_format"]
+        formats = tuple(r for r in raw if r)
+        # The schema accepts blank entries, so a list of only blanks is refused here.
+        if not formats:
+            raise ValueError(
+                f"images.image_format holds no file-name pattern, only blanks: {raw!r}"
+            )
+        return formats
 
     @property
     def image_type(self) -> str:
-        """
-        Return image type: 'standard', 'cine', 'pivraw', 'lavision_set',
-        'lavision_im7'.
-
-        If explicitly set in config, returns that value.
-        Otherwise, auto-detects from image_format pattern.
-
-        Returns
-        -------
-        str
-            One of: 'standard', 'cine', 'pivraw', 'lavision_set', 'lavision_im7'
-        """
-        explicit_type = self.data.get("images", {}).get("image_type")
-        if explicit_type:
-            return explicit_type
-        return self._detect_image_type()
-
-    def _detect_image_type(self) -> str:
-        """Auto-detect image type from format string."""
-        fmt = self.image_format[0].lower()
-        if ".cine" in fmt:
-            return "cine"
-        elif ".pivraw" in fmt:
-            return "pivraw"
-        elif ".set" in fmt or ".ims" in fmt:
-            # A bare .ims is one DaVis stream inside a .set recording's data folder.
-            return "lavision_set"
-        elif ".im7" in fmt:
-            return "lavision_im7"
-        else:
-            return "standard"
+        """``images.image_type``: 'standard', 'cine', 'pivraw', 'lavision_set' or
+        'lavision_im7'."""
+        return self.data["images"]["image_type"]
 
     @property
     def is_container_format(self) -> bool:
@@ -501,15 +506,8 @@ class Config:
           even though it may contain multiple cameras within that timestamp.
           We count IM7 files to get the number of frame pairs.
         """
-        image_type = self.image_type
-        image_format = self.image_format
-
-        # IM7 files with % pattern are individual numbered files (one per timestamp)
-        if image_type == "lavision_im7" and "%" in image_format:
-            return False
-
         # Only .set, .cine and .pivraw are true multi-timestamp containers
-        return image_type in ("cine", "pivraw", "lavision_set")
+        return self.image_type in CONTAINER_IMAGE_TYPES
 
     @property
     def is_single_camera_container(self) -> bool:
@@ -548,7 +546,7 @@ class Config:
         - source_path/B00001.im7 contains all cameras
         - camera_no parameter is used to extract specific camera data.
         """
-        return self.data.get("images", {}).get("use_camera_subfolders", False)
+        return self.data["images"]["use_camera_subfolders"]
 
     @property
     def base_paths(self):
@@ -566,7 +564,7 @@ class Config:
     @property
     def camera_count(self):
         """Return the total number of cameras."""
-        return self.data.get("paths", {}).get("camera_count", 1)
+        return self.data["paths"]["camera_count"]
 
     @property
     def camera_numbers(self):
@@ -574,8 +572,8 @@ class Config:
 
         Supports a single-camera override via the PIV_CAMERA environment
         variable. Invalid values fail loudly (no silent fallback): a
-        non-integer raises ValueError, and out-of-range is caught by the
-        existing range check below.
+        non-integer raises ValueError, and so does a camera outside
+        1..camera_count. The schema has checked ``paths.camera_numbers`` at read.
 
         WARNING: the override is PROCESS-GLOBAL. It must only ever be set in
         short-lived CLI/subprocess contexts (the instantaneous/ensemble CLI
@@ -584,12 +582,12 @@ class Config:
         caller of this property (statistics, video, merging, transforms, ...)
         would silently flip to single-camera mode for the rest of the process.
         """
-        max_allowed = self.camera_count
         env_cam = os.environ.get("PIV_CAMERA")
-        if env_cam:
-            numbers = [int(env_cam)]  # non-int raises ValueError — intentional
-        else:
-            numbers = self.data["paths"]["camera_numbers"]
+        if not env_cam:
+            return self.data["paths"]["camera_numbers"]
+        numbers = [int(env_cam)]  # non-int raises ValueError — intentional
+        max_allowed = self.camera_count
+        # The environment override never passes the schema, so its range is checked here.
         if any(n > max_allowed or n < 1 for n in numbers):
             raise ValueError(
                 f"Camera numbers {numbers} must be between 1 and {max_allowed}"
@@ -629,11 +627,6 @@ class Config:
         -------
         bool
             True if stereo calibration is active
-
-        Raises
-        ------
-        ValueError
-            When ``calibration.active`` is missing, blank or not a known method id.
         """
         active = self.active_calibration_method
         return active in ("stereo_dotboard", "stereo_charuco", "stereo_stepped")
@@ -644,21 +637,8 @@ class Config:
 
     @property
     def num_images(self) -> int:
-        """Return the number of image files (not pairs).
-
-        Raises
-        ------
-        ValueError
-            When ``images.num_images`` is present but null: an unset count has no
-            safe value, and every pair count downstream is derived from it.
-        """
-        value = self.data.get("images", {}).get("num_images", 100)
-        if value is None:
-            raise ValueError(
-                "images.num_images is required (the number of image files per "
-                "camera); it is null in config.yaml"
-            )
-        return value
+        """Return the number of image files (not pairs)."""
+        return self.data["images"]["num_images"]
 
     @property
     def num_loops(self) -> int:
@@ -674,7 +654,7 @@ class Config:
         The loop pattern is detected from the last number in the
         source_path name (file or directory).
         """
-        return self.data.get("images", {}).get("num_loops", 1)
+        return self.data["images"]["num_loops"]
 
     @property
     def per_loop_frame_pairs(self) -> int:
@@ -757,28 +737,18 @@ class Config:
         """Refuse, by name, strides the image type cannot be read with.
 
         ``.pivraw`` is not checked here: :meth:`pivraw_alignment` decides its
-        pairing from the trigger record and refuses its own.
+        pairing from the trigger record and refuses its own. The strides' own
+        ranges are the schema's; these rules join a stride to the image type,
+        which the schema does not.
 
         Raises
         ------
         PairingStrideError
-            ``frame_stride`` is negative, ``pair_stride`` is below 1 (every pair
-            would read the same or earlier frames), ``start_index`` is below 1
-            on a ``.set`` or ``.cine``, or ``frame_stride`` is 0 on a ``.cine``
-            (a .cine holds one frame per image, so there is no A+B entry to
-            read pre-paired).
+            ``start_index`` is below 1 on a ``.set`` or ``.cine``, or
+            ``frame_stride`` is 0 on a ``.cine`` (a .cine holds one frame per
+            image, so there is no A+B entry to read pre-paired).
         """
-        fs, ps, si = self.frame_stride, self.pair_stride, self.start_index
-        if fs < 0:
-            raise PairingStrideError(
-                f"images.frame_stride is {fs}; it is the frames from A to B of "
-                "a pair, so it must be 0 (pre-paired) or more."
-            )
-        if ps < 1:
-            raise PairingStrideError(
-                f"images.pair_stride is {ps}; it is the frames from one pair's "
-                "A to the next pair's A, so it must be 1 or more."
-            )
+        fs, si = self.frame_stride, self.start_index
         ext = self._ONE_BASED_IMAGE_TYPES.get(self.image_type)
         if ext is not None and si < 1:
             raise PairingStrideError(
@@ -1140,8 +1110,11 @@ class Config:
             container_filename = format_str % camera_num
             file_path = camera_path / container_filename
         else:
-            # Standard files - use first format for shape detection
-            file_path = camera_path / (format_str % start_idx)
+            # Standard files: frame A's file at start_index (the fixed file
+            # when frame A is fixed), named by the reader's own rule.
+            from .image_handling.load_images import pair_file_names
+
+            file_path = camera_path / pair_file_names(self, start_idx, start_idx)[0]
 
         logging.debug(f"Trying to read file: {file_path}")
 
@@ -1263,7 +1236,7 @@ class Config:
         Automatically capped at per_loop_frame_pairs to prevent batches from
         crossing loop boundaries (each batch reads from a single .set file).
         """
-        configured_size = self.data.get("batches", {}).get("size", 10)
+        configured_size = self.data["batches"]["size"]
         max_size = self.per_loop_frame_pairs
 
         # Cap batch size at per-loop frame pairs (batches must not cross loop boundaries)
@@ -1278,14 +1251,9 @@ class Config:
         return actual_size
 
     @property
-    def filter_type(self):
-        # This is now optional, as filters block is used
-        return self.data.get("pre_procesing", {}).get("filter_type", None)
-
-    @property
-    def filters(self):
-        # Returns the list of filter dicts from config.yaml
-        return self.data.get("filters", [])
+    def filters(self) -> list:
+        """The preprocessing filter blocks (``filters``), in the order they run."""
+        return self.data["filters"]
 
     @property
     def gain_normalisation(self) -> bool:
@@ -1303,42 +1271,20 @@ class Config:
         filters, in both the ensemble and instantaneous pipelines. Removes
         per-frame laser energy drift and A/B pulse-energy imbalance at
         source. Costs two extra full reads of the dataset per camera per
-        run. Default: False.
+        run.
         """
-        return self.data.get("preprocessing", {}).get("gain_normalisation", False)
+        return self.data["preprocessing"]["gain_normalisation"]
 
     @property
-    def vector_format(self):
-        # Returns a single format string like "%05d.mat".
-        # Guard the read side: a stored value lacking a printf integer specifier
-        # (e.g. ['']) makes every `vector_format % i` raise "not all arguments
-        # converted". A concurrent GUI save with stale state has corrupted this
-        # key before, so a YAML already on disk may hold ['']. Fall back to the
-        # default rather than crash, but log so the corruption stays visible.
-        # Default matches the CLI template and frontend fallback (gotcha #1).
-        default = "%05d.mat"
-        vf = self.data["images"].get("vector_format", [default])
-        first = vf[0] if isinstance(vf, (list, tuple)) and vf else vf
-        if isinstance(first, str) and re.search(r"%[0-9]*d", first):
-            return first
-        logging.getLogger(__name__).warning(
-            "Invalid vector_format %r in config (no printf integer specifier); "
-            "falling back to %r",
-            vf,
-            default,
-        )
-        return default
-
-    @property
-    def statistics_extraction(self):
-        # Returns the statistics_extraction block as a list, or empty list if not present
-        return self.data.get("statistics_extraction", [])
+    def vector_format(self) -> str:
+        """``images.vector_format``'s one entry, a pattern like "%05d.mat"."""
+        return self.data["images"]["vector_format"][0]
 
     # --- Statistics properties ---
     @property
     def statistics(self) -> dict:
         """Return full statistics configuration block."""
-        return self.data.get("statistics", {})
+        return self.data["statistics"]
 
     @property
     def statistics_enabled_methods(self) -> dict:
@@ -1349,46 +1295,9 @@ class Config:
         dict
             Dictionary with method names as keys and booleans as values.
             Keys match frontend IDs for 1:1 mapping.
-            E.g., {'mean_velocity': True, 'reynolds_stress': True, ...}
+            E.g., {'mean_velocity': True, 'mean_stresses': True, ...}
         """
-        default_methods = {
-            # Mean/time-averaged statistics
-            "mean_velocity": True,
-            "mean_stresses": True,
-            "mean_tke": True,
-            "mean_vorticity": True,
-            "mean_divergence": True,
-            "correlation_quality": False,
-            # Instantaneous (per-frame) statistics
-            "inst_velocity": True,
-            "inst_stresses": True,
-            "inst_vorticity": True,
-            "inst_divergence": True,
-            "inst_gamma": True,
-        }
-        methods = self.statistics.get("enabled_methods", default_methods)
-
-        # Migrate legacy key names to canonical names
-        legacy_map = {
-            "reynolds_stress": "mean_stresses",
-            "normal_stress": "mean_stresses",
-            "inst_fluctuations": "inst_stresses",
-        }
-        for old_key, new_key in legacy_map.items():
-            if old_key in methods:
-                # Carry over enabled state (True wins if either legacy key was True)
-                if methods[old_key] and new_key not in methods:
-                    methods[new_key] = True
-                elif methods[old_key] and new_key in methods:
-                    methods[new_key] = methods[new_key] or methods[old_key]
-                del methods[old_key]
-
-        # Ensure all canonical keys are present with defaults
-        for key, default_val in default_methods.items():
-            if key not in methods:
-                methods[key] = default_val
-
-        return methods
+        return self.statistics["enabled_methods"]
 
     @property
     def statistics_enabled_list(self) -> list:
@@ -1398,7 +1307,7 @@ class Config:
         -------
         list
             List of method names that are enabled (True).
-            E.g., ['mean_velocity', 'reynolds_stress', 'tke']
+            E.g., ['mean_velocity', 'mean_stresses', 'mean_tke']
         """
         methods = self.statistics_enabled_methods
         return [name for name, enabled in methods.items() if enabled]
@@ -1412,9 +1321,9 @@ class Config:
         Returns
         -------
         int
-            Radius in grid points (default 5)
+            Radius in grid points
         """
-        return self.statistics.get("gamma_radius", 5)
+        return self.statistics["gamma_radius"]
 
     @property
     def statistics_save_figures(self) -> bool:
@@ -1423,9 +1332,9 @@ class Config:
         Returns
         -------
         bool
-            True to save figures (default True)
+            True to save figures
         """
-        return self.statistics.get("save_figures", True)
+        return self.statistics["save_figures"]
 
     @property
     def statistics_type_name(self) -> str:
@@ -1434,9 +1343,9 @@ class Config:
         Returns
         -------
         str
-            Type name (default 'instantaneous')
+            Type name
         """
-        return self.statistics.get("type_name", "instantaneous")
+        return self.statistics["type_name"]
 
     @property
     def statistics_source_endpoint(self) -> str:
@@ -1451,9 +1360,9 @@ class Config:
         Returns
         -------
         str
-            Source endpoint (default 'regular')
+            Source endpoint
         """
-        return self.statistics.get("source_endpoint", "regular")
+        return self.statistics["source_endpoint"]
 
     @property
     def statistics_workflow(self) -> str:
@@ -1467,9 +1376,9 @@ class Config:
         Returns
         -------
         str
-            Workflow preference (default 'per_camera')
+            Workflow preference
         """
-        return self.statistics.get("workflow", "per_camera")
+        return self.statistics["workflow"]
 
     @property
     def statistics_process_cameras(self) -> bool:
@@ -1478,9 +1387,9 @@ class Config:
         Returns
         -------
         bool
-            True to process individual cameras (default True)
+            True to process individual cameras
         """
-        return self.statistics.get("process_cameras", True)
+        return self.statistics["process_cameras"]
 
     @property
     def statistics_process_merged(self) -> bool:
@@ -1489,9 +1398,9 @@ class Config:
         Returns
         -------
         bool
-            True to process merged data (default False)
+            True to process merged data
         """
-        return self.statistics.get("process_merged", False)
+        return self.statistics["process_merged"]
 
     @property
     def statistics_process_uncalibrated(self) -> bool:
@@ -1504,144 +1413,127 @@ class Config:
         Returns
         -------
         bool
-            True to process uncalibrated data (default False)
+            True to process uncalibrated data
         """
-        return self.statistics.get("process_uncalibrated", False)
+        return self.statistics["process_uncalibrated"]
 
     @property
     def instantaneous_runs(self):
-        return self.data.get("instantaneous_piv", {}).get("runs", [])
+        return self.data["instantaneous_piv"]["runs"]
 
     @property
     def instantaneous_runs_0based(self):
-        runs = self.instantaneous_runs
-        if runs:
-            return [r - 1 for r in runs]
-        else:
-            # Default to last pass if runs is empty
-            return [self.num_passes - 1]
+        return [r - 1 for r in self.instantaneous_runs]
 
     @property
     def instantaneous_window_sizes(self):
-        return self.data.get("instantaneous_piv", {}).get("window_size", [])
+        return self.data["instantaneous_piv"]["window_size"]
 
     @property
     def instantaneous_overlaps(self):
-        return self.data.get("instantaneous_piv", {}).get("overlap", [])
+        return self.data["instantaneous_piv"]["overlap"]
 
     @property
     def plots(self):
         # Return the 'plots' dict from config.yaml
-        return self.data.get("plots", {})
+        return self.data["plots"]
 
     @property
     def plot_save_extension(self):
-        return self.plots.get("save_extension", ".png")
+        return self.plots["save_extension"]
 
     @property
     def plot_save_pickle(self):
-        return self.plots.get("save_pickle", True)
+        return self.plots["save_pickle"]
 
     @property
     def plot_fontsize(self):
-        return self.plots.get("fontsize", 14)
+        return self.plots["fontsize"]
 
     @property
     def plot_title_fontsize(self):
-        return self.plots.get("title_fontsize", 16)
+        return self.plots["title_fontsize"]
 
     # --- Video properties (single dict format) ---
 
     @property
     def video(self) -> dict:
         """Return full video configuration block."""
-        return self.data.get("video", {})
+        return self.data["video"]
 
     @property
     def video_base_path_idx(self) -> int:
         """Return base path index for video operations."""
-        return self.video.get("base_path_idx", 0)
+        return self.video["base_path_idx"]
 
     @property
     def video_camera(self) -> int:
         """Return camera number for video (1-based)."""
-        return self.video.get("camera", 1)
+        return self.video["camera"]
 
     @property
     def video_data_source(self) -> str:
         """Return data source: 'calibrated', 'uncalibrated', 'merged', 'inst_stats'."""
-        return self.video.get("data_source", "calibrated")
+        return self.video["data_source"]
 
     @property
     def video_variable(self) -> str:
         """Return variable name for video."""
-        return self.video.get("variable", "ux")
+        return self.video["variable"]
 
     @property
     def video_run(self) -> int:
         """Return run number (1-based)."""
-        return self.video.get("run", 1)
+        return self.video["run"]
 
     @property
     def video_piv_type(self) -> str:
         """Return PIV type: 'instantaneous' or 'ensemble'."""
-        return self.video.get("piv_type", "instantaneous")
+        return self.video["piv_type"]
 
     @property
     def video_cmap(self) -> str:
         """Return colormap name. 'default' means auto-select."""
-        return self.video.get("cmap", "viridis")
+        return self.video["cmap"]
 
     @property
     def video_lower_limit(self) -> Optional[float]:
-        """Return lower color limit. None or '' means auto."""
-        val = self.video.get("lower", "")
+        """``video.lower``, the lower colour limit; '' or null means automatic (None)."""
+        val = self.video["lower"]
         if val == "" or val is None:
             return None
-        try:
-            return float(val)
-        except (ValueError, TypeError):
-            return None
+        return float(val)
 
     @property
     def video_upper_limit(self) -> Optional[float]:
-        """Return upper color limit. None or '' means auto."""
-        val = self.video.get("upper", "")
+        """``video.upper``, the upper colour limit; '' or null means automatic (None)."""
+        val = self.video["upper"]
         if val == "" or val is None:
             return None
-        try:
-            return float(val)
-        except (ValueError, TypeError):
-            return None
+        return float(val)
 
     @property
     def video_fps(self) -> int:
         """Return video frame rate."""
-        return self.video.get("fps", 30)
+        return self.video["fps"]
 
     @property
     def video_crf(self) -> int:
         """Return video CRF quality (lower = higher quality)."""
-        return self.video.get("crf", 15)
+        return self.video["crf"]
 
     @property
-    def video_resolution(self):
-        """Return video resolution as (height, width) tuple, or None for native."""
-        res = self.video.get("resolution", "1080p")
+    def video_resolution(self) -> Optional[Tuple[int, int]]:
+        """``video.resolution`` as (height, width), or None for the native size."""
+        res = self.video["resolution"]
         if isinstance(res, str):
-            if res == "native":
-                return None
-            if res == "4k":
-                return (2160, 3840)
-            return (1080, 1920)
-        elif isinstance(res, (list, tuple)) and len(res) >= 2:
-            return (res[0], res[1])
-        return (1080, 1920)
+            return VIDEO_FRAME_SIZES[res]
+        return (res[0], res[1])
 
     @property
     def video_resolution_str(self) -> str:
         """Return resolution as string: 'native', '1080p', or '4k'."""
-        res = self.video.get("resolution", "1080p")
+        res = self.video["resolution"]
         if isinstance(res, str):
             return res
         elif isinstance(res, (list, tuple)):
@@ -1662,31 +1554,9 @@ class Config:
         Returns
         -------
         str
-            Source endpoint (default 'regular')
+            Source endpoint
         """
-        return self.video.get("source_endpoint", "regular")
-
-    @property
-    def videos(self):
-        """DEPRECATED: Use video property instead. Returns list for backward compatibility."""
-        # If old format exists, return it
-        vids = self.data.get("videos", None)
-        if vids is not None:
-            if vids is None:
-                return []
-            if isinstance(vids, dict):
-                return [vids]
-            return list(vids)
-        # Otherwise, return new format as single-item list
-        vid = self.data.get("video", {})
-        if vid:
-            return [vid]
-        return []
-
-    @property
-    def post_processing(self):
-        # Returns the post_processing block as a list, or empty list if not present
-        return self.data.get("post_processing", [])
+        return self.video["source_endpoint"]
 
     # --- Calibration pointer ---
     # The YAML holds only the pointer to calibration data (sources, active
@@ -1704,18 +1574,15 @@ class Config:
         Camera subfolders (Cam1/, Cam2/) are applied relative to these paths
         when use_camera_subfolders is True.
         """
-        calib_block = self.data.get("calibration", {}) or {}
-        sources = calib_block.get("calibration_sources", [])
         # normalise_source_path: a pasted path with a stray leading space reaches
         # mkdir as ' C:\...' and Windows rejects it (WinError 123, seen 2026-08-28);
         # surrounding quotes from a shell paste are stripped the same way.
         from .image_handling.path_utils import normalise_source_path
 
-        return (
-            [Path(normalise_source_path(str(s))) for s in sources if s is not None]
-            if sources
-            else []
-        )
+        return [
+            Path(normalise_source_path(str(s)))
+            for s in self.data["calibration"]["calibration_sources"]
+        ]
 
     def get_calibration_source(self, source_path_idx: int = 0) -> Path:
         """Get calibration source path for the given index.
@@ -1762,43 +1629,23 @@ class Config:
 
     @property
     def calibration(self) -> dict:
-        """Return the full calibration block (dict) from config.
-
-        A null block (``calibration:`` with no keys) reads as ``{}`` so callers
-        reach the designed "calibration.active is required" error instead of an
-        AttributeError on None.
-        """
-        return self.data.get("calibration") or {}
+        """The calibration block: the pointer keys of config.yaml."""
+        return self.data["calibration"]
 
     @property
     def active_calibration_method(self) -> str:
         """Return ``calibration.active``, the applied calibration method's tab id.
 
-        Raises
-        ------
-        ValueError
-            When the key is missing, blank or not a known method id. It decides stereo vs mono for every
-            downstream tool, so no method is assumed (the CLI template always writes it).
+        It decides stereo vs mono for every downstream tool, so the schema
+        requires it, one of ``CALIBRATION_ACTIVE_METHODS``.
         """
-        active = (self.calibration or {}).get("active")
-        if active is None or not str(active).strip():
-            raise ValueError(
-                "calibration.active is required in config.yaml (one of "
-                f"{', '.join(CALIBRATION_ACTIVE_METHODS)}). Set it with the "
-                "calibration tab's 'Set as Active' button or edit the config."
-            )
-        if active not in CALIBRATION_ACTIVE_METHODS:
-            raise ValueError(
-                f"calibration.active {active!r} is not a calibration method (one of "
-                f"{', '.join(CALIBRATION_ACTIVE_METHODS)})."
-            )
-        return str(active)
+        return self.calibration["active"]
 
     # --- Merging properties ---
     @property
     def merging(self) -> dict:
         """Return full merging configuration block."""
-        return self.data.get("merging", {})
+        return self.data["merging"]
 
     @property
     def merging_type_name(self) -> str:
@@ -1809,7 +1656,7 @@ class Config:
         str
             Vector type: 'instantaneous', 'ensemble', etc.
         """
-        return self.merging.get("type_name", "instantaneous")
+        return self.merging["type_name"]
 
     @property
     def merging_cameras(self) -> list:
@@ -1822,7 +1669,7 @@ class Config:
         list
             List of camera numbers to merge (e.g., [1, 2])
         """
-        cameras = self.merging.get("cameras")
+        cameras = self.merging["cameras"]
         if cameras:
             return cameras
         return self.camera_numbers
@@ -1834,9 +1681,9 @@ class Config:
         Returns
         -------
         int
-            Index into base_paths list (default 0)
+            Index into base_paths list
         """
-        return self.merging.get("base_path_idx", 0)
+        return self.merging["base_path_idx"]
 
     @property
     def merging_source_endpoint(self) -> str:
@@ -1851,20 +1698,20 @@ class Config:
         Returns
         -------
         str
-            Source endpoint (default 'regular')
+            Source endpoint
         """
-        return self.merging.get("source_endpoint", "regular")
+        return self.merging["source_endpoint"]
 
     # --- PIV-specific properties from pypivtools ---
     @property
     def window_sizes(self):
         """Return PIV window sizes from instantaneous_piv configuration."""
-        return self.data.get("instantaneous_piv", {}).get("window_size", [])
+        return self.data["instantaneous_piv"]["window_size"]
 
     @property
     def overlap(self):
         """Return PIV overlap percentages."""
-        overlaps = self.data.get("instantaneous_piv", {}).get("overlap", [])
+        overlaps = self.data["instantaneous_piv"]["overlap"]
         # Ensure we have as many overlaps as window sizes
         if overlaps and len(overlaps) == 1 and len(self.window_sizes) > 1:
             overlaps = overlaps * len(self.window_sizes)
@@ -1873,17 +1720,17 @@ class Config:
     @property
     def num_peaks(self):
         """Return number of peaks to detect in correlation."""
-        return self.data.get("instantaneous_piv", {}).get("num_peaks", 1)
+        return self.data["instantaneous_piv"]["num_peaks"]
 
     @property
-    def window_type(self):
-        """Return PIV window type (e.g., 'gaussian', 'A')."""
-        return self.data.get("instantaneous_piv", {}).get("window_type", "gaussian")
+    def window_type(self) -> str:
+        """Instantaneous correlation window taper, one of ``WINDOW_TYPES``."""
+        return self.data["instantaneous_piv"]["window_type"]
 
     @property
     def backend(self):
         """Return processing backend ('cpu' or 'gpu')."""
-        return self.data.get("processing", {}).get("backend", "cpu").lower()
+        return self.data["processing"]["backend"]
 
     @property
     def num_passes(self):
@@ -1893,12 +1740,12 @@ class Config:
     @property
     def debug(self):
         """Return debug flag."""
-        return self.data.get("processing", {}).get("debug", False)
+        return self.data["processing"]["debug"]
 
     @property
     def auto_compute_params(self):
         """Return True if compute parameters should be auto-detected."""
-        return self.data.get("processing", {}).get("auto_compute_params", False)
+        return self.data["processing"]["auto_compute_params"]
 
     def _get_auto_compute_params(self):
         """
@@ -1967,7 +1814,7 @@ class Config:
         Always from ``processing.omp_threads`` — see ``_get_auto_compute_params``
         for why ``auto_compute_params`` no longer overrides this.
         """
-        return str(self.data.get("processing", {}).get("omp_threads", 4))
+        return str(self.data["processing"]["omp_threads"])
 
     @property
     def dask_workers_per_node(self):
@@ -1976,35 +1823,35 @@ class Config:
         Always from ``processing.dask_workers_per_node`` — see
         ``_get_auto_compute_params``.
         """
-        return self.data.get("processing", {}).get("dask_workers_per_node", 1)
+        return self.data["processing"]["dask_workers_per_node"]
 
     @property
     def dask_memory_limit(self):
         """Return memory limit per Dask worker."""
         if self.auto_compute_params:
             return self._get_auto_compute_params()["dask_memory_limit"]
-        return self.data.get("processing", {}).get("dask_memory_limit", "12GB")
+        return self.data["processing"]["dask_memory_limit"]
 
     @property
     def dask_max_in_flight_per_worker(self):
         """Max concurrent tasks queued per Dask worker in sliding window.
 
         Higher values improve pipelining (I/O overlaps with CPU work).
-        Default 3: while one batch correlates (CPU), the next loads (I/O),
+        3 suits a desktop: while one batch correlates (CPU), the next loads (I/O),
         with slack for uneven completion.
 
         On HPC with fast storage, users can increase to 4-6.
         """
-        return self.data.get("processing", {}).get("dask_max_in_flight_per_worker", 3)
+        return self.data["processing"]["dask_max_in_flight_per_worker"]
 
     @property
     def post_processing_workers(self):
         """Max parallel workers for post-processing (merge, calibrate, statistics, transforms).
 
-        Default: min(cpu_count, 16). Set lower on shared HPC filesystems where
+        Null: min(cpu_count, 16). Set lower on shared HPC filesystems where
         disk bandwidth saturates before all cores are busy with I/O.
         """
-        val = self.data.get("processing", {}).get("post_processing_workers")
+        val = self.data["processing"]["post_processing_workers"]
         if val is not None:
             return int(val)
         return min(os.cpu_count() or 4, 16)
@@ -2012,7 +1859,7 @@ class Config:
     @property
     def open_dashboard(self):
         """Whether to automatically open the Dask dashboard in a browser tab."""
-        return self.data.get("processing", {}).get("open_dashboard", False)
+        return self.data["processing"]["open_dashboard"]
 
     @property
     def dask_nanny(self):
@@ -2021,10 +1868,8 @@ class Config:
         When True, each worker is managed by a nanny process that monitors
         memory usage and captures exit codes/reasons when workers crash.
         Useful for diagnosing worker failures on HPC clusters.
-
-        Default: False (matches the CLI template and the GUI fallback).
         """
-        return self.data.get("processing", {}).get("dask_nanny", False)
+        return self.data["processing"]["dask_nanny"]
 
     @property
     def always_batch(self):
@@ -2032,33 +1877,19 @@ class Config:
         Force batch mode even for spatial filters (unified pipeline).
 
         When True, ALL processing uses batched pipeline for consistency.
-        Default True for simplified architecture.
 
         Returns
         -------
         bool
             Whether to always use batched processing
         """
-        return self.data.get("processing", {}).get("always_batch", True)
+        return self.data["processing"]["always_batch"]
 
     @property
     def peak_finder(self):
-        """Return peak finder method (converted to numeric code)."""
-        peak_finder = (
-            self.data.get("instantaneous_piv", {}).get("peak_finder", "gauss6").lower()
-        )
-        if peak_finder == "gauss3":
-            return 3
-        elif peak_finder == "gauss4":
-            return 4
-        elif peak_finder == "gauss5":
-            return 5
-        elif peak_finder == "gauss6":
-            return 6
-        else:
-            raise ValueError(
-                f"Invalid peak_finder: {peak_finder}. Must be 'gauss3', 'gauss4', 'gauss5', or 'gauss6'."
-            )
+        """The peak finder (``instantaneous_piv.peak_finder``) as the correlator's
+        numeric code, ``PEAK_FINDER_CODES``."""
+        return PEAK_FINDER_CODES[self.data["instantaneous_piv"]["peak_finder"]]
 
     @property
     def peak_fit_impl(self):
@@ -2072,53 +1903,34 @@ class Config:
         raises with instructions to set 'scalar' (no silent fallback). gauss3
         and multi-peak fits always use the scalar path regardless.
         """
-        v = self.data.get("instantaneous_piv", {}).get("peak_fit_impl", "batch").lower()
-        if v not in ("scalar", "batch"):
-            raise ValueError(
-                f"Invalid peak_fit_impl: {v}. Must be 'scalar' or 'batch'."
-            )
-        return v
+        return self.data["instantaneous_piv"]["peak_fit_impl"]
 
     # --- Ensemble PIV properties ---
     @property
     def ensemble_window_sizes(self):
-        """Return ensemble PIV window sizes."""
-        return self.data.get("ensemble_piv", {}).get("window_size", self.window_sizes)
+        """Return ensemble PIV window sizes (``ensemble_piv.window_size``)."""
+        return self.data["ensemble_piv"]["window_size"]
 
     @property
     def ensemble_overlaps(self):
-        """Return ensemble PIV overlap percentages."""
-        overlaps = self.data.get("ensemble_piv", {}).get("overlap", self.overlap)
+        """Return ensemble PIV overlap percentages (``ensemble_piv.overlap``), one
+        per pass: a single overlap is repeated for every pass. The schema refuses
+        any other count at read."""
+        overlaps = self.data["ensemble_piv"]["overlap"]
         n_passes = len(self.ensemble_window_sizes)
-
-        # Broadcast single overlap to all passes
-        if overlaps and len(overlaps) == 1 and n_passes > 1:
+        if len(overlaps) == 1 and n_passes > 1:
             overlaps = overlaps * n_passes
-
-        # Validate array length matches window_sizes
-        if overlaps and len(overlaps) != n_passes:
-            raise ValueError(
-                f"ensemble_piv.overlap has {len(overlaps)} entries but "
-                f"ensemble_piv.window_size has {n_passes} entries. "
-                f"These must match (or use a single overlap value to broadcast)."
-            )
-
         return overlaps
 
     @property
     def ensemble_runs(self):
         """Return list of 1-based passes to save for ensemble PIV."""
-        return self.data.get("ensemble_piv", {}).get("runs", [])
+        return self.data["ensemble_piv"]["runs"]
 
     @property
     def ensemble_runs_0based(self):
         """Return list of 0-based passes to save for ensemble PIV."""
-        runs = self.ensemble_runs
-        if runs:
-            return [r - 1 for r in runs]
-        else:
-            # Default to last pass if runs is empty
-            return [self.ensemble_num_passes - 1]
+        return [r - 1 for r in self.ensemble_runs]
 
     @property
     def ensemble_num_passes(self):
@@ -2126,33 +1938,9 @@ class Config:
         return len(self.ensemble_window_sizes)
 
     @property
-    def ensemble_window_type(self):
-        """Return ensemble PIV window type (e.g., 'square', 'gaussian')."""
-        return self.data.get("ensemble_piv", {}).get("window_type", "square")
-
-    @property
-    def ensemble_num_peaks(self):
-        """Return number of peaks for ensemble PIV."""
-        return self.data.get("ensemble_piv", {}).get("num_peaks", self.num_peaks)
-
-    @property
-    def ensemble_peak_finder(self):
-        """Return peak finder method for ensemble PIV (converted to numeric code)."""
-        peak_finder = (
-            self.data.get("ensemble_piv", {}).get("peak_finder", "gauss6").lower()
-        )
-        if peak_finder == "gauss3":
-            return 3
-        elif peak_finder == "gauss4":
-            return 4
-        elif peak_finder == "gauss5":
-            return 5
-        elif peak_finder == "gauss6":
-            return 6
-        else:
-            raise ValueError(
-                f"Invalid ensemble peak_finder: {peak_finder}. Must be 'gauss3', 'gauss4', 'gauss5', or 'gauss6'."
-            )
+    def ensemble_window_type(self) -> str:
+        """Ensemble correlation window taper, one of ``WINDOW_TYPES``."""
+        return self.data["ensemble_piv"]["window_type"]
 
     @property
     def ensemble_sum_window(self):
@@ -2167,20 +1955,11 @@ class Config:
         list
             [height, width] of sum window
         """
-        sum_window = self.data.get("ensemble_piv", {}).get("sum_window", [32, 32])
+        sum_window = self.data["ensemble_piv"]["sum_window"]
 
-        # Validate sum_window if single mode is used
+        # The schema does not compare sum_window with a single pass's window_size.
         ensemble_types = self.ensemble_type
         if "single" in ensemble_types:
-            if sum_window is None:
-                raise ValueError(
-                    "ensemble_sum_window must be defined when using 'single' mode in ensemble_type"
-                )
-            if not isinstance(sum_window, (list, tuple)) or len(sum_window) != 2:
-                raise ValueError(
-                    f"ensemble_sum_window must be a list/tuple of [height, width], got {sum_window}"
-                )
-            # Validate sum_window is larger than all window sizes for single-mode passes
             for pass_idx, pass_type in enumerate(ensemble_types):
                 if pass_type == "single":
                     win_size = self.ensemble_window_sizes[pass_idx]
@@ -2200,9 +1979,9 @@ class Config:
         Returns
         -------
         bool
-            True if extraction is enabled, False otherwise (default)
+            True if extraction is enabled, False otherwise
         """
-        return self.data.get("ensemble_piv", {}).get("sum_fitting_window_enabled", True)
+        return self.data["ensemble_piv"]["sum_fitting_window_enabled"]
 
     @property
     def ensemble_sum_fitting_window(self):
@@ -2223,21 +2002,17 @@ class Config:
         if not self.ensemble_sum_fitting_window_enabled:
             return None
 
-        fit_window = self.data.get("ensemble_piv", {}).get("sum_fitting_window", None)
+        fit_window = self.data["ensemble_piv"]["sum_fitting_window"]
 
         if fit_window is None:
             fit_window = self.ensemble_sum_window
 
-        # Validate: must be smaller than or equal to sum_window
+        # The schema does not compare sum_fitting_window with sum_window.
         sum_window = self.ensemble_sum_window
         if fit_window[0] > sum_window[0] or fit_window[1] > sum_window[1]:
             raise ValueError(
                 f"sum_fitting_window {fit_window} must be <= sum_window {sum_window}"
             )
-
-        # Validate: must be positive and even (for symmetric extraction)
-        if fit_window[0] <= 0 or fit_window[1] <= 0:
-            raise ValueError(f"sum_fitting_window must be positive, got {fit_window}")
 
         return fit_window
 
@@ -2253,31 +2028,11 @@ class Config:
         Returns
         -------
         list
-            List of type strings, one per pass
+            List of type strings, one per pass, 'standard' read as 'std'
         """
-        default_types = ["std"] * self.ensemble_num_passes
-        types = self.data.get("ensemble_piv", {}).get("type", default_types)
-
-        # Validate ensemble types
-        valid_types = {"std", "standard", "single"}
-        for pass_idx, pass_type in enumerate(types):
-            if pass_type not in valid_types:
-                raise ValueError(
-                    f"Pass {pass_idx}: Invalid ensemble_type '{pass_type}'. "
-                    f"Must be one of {valid_types}"
-                )
-
-        # Normalize 'standard' to 'std' for consistency
-        types = ["std" if t == "standard" else t for t in types]
-
-        # Validate list length matches number of passes
-        if len(types) != self.ensemble_num_passes:
-            raise ValueError(
-                f"ensemble_type list length ({len(types)}) must match "
-                f"number of ensemble passes ({self.ensemble_num_passes})"
-            )
-
-        return types
+        return [
+            "std" if t == "standard" else t for t in self.data["ensemble_piv"]["type"]
+        ]
 
     @property
     def ensemble_store_planes(self):
@@ -2287,7 +2042,7 @@ class Config:
         When enabled, saves AA, BB, AB correlation planes in 4D format
         to files named 'planes_pass_{pass_number}.mat'.
         """
-        return self.data.get("ensemble_piv", {}).get("store_planes", False)
+        return self.data["ensemble_piv"]["store_planes"]
 
     @property
     def ensemble_save_diagnostics(self):
@@ -2300,7 +2055,7 @@ class Config:
 
         All images are saved as 8-bit TIFFs for easy visualization.
         """
-        return self.data.get("ensemble_piv", {}).get("save_diagnostics", False)
+        return self.data["ensemble_piv"]["save_diagnostics"]
 
     @property
     def ensemble_resume_from_pass(self) -> int:
@@ -2333,7 +2088,7 @@ class Config:
         The existing ensemble_result.mat in the output directory must contain
         passes 1-3. Pass 4 will be appended to it.
         """
-        return self.data.get("ensemble_piv", {}).get("resume_from_pass", 0)
+        return self.data["ensemble_piv"]["resume_from_pass"]
 
     @property
     def ensemble_fit_method(self) -> str:
@@ -2346,29 +2101,19 @@ class Config:
           (see ``ensemble_kspace_shape``) optionally adds per-axis quartic
           kurtosis terms. No other tuning knobs — the former
           ``lm_soft_weighting`` and ``lm_k_max_cap`` ablation knobs guarded
-          pathologies of the removed two-stage design; stale keys in old
-          workspace configs are ignored.
+          pathologies of the removed two-stage design.
 
-        A stale ``fit_method: gaussian`` or ``kspace_linear`` fails loudly
-        here rather than silently falling back — 'kspace_linear' (the
-        closed-form fitter in ``kspace_linear_fitting.py``) was retired from
-        production selection on 2026-07-21; the module and its unit tests
+        A stale ``fit_method: gaussian`` or ``kspace_linear`` is refused when
+        the config is read rather than silently falling back — 'kspace_linear'
+        (the closed-form fitter in ``kspace_linear_fitting.py``) was retired
+        from production selection on 2026-07-21; the module and its unit tests
         remain as a reference implementation. The former ``kspace_kurtosis``
         toggle was removed with the two-stage/GSL designs (kurtosis rejected
         in THOSE implementations; the 2026-07-17 bake-off validated quartic
-        terms in the joint LM, now available via ``kspace_shape``); a stale
-        key in old workspace configs is ignored.
+        terms in the joint LM, now available via ``kspace_shape``). A stale
+        knob in an old workspace config is an unknown key, refused at read.
         """
-        method = self.data.get("ensemble_piv", {}).get("fit_method", "kspace")
-        valid_methods = {"kspace"}
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid ensemble_fit_method '{method}'. Must be one of "
-                f"{valid_methods}. (The 'gaussian' method, the GSL-based "
-                f"k-space fitter, and the 'kspace_linear' closed-form fitter "
-                f"were removed from production selection.)"
-            )
-        return method
+        return self.data["ensemble_piv"]["fit_method"]
 
     @property
     def ensemble_kspace_shape(self) -> str:
@@ -2394,19 +2139,10 @@ class Config:
         - 'kx4+ky4': both terms, 9 parameters — orientation-agnostic; no
           cross kx^2*ky^2 term (tested and rejected).
 
-        Only meaningful for ``fit_method: kspace`` (validation rejects a
-        non-gaussian shape with any other fitter rather than silently
-        ignoring it). Selection evidence:
+        Only meaningful for ``fit_method: kspace``. Selection evidence:
         wiki/sessions/2026-07-17-fitter-bakeoff-e-debug.md.
         """
-        shape = self.data.get("ensemble_piv", {}).get("kspace_shape", "gaussian")
-        valid_shapes = {"gaussian", "kx4", "ky4", "kx4+ky4"}
-        if shape not in valid_shapes:
-            raise ValueError(
-                f"Invalid ensemble_kspace_shape '{shape}'. Must be one of "
-                f"{valid_shapes}."
-            )
-        return shape
+        return self.data["ensemble_piv"]["kspace_shape"]
 
     @property
     def ensemble_kspace_floor(self) -> str:
@@ -2433,14 +2169,7 @@ class Config:
         Derivation + validation:
         wiki/sessions/2026-07-22-noise-floor-colouring-psim.md.
         """
-        floor = self.data.get("ensemble_piv", {}).get("kspace_floor", "coloured")
-        valid_floors = {"coloured", "flat"}
-        if floor not in valid_floors:
-            raise ValueError(
-                f"Invalid ensemble_kspace_floor '{floor}'. Must be one of "
-                f"{valid_floors}."
-            )
-        return floor
+        return self.data["ensemble_piv"]["kspace_floor"]
 
     @property
     def ensemble_image_warp_interpolation(self) -> str:
@@ -2453,23 +2182,15 @@ class Config:
         - Measured Reynolds stress (peak width)
         - Processing speed
 
-        Options:
-        - 'cubic': Bicubic (Keys a=-0.75, 4x4 stencil, matches cv2.INTER_CUBIC). Default.
-        - 'lanczos': Lanczos-3 (windowed sinc, 6x6 stencil). Sharper frequency
-          preservation for particle images, ~1.5x slower than cubic.
+        Options (``WARP_KERNEL_MODES``):
+        - 'cubic': Keys a=-0.75 (4x4 stencil, matches cv2.INTER_CUBIC).
+        - 'lanczos3': Lanczos-3 (windowed sinc, 6x6 stencil, normalised weights).
+        - 'lanczos4': Lanczos-4 (windowed sinc, 8x8 stencil, normalised weights).
+          Default.
 
-        Default: 'cubic'
+        The k-space noise floor uses the same kernel's taps.
         """
-        method = self.data.get("ensemble_piv", {}).get(
-            "image_warp_interpolation", "cubic"
-        )
-        valid_methods = {"cubic", "lanczos"}
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid ensemble_image_warp_interpolation '{method}'. "
-                f"Must be one of {valid_methods}"
-            )
-        return method
+        return self.data["ensemble_piv"]["image_warp_interpolation"]
 
     @property
     def ensemble_skip_background_subtraction(self) -> bool:
@@ -2484,12 +2205,8 @@ class Config:
         WARNING: This is for testing/debugging only. Without background
         subtraction, correlation planes will have elevated noise floors
         which may affect fitting quality.
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get(
-            "skip_background_subtraction", False
-        )
+        return self.data["ensemble_piv"]["skip_background_subtraction"]
 
     @property
     def ensemble_background_subtraction_method(self) -> str:
@@ -2541,27 +2258,8 @@ class Config:
         method; the '+window_mean' variants combine an ensemble-level method
         with the per-pair one (both exact); the '+dc_zero' variants combine an
         ensemble-level method with the finalize-time DC-bin zero.
-
-        Default: 'correlation'
         """
-        method = self.data.get("ensemble_piv", {}).get(
-            "background_subtraction_method", "correlation"
-        )
-        valid_methods = {
-            "correlation",
-            "image",
-            "window_mean",
-            "correlation+window_mean",
-            "image+window_mean",
-            "correlation+dc_zero",
-            "image+dc_zero",
-        }
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid ensemble_background_subtraction_method '{method}'. "
-                f"Must be one of {valid_methods}"
-            )
-        return method
+        return self.data["ensemble_piv"]["background_subtraction_method"]
 
     @property
     def ensemble_window_mean_in_correlator(self) -> bool:
@@ -2614,10 +2312,8 @@ class Config:
         fluctuation energies, and any ensemble-level background term
         ('correlation'/'image', plain or '+window_mean') is built from raw
         full-frame mean images — inconsistent with per-pair-normalized sums.
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get("per_pair_normalization", False)
+        return self.data["ensemble_piv"]["per_pair_normalization"]
 
     @property
     def ensemble_envelope_divide(self) -> bool:
@@ -2640,59 +2336,49 @@ class Config:
         (ring-1 T hole), which the LM fit levers into a large stress
         under-read; leaving the planes undivided removes the hole with only
         a small common-mode tent attenuation in T.
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get("envelope_divide", False)
+        return self.data["ensemble_piv"]["envelope_divide"]
 
     @property
     def outlier_detection_enabled(self):
         """Return True if outlier detection is enabled."""
-        return self.data.get("outlier_detection", {}).get("enabled", True)
+        return self.data["outlier_detection"]["enabled"]
 
     @property
-    def outlier_detection_methods(self):
-        """Return list of outlier detection methods with their parameters."""
-        return self.data.get("outlier_detection", {}).get("methods", [])
+    def outlier_detection_methods(self) -> list:
+        """The instantaneous outlier tests, each a block naming its ``type``."""
+        return self.data["outlier_detection"]["methods"]
 
     @property
-    def infilling_mid_pass(self):
-        """Return mid-pass infilling configuration."""
-        return self.data.get("infilling", {}).get(
-            "mid_pass", {"method": "nearest", "parameters": {}}
-        )
+    def infilling_mid_pass(self) -> dict:
+        """A copy of the mid-pass infilling block."""
+        return dict(self.data["infilling"]["mid_pass"])
 
     @property
-    def infilling_final_pass(self):
-        """Return final-pass infilling configuration."""
-        return self.data.get("infilling", {}).get(
-            "final_pass", {"enabled": True, "method": "biharmonic", "parameters": {}}
-        )
+    def infilling_final_pass(self) -> dict:
+        """A copy of the final-pass infilling block."""
+        return dict(self.data["infilling"]["final_pass"])
 
     # --- Ensemble-specific outlier detection and infilling ---
     @property
     def ensemble_outlier_detection_enabled(self) -> bool:
         """Return True if ensemble outlier detection is enabled."""
-        return self.data.get("ensemble_outlier_detection", {}).get("enabled", True)
+        return self.data["ensemble_outlier_detection"]["enabled"]
 
     @property
     def ensemble_outlier_detection_methods(self) -> list:
-        """Return list of ensemble outlier detection methods with their parameters."""
-        return self.data.get("ensemble_outlier_detection", {}).get("methods", [])
+        """The ensemble outlier tests, each a block naming its ``type``."""
+        return self.data["ensemble_outlier_detection"]["methods"]
 
     @property
     def ensemble_infilling_mid_pass(self) -> dict:
-        """Return ensemble mid-pass infilling configuration."""
-        return self.data.get("ensemble_infilling", {}).get(
-            "mid_pass", {"method": "nearest", "parameters": {}}
-        )
+        """A copy of the ensemble mid-pass infilling block."""
+        return dict(self.data["ensemble_infilling"]["mid_pass"])
 
     @property
     def ensemble_infilling_final_pass(self) -> dict:
-        """Return ensemble final-pass infilling configuration."""
-        return self.data.get("ensemble_infilling", {}).get(
-            "final_pass", {"enabled": True, "method": "biharmonic", "parameters": {}}
-        )
+        """A copy of the ensemble final-pass infilling block."""
+        return dict(self.data["ensemble_infilling"]["final_pass"])
 
     @property
     def ensemble_gradient_correction(self) -> bool:
@@ -2709,10 +2395,8 @@ class Config:
 
         The correction requires sig_A_x and sig_A_y fields from Gaussian fitting,
         which are only available in uncalibrated ensemble PIV results.
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get("gradient_correction", False)
+        return self.data["ensemble_piv"]["gradient_correction"]
 
     @property
     def ensemble_persist_images(self) -> bool:
@@ -2727,7 +2411,7 @@ class Config:
         - Sliding window re-computes filters on demand per pass
         - Memory bounded to max_in_flight batches at a time
         """
-        return self.data.get("ensemble_piv", {}).get("persist_images", False)
+        return self.data["ensemble_piv"]["persist_images"]
 
     @property
     def ensemble_predictor_smoothing(self) -> bool:
@@ -2739,10 +2423,8 @@ class Config:
 
         For ensemble PIV (converged over many pairs), noise is not a concern
         and smoothing only destroys signal. Set to False for ensemble.
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get("predictor_smoothing", False)
+        return self.data["ensemble_piv"]["predictor_smoothing"]
 
     @property
     def ensemble_predictor_rounding(self) -> bool:
@@ -2758,49 +2440,8 @@ class Config:
         Cost: the warp no longer removes sub-pixel shear inside windows —
         worst case adds (2 px)^2/12 to the measured AB width near strong
         gradients (gradient correction becomes first-order there).
-
-        Default: False
         """
-        return self.data.get("ensemble_piv", {}).get("predictor_rounding", False)
-
-    @property
-    def ensemble_predictor_boundary_conditions(self) -> list:
-        """Predictor boundary conditions for ensemble PIV.
-
-        Each BC is a dict:
-          - y_position: int, pixels from bottom (or top) of image
-          - ux: float, x-displacement (pixels/frame), default 0.0
-          - uy: float, y-displacement (pixels/frame), default 0.0
-          - edge: str, "bottom" (default) or "top"
-
-        For all predictor grid points between the image edge and
-        y_position, the predictor uses (ux, uy) instead of measured or
-        edge-replicated values. Positions outside the measured grid add a
-        node in the padding zone; positions inside it override the existing
-        predictor rows beyond y_position.
-
-        Raises ValueError on any malformed entry (no silent skips).
-
-        Default: [] (no BCs)
-        """
-        raw = self.data.get("ensemble_piv", {}).get("predictor_boundary_conditions", [])
-        return _validate_predictor_boundary_conditions(raw, "ensemble_piv")
-
-    @property
-    def instantaneous_predictor_boundary_conditions(self) -> list:
-        """Predictor boundary conditions for instantaneous PIV.
-
-        Same schema and semantics as
-        :attr:`ensemble_predictor_boundary_conditions`, read from
-        ``instantaneous_piv.predictor_boundary_conditions``. Applied to every
-        pair's predictor after edge padding and before smoothing.
-
-        Default: [] (no BCs)
-        """
-        raw = self.data.get("instantaneous_piv", {}).get(
-            "predictor_boundary_conditions", []
-        )
-        return _validate_predictor_boundary_conditions(raw, "instantaneous_piv")
+        return self.data["ensemble_piv"]["predictor_rounding"]
 
     @property
     def instantaneous_predictor_smoothing(self) -> bool:
@@ -2809,10 +2450,8 @@ class Config:
         When True (default), the predictor field is Gaussian-smoothed before
         upscaling to the next pass grid. Recommended for instantaneous PIV
         where per-pair noise is significant.
-
-        Default: True (backward compatible)
         """
-        return self.data.get("instantaneous_piv", {}).get("predictor_smoothing", True)
+        return self.data["instantaneous_piv"]["predictor_smoothing"]
 
     @property
     def instantaneous_image_warp_interpolation(self) -> str:
@@ -2821,23 +2460,13 @@ class Config:
         This controls the fused warp kernel interpolation when warping images
         based on the predictor field from the previous pass.
 
-        Options:
-        - 'cubic': Bicubic (Keys a=-0.75, 4x4 stencil). Default.
-        - 'lanczos': Lanczos-3 (windowed sinc, 6x6 stencil). Sharper frequency
-          preservation, ~1.5x slower than cubic.
-
-        Default: 'cubic'
+        Options (``WARP_KERNEL_MODES``):
+        - 'cubic': Keys a=-0.75 (4x4 stencil, matches cv2.INTER_CUBIC).
+        - 'lanczos3': Lanczos-3 (windowed sinc, 6x6 stencil, normalised weights).
+        - 'lanczos4': Lanczos-4 (windowed sinc, 8x8 stencil, normalised weights).
+          Default.
         """
-        method = self.data.get("instantaneous_piv", {}).get(
-            "image_warp_interpolation", "cubic"
-        )
-        valid_methods = {"cubic", "lanczos"}
-        if method not in valid_methods:
-            raise ValueError(
-                f"Invalid instantaneous_image_warp_interpolation '{method}'. "
-                f"Must be one of {valid_methods}"
-            )
-        return method
+        return self.data["instantaneous_piv"]["image_warp_interpolation"]
 
     @property
     def instantaneous_save_mode(self) -> str:
@@ -2846,16 +2475,8 @@ class Config:
         Options:
         - 'full': Save all 11 fields per pass.
         - 'minimal': Save only ux, uy, b_mask — the 3 fields read downstream.
-
-        Default: 'minimal'
         """
-        mode = self.data.get("instantaneous_piv", {}).get("save_mode", "minimal")
-        valid = {"full", "minimal"}
-        if mode not in valid:
-            raise ValueError(
-                f"Invalid instantaneous save_mode '{mode}'. Must be one of {valid}"
-            )
-        return mode
+        return self.data["instantaneous_piv"]["save_mode"]
 
     @property
     def instantaneous_save_compression(self) -> bool:
@@ -2863,15 +2484,13 @@ class Config:
 
         When True, scipy.io.savemat uses zlib compression — smaller files, slower writes.
         When False (default), saves uncompressed — faster writes, larger files.
-
-        Default: False
         """
-        return self.data.get("instantaneous_piv", {}).get("save_compression", False)
+        return self.data["instantaneous_piv"]["save_compression"]
 
     @property
     def secondary_peak(self):
         """Return True if secondary peak detection is enabled."""
-        return self.data.get("instantaneous_piv", {}).get("secondary_peak", False)
+        return self.data["instantaneous_piv"]["secondary_peak"]
 
     @property
     def dump_correlation_planes(self) -> bool:
@@ -2881,28 +2500,24 @@ class Config:
         image pair to <output>/debug_corr_planes/*_corrplanes.npz — roughly
         N_pairs x n_windows x win_h x win_w x 4 bytes per pass, so run it on a
         dataset restricted to the pair(s) of interest.
-
-        Default: False
         """
-        return self.data.get("instantaneous_piv", {}).get(
-            "dump_correlation_planes", False
-        )
+        return self.data["instantaneous_piv"]["dump_correlation_planes"]
 
     # --- Logging properties ---
     @property
     def log_file(self) -> str:
         """Return log file path."""
-        return self.data.get("logging", {}).get("file", "pypiv.log")
+        return self.data["logging"]["file"]
 
     @property
     def log_level(self) -> str:
         """Return log level as string."""
-        return self.data.get("logging", {}).get("level", "INFO").upper()
+        return self.data["logging"]["level"]
 
     @property
     def log_console(self) -> bool:
         """Return True if console logging is enabled."""
-        return self.data.get("logging", {}).get("console", True)
+        return self.data["logging"]["console"]
 
     def _setup_logging(self):
         """Setup logging based on configuration. Only runs once globally."""
@@ -2913,7 +2528,7 @@ class Config:
 
         _LOGGING_INITIALIZED = True
 
-        log_level = getattr(logging, self.log_level, logging.INFO)
+        log_level = getattr(logging, self.log_level)
 
         # Get root logger
         root_logger = logging.getLogger()
@@ -2962,12 +2577,12 @@ class Config:
     @property
     def masking_enabled(self):
         """Return whether masking is enabled."""
-        return self.data.get("masking", {}).get("enabled", False)
+        return self.data["masking"]["enabled"]
 
     @property
     def mask_file_pattern(self):
-        """Return mask filename pattern. Default 'mask_Cam%d.mat'."""
-        return self.data.get("masking", {}).get("mask_file_pattern", "mask_Cam%d.mat")
+        """Return mask filename pattern, e.g. 'mask_Cam%d.mat'."""
+        return self.data["masking"]["mask_file_pattern"]
 
     @property
     def mask_mode(self):
@@ -2979,20 +2594,25 @@ class Config:
         str
             'file' to load mask from .mat file, 'rectangular' for edge masking
         """
-        return self.data.get("masking", {}).get("mode", "file")
+        return self.data["masking"]["mode"]
 
     @property
-    def mask_rectangular_settings(self):
-        """
-        Return rectangular masking settings (pixels to mask from each edge).
+    def mask_rectangular_settings(self) -> dict:
+        """The rectangular mask's margins: pixels masked inward from each edge.
+
+        ``masking.rectangular`` maps ``top``, ``bottom``, ``left`` and ``right``
+        to whole numbers of pixels, 0 or more (0 masks nothing at that edge),
+        as the schema requires. Whether the margins leave a pixel unmasked
+        depends on each camera's image size, so
+        ``load_images.create_rectangular_mask`` checks that.
 
         Returns
         -------
         dict
-            Dictionary with keys: top, bottom, left, right (all in pixels)
+            ``{"top": int, "bottom": int, "left": int, "right": int}``, a copy.
         """
-        default = {"top": 0, "bottom": 0, "left": 0, "right": 0}
-        return self.data.get("masking", {}).get("rectangular", default)
+        raw = self.data["masking"]["rectangular"]
+        return {side: raw[side] for side in MASK_RECTANGULAR_SIDES}
 
     @property
     def masking_predictor_fill(self) -> str:
@@ -3009,34 +2629,8 @@ class Config:
         - 'none': keep the zeros (old behaviour).
 
         Saved outputs keep masked windows at 0 regardless of this setting.
-
-        Default: 'harmonic'
         """
-        method = self.data.get("masking", {}).get("predictor_fill", "harmonic")
-        if method not in PREDICTOR_FILL_METHODS:
-            raise ValueError(
-                f"Invalid masking.predictor_fill '{method}'. "
-                f"Must be one of {PREDICTOR_FILL_METHODS}"
-            )
-        return method
-
-    @property
-    def mask_threshold(self):
-        """
-        Return mask threshold for vector masking.
-
-        This threshold determines when a vector is masked based on the fraction
-        of masked pixels within its interrogation window:
-        - 0.0: mask vector if any pixel in window is masked
-        - 0.01: mask vector if >1% of pixels in window are masked (default)
-        - 1.0: only mask vector if all pixels in window are masked
-
-        Returns
-        -------
-        float
-            Threshold value between 0.0 and 1.0
-        """
-        return self.data.get("masking", {}).get("mask_threshold", 0.01)
+        return self.data["masking"]["predictor_fill"]
 
     def get_mask_path(self, camera_num: int, source_path_idx: int = 0):
         """
@@ -3074,7 +2668,7 @@ class Config:
 
     @property
     def camera_subfolders(self):
-        return self.data.get("paths", {}).get("camera_subfolders", [])
+        return self.data["paths"]["camera_subfolders"]
 
     @property
     def active_paths(self) -> list:
@@ -3159,14 +2753,10 @@ class Config:
         else:
             where = "paths.active_paths"
             note = ""
-            entries = self.data.get("paths", {}).get("active_paths")
+            entries = self.data["paths"]["active_paths"]
             if entries is None:
                 # Unset: every dataset (none at all is refused below).
                 entries = list(range(n))
-            if not isinstance(entries, list):
-                raise ActivePathsError(
-                    f"{where} is {entries!r}, not a list of dataset numbers: {datasets}."
-                )
 
         indices = []
         for entry in entries:
@@ -3262,7 +2852,7 @@ class Config:
     @property
     def transforms(self) -> dict:
         """Return full transforms configuration block."""
-        return self.data.get("transforms", {})
+        return self.data["transforms"]
 
     @property
     def transforms_cameras(self) -> dict:
@@ -3274,11 +2864,9 @@ class Config:
             Dictionary with camera numbers (int) as keys and operation lists as values.
             E.g., {1: ['flip_ud', 'rotate_90_cw'], 2: ['flip_lr']}
         """
-        cameras = self.transforms.get("cameras", {})
-        # Normalize keys to integers and extract operations
         return {
-            int(k): v.get("operations", []) if isinstance(v, dict) else v
-            for k, v in cameras.items()
+            camera: entry["operations"]
+            for camera, entry in self.transforms["cameras"].items()
         }
 
     def get_camera_transforms(self, camera: int) -> list:
@@ -3324,12 +2912,9 @@ class Config:
             Camera number (1-based)
         """
         if "transforms" in self.data and "cameras" in self.data["transforms"]:
-            # Check for both int and string keys (backwards compatibility)
             cameras = self.data["transforms"]["cameras"]
             if camera in cameras:
                 cameras[camera]["operations"] = []
-            elif str(camera) in cameras:
-                cameras[str(camera)]["operations"] = []
 
     @property
     def transforms_base_path_idx(self) -> int:
@@ -3338,9 +2923,9 @@ class Config:
         Returns
         -------
         int
-            Index into base_paths list (default 0)
+            Index into base_paths list
         """
-        return self.transforms.get("base_path_idx", 0)
+        return self.transforms["base_path_idx"]
 
     @property
     def transforms_type_name(self) -> str:
@@ -3349,9 +2934,9 @@ class Config:
         Returns
         -------
         str
-            Either 'instantaneous' or 'ensemble' (default 'instantaneous')
+            Either 'instantaneous' or 'ensemble'
         """
-        return self.transforms.get("type_name", "instantaneous")
+        return self.transforms["type_name"]
 
     @property
     def transforms_source_endpoint(self) -> str:
@@ -3368,9 +2953,9 @@ class Config:
         Returns
         -------
         str
-            Source endpoint (default 'regular')
+            Source endpoint
         """
-        return self.transforms.get("source_endpoint", "regular")
+        return self.transforms["source_endpoint"]
 
     def get_camera_folder(self, camera_num: int) -> str:
         """Get the subfolder name for a specific camera's PIV images.
@@ -3476,98 +3061,86 @@ class Config:
 
     @property
     def cluster_type(self):
-        cluster_type = (
-            self.data.get("processing", {}).get("cluster_type", "local").lower()
-        )
-        if cluster_type not in ["local", "slurm"]:
-            raise ValueError("cluster_type must be 'local' or 'slurm'")
-        return cluster_type
+        """``processing.cluster_type``: 'local' or 'slurm'."""
+        return self.data["processing"]["cluster_type"]
 
     @property
-    def n_nodes(self):
-        if self.cluster_type == "slurm":
-            n_nodes = (
-                self.data.get("processing", {}).get("slurm", {}).get("nnodes", None)
-            )
-            if n_nodes is None:
-                raise ValueError("n_nodes must be set for Slurm cluster")
-            return int(n_nodes)
-        else:
+    def n_nodes(self) -> Optional[int]:
+        """``processing.slurm.nnodes`` under a Slurm cluster, None on a local one.
+
+        The schema refuses a Slurm cluster without a node count at read.
+        """
+        if self.cluster_type != "slurm":
             return None
+        return self.data["processing"]["slurm"]["nnodes"]
+
+    def _slurm_setting(self, key: str):
+        """``processing.slurm.<key>`` under a Slurm cluster, None on a local one."""
+        if self.cluster_type != "slurm":
+            return None
+        return self.data["processing"]["slurm"][key]
 
     @property
     def slurm_walltime(self):
-        if self.cluster_type == "slurm":
-            walltime = (
-                self.data.get("processing", {})
-                .get("slurm", {})
-                .get("walltime", "01:00:00")
-            )
-            return walltime
-        else:
-            return None
+        """``processing.slurm.walltime`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("walltime")
 
     @property
     def slurm_memory_limit(self):
-        if self.cluster_type == "slurm":
-            mem_limit = (
-                self.data.get("processing", {})
-                .get("slurm", {})
-                .get("memory_limit", "100GB")
-            )
-            return mem_limit
-        else:
-            return None
+        """``processing.slurm.memory_limit`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("memory_limit")
 
     @property
     def slurm_partition(self):
-        if self.cluster_type == "slurm":
-            partition = (
-                self.data.get("processing", {})
-                .get("slurm", {})
-                .get("partition", "normal")
-            )
-            return partition
-        else:
-            return None
+        """``processing.slurm.partition`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("partition")
 
     @property
     def slurm_interface(self):
-        if self.cluster_type == "slurm":
-            interface = (
-                self.data.get("processing", {}).get("slurm", {}).get("interface", "ib0")
-            )
-            return interface
-        else:
-            return None
+        """``processing.slurm.interface`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("interface")
 
     @property
     def slurm_job_extra(self):
-        if self.cluster_type == "slurm":
-            job_extra = (
-                self.data.get("processing", {}).get("slurm", {}).get("job_extra", [])
-            )
-            return job_extra
-        else:
-            return None
+        """``processing.slurm.job_extra`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("job_extra")
 
     @property
     def slurm_job_prologue(self):
-        if self.cluster_type == "slurm":
-            prologue = (
-                self.data.get("processing", {}).get("slurm", {}).get("prologue", [])
-            )
-            return prologue
-        else:
-            return None
+        """``processing.slurm.prologue`` under Slurm, None on a local cluster."""
+        return self._slurm_setting("prologue")
 
 
 def get_config(refresh: bool = False) -> Config:
-    """Return shared Config instance. Pass refresh=True to reload from disk."""
+    """The shared Config, read again whenever config.yaml changed on disk.
+
+    The cached Config is returned while it is the working directory's
+    config.yaml and that file's modification time and size are what it read or
+    last saved (:meth:`Config.changed_on_disk`); otherwise, or with
+    ``refresh``, the file is read again. A hand edit made while the GUI
+    is open is therefore served by the next call, and the next save merges into
+    it rather than writing the old document over it.
+
+    The cache is cleared before the read, so a refused file leaves nothing
+    cached and every call raises until the file is fixed.
+
+    Raises
+    ------
+    ConfigSyntaxError, ConfigRefused, FileNotFoundError
+        As :class:`Config` does, on every call until config.yaml reads cleanly.
+    """
     global _CONFIG
-    if refresh or _CONFIG is None:
-        _CONFIG = Config()
-    return _CONFIG
+    cached = _CONFIG
+    if (
+        refresh
+        or cached is None
+        or Path(cached.config_path) != Path.cwd() / "config.yaml"
+        or cached.changed_on_disk()
+    ):
+        _CONFIG = None
+        cached = Config()
+        _CONFIG = cached
+    return cached
 
 
 def reload_config() -> Config:

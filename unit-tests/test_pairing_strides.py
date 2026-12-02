@@ -26,8 +26,9 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-import yaml
+from fixtures.configs import make_refused_test_config, make_test_config
 from fixtures.lavision import build_raw16_set, clean_set_cache  # noqa: F401
+from fixtures.refusals import issues_at_read
 
 from pivtools_core.config import Config
 from pivtools_core.image_handling import load_images
@@ -40,8 +41,9 @@ FRAME_SHAPE = (4, 6)
 STREAM_MARK = 100
 
 
-def _config(tmp_path: Path, source: Path, images: dict) -> Config:
-    cfg = {
+def _overrides(tmp_path: Path, source: Path, images: dict) -> dict:
+    """Settings of a one-camera config over ``source`` with ``images`` set."""
+    return {
         "paths": {
             "source_paths": [str(source)],
             "base_paths": [str(tmp_path / "out")],
@@ -50,9 +52,12 @@ def _config(tmp_path: Path, source: Path, images: dict) -> Config:
         },
         "images": {"num_images": ENTRIES, **images},
     }
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(cfg, default_flow_style=False))
-    return Config(path=str(path))
+
+
+def _config(tmp_path: Path, source: Path, images: dict) -> Config:
+    """A one-camera config over ``source`` with ``images`` set."""
+    overrides = _overrides(tmp_path, source, images)
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 def _strides(start_index: int, frame_stride: int, pair_stride: int) -> dict:
@@ -176,21 +181,22 @@ def test_cine_refuses_pre_paired_strides_by_name(tmp_path, cine_stand_in):
 
 
 @pytest.mark.parametrize(
-    ("strides", "key"),
-    [
-        (_strides(1, 1, 0), "pair_stride is 0"),
-        (_strides(1, -1, 1), "frame_stride is -1"),
-    ],
+    ("stride", "value"),
+    [("pair_stride", 0), ("frame_stride", -1)],
     ids=["pair_stride 0", "negative frame_stride"],
 )
-def test_impossible_strides_are_refused_by_name(tmp_path, strides, key):
-    images = {"image_format": ["B%05d.tif"], "image_type": "standard", **strides}
-    cfg = _config(tmp_path, tmp_path, images)
-
-    with pytest.raises(ValueError, match=rf"images\.{key}"):
-        cfg.get_frame_pair_indices(1)
-    with pytest.raises(ValueError, match=rf"images\.{key}"):
-        cfg.num_frame_pairs
+def test_impossible_strides_are_refused_by_name(tmp_path, stride, value):
+    images = {
+        "image_format": ["B%05d.tif"],
+        "image_type": "standard",
+        **_strides(1, 1, 1),
+    }
+    path = make_refused_test_config(
+        tmp_path, _overrides(tmp_path, tmp_path, images), {"images": {stride: value}}
+    )
+    issues = issues_at_read(path)
+    assert [issue.path for issue in issues] == [f"images.{stride}"]
+    assert f"got {value}" in issues[0].message
 
 
 @pytest.mark.parametrize(
@@ -216,7 +222,7 @@ def test_pair_count_honours_pair_stride(tmp_path, strides, pairs):
 # The GUI routes. A refused stride is a config the user fixes, like a .pivraw run
 # the reader refuses: the config routes still answer (the GUI loads the config on
 # mount and could not reach the strides otherwise) with the refusal in
-# images.pairing_error, and the routes that read pairs answer 400 with its text.
+# computed.pairing_error, and the routes that read pairs answer 400 with its text.
 CINE_PRE_PAIRED_REFUSAL = "images.frame_stride is 0 (pre-paired), but a .cine"
 
 
@@ -245,10 +251,10 @@ def test_config_route_loads_and_carries_the_stride_refusal(
     r = client.get("/backend/config")
 
     assert r.status_code == 200
-    images = r.get_json()["images"]
-    assert images["num_frame_pairs"] is None
-    assert images["per_loop_frame_pairs"] is None
-    assert CINE_PRE_PAIRED_REFUSAL in images["pairing_error"]
+    computed = r.get_json()["computed"]
+    assert computed["num_frame_pairs"] is None
+    assert computed["per_loop_frame_pairs"] is None
+    assert CINE_PRE_PAIRED_REFUSAL in computed["pairing_error"]
 
 
 @pytest.mark.parametrize(

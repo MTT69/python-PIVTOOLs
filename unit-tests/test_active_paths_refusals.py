@@ -20,6 +20,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
+from fixtures.configs import make_test_config
 from test_mask_refusals import _make_config
 from test_run_piv_mask_preflight import _two_dataset_rig
 
@@ -40,7 +41,7 @@ def two(tmp_path: Path):
 
 
 def test_without_a_selection_every_dataset_is_active(two) -> None:
-    """Control: paths.active_paths unset means all datasets."""
+    """Control: paths.active_paths null means all datasets."""
     assert two.active_paths == [0, 1]
 
 
@@ -219,17 +220,17 @@ def test_the_cli_piv_commands_name_the_flag_before_starting(
     """The PIV commands hand --active-paths to the job through PIV_ACTIVE_PATHS;
     the flag is checked first, so the refusal names what the user typed and
     no job (no Dask cluster) starts."""
-    import yaml
-
     import pivtools_cli.cli as cli
-    from pivtools_core import ensemble, instantaneous
 
     work = tmp_path / "cli"
     work.mkdir()
-    (work / "config.yaml").write_text(yaml.dump(two.data))
+    make_test_config(work, two.data)
     monkeypatch.chdir(work)
+    # Each job module reads ./config.yaml when first imported: import them here,
+    # after the test's config is in place, never from the repo's own config.
+    from pivtools_core import ensemble, instantaneous
 
-    def no_job() -> None:
+    def no_job(overwrite: bool = False) -> None:
         raise AssertionError("the job started")
 
     monkeypatch.setattr(instantaneous, "main", no_job)

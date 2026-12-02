@@ -1,13 +1,13 @@
 /*
  * simd_warp.h — Explicit SIMD interior-stencil samplers for the fused image warp.
  *
- * Phase C of fused_warp.c samples each output pixel from a 4x4 (bicubic) or 6x6
- * (Lanczos-3) stencil. When the whole stencil is provably in bounds (the interior
- * fast path, >99.7% of a 2048^2 image), this header replaces the scalar tap loop
- * with vector intrinsics.
+ * Phase C of fused_warp.c samples each output pixel from a 4x4 (bicubic), 6x6
+ * (Lanczos-3) or 8x8 (Lanczos-4) stencil. When the whole stencil is provably in
+ * bounds (the interior fast path, >99.7% of a 2048^2 image), this header replaces
+ * the scalar tap loop with vector intrinsics.
  *
  * Strategy — vectorise WITHIN the stencil, not across taps. A per-row horizontal
- * reduction of 4/6 taps needs a slow shuffle; instead we build a column accumulator
+ * reduction of 4/6/8 taps needs a slow shuffle; instead we build a column accumulator
  *
  *     c[n] = sum_m  wy[m] * img[(iy+m)*W + ix + n]
  *
@@ -18,8 +18,10 @@
  *     val = sum_n  wx[n] * c[n]            (vaddvq_f32)
  *
  * This is the right shape for NEON, which has no hardware gather: every load is
- * contiguous, and there is exactly one reduction per pixel rather than 16 (bicubic)
- * or 36 (Lanczos) serial scalar FMAs.
+ * contiguous, and there is exactly one reduction per pixel rather than 16 (bicubic),
+ * 36 (Lanczos-3) or 64 (Lanczos-4) serial scalar FMAs. The AVX2 path has the same
+ * shape (_mm_fmadd_ps / _mm256_fmadd_ps with a broadcast weight, one horizontal
+ * sum per pixel).
  *
  * NUMERICS: the summation order and multiply grouping differ from the scalar
  * reference (m-outer/n-inner left-associated products), so the result is NOT
@@ -28,10 +30,9 @@
  * agree to < 1e-3 on 0-255 data (~1e-6 relative — well inside FP32 reassociation
  * error even on the worst-case high-frequency checkerboard).
  *
- * On non-NEON targets (x86, MSVC) the #else fallback is the scalar interior loop
- * verbatim, so this header compiles everywhere and is behaviourally identical to
- * the Stage-3 interior split there. The x86 across-output-pixels gather strategy is
- * a separate build target and is not implemented here.
+ * With neither NEON nor AVX2 enabled at compile time, the #else branches are the
+ * scalar interior loop verbatim, so this header compiles everywhere; that build
+ * warns loudly (see SIMD_WARP_SCALAR below).
  *
  * Preconditions (caller-guaranteed): iy >= 0, iy + (taps-1) < H, ix >= 0,
  * ix + (taps-1) < W. The loads read [ix, ix+taps-1] on rows [iy, iy+taps-1], all
@@ -154,6 +155,47 @@ static inline float lanczos3_sample_interior(const float *img, const float wy[6]
     for (int m = 0; m < 6; m++) {
         const float *r = img + (size_t)(iy + m) * W + ix;
         for (int n = 0; n < 6; n++) {
+            val += wy[m] * wx[n] * r[n];
+        }
+    }
+    return val;
+#endif
+}
+
+/* ── Lanczos-4 8x8 interior sample ─────────────────────────────────────────── */
+/* 8 columns fill one 256-bit AVX2 register, or two 128-bit NEON registers. The
+   column accumulator starts at zero and takes one broadcast-FMA per stencil row;
+   the 8 products with wx are folded to 4 lanes (lo + hi) and reduced once. The
+   NEON path is a line-for-line mirror of the AVX2 one: same accumulate order,
+   same lo + hi fold, same pairwise final reduction. */
+static inline float lanczos4_sample_interior(const float *img, const float wy[8],
+                                             const float wx[8], int iy, int ix, int W) {
+#if defined(SIMD_WARP_NEON)
+    float32x4_t c_lo = vdupq_n_f32(0.0f);   /* cols 0..3 */
+    float32x4_t c_hi = vdupq_n_f32(0.0f);   /* cols 4..7 */
+    for (int m = 0; m < 8; m++) {
+        const float *r = img + (size_t)(iy + m) * W + ix;
+        c_lo = vfmaq_n_f32(c_lo, vld1q_f32(r),     wy[m]);
+        c_hi = vfmaq_n_f32(c_hi, vld1q_f32(r + 4), wy[m]);
+    }
+    float32x4_t p_lo = vmulq_f32(c_lo, vld1q_f32(wx));
+    float32x4_t p_hi = vmulq_f32(c_hi, vld1q_f32(wx + 4));
+    return vaddvq_f32(vaddq_f32(p_lo, p_hi));
+#elif defined(SIMD_WARP_AVX2)
+    __m256 c = _mm256_setzero_ps();
+    for (int m = 0; m < 8; m++) {
+        const float *r = img + (size_t)(iy + m) * W + ix;
+        c = _mm256_fmadd_ps(_mm256_loadu_ps(r), _mm256_set1_ps(wy[m]), c);
+    }
+    __m256 p = _mm256_mul_ps(c, _mm256_loadu_ps(wx));
+    __m128 p_lo = _mm256_castps256_ps128(p);
+    __m128 p_hi = _mm256_extractf128_ps(p, 1);
+    return simd_warp_hsum128(_mm_add_ps(p_lo, p_hi));
+#else
+    float val = 0.0f;
+    for (int m = 0; m < 8; m++) {
+        const float *r = img + (size_t)(iy + m) * W + ix;
+        for (int n = 0; n < 8; n++) {
             val += wy[m] * wx[n] * r[n];
         }
     }

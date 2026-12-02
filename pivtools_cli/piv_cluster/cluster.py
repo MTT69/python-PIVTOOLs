@@ -5,12 +5,17 @@ import sys
 import time
 import warnings
 from collections import defaultdict
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import List, Optional, Tuple
 
-from dask.distributed import Client, LocalCluster
+from dask.distributed import Client, KilledWorker, LocalCluster
 from dask_jobqueue import SLURMCluster
+from distributed.client import FutureCancelledError
+from distributed.scheduler import NoValidWorkerError
 
 from pivtools_core.config import Config
+from pivtools_core.run_errors import WorkerDiedError
 
 # Dask's HTTP dashboards bind every network interface unless told otherwise. On
 # Windows an all-interface listener raises a Windows Firewall prompt for each
@@ -20,6 +25,22 @@ LOCAL_DASHBOARD_ADDRESS = "127.0.0.1:8788"
 # Loopback with port 0, which lets the OS pick a free port. For the worker
 # dashboards and for in-process clusters, whose ports nobody needs to know.
 LOOPBACK_ANY_PORT = "127.0.0.1:0"
+
+# How long the scheduler keeps a task that no live worker may run before failing
+# it with NoValidWorkerError (Dask's default, null, waits forever). Ensemble pins
+# each worker's accumulation task to that worker's address; a dead worker comes
+# back from its nanny on a new address, so its pinned task can never run and the
+# run would hang. Five minutes rides out a worker that is restarting or paused
+# for memory at a pass start, and bounds the hang. The SLURM path waits for its
+# first worker before any task is submitted, so the queue wait is not counted.
+NO_WORKERS_TIMEOUT = "5m"
+
+# How long the scheduler waits for a worker's heartbeat before removing it as
+# dead. Long C calls (correlation, warp, k-space fit) release the GIL through
+# ctypes, so the worker's heartbeat keeps running through them; five minutes is
+# distributed's own default, set here so the scheduler of both cluster types runs
+# with it explicitly.
+WORKER_TTL = "5m"
 
 # Teardown timings carried over from the runners' shutdown blocks. Each close
 # gets a bounded wait so a hung scheduler cannot hold the process open, and the
@@ -40,6 +61,33 @@ _SHUTDOWN_NOISY_LOGGERS = (
     "tornado.application",
     "tornado.general",
 )
+
+
+@contextmanager
+def naming_worker_death(step: str) -> Iterator[None]:
+    """Re-raise Dask's worker-death errors from the block as WorkerDiedError.
+
+    ``KilledWorker``: the scheduler gave up on a task after its worker died
+    ``distributed.scheduler.allowed-failures`` + 1 times. ``FutureCancelledError``:
+    the scheduler cancelled a future whose inputs were held only by a worker that
+    died (scattered data cannot be recomputed). ``NoValidWorkerError``: a task
+    pinned to a worker that died found no worker it may run on within
+    ``NO_WORKERS_TIMEOUT``. None of the messages says a process died, so a user
+    cannot tell an out-of-memory kill from a bug.
+
+    Parameters
+    ----------
+    step : str
+        What the client was waiting for, put first in the message.
+    """
+    try:
+        yield
+    except (KilledWorker, FutureCancelledError, NoValidWorkerError) as exc:
+        raise WorkerDiedError(
+            f"{step}: a Dask worker died, or the cluster lost the data this step "
+            "needed with it (out of memory? see the worker log above): "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
 
 
 class _DaskNoiseFilter(logging.Filter):
@@ -96,42 +144,48 @@ def make_cluster(
         client: Dask Client
     """
     if getattr(config, "cluster_type", "local") == "local":
-        cluster = LocalCluster(
-            n_workers=config.dask_workers_per_node,
-            threads_per_worker=1,
-            memory_limit=config.dask_memory_limit,
-            nanny=config.dask_nanny,
-            processes=True,
-            silence_logs=logging.WARNING,
-            config={
-                "distributed.worker.profile.enabled": False,
-                # Increase heartbeat tolerance for long-running C calls
-                # that block the worker thread (e.g., dense PIV passes with 700+ windows)
-                "distributed.scheduler.worker-ttl": "30m",  # Default: 60s
-                "distributed.worker.heartbeat": "5s",  # Default: 1s
-                "distributed.comm.timeouts.connect": "60s",  # Default: 30s
-                "distributed.comm.timeouts.tcp": "600s",  # Default: 30s
-            },
-            dashboard_address=LOCAL_DASHBOARD_ADDRESS,
-            worker_dashboard_address=LOOPBACK_ANY_PORT,
-        )
+        import dask
+
+        # The scheduler runs in this process and reads its settings from
+        # dask.config when it is built; LocalCluster's config= reaches workers only.
+        with dask.config.set(
+            {
+                "distributed.scheduler.no-workers-timeout": NO_WORKERS_TIMEOUT,
+                "distributed.scheduler.worker-ttl": WORKER_TTL,
+            }
+        ):
+            cluster = LocalCluster(
+                n_workers=config.dask_workers_per_node,
+                threads_per_worker=1,
+                memory_limit=config.dask_memory_limit,
+                nanny=config.dask_nanny,
+                processes=True,
+                silence_logs=logging.WARNING,
+                config={
+                    "distributed.worker.profile.enabled": False,
+                    "distributed.worker.heartbeat": "5s",  # Default: 1s
+                    "distributed.comm.timeouts.connect": "60s",  # Default: 30s
+                    "distributed.comm.timeouts.tcp": "600s",  # Default: 30s
+                },
+                dashboard_address=LOCAL_DASHBOARD_ADDRESS,
+                worker_dashboard_address=LOOPBACK_ANY_PORT,
+            )
         client = Client(cluster)
         logging.info(f"Local Dask cluster started with {len(cluster.workers)} workers.")
         return cluster, client
     elif config.cluster_type == "slurm":
-        if not hasattr(config, "n_nodes"):
-            raise ValueError("config.n_nodes must be set for Slurm cluster")
         import socket
 
         import dask
 
-        # Set heartbeat tolerance for long-running C calls on SLURM too
+        # The Slurm scheduler also runs in this process, built by SLURMCluster.
         dask.config.set(
             {
-                "distributed.scheduler.worker-ttl": "30m",
+                "distributed.scheduler.worker-ttl": WORKER_TTL,
                 "distributed.worker.heartbeat": "5s",
                 "distributed.comm.timeouts.connect": "60s",
                 "distributed.comm.timeouts.tcp": "600s",
+                "distributed.scheduler.no-workers-timeout": NO_WORKERS_TIMEOUT,
             }
         )
         cluster = SLURMCluster(
@@ -146,11 +200,13 @@ def make_cluster(
             scheduler_options={"host": socket.gethostname()},
         )
 
-        if config.n_nodes is not None:
-            cluster.scale(jobs=config.n_nodes)
+        cluster.scale(jobs=config.n_nodes)
 
-            client = Client(cluster)
-            return cluster, client
+        client = Client(cluster)
+        # With no worker running every task counts as unrunnable, so the
+        # no-workers timeout would expire while the jobs sit in the queue.
+        client.wait_for_workers(n_workers=1)
+        return cluster, client
     else:
         raise ValueError(f"Unknown cluster_type: {config.cluster_type}")
 

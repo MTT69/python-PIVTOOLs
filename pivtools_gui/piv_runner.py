@@ -18,9 +18,27 @@ from loguru import logger
 
 from pivtools_core.config import ACTIVE_PATHS_ENV, Config
 from pivtools_core.image_handling.load_images import load_mask_for_camera
+from pivtools_core.run_errors import FAILURE_LINE_PREFIX
+from pivtools_core.run_manifest import (
+    code_identity,
+    plan_run_units,
+    preflight,
+    refuse_overlong_output_paths,
+)
+from pivtools_core.validation import PIPELINE_MODES, ProcessingOptionError
 
 # How refusals name the dataset checkboxes of the GUI's Run PIV tab.
 RUN_SELECTION = "the Run PIV dataset selection"
+
+# A job's ``state`` in ``get_status``. ``running`` until the process exits, then
+# one terminal state taken from the process (never from the log).
+STATE_RUNNING = "running"
+STATE_COMPLETED = "completed"
+STATE_FAILED = "failed"
+STATE_CANCELLED = "cancelled"
+
+# Lines of the job log returned with every status poll.
+LOG_TAIL_LINES = 20
 
 
 def active_paths_override(active_paths: Optional[list[int]]) -> Optional[str]:
@@ -78,27 +96,78 @@ def run_selection_label(selection: object) -> str:
     return f"{RUN_SELECTION} {shown}"
 
 
-def require_piv_job_inputs(cfg: Config, active_paths: Optional[list[int]]) -> None:
+def require_piv_job_inputs(
+    cfg: Config,
+    active_paths: Optional[list[int]],
+    mode: str,
+    allow_code_change: bool = False,
+) -> None:
     """Refuse, before a PIV job starts, any input the job would refuse.
 
     The one preflight a job start runs. Each check is the job's own, so a
     refusal here is the one the job would hit, with the same message:
 
-    1. The pair count over the datasets of :func:`job_paths`
+    1. ``mode`` is one of ``PIPELINE_MODES`` (``ProcessingOptionError``).
+       The processing options themselves were checked when config.yaml was
+       read.
+    2. The pair count over the datasets of :func:`job_paths`
        (:meth:`Config.require_frame_pairs`): a ``.pivraw`` run that cannot be
        paired by trigger (``PivrawError``), or strides another image type
        cannot be read with (``PairingStrideError``).
-    2. Every camera's mask on every dataset of :func:`job_units`
-       (``load_mask_for_camera``): a wrong-size mask, or masking on with no
-       readable mask file (``MaskError``). With masking off it loads nothing.
+    3. Every camera's mask on every dataset of :func:`job_units`
+       (``load_mask_for_camera``): a wrong-size mask, masking on with no
+       readable mask file, or rectangular margins that leave no pixel
+       (``MaskError``). With masking off it loads nothing.
+    4. On Windows with long paths off, the longest path the job would write in
+       each output folder (``run_manifest.refuse_overlong_output_paths``):
+       ``RunRefused`` naming every path over 259 characters.
+    5. For an ensemble resume (``ensemble_piv.resume_from_pass`` above 0), the
+       job's own output-folder preflight (``run_manifest.preflight``), which only
+       reads: ``CodeVersionChanged`` when the saved passes came from other code
+       (another PIVTOOLs version, or another git commit of the checkout) and
+       ``allow_code_change`` is False, ``RunRefused`` for any other refusal.
 
-    Both halves check the same datasets, the ones the job will process.
-    All three errors are bad input, answered 400 with their message
-    (``pivtools_gui.errors.BAD_INPUT_ERRORS``).
+    The checks cover the same datasets, the ones the job will process. All these
+    errors are bad input, answered 400 with their message
+    (``pivtools_gui.errors.BAD_INPUT_ERRORS``), except ``CodeVersionChanged``,
+    which the Run PIV route answers itself so the GUI can ask to continue.
     """
-    cfg.require_frame_pairs(job_paths(cfg, active_paths))
+    if mode not in PIPELINE_MODES:
+        raise ProcessingOptionError(f"PIV mode {mode!r} is not one of {PIPELINE_MODES}")
+    paths = job_paths(cfg, active_paths)
+    cfg.require_frame_pairs(paths)
     for path_idx, camera in job_units(cfg, active_paths):
         load_mask_for_camera(camera, cfg, source_path_idx=path_idx)
+    units = plan_run_units(cfg, mode, paths=paths)
+    refuse_overlong_output_paths(cfg, mode, units)
+    if mode == "ensemble" and cfg.ensemble_resume_from_pass > 0:
+        preflight(
+            units,
+            mode="ensemble",
+            resume_from_pass=cfg.ensemble_resume_from_pass,
+            overwrite=False,
+            num_passes=cfg.ensemble_num_passes,
+            code=code_identity(),
+            allow_code_change=allow_code_change,
+        )
+
+
+def failure_from_log(log_file: Path) -> Optional[str]:
+    """The reason a PIV job failed, as the run reported it in its log.
+
+    The entry points print one line starting with ``FAILURE_LINE_PREFIX`` when
+    they fail (``pivtools_core.run_errors.run_as_script``); the last such line is
+    the job's error, without the prefix. None when the log holds none.
+
+    Raises:
+        OSError: the log cannot be read.
+    """
+    reason = None
+    with open(log_file, "r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if line.startswith(FAILURE_LINE_PREFIX):
+                reason = line[len(FAILURE_LINE_PREFIX) :].rstrip("\r\n")
+    return reason
 
 
 class PIVProcess:
@@ -111,6 +180,8 @@ class PIVProcess:
         self.start_time = datetime.now()
         self.end_time: Optional[datetime] = None
         self.return_code: Optional[int] = None
+        self.cancelled = False
+        self._outcome: Optional[tuple] = None
         self._monitor_thread: Optional[threading.Thread] = None
 
     def is_running(self) -> bool:
@@ -124,29 +195,76 @@ class PIVProcess:
         return False
 
     def cancel(self) -> bool:
-        """Attempt to terminate the PIV process."""
-        if self.is_running():
+        """Terminate the PIV process; True when it was running and has ended.
+
+        ``cancelled`` is set only once the process has ended, so a failed
+        terminate does not mark the job cancelled.
+        """
+        if not self.is_running():
+            return False
+        try:
+            self.process.terminate()
+            # Give it 5 seconds to terminate gracefully
             try:
-                self.process.terminate()
-                # Give it 5 seconds to terminate gracefully
-                try:
-                    self.process.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    # Force kill if it doesn't terminate
-                    self.process.kill()
-                    self.process.wait()
-                self.return_code = self.process.returncode
-                self.end_time = datetime.now()
-                logger.info(f"PIV job {self.job_id} cancelled")
-                return True
-            except Exception as e:
-                logger.error(f"Error cancelling PIV job {self.job_id}: {e}")
-                return False
-        return False
+                self.process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                # Force kill if it doesn't terminate
+                self.process.kill()
+                self.process.wait()
+        except Exception as e:
+            logger.error(f"Error cancelling PIV job {self.job_id}: {e}")
+            return False
+        self.cancelled = True
+        self.return_code = self.process.returncode
+        self.end_time = datetime.now()
+        logger.info(f"PIV job {self.job_id} cancelled")
+        return True
+
+    def outcome(self, is_running: bool) -> tuple:
+        """``(state, error)``: ``running``, then the job's terminal state.
+
+        Decided once the process has ended, from the process and the log:
+
+        - the log holds the run's failure line: ``failed`` with that line, even
+          when the job was also cancelled (the failure came first);
+        - otherwise a cancel the GUI asked for: ``cancelled``;
+        - otherwise exit code 0: ``completed``;
+        - otherwise ``failed``, saying the process exited with its code without
+          reporting a reason (killed, out of memory, or crashed in native code).
+
+        Raises:
+            OSError: the log of an ended job cannot be read.
+        """
+        if is_running:
+            return STATE_RUNNING, None
+        if self._outcome is None:
+            reason = failure_from_log(self.log_file) if self.log_file.exists() else None
+            if reason is not None:
+                self._outcome = (STATE_FAILED, reason)
+            elif self.cancelled:
+                self._outcome = (STATE_CANCELLED, None)
+            elif self.return_code == 0:
+                self._outcome = (STATE_COMPLETED, None)
+            else:
+                self._outcome = (
+                    STATE_FAILED,
+                    f"the PIV process exited with code {self.return_code} without "
+                    "reporting an error (killed, out of memory, or crashed); see "
+                    "the log",
+                )
+        return self._outcome
 
     def get_status(self) -> dict:
-        """Get current status information."""
+        """Get current status information.
+
+        ``state`` is the job's state and ``error`` the failed job's error line
+        (see :meth:`outcome`).
+
+        Raises:
+            OSError: the log of an ended, failed job cannot be read for its error.
+        """
         is_running = self.is_running()
+        state, error = self.outcome(is_running)
         elapsed = ((self.end_time or datetime.now()) - self.start_time).total_seconds()
 
         # Try to read recent log lines
@@ -154,13 +272,15 @@ class PIVProcess:
         if self.log_file.exists():
             try:
                 with open(self.log_file, "r") as f:
-                    log_tail = f.readlines()[-20:]  # Last 20 lines
+                    log_tail = f.readlines()[-LOG_TAIL_LINES:]
             except Exception as e:
                 logger.warning(f"Could not read log file: {e}")
 
         return {
             "job_id": self.job_id,
             "running": is_running,
+            "state": state,
+            "error": error,
             "start_time": self.start_time.isoformat(),
             "end_time": self.end_time.isoformat() if self.end_time else None,
             "elapsed_seconds": elapsed,
@@ -180,6 +300,9 @@ class PIVRunner:
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.active_jobs: dict[str, PIVProcess] = {}
         self._lock = threading.Lock()
+        # Held from the busy check until the new job is registered, so two
+        # requests cannot both start a job.
+        self._start_lock = threading.Lock()
 
     def _generate_job_id(self) -> str:
         """Generate a unique job ID."""
@@ -198,6 +321,7 @@ class PIVRunner:
         active_paths: Optional[list[int]] = None,
         config_overrides: Optional[dict] = None,
         mode: str = "instantaneous",
+        allow_code_change: bool = False,
     ) -> dict:
         """
         Start a new PIV computation job as a subprocess.
@@ -220,12 +344,35 @@ class PIVRunner:
             Configuration overrides to apply before running (future feature).
         mode : str
             PIV mode: "instantaneous" or "ensemble". Defaults to "instantaneous".
+        allow_code_change : bool
+            Ensemble only: start the script with ``--allow-code-change``, so a
+            resume may join passes saved by another PIVTOOLs version.
 
         Returns
         -------
         dict
-            Job information including job_id and status.
+            Job information including job_id and status. ``status`` is
+            ``"busy"`` (nothing started) while another PIV job is running: two
+            jobs would compete for the machine and could write the same
+            folders.
         """
+        with self._start_lock:
+            with self._lock:
+                running = [jid for jid, p in self.active_jobs.items() if p.is_running()]
+            if running:
+                return {
+                    "status": "busy",
+                    "message": (
+                        f"PIV job {running[0]} is still running. Wait for it to "
+                        "finish, or cancel it, before starting another."
+                    ),
+                }
+            return self._launch(active_paths, mode, allow_code_change)
+
+    def _launch(
+        self, active_paths: Optional[list[int]], mode: str, allow_code_change: bool
+    ) -> dict:
+        """Start the job's subprocess and register it (``start_piv_job``'s work)."""
         job_id = self._generate_job_id()
         log_file = self.log_dir / f"{job_id}.log"
 
@@ -236,6 +383,8 @@ class PIVRunner:
         else:
             script_path = self.project_root / "pivtools_core" / "instantaneous.py"
         cmd = [python_exe, str(script_path)]
+        if mode == "ensemble" and allow_code_change:
+            cmd.append("--allow-code-change")
 
         # Open log file
         log_handle = open(log_file, "w", buffering=1)  # Line buffered

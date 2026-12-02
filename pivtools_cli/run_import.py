@@ -17,17 +17,19 @@ a PIVTOOLs config: the recorder writes no config of its own into the run folder
 
 from __future__ import annotations
 
+import logging
 import os
-import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import yaml
 
-from pivtools_cli.cli import DEFAULT_CONFIG_YAML
 from pivtools_core import calibration_settings as cs
+from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import Config
+from pivtools_core.config_schema import template_document
+from pivtools_core.config_schema.spec import IMAGE_TYPE_PIVRAW, IMAGE_TYPE_STANDARD
 from pivtools_core.image_handling.readers.pivraw_reader import (
     DOUBLE_FRAME,
     DOUBLE_FRAME_STRIDES,
@@ -39,6 +41,8 @@ from pivtools_core.image_handling.readers.pivraw_reader import (
     run_cameras,
 )
 from pivtools_core.validation import validate_config
+
+logger = logging.getLogger(__name__)
 
 # Pairing preset per recorded mode, as (preset, frame_stride, pair_stride) in
 # recorded frames. A double-frame run pairs A with B of each trigger (the only
@@ -56,7 +60,7 @@ RESULTS_DIRNAME = "results"
 APP_CALIBRATION_DIRNAME = "calibration"
 APP_CALIBRATION_CAMERA_DIR = "Cam{slot}"
 APP_CALIBRATION_IMAGE_FORMAT = "%05d.tif"
-APP_CALIBRATION_IMAGE_TYPE = "standard"
+APP_CALIBRATION_IMAGE_TYPE = IMAGE_TYPE_STANDARD
 
 
 class RunImportConflict(FileExistsError):
@@ -155,20 +159,21 @@ def _calibration_source(project: Path, cameras: Tuple[int, ...]) -> Path:
 
 
 def _stored_rig_dt(source: Path) -> Optional[float]:
-    """``rig.dt`` of an existing settings file, None when the file or value is absent.
+    """``rig.dt`` of an existing settings file, None when there is no file or dt is unset.
 
     Read as stored (:func:`calibration_settings.read_stored_settings`), not
-    through ``load_settings``, which refuses a file still missing its image
-    block.
+    through ``load_settings``, which refuses a file whose image format or type
+    is not set yet.
 
     Raises:
         OSError: The settings file cannot be read.
-        calibration_settings.CalibrationSettingsError: It is not a YAML mapping.
+        calibration_settings.CalibrationSettingsRefused: The sidecar schema
+            refuses it.
     """
     stored = cs.read_stored_settings(source)
     if stored is None:
         return None
-    return (stored.get("rig") or {}).get("dt")
+    return stored["rig"]["dt"]
 
 
 def _build_config(
@@ -181,7 +186,7 @@ def _build_config(
 ) -> Dict[str, Any]:
     """The CLI template with the run's paths, cameras, images and calibration source."""
     preset, frame_stride, pair_stride = PAIRING[mode]
-    data = yaml.safe_load(DEFAULT_CONFIG_YAML)
+    data = template_document()
     data["paths"].update(
         {
             "base_paths": [str(base_path)],
@@ -196,7 +201,7 @@ def _build_config(
         {
             "num_images": num_images,
             "image_format": [PIVRAW_IMAGE_FORMAT],
-            "image_type": "pivraw",
+            "image_type": IMAGE_TYPE_PIVRAW,
             "start_index": 1,
             "num_loops": 1,
             "frame_stride": frame_stride,
@@ -235,27 +240,31 @@ def _write_validated(
     created = [
         d for base in data["paths"]["base_paths"] for d in _missing_folders(Path(base))
     ]
-    fd, tmp_path = tempfile.mkstemp(
-        prefix=config_path.name + ".", suffix=".tmp", dir=config_path.parent
-    )
-    committed = False
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+
+    def stage(path: Path) -> Tuple[int, Tuple[str, ...]]:
+        with open(path, "w", encoding="utf-8") as f:
             yaml.safe_dump(data, f, default_flow_style=False, sort_keys=False)
-        staged = Config(path=tmp_path)
+        staged = Config(path=path)
         ok, error, warnings = validate_config(staged)
         if not ok:
             raise ValueError(f"The imported config does not validate:\n{error}")
         n_pairs = staged.num_frame_pairs
         before_commit()
-        os.replace(tmp_path, config_path)
-        committed = True
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
-        if not committed:
+        return n_pairs, tuple(warnings)
+
+    try:
+        return write_atomically(config_path, stage)
+    except BaseException:
+        try:
             _remove_empty_folders(created)
-    return n_pairs, tuple(warnings)
+        except OSError as cleanup:
+            # The import's own error is the one to raise; the leftover is named.
+            logger.warning(
+                "could not remove the empty folder %s the refused import created: %s",
+                cleanup.filename,
+                cleanup,
+            )
+        raise
 
 
 def _missing_folders(path: Path) -> List[Path]:
@@ -315,8 +324,9 @@ def import_run(
         RunImportConflict: ``force`` is False and ``config_path`` exists, or
             the calibration settings hold a different ``rig.dt``; it names
             every such conflict.
-        calibration_settings.CalibrationSettingsError: The calibration
-            settings file is malformed; nothing is written.
+        calibration_settings.CalibrationSettingsRefused: The sidecar schema
+            refuses the calibration settings file on disk, or the dt it would
+            store; nothing is written.
         ValueError: The config does not validate.
         OSError: A file cannot be read or written; the config is unchanged.
     """

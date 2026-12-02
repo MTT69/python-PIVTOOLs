@@ -9,9 +9,22 @@ import dask.array as da
 import numpy as np
 
 from ..config import Config
+from ..config_schema.spec import (
+    IMAGE_TYPE_CINE,
+    IMAGE_TYPE_LAVISION_IM7,
+    IMAGE_TYPE_LAVISION_SET,
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
+)
+from ..run_errors import BlankPairError
 from ..vector_loading import read_mask_from_mat
 from ..window_utils import compute_window_centers, compute_window_centers_single_mode
-from .path_utils import camera_path_for
+from .path_utils import (
+    CONTAINER_IMAGE_TYPES,
+    camera_path_for,
+    is_fixed_pattern,
+    numbered_pattern,
+)
 
 # Import all readers to register them
 from .readers import get_reader
@@ -91,13 +104,14 @@ def read_single_frame(
         ValueError: If the image cannot be read or format is unsupported
     """
     # Container formats need an existence check upfront (one file, many frames).
-    # Standard formats skip this — the reader raises on missing files directly.
-    if image_type in ("lavision_set", "lavision_im7", "cine", "pivraw"):
+    # Per-frame formats (standard rasters, .im7) skip it: their readers raise the
+    # same FileNotFoundError on a missing file.
+    if image_type in CONTAINER_IMAGE_TYPES:
         file_path = Path(file_path)
         if not file_path.exists():
             raise FileNotFoundError(f"Image file not found: {file_path}")
 
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # .set container: every camera's frame streams live in one container.
         # Which streams a camera owns comes from the shape-based split
         # (camera_streams), not from a positional stride; a single frame is the
@@ -114,7 +128,7 @@ def read_single_frame(
         stream_idx = camera_streams(file_path, camera, num_cameras, pair=False)[0]
         return read_set_frame(file_path, entry_no=frame_idx, frame_idx=stream_idx)
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         # .im7 file: may contain single frame or A+B pair
         img = read_image(
             str(file_path),
@@ -127,7 +141,7 @@ def read_single_frame(
             img = img[0]
         return img
 
-    elif image_type == "cine":
+    elif image_type == IMAGE_TYPE_CINE:
         # .cine video container: frames extracted by index. ``frame_idx`` is the
         # 1-based user-facing frame number and the reader translates it through
         # FirstImageNo; as with .set there are no filenames, so
@@ -136,7 +150,7 @@ def read_single_frame(
 
         return read_cine_single(str(file_path), idx=frame_idx)
 
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         # .pivraw run container: ``frame_idx`` is the 1-based frame number in
         # the file (A and B frames of a double-frame run counted separately).
         from .readers.pivraw_reader import read_pivraw_single
@@ -234,6 +248,163 @@ def is_colour_pair(pair: np.ndarray) -> bool:
     return pair.ndim == 4 and pair.shape[-1] in (3, 4)
 
 
+class ImageFormatError(ValueError):
+    """An ``images.image_format`` the per-frame naming rule cannot name files with.
+
+    The message names the key, the patterns and what to change.
+    """
+
+
+# The two frames of a pair, in the order of an A/B ``images.image_format``.
+_FRAME_ROLES = ("A", "B")
+
+
+def _numbered_name(pattern: str, index: int) -> str:
+    """``pattern`` filled with frame ``index``; refused unless it holds one field."""
+    try:
+        return pattern % index
+    except (TypeError, ValueError) as e:
+        # Python %-formatting refuses no field, two fields or a malformed one.
+        raise ImageFormatError(
+            f"images.image_format pattern {pattern!r} must hold exactly one "
+            f"frame-number field such as %05d to name the frame files ({e})."
+        ) from e
+
+
+def _standard_name(pattern: str, index: int) -> str:
+    """A standard raster's frame name: the fixed file itself, or ``pattern`` filled."""
+    return pattern if is_fixed_pattern(pattern) else _numbered_name(pattern, index)
+
+
+def _require_a_pair_to_form(formats: Tuple[str, ...]) -> None:
+    """Refuse standard patterns whose every pair would read one image twice or two fixed images."""
+    if len(formats) == 2 and all(is_fixed_pattern(p) for p in formats):
+        raise ImageFormatError(
+            f"images.image_format {list(formats)}: both frames name one fixed "
+            "file: every pair would be the same image. Give frame A or frame B "
+            "a frame-number field such as %05d."
+        )
+    if len(formats) == 1 and is_fixed_pattern(formats[0]):
+        raise ImageFormatError(
+            f"images.image_format {list(formats)} names one fixed file for both "
+            "frames, so there is no pair to form. Add a frame-number field such "
+            "as %05d, or give frame A and frame B a pattern each to hold one of "
+            "them fixed."
+        )
+
+
+def fixed_frame_files(config: Config) -> Tuple[Tuple[str, str], ...]:
+    """The fixed frames of a standard A/B config: ``(frame, file name)`` per fixed pattern.
+
+    A pattern with no ``%`` field names one file read as that frame (``"A"`` or
+    ``"B"``) of every pair, such as the reference image of background-oriented
+    schlieren. Empty for every other image type and for numbered patterns.
+
+    Raises:
+        ImageFormatError: Both patterns fixed, or a single pattern with no
+            field (:func:`pair_file_names` refuses the same).
+    """
+    if config.image_type != IMAGE_TYPE_STANDARD:
+        return ()
+    formats = config.image_format
+    _require_a_pair_to_form(formats)
+    if len(formats) != 2:
+        return ()
+    return tuple(
+        (role, pattern)
+        for role, pattern in zip(_FRAME_ROLES, formats, strict=True)
+        if is_fixed_pattern(pattern)
+    )
+
+
+def missing_fixed_frame_files(
+    config: Config, camera_path: Path
+) -> Tuple[Tuple[str, str], ...]:
+    """The fixed frames (:func:`fixed_frame_files`) whose file is not in ``camera_path``.
+
+    Every pair reads a fixed frame's file, so while one is missing no pair of
+    that folder can be read. Looked up with ``Path.is_file``, which follows the
+    filesystem's own case rule, as opening the file does.
+
+    Raises:
+        ImageFormatError: As :func:`fixed_frame_files`.
+    """
+    return tuple(
+        (frame, name)
+        for frame, name in fixed_frame_files(config)
+        if not (camera_path / name).is_file()
+    )
+
+
+def checked_numbered_pattern(config: Config) -> str:
+    """The config's numbered pattern (``path_utils.numbered_pattern``), once it can form a pair.
+
+    Standard patterns are first refused, as :func:`pair_file_names` refuses
+    them, when both frames are fixed or a single pattern is fixed: neither has
+    a numbered pattern to count the images with.
+
+    Raises:
+        ImageFormatError: Both patterns fixed, or a single pattern with no
+            field.
+    """
+    if config.image_type == IMAGE_TYPE_STANDARD:
+        _require_a_pair_to_form(config.image_format)
+    return numbered_pattern(config.image_type, config.image_format)
+
+
+def pair_file_names(
+    config: Config, frame_a_idx: int, frame_b_idx: int
+) -> Tuple[str, ...]:
+    """The file names :func:`read_pair` opens for one pair, relative to its camera path.
+
+    The one naming rule for per-frame files: ``read_pair`` builds its paths
+    from it, and ``validation.validate_pair_files`` checks the same names exist
+    before a run starts, so the two cannot disagree.
+
+    - Standard rasters with two patterns (A/B): frame A's name from the A
+      pattern, frame B's from the B pattern. A pattern with no ``%`` field is
+      a fixed file, read as that frame of every pair (one of the two at most).
+    - Standard rasters with one pattern: both frames from it.
+    - ``.im7`` with ``frame_stride`` > 0: one file per frame, both named.
+    - ``.im7`` pre-paired: one file holding A and B, named once.
+
+    Every numbered pattern holds exactly one frame-number field.
+
+    Args:
+        config: Configuration object (``image_type``, ``image_format``,
+            ``frame_stride``).
+        frame_a_idx: Frame A's file index (``Config.get_frame_pair_indices``).
+        frame_b_idx: Frame B's file index.
+
+    Returns:
+        The names, frame A's first; one name for a pre-paired ``.im7``.
+
+    Raises:
+        ValueError: For a container image type (``.set``, ``.cine``,
+            ``.pivraw``), which has no per-frame files.
+        ImageFormatError: A numbered pattern without exactly one field, both
+            standard patterns fixed, or a single standard pattern fixed.
+    """
+    image_type = config.image_type
+    formats = config.image_format
+    if image_type in CONTAINER_IMAGE_TYPES:
+        raise ValueError(
+            f"image type {image_type!r} is read from a container, not from "
+            "per-frame files, so a pair has no file names."
+        )
+    if image_type == IMAGE_TYPE_LAVISION_IM7:
+        name_a = _numbered_name(formats[0], frame_a_idx)
+        if config.time_resolved:
+            return (name_a, _numbered_name(formats[0], frame_b_idx))
+        return (name_a,)
+    _require_a_pair_to_form(formats)
+    pattern_b = formats[1] if len(formats) == 2 else formats[0]
+    return (
+        _standard_name(formats[0], frame_a_idx),
+        _standard_name(pattern_b, frame_b_idx),
+    )
+
+
 def read_pair(
     idx: int,
     camera_path: Path,
@@ -306,7 +477,7 @@ def read_pair(
     )
 
     # Handle container formats (single file contains multiple frames/cameras)
-    if image_type == "lavision_set":
+    if image_type == IMAGE_TYPE_LAVISION_SET:
         # For .set files, camera_path IS the .set file itself
         # (source_path is the full path to the .set file)
         set_file_path = camera_path
@@ -356,7 +527,7 @@ def read_pair(
                 read_set_pair(set_file_path, streams, frame_a_idx, out=out), out
             )
 
-    elif image_type == "lavision_im7":
+    elif image_type == IMAGE_TYPE_LAVISION_IM7:
         from .readers.im7_reader import read_im7_camera
 
         # Check if single-camera or multi-camera IM7 files
@@ -367,8 +538,9 @@ def read_pair(
             # camera file is "camera 1 of 1 at one frame per camera"; a multi-
             # camera file's stride is detected (it resolves to 1 for time-
             # resolved buffers). Each frame lands in its own slot of the pair.
-            im7_file_a = camera_path / (format_str % frame_a_idx)
-            im7_file_b = camera_path / (format_str % frame_b_idx)
+            name_a, name_b = pair_file_names(config, frame_a_idx, frame_b_idx)
+            im7_file_a = camera_path / name_a
+            im7_file_b = camera_path / name_b
             if single_camera_im7:
                 cam_no, fpc = 1, 1
             else:
@@ -390,7 +562,8 @@ def read_pair(
             return out
         else:
             # Non-time-resolved: each file contains A+B pair
-            im7_file_path = camera_path / (format_str % frame_a_idx)
+            (name,) = pair_file_names(config, frame_a_idx, frame_b_idx)
+            im7_file_path = camera_path / name
             if single_camera_im7:
                 # Single-camera file: camera 1 of 1, two frames per camera. (A
                 # single-frame file clamps to one frame, which a (2, H, W) out
@@ -406,7 +579,7 @@ def read_pair(
                     out,
                 )
 
-    elif image_type == "cine":
+    elif image_type == IMAGE_TYPE_CINE:
         from .readers.cine_reader import read_cine_pair
 
         # .cine: one video file per camera, frames A and B as the strides ask.
@@ -419,7 +592,7 @@ def read_pair(
             out,
         )
 
-    elif image_type == "pivraw":
+    elif image_type == IMAGE_TYPE_PIVRAW:
         from .readers.pivraw_reader import read_pivraw_pair
 
         # .pivraw: one run container per camera. The pair's file frames on this
@@ -435,16 +608,10 @@ def read_pair(
         )
 
     else:
-        # Standard formats: separate files per frame
-        if len(config.image_format) == 2:
-            # Non-time-resolved: separate A and B format patterns
-            image_format_A, image_format_B = config.image_format
-            file_a = camera_path / (image_format_A % frame_a_idx)
-            file_b = camera_path / (image_format_B % frame_b_idx)
-        else:
-            # Time-resolved: single format pattern
-            file_a = camera_path / (format_str % frame_a_idx)
-            file_b = camera_path / (format_str % frame_b_idx)
+        # Standard formats: separate files per frame, A and B patterns or one
+        name_a, name_b = pair_file_names(config, frame_a_idx, frame_b_idx)
+        file_a = camera_path / name_a
+        file_b = camera_path / name_b
 
         # Read A and B concurrently — tifffile releases the GIL during I/O,
         # so two threads can decode different files in parallel.
@@ -457,24 +624,100 @@ def read_pair(
         )
         frame_a = future_a.result()
         frame_b = future_b.result()
-        if out is None:
-            return np.stack([frame_a, frame_b], axis=0)
 
-        # Explicit shape checks before np.copyto: it broadcasts silently.
+        # Named before np.stack (whose message names no file) and np.copyto
+        # (which broadcasts silently). A fixed frame cropped unlike the
+        # recording fails here.
         what = f"read_pair camera {camera} pair {idx} ({file_a.name}, {file_b.name})"
         if frame_b.shape != frame_a.shape:
             raise ValueError(
                 f"{what}: frames A and B have different shapes {frame_a.shape} "
                 f"and {frame_b.shape}."
             )
+        if out is None:
+            return np.stack([frame_a, frame_b], axis=0)
         check_out(out, (2,) + tuple(frame_a.shape), what)
         np.copyto(out[0], frame_a)
         np.copyto(out[1], frame_b)
         return out
 
 
+# Stride of the cheap first look in _frame_is_constant. A frame with particles
+# almost always varies within this subsample (1/64 of the pixels), so the exact
+# full-frame test runs only for frames that are constant or nearly so.
+CONSTANT_PROBE_STRIDE = 8
+
+
+def _frame_is_constant(frame: np.ndarray) -> bool:
+    """True when ``frame`` has no finite pixel or one value in all of them (exact)."""
+    probe = frame[::CONSTANT_PROBE_STRIDE, ::CONSTANT_PROBE_STRIDE]
+    low, high = probe.min(), probe.max()
+    if np.isfinite(low) and np.isfinite(high) and low != high:
+        return False
+    finite = frame[np.isfinite(frame)]
+    return finite.size == 0 or finite.min() == finite.max()
+
+
+def _constant_value(frame: np.ndarray) -> float:
+    """The one finite value of a constant frame, NaN when it has none."""
+    finite = frame[np.isfinite(frame)]
+    return float(finite.flat[0]) if finite.size else math.nan
+
+
+def _frame_location(
+    config: Config,
+    camera_path: Path,
+    camera: int,
+    frame_indices: Tuple[int, int],
+    frame: str,
+) -> str:
+    """Where :func:`read_pair` read one frame from, for a message a user can act on.
+
+    Per-frame files give the file's full path (from :func:`pair_file_names`,
+    the names ``read_pair`` opens); a pre-paired ``.im7`` gives its one file and
+    the frame; a container gives the container and the frame index read.
+    """
+    index = frame_indices[0] if frame == "A" else frame_indices[1]
+    image_type = config.image_type
+    if image_type == IMAGE_TYPE_LAVISION_SET:
+        return f"{camera_path} entry {index}"
+    if image_type in CONTAINER_IMAGE_TYPES:
+        return f"{camera_path / (config.image_format[0] % camera)} frame {index}"
+    names = pair_file_names(config, *frame_indices)
+    if len(names) == 1:
+        return f"{camera_path / names[0]} frame {frame}"
+    return str(camera_path / (names[0] if frame == "A" else names[1]))
+
+
+def _refuse_constant_frames(
+    pair: np.ndarray,
+    run_pair: int,
+    camera_path: Path,
+    camera: int,
+    config: Config,
+    frame_indices: Tuple[int, int],
+) -> None:
+    """Raise BlankPairError when frame A or B of a just-read pair is constant."""
+    for frame_name, frame in zip(("A", "B"), pair, strict=True):
+        if _frame_is_constant(frame):
+            raise BlankPairError(
+                pair=run_pair,
+                camera=camera,
+                frame=frame_name,
+                value=_constant_value(frame),
+                location=_frame_location(
+                    config, camera_path, camera, frame_indices, frame_name
+                ),
+            )
+
+
 def _read_batch(
-    start_idx: int, count: int, camera_path: Path, camera: int, config: Config
+    start_idx: int,
+    count: int,
+    camera_path: Path,
+    camera: int,
+    config: Config,
+    run_pair_offset: int = 0,
 ) -> np.ndarray:
     """Read a batch of image pairs from disk straight into one pre-allocated array.
 
@@ -498,11 +741,19 @@ def _read_batch(
     buffer from the first camera's frames.
 
     Args:
-        start_idx: 1-based index of the first pair in the batch
+        start_idx: 1-based index of the first pair in the batch, within its
+            source (its loop, for a multi-loop run)
         count: Number of pairs to read in this batch
         camera_path: Path to camera directory or set file
         camera: Camera number (1-based)
         config: Configuration object
+        run_pair_offset: Pairs of the run that come before this source (the
+            earlier loops' pairs); 0 for a single-loop run. ``start_idx`` plus
+            this is the pair's number in the run and in its output file name.
+
+    Raises:
+        BlankPairError: A frame of a pair is constant (no finite pixel, or one
+            value in all of them), naming the run's pair number and the file.
 
     Returns:
         np.ndarray of shape (count, 2, H, W)
@@ -530,6 +781,14 @@ def _read_batch(
                 f"buffer: camera {camera}'s shape {(height, width)} was detected "
                 f"from its first image, and this pair's frames differ. {exc}"
             ) from exc
+        _refuse_constant_frames(
+            batch[i],
+            run_pair_offset + start_idx + i,
+            camera_path,
+            camera,
+            config,
+            indices[i],
+        )
     return batch
 
 
@@ -560,6 +819,10 @@ def load_images(
         batch_size: Number of image pairs per batch/chunk.
             Default 1 for backward compatibility.
 
+    Every chunk refuses a constant frame when it is computed (BlankPairError
+    from ``_read_batch``, naming the run's pair number and the file). Both
+    pipelines, and the ensemble workers' own reload, read pairs through here.
+
     Returns:
         da.Array: A Dask array of shape (num_frame_pairs, 2, H, W).
             Chunks: (batch_size, 2, H, W) — already sized for processing.
@@ -586,7 +849,12 @@ def load_images(
                 actual_size = min(batch_size, per_loop - batch_idx * batch_size)
 
                 delayed_batch = dask.delayed(_read_batch)(
-                    start_idx, actual_size, camera_path, camera, config
+                    start_idx,
+                    actual_size,
+                    camera_path,
+                    camera,
+                    config,
+                    run_pair_offset=loop_idx * per_loop,
                 )
                 dask_batch = da.from_delayed(
                     delayed_batch,
@@ -704,15 +972,33 @@ def create_rectangular_mask(config: Config, camera: int) -> np.ndarray:
     -------
     np.ndarray
         Boolean mask array of shape (H, W) where True = masked region
+
+    Raises
+    ------
+    MaskError
+        The margins leave no pixel of this camera's images unmasked: top +
+        bottom must be at most H - 1 and left + right at most W - 1.
     """
     H, W = config.image_shape_for(camera)
     mask = np.zeros((H, W), dtype=bool)
 
     rect_settings = config.mask_rectangular_settings
-    top = rect_settings.get("top", 0)
-    bottom = rect_settings.get("bottom", 0)
-    left = rect_settings.get("left", 0)
-    right = rect_settings.get("right", 0)
+    top = rect_settings["top"]
+    bottom = rect_settings["bottom"]
+    left = rect_settings["left"]
+    right = rect_settings["right"]
+
+    # Margins that meet would mask every vector of the run.
+    for sides, total, extent, axis in (
+        ("top + bottom", top + bottom, H, "rows"),
+        ("left + right", left + right, W, "columns"),
+    ):
+        if total >= extent:
+            raise MaskError(
+                f"masking.rectangular {sides} is {total} px, but camera {camera}'s "
+                f"images are {H} x {W}, so all {extent} {axis} would be masked. "
+                f"{sides} must be at most {extent - 1} px to leave a pixel unmasked."
+            )
 
     # Apply edge masks
     if top > 0:
@@ -772,8 +1058,9 @@ def load_mask_for_camera(
     ------
     MaskError
         With masking on: the camera's mask file is missing or unreadable, its
-        shape is not the camera's image shape, or the masking mode is unknown.
-        A camera is never run unmasked and a mask is never resampled.
+        shape is not the camera's image shape, the masking mode is unknown, or
+        (rectangular mode) the margins leave no pixel of the camera's images
+        unmasked. A camera is never run unmasked and a mask is never resampled.
     """
     if not config.masking_enabled:
         logging.debug("Masking is disabled in config")
@@ -831,29 +1118,24 @@ def compute_vector_mask(
     ensemble: bool = None,
 ) -> List[np.ndarray]:
     """
-    Compute binary vector masks for each PIV pass based on pixel mask.
+    Masked vectors of each PIV pass: those whose window centre lies under the mask.
 
-    This function is analogous to MATLAB's compute_b_mask. It convolves the
-    pixel mask with box filters matching the interrogation window size for
-    each pass, then interpolates at window center positions and applies a
-    threshold to determine which vectors should be masked.
+    Every other window is correlated; its masked pixels are no data, left out of
+    the correlation, and a window with too many of them is dropped by the
+    correlator with its own reason code. The centre is placed on a pixel with the
+    correlator's window rounding, pixel floor(c + 0.5), so a half-integer centre
+    takes the pixel after it.
 
     Uses centralized window_utils for consistency with PIV processing.
-    Supports both standard and single mode ensemble PIV.
-
-    The process:
-    1. For each pass, get the window size and overlap
-    2. Compute window center positions using centralized utilities
-    3. Convolve pixel mask with box filter of window size
-    4. Interpolate the filtered mask at window centers
-    5. Apply threshold to create binary mask (True = masked)
+    Supports both standard and single mode ensemble PIV; single-mode centres are
+    taken in image coordinates (without the sum-window padding).
 
     Parameters
     ----------
     pixel_mask : np.ndarray
         Boolean pixel mask of shape (H, W) where True indicates masked regions
     config : Config
-        Configuration object containing window sizes, overlap, and mask threshold
+        Configuration object containing window sizes and overlap
     camera : int
         1-based camera number. Its image shape sets the window grid, so the
         vector masks match the grid that camera's correlator produces.
@@ -872,52 +1154,27 @@ def compute_vector_mask(
     ------
     MaskError
         If ``pixel_mask`` is not the camera's image shape. It is never resized.
-
-    Notes
-    -----
-    The mask threshold (config.mask_threshold) determines the sensitivity:
-    - 0.0: mask vector if any pixel in window is masked
-    - 0.5: mask vector if >50% of pixels in window are masked
-    - 1.0: only mask vector if all pixels in window are masked
-
-    A typical value is 0.5, meaning vectors are masked if more than half
-    of the interrogation window overlaps with masked regions.
     """
     if pixel_mask is None:
         return []
 
-    # CRITICAL: Use the camera's image shape for window grid computation to
-    # match correlator/accumulator, NOT pixel_mask.shape. This ensures the
-    # vector mask grid dimensions match the PIV data grid.
+    # Use the camera's image shape for the window grid, so the vector mask grid
+    # matches the correlator's.
     H, W = config.image_shape_for(camera)
-    logging.debug(f"compute_vector_mask: camera {camera} image shape = ({H}, {W})")
-    logging.debug(f"compute_vector_mask: pixel_mask.shape = {pixel_mask.shape}")
-
     require_mask_fits_camera(
         pixel_mask, config, camera, "(the pixel mask given for the vector grid)"
     )
+    pixel_mask = np.asarray(pixel_mask, dtype=bool)
+
+    is_ensemble = (
+        ensemble
+        if ensemble is not None
+        else bool(getattr(config, "ensemble_piv", False))
+    )
+    num_passes = len(config.ensemble_window_sizes) if is_ensemble else config.num_passes
 
     vector_masks = []
-    threshold = config.mask_threshold
-
-    # Determine if we're in ensemble mode
-    # If explicit parameter is provided, use it; otherwise use config.ensemble_piv flag
-    if ensemble is not None:
-        is_ensemble = ensemble
-    else:
-        # Fall back to config flag (should be set correctly by caller)
-        is_ensemble = hasattr(config, "ensemble_piv") and config.ensemble_piv
-    logging.debug(
-        f"compute_vector_mask: is_ensemble={is_ensemble} (explicit={ensemble}, config.ensemble_piv={getattr(config, 'ensemble_piv', None)})"
-    )
-
-    if is_ensemble:
-        num_passes = len(config.ensemble_window_sizes)
-    else:
-        num_passes = config.num_passes
-
     for pass_idx in range(num_passes):
-        # Get window size and overlap for this pass
         if is_ensemble:
             win_y, win_x = config.ensemble_window_sizes[pass_idx]
             overlap = config.ensemble_overlaps[pass_idx]
@@ -925,11 +1182,9 @@ def compute_vector_mask(
         else:
             win_y, win_x = config.window_sizes[pass_idx]
             overlap = config.overlap[pass_idx]
-            runtype = "standard"
+            runtype = "std"
 
-        # Use centralized window center computation
         if runtype == "single":
-            # Single mode: use sum window for positioning
             result = compute_window_centers_single_mode(
                 image_shape=(H, W),
                 window_size=(win_y, win_x),
@@ -937,77 +1192,35 @@ def compute_vector_mask(
                 overlap=overlap,
                 validate=True,
             )
+            pad_top, _, pad_left, _ = result.padding
+            ctrs_y = np.asarray(result.win_ctrs_y, np.float64) - pad_top
+            ctrs_x = np.asarray(result.win_ctrs_x, np.float64) - pad_left
         else:
-            # Standard mode
             result = compute_window_centers(
                 image_shape=(H, W),
                 window_size=(win_y, win_x),
                 overlap=overlap,
                 validate=True,
             )
+            ctrs_y = np.asarray(result.win_ctrs_y, np.float64)
+            ctrs_x = np.asarray(result.win_ctrs_x, np.float64)
 
-        win_ctrs_x = result.win_ctrs_x
-        win_ctrs_y = result.win_ctrs_y
-        n_win_x = result.n_win_x
-        n_win_y = result.n_win_y
-
-        # Use geometric overlap check instead of box filter convolution
-        # This avoids asymmetry issues with even-sized kernels
-        b_mask_pass = np.zeros((n_win_y, n_win_x), dtype=bool)
-
-        # Calculate window bounds for each window center
-        # A window of size W centered at C covers pixels [C - W/2, C + W/2)
-        # Using floor to match C code: floor(C - (W-1)/2 + 0.5) to floor(C + (W-1)/2 + 0.5)
-        half_win_y = (win_y - 1) / 2.0
-        half_win_x = (win_x - 1) / 2.0
-
-        for iy in range(n_win_y):
-            y_center = win_ctrs_y[iy]
-            y_min = int(np.floor(y_center - half_win_y + 0.5))
-            y_max = int(np.floor(y_center + half_win_y + 0.5))
-
-            for ix in range(n_win_x):
-                x_center = win_ctrs_x[ix]
-                x_min = int(np.floor(x_center - half_win_x + 0.5))
-                x_max = int(np.floor(x_center + half_win_x + 0.5))
-
-                # Check overlap: window [y_min, y_max] × [x_min, x_max] with pixel mask
-                # Count masked pixels in window region
-                y_min_clip = max(0, y_min)
-                y_max_clip = min(H, y_max + 1)
-                x_min_clip = max(0, x_min)
-                x_max_clip = min(W, x_max + 1)
-
-                if y_max_clip > y_min_clip and x_max_clip > x_min_clip:
-                    window_region = pixel_mask[
-                        y_min_clip:y_max_clip, x_min_clip:x_max_clip
-                    ]
-                    overlap_fraction = np.sum(window_region) / (win_y * win_x)
-                    b_mask_pass[iy, ix] = overlap_fraction > threshold
-
+        rows = np.floor(ctrs_y + 0.5).astype(np.intp)
+        cols = np.floor(ctrs_x + 0.5).astype(np.intp)
+        if rows.min() < 0 or rows.max() >= H or cols.min() < 0 or cols.max() >= W:
+            raise ValueError(
+                f"pass {pass_idx + 1}: window centres fall outside the {H} x {W} px "
+                f"frame (rows {rows.min()}..{rows.max()}, columns "
+                f"{cols.min()}..{cols.max()})"
+            )
+        b_mask_pass = np.ascontiguousarray(pixel_mask[np.ix_(rows, cols)])
         vector_masks.append(b_mask_pass)
 
-        # Log mask shape for debugging rectangular window support
         logging.debug(
-            f"compute_vector_mask: Pass {pass_idx}: window=({win_y}, {win_x}), "
-            f"grid=({n_win_y}, {n_win_x}), mask_shape={b_mask_pass.shape}"
-        )
-
-        # Log statistics for this pass (debug level only)
-        masked_vectors = np.sum(b_mask_pass)
-        total_vectors = b_mask_pass.size
-        mask_fraction = masked_vectors / total_vectors if total_vectors > 0 else 0
-
-        # Find which rows are masked for debugging
-        masked_rows_y = np.any(b_mask_pass, axis=1)  # Which Y indices have any masks
-        np.where(masked_rows_y)[0]
-
-        logging.debug(
-            "Pass {}: {}/{} vectors masked ({:.1f}%), window size: ({}, {})",
+            "Pass %d: %d/%d vectors masked (centre under the mask), window (%d, %d)",
             pass_idx + 1,
-            masked_vectors,
-            total_vectors,
-            mask_fraction * 100,
+            int(b_mask_pass.sum()),
+            b_mask_pass.size,
             win_y,
             win_x,
         )

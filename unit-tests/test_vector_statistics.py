@@ -394,6 +394,107 @@ class TestNaNHandling:
         # NaN region should remain NaN
         assert np.all(np.isnan(ux_arr[:5, :5]))
 
+    def test_instantaneous_statistics_read_only_the_runs_vector_files(self, tmp_path):
+        """With vector_format "%05d.mat", coordinates.mat and a hidden temp file
+        left by an atomic write in the same folder are not frames."""
+        ny, nx, n_frames = 6, 8, 3
+        X, Y = _make_coords((ny, nx))
+        ux_frames = np.full((n_frames, ny, nx), 2.0)
+        uy_frames = np.zeros((n_frames, ny, nx))
+        data_dir = tmp_path / "instantaneous" / str(n_frames) / "Cam1" / "instantaneous"
+        _write_mat_files(data_dir, ux_frames, uy_frames, X, Y)
+        for i in range(1, n_frames + 1):
+            (data_dir / f"B{i:05d}.mat").rename(data_dir / f"{i:05d}.mat")
+        (data_dir / ".a1b2c3d4.mat").write_bytes(b"half-written temp file")
+
+        proc = VectorStatisticsProcessor(
+            data_dir=data_dir,
+            base_dir=tmp_path,
+            num_frame_pairs=n_frames,
+            vector_format="%05d.mat",
+            type_name="instantaneous",
+            use_merged=False,
+            camera=1,
+            gamma_radius=5,
+        )
+        result = proc.process(
+            requested_statistics=["mean_velocity", "inst_velocity"],
+            save_figures=False,
+        )
+
+        assert result["success"], result.get("error")
+        written = sorted(p.name for p in proc.inst_stats_dir.iterdir())
+        assert written == [f"{i:05d}.mat" for i in range(1, n_frames + 1)]
+
+    @staticmethod
+    def _three_frames(tmp_path):
+        ny, nx = 6, 8
+        X, Y = _make_coords((ny, nx))
+        data_dir = tmp_path / "uncalibrated_piv" / "3" / "Cam1" / "instantaneous"
+        _write_mat_files(
+            data_dir, np.full((3, ny, nx), 2.0), np.zeros((3, ny, nx)), X, Y
+        )
+        return data_dir
+
+    @staticmethod
+    def _statistics(data_dir, base_dir, num_frame_pairs):
+        return VectorStatisticsProcessor(
+            data_dir=data_dir,
+            base_dir=base_dir,
+            num_frame_pairs=num_frame_pairs,
+            vector_format="B%05d.mat",
+            type_name="instantaneous",
+            use_merged=False,
+            camera=1,
+            gamma_radius=5,
+        ).process(requested_statistics=["mean_velocity"], save_figures=False)
+
+    def test_a_missing_frame_is_refused_not_averaged_over(self, tmp_path):
+        data_dir = self._three_frames(tmp_path)
+        (data_dir / "B00002.mat").unlink()
+
+        result = self._statistics(data_dir, tmp_path, num_frame_pairs=3)
+
+        assert not result["success"]
+        assert "2 of the 3" in result["error"]
+        assert str(data_dir) in result["error"]
+
+    def test_fewer_pairs_than_the_run_wrote_is_refused(self, tmp_path):
+        """num_frame_pairs lowered after the run would average a subset."""
+        from pivtools_core.run_manifest import (
+            RunUnit,
+            code_identity,
+            finish_unit,
+            start_unit,
+        )
+
+        data_dir = self._three_frames(tmp_path)
+        unit = RunUnit(
+            path_idx=0,
+            camera=1,
+            source_path=tmp_path,
+            base_path=tmp_path,
+            output_path=data_dir,
+            payload={},
+        )
+        start_unit(
+            unit,
+            "run",
+            mode="instantaneous",
+            n_pairs=3,
+            config_snapshot="config_t.yaml",
+            run_id="t",
+            resume_from_pass=0,
+            code=code_identity(),
+        )
+        finish_unit(data_dir)
+
+        result = self._statistics(data_dir, tmp_path, num_frame_pairs=2)
+
+        assert not result["success"]
+        assert "3" in result["error"] and "num_frame_pairs is 2" in result["error"]
+        assert str(data_dir) in result["error"]
+
 
 class TestDiagnosticFigures:
     """Diagnostic figure generation (gated by --make-figures)."""
@@ -961,7 +1062,6 @@ class TestUncalibratedDiagnosticsTarget:
     def test_mean_peak_height_is_gone(self):
         """The dead statistic must not come back."""
         assert "mean_peak_height" not in VectorStatisticsProcessor.VALID_STATISTICS
-        assert "mean_peak_height" not in VectorStatisticsProcessor.STAT_NAME_MAPPING
         assert VectorStatisticsProcessor.DIAGNOSTIC_STATISTICS == {
             "correlation_quality"
         }

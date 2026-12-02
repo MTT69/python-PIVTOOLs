@@ -27,6 +27,7 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import numpy as np
 
 from ..calibration_settings import (
+    CalibrationSettingsMissing,
     default_settings,
     refuse_non_calibration_type,
     try_load_settings,
@@ -34,6 +35,7 @@ from ..calibration_settings import (
 from ..config import Config
 from .load_images import read_single_frame
 from .path_utils import (
+    CONTAINER_IMAGE_TYPES,
     build_calibration_camera_path,
     cine_extension_mismatch,
     format_to_glob,
@@ -102,9 +104,6 @@ from .source_diagnosis import DiagnosisContext
 # ---------------------------------------------------------------------------
 
 _FRAME_CACHE_MAX_ENTRIES = 64
-
-# Single-file containers: entries are numbered by the reader, never by filename.
-_CONTAINER_TYPES = ("lavision_set", "cine")
 
 
 def _frame_cache_budget_bytes() -> int:
@@ -303,9 +302,7 @@ def _resolve_image_settings(
     settings = try_load_settings(source)
     if settings is None:
         if not image_format:
-            from ..calibration_settings import _missing_message, settings_path
-
-            raise FileNotFoundError(_missing_message(source, settings_path(source)))
+            raise CalibrationSettingsMissing(source)
         image = default_settings()["image"]
     else:
         image = dict(settings["image"])
@@ -467,7 +464,7 @@ def read_calibration_frame_at(
         to shift; refusing it keeps a 0/1 setting from being silently ignored.
     """
     refuse_non_calibration_type(image_type, f"Calibration frame read in {camera_path}")
-    if zero_based_indexing and image_type in _CONTAINER_TYPES:
+    if zero_based_indexing and image_type in CONTAINER_IMAGE_TYPES:
         raise ValueError(
             f"image.zero_based_indexing is set, but {image_type} calibration "
             "sources are containers whose entries the reader numbers itself "
@@ -634,7 +631,8 @@ def validate_calibration_images(
         - first_image_preview: str - Base64 PNG of first image (if valid)
         - image_size: tuple - (width, height) of images
         - sample_files: list - Sample of matching filenames
-        - format_detected: str - Detected file format
+        - format_detected: str - Image family read, one of the
+          ``path_utils.FAMILY_*`` names
         - error: str or None - Error message if validation failed
         - found: str - What is on disk (or what loaded), one plain sentence
         - suggestions: list - Ranked one-click fixes for the calibration stores

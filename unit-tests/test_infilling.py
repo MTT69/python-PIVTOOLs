@@ -7,7 +7,6 @@ are deliberately duplicated here, not imported, so a change to production maths
 cannot silently move the reference with it.
 """
 
-import cv2
 import numpy as np
 import pytest
 import scipy.sparse as sp
@@ -15,25 +14,27 @@ import scipy.sparse.linalg as spla
 from scipy.ndimage import distance_transform_edt, gaussian_filter
 
 from pivtools_cli.piv.piv_backend.infilling import (
-    BIHARMONIC_ORDER,
-    HARMONIC_ORDER,
     INFILL_METHODS,
     _fill_least_squares,
     _fill_nearest_stack,
     apply_infilling,
     fill_masked_predictor,
-    infill_biharmonic,
     infill_harmonic,
     infill_knn,
     infill_nearest,
     infill_rbf_local,
 )
+from pivtools_cli.piv.piv_backend.predictor_interp import keys_remap
+from pivtools_core.config_schema import defaults_for
+from pivtools_core.config_schema.spec import RBF_KERNELS, RBF_KERNELS_NEEDING_EPSILON
 
 # 16x96 windows at 50 % overlap: the retro_tbl geometry that motivated the change.
 RECT_PITCH = (8.0, 48.0)
 UNIT_PITCH = (1.0, 1.0)
 PROTOTYPE_TOL = 1e-12  # production must reproduce the prototype to round-off
 EXACT_TOL = 1e-9  # bilinear fields are reproduced exactly up to solver round-off
+# The frozen prototype's first-difference order, which production's harmonic fill equals.
+FIRST_DIFFERENCE_ORDER = 1
 
 
 # --------------------------------------------------------------------- references
@@ -104,39 +105,34 @@ def _bilinear(shape, spacing):
 
 # ------------------------------------------------------- least-squares core
 @pytest.mark.parametrize("spacing", [RECT_PITCH, UNIT_PITCH])
-@pytest.mark.parametrize("order", [HARMONIC_ORDER, BIHARMONIC_ORDER])
-def test_least_squares_matches_prototype(spacing, order):
-    rng = np.random.default_rng(1234 + order)
+def test_least_squares_matches_prototype(spacing):
+    rng = np.random.default_rng(1235)
     worst = 0.0
     for _ in range(15):
         u, fill = _random_case(rng)
-        ref = _reference_fill_ls(u, fill, spacing, order)
-        got = _fill_least_squares(u[None], fill, spacing, order)[0]
+        ref = _reference_fill_ls(u, fill, spacing, FIRST_DIFFERENCE_ORDER)
+        got = _fill_least_squares(u[None], fill, spacing)[0]
         worst = max(worst, float(np.abs(ref - got).max()))
     assert worst <= PROTOTYPE_TOL
 
 
-def test_harmonic_and_biharmonic_reproduce_bilinear():
+def test_harmonic_reproduces_bilinear():
     shape = (60, 25)
     u = _bilinear(shape, RECT_PITCH)
     holes = np.zeros(shape, bool)
     holes[20:35, 8:15] = True
     holes[45:48, 3:5] = True
-    edge = holes.copy()
-    edge[:4] = True  # strip open to the frame edge
     h, _ = infill_harmonic(u, u, holes, spacing=RECT_PITCH)
-    b, _ = infill_biharmonic(u, u, edge, spacing=RECT_PITCH)
     assert np.abs(h - u).max() < EXACT_TOL
-    assert np.abs(b - u).max() < EXACT_TOL
 
 
 def test_least_squares_known_nodes_unchanged_and_stack_equals_per_field():
     rng = np.random.default_rng(7)
     u, fill = _random_case(rng)
     stack = np.stack([u, 2 * u + 1, -u])
-    out = _fill_least_squares(stack, fill, RECT_PITCH, HARMONIC_ORDER)
+    out = _fill_least_squares(stack, fill, RECT_PITCH)
     for k in range(3):
-        single = _fill_least_squares(stack[k][None], fill, RECT_PITCH, HARMONIC_ORDER)
+        single = _fill_least_squares(stack[k][None], fill, RECT_PITCH)
         assert np.abs(out[k] - single[0]).max() < PROTOTYPE_TOL
     assert np.array_equal(out[:, ~fill], stack[:, ~fill])
 
@@ -144,10 +140,9 @@ def test_least_squares_known_nodes_unchanged_and_stack_equals_per_field():
 def test_uniform_scaling_equals_unit_spacing():
     rng = np.random.default_rng(3)
     u, fill = _random_case(rng)
-    for order in (HARMONIC_ORDER, BIHARMONIC_ORDER):
-        a = _fill_least_squares(u[None], fill, (5.0, 5.0), order)
-        b = _fill_least_squares(u[None], fill, UNIT_PITCH, order)
-        assert np.abs(a - b).max() < 1e-10
+    a = _fill_least_squares(u[None], fill, (5.0, 5.0))
+    b = _fill_least_squares(u[None], fill, UNIT_PITCH)
+    assert np.abs(a - b).max() < 1e-10
 
 
 def test_exclude_nodes_are_not_donors_and_unchanged():
@@ -159,11 +154,10 @@ def test_exclude_nodes_are_not_donors_and_unchanged():
     a = u.copy()
     b = u.copy()
     b[excl] = 1e6
-    for order in (HARMONIC_ORDER, BIHARMONIC_ORDER):
-        ra = _fill_least_squares(a[None], fill, RECT_PITCH, order, excl)[0]
-        rb = _fill_least_squares(b[None], fill, RECT_PITCH, order, excl)[0]
-        assert np.abs(ra[fill] - rb[fill]).max() < 1e-9
-        assert np.array_equal(rb[excl], b[excl])
+    ra = _fill_least_squares(a[None], fill, RECT_PITCH, excl)[0]
+    rb = _fill_least_squares(b[None], fill, RECT_PITCH, excl)[0]
+    assert np.abs(ra[fill] - rb[fill]).max() < 1e-9
+    assert np.array_equal(rb[excl], b[excl])
     na = _fill_nearest_stack(a[None], fill, RECT_PITCH, excl)[0]
     nb = _fill_nearest_stack(b[None], fill, RECT_PITCH, excl)[0]
     assert np.array_equal(na[fill], nb[fill])
@@ -173,7 +167,7 @@ def test_least_squares_raise_paths():
     u = np.ones((10, 10))
     allfill = np.ones((10, 10), bool)
     with pytest.raises(ValueError, match="valid donor"):
-        _fill_least_squares(u[None], allfill, RECT_PITCH, HARMONIC_ORDER)
+        _fill_least_squares(u[None], allfill, RECT_PITCH)
     # an isolated fill region walled off by excluded nodes has no anchor
     fill = np.zeros((10, 10), bool)
     fill[4:6, 4:6] = True
@@ -181,20 +175,13 @@ def test_least_squares_raise_paths():
     excl[3:7, 3:7] = True
     excl &= ~fill
     with pytest.raises(ValueError, match="not linked to any valid"):
-        _fill_least_squares(u[None], fill, RECT_PITCH, HARMONIC_ORDER, excl)
+        _fill_least_squares(u[None], fill, RECT_PITCH, excl)
     bad = u.copy()
     bad[0, 0] = np.nan
     with pytest.raises(ValueError, match="non-finite"):
-        _fill_least_squares(bad[None], fill, RECT_PITCH, HARMONIC_ORDER)
-    with pytest.raises(ValueError, match="too small"):
-        _fill_least_squares(
-            np.ones((1, 1, 2)),
-            np.array([[True, False]]),
-            RECT_PITCH,
-            BIHARMONIC_ORDER,
-        )
+        _fill_least_squares(bad[None], fill, RECT_PITCH)
     with pytest.raises(ValueError, match="spacing"):
-        _fill_least_squares(u[None], fill, (0.0, 1.0), HARMONIC_ORDER)
+        _fill_least_squares(u[None], fill, (0.0, 1.0))
 
 
 # --------------------------------------------------------------- nearest
@@ -247,7 +234,12 @@ def test_every_method_fills_and_returns_float32(method):
     u_in = u.copy()
     u_in[excl] = 0.0
     ox, oy = apply_infilling(
-        u_in, u_in, mask, {"method": method}, spacing=RECT_PITCH, exclude=excl
+        u_in,
+        u_in,
+        mask,
+        defaults_for("infill", method),
+        spacing=RECT_PITCH,
+        exclude=excl,
     )
     assert ox.dtype == np.float32 and oy.dtype == np.float32
     assert np.all(np.isfinite(ox[mask])) and np.all(np.isfinite(oy[mask]))
@@ -299,10 +291,10 @@ def test_griddata_uniform_scaling_matches_index_space():
     u = _bilinear((30, 20), UNIT_PITCH)
     mask = rng.random((30, 20)) < 0.15
     a, _ = apply_infilling(
-        u, u, mask, {"method": "griddata_linear"}, spacing=(4.0, 4.0)
+        u, u, mask, defaults_for("infill", "griddata_linear"), spacing=(4.0, 4.0)
     )
     b, _ = apply_infilling(
-        u, u, mask, {"method": "griddata_linear"}, spacing=UNIT_PITCH
+        u, u, mask, defaults_for("infill", "griddata_linear"), spacing=UNIT_PITCH
     )
     assert np.abs(a[mask] - b[mask]).max() < 1e-4
 
@@ -343,7 +335,7 @@ def test_fill_masked_predictor_shapes_dtype_and_none():
 
 
 def _predictor_through_warp_chain(field, upsample=4):
-    """Edge-pad, Gaussian-smooth and bicubic-remap one channel, as the predictor is."""
+    """Edge-pad, Gaussian-smooth and Keys-remap one channel, as the predictor is."""
     pad = 2
     p = np.pad(field, pad, mode="edge")
     p = gaussian_filter(p, sigma=1.0, mode="nearest")
@@ -351,9 +343,7 @@ def _predictor_through_warp_chain(field, upsample=4):
     yq = np.linspace(0, ny - 1, (ny - 1) * upsample + 1) + pad
     xq = np.linspace(0, nx - 1, (nx - 1) * upsample + 1) + pad
     mx, my = np.meshgrid(xq.astype(np.float32), yq.astype(np.float32))
-    return cv2.remap(
-        p.astype(np.float32), mx, my, cv2.INTER_CUBIC, borderMode=cv2.BORDER_REPLICATE
-    )
+    return keys_remap(p.astype(np.float32), mx, my)
 
 
 def test_predictor_fill_removes_mask_edge_bias(make_figures, output_dir):
@@ -386,10 +376,89 @@ def test_predictor_fill_removes_mask_edge_bias(make_figures, output_dir):
             ax.plot(x, b, label=f"predictor_fill = {method}")
         ax.axvspan(-0.5, 1.5, color="0.85", label="masked windows")
         ax.set_xlabel("window column")
-        ax.set_ylabel("predictor ux bias after pad + smooth + bicubic remap [px]")
+        ax.set_ylabel("predictor ux bias after pad + smooth + Keys remap [px]")
         ax.set_title("Masked-window zeros leak into the predictor; filling removes it")
         ax.legend()
         ax.grid(alpha=0.3)
         fig.tight_layout()
         fig.savefig(output_dir / "infilling_predictor_mask_edge_bias.png", dpi=110)
         plt.close(fig)
+
+
+# ------------------------------------------------ every parameter comes from the block
+def _infill_parameters():
+    """(method, parameter) for every parameter the schema requires of an infill method."""
+    return [
+        (method, key)
+        for method in INFILL_METHODS
+        for key in defaults_for("infill", method)["parameters"]
+    ]
+
+
+@pytest.mark.parametrize("method, key", _infill_parameters())
+def test_an_infill_method_lacking_a_parameter_raises_naming_it(method, key):
+    """No hidden default stands in for a parameter the block does not carry.
+
+    The schema refuses such a block when config.yaml is read; a caller handing in
+    a plain dict without it gets a KeyError naming the parameter, never a fill at
+    a value nobody wrote (a misspelt n_neighbours once ran with 32).
+    """
+    block = defaults_for("infill", method)
+    del block["parameters"][key]
+    u = np.zeros((6, 6))
+    mask = np.zeros((6, 6), bool)
+    mask[3, 3] = True
+    with pytest.raises(KeyError, match=key):
+        apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+
+
+@pytest.mark.parametrize(
+    "method",
+    [m for m in INFILL_METHODS if defaults_for("infill", m)["parameters"]],
+)
+def test_an_infill_method_lacking_its_parameters_block_raises_naming_it(method):
+    block = defaults_for("infill", method)
+    del block["parameters"]
+    u = np.zeros((6, 6))
+    mask = np.zeros((6, 6), bool)
+    mask[3, 3] = True
+    with pytest.raises(KeyError, match="parameters"):
+        apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+
+
+# ------------------------------------------------ rbf kernels that need a shape parameter
+def _rbf_block(kernel: str, epsilon) -> dict:
+    block = defaults_for("infill", "rbf_local")
+    block["parameters"].update(kernel=kernel, epsilon=epsilon)
+    return block
+
+
+@pytest.mark.parametrize("kernel", RBF_KERNELS)
+def test_rbf_local_without_epsilon_raises_exactly_for_the_kernels_the_schema_refuses(
+    kernel,
+):
+    """SciPy needs a shape parameter for every kernel that is not scale invariant.
+
+    A run reaching infilling with such a kernel and no epsilon raises, possibly
+    hours in, so the schema refuses that config at read; this pins the schema's
+    kernel set to what the installed SciPy does.
+    """
+    rng = np.random.default_rng(5)
+    u = _bilinear((20, 20), UNIT_PITCH)
+    mask = rng.random((20, 20)) < 0.1
+    block = _rbf_block(kernel, None)
+    if kernel in RBF_KERNELS_NEEDING_EPSILON:
+        with pytest.raises(ValueError, match="`epsilon` must be specified"):
+            apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+    else:
+        ox, _ = apply_infilling(u, u, mask, block, spacing=UNIT_PITCH)
+        assert np.all(np.isfinite(ox[mask]))
+
+
+@pytest.mark.parametrize("kernel", RBF_KERNELS_NEEDING_EPSILON)
+def test_rbf_local_fills_with_a_kernel_that_needs_epsilon_once_it_is_given(kernel):
+    rng = np.random.default_rng(6)
+    u = _bilinear((20, 20), UNIT_PITCH)
+    mask = rng.random((20, 20)) < 0.1
+    ox, _ = apply_infilling(u, u, mask, _rbf_block(kernel, 0.5), spacing=UNIT_PITCH)
+    assert np.all(np.isfinite(ox[mask]))

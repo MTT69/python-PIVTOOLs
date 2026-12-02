@@ -7,6 +7,9 @@ the truth about what actually produced a calibration, so the seed recovers
 what it can from the newest records:
 
 - board geometry / ``model_type`` / ``datum_frame``  from ``board_meta["geometry"]``
+  (``model_type`` into the block whose tab selects it: dotboard and ChArUco, and
+  the stepped stereo block for a stepped stereo record; the mono stepped fit has
+  no selector)
 - ``dt`` / ``n_views`` / ``px_per_mm``               from ``board_meta``
 - ``camera`` / ``camera_pair``                       from the record folder names
 
@@ -26,10 +29,14 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from pivtools_core.calibration_settings import default_settings, root_for_source
+from pivtools_core.config_schema.spec import IMAGE_TYPE_STANDARD
 
 from . import record as rec
 
 logger = logging.getLogger(__name__)
+
+# The board blocks that hold their tab's model-type selector.
+MODEL_TYPE_BOARDS = ("dotboard", "charuco")
 
 
 def _mtime(path: Path) -> float:
@@ -74,7 +81,7 @@ def _geometry_to_method_block(geometry: Dict[str, Any]) -> Dict[str, Any]:
         ):
             if geometry.get(key) is not None:
                 block[key] = geometry[key]
-    if geometry.get("model_type") is not None:
+    if board in MODEL_TYPE_BOARDS and geometry.get("model_type") is not None:
         block["model_type"] = geometry["model_type"]
     return block
 
@@ -153,7 +160,7 @@ def seed_settings(source: Path) -> Dict[str, Any]:
     # saving); the store's own defaults keep these None so a file that never
     # had them set still fails loudly at load time.
     settings["image"]["image_format"] = "calib%05d.tif"
-    settings["image"]["image_type"] = "standard"
+    settings["image"]["image_type"] = IMAGE_TYPE_STANDARD
     root = root_for_source(Path(source))
     if not root.is_dir():
         return settings
@@ -209,6 +216,9 @@ def seed_settings(source: Path) -> Dict[str, Any]:
             # stereo record seeds its base board's block.
             meta = record.board_meta or {}
             _apply_method_block(settings, meta, record.board_type)
+            stereo_type = (meta.get("geometry") or {}).get("model_type")
+            if record.board_type == "stepped" and stereo_type is not None:
+                settings["methods"]["stepped_stereo"]["model_type"] = stereo_type
             _consider_shared(newest_stereo, meta)
 
     if newest_shared is not None:

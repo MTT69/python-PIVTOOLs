@@ -1,10 +1,7 @@
-import logging
 import os
 import re
 from pathlib import Path
 from typing import Optional, Tuple
-
-logger = logging.getLogger(__name__)
 
 
 def _expected_vector_names(vector_format: str, num_frame_pairs: int) -> dict:
@@ -46,6 +43,12 @@ def list_vector_files(data_dir, vector_format: str, num_frame_pairs: int) -> lis
     -------
     list of Path
         Sorted by frame index, so ``[0]`` is the lowest-numbered frame present.
+
+    Raises
+    ------
+    OSError
+        The folder exists but cannot be scanned: an unreadable folder is an error,
+        not a folder with no results.
     """
     data_dir = Path(data_dir)
     if not data_dir.is_dir():
@@ -53,14 +56,10 @@ def list_vector_files(data_dir, vector_format: str, num_frame_pairs: int) -> lis
 
     expected = _expected_vector_names(vector_format, num_frame_pairs)
     found = []
-    try:
-        with os.scandir(data_dir) as entries:
-            for entry in entries:
-                if entry.name in expected and entry.is_file():
-                    found.append(Path(entry.path))
-    except OSError as exc:
-        logger.warning(f"Cannot scan {data_dir}: {exc}")
-        return []
+    with os.scandir(data_dir) as entries:
+        for entry in entries:
+            if entry.name in expected and entry.is_file():
+                found.append(Path(entry.path))
 
     found.sort(key=lambda p: expected[p.name])
     return found
@@ -86,20 +85,21 @@ def count_vector_files_by_name(data_dir, expected_names) -> int:
     -------
     int
         Files present, bounded above by ``len(expected_names)``.
+
+    Raises
+    ------
+    OSError
+        The folder exists but cannot be scanned.
     """
     data_dir = Path(data_dir)
     if not data_dir.is_dir():
         return 0
 
     count = 0
-    try:
-        with os.scandir(data_dir) as entries:
-            for entry in entries:
-                if entry.name in expected_names and entry.is_file():
-                    count += 1
-    except OSError as exc:
-        logger.warning(f"Cannot scan {data_dir}: {exc}")
-        return 0
+    with os.scandir(data_dir) as entries:
+        for entry in entries:
+            if entry.name in expected_names and entry.is_file():
+                count += 1
     return count
 
 

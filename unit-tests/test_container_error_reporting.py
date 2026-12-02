@@ -29,11 +29,11 @@ import sys
 from pathlib import Path
 
 import pytest
-import yaml
 from flask import Flask
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from fixtures.configs import make_test_config  # noqa: E402
 from fixtures.diagnosis import make_ctx  # noqa: E402
 from fixtures.lavision import build_set  # noqa: E402
 
@@ -59,29 +59,29 @@ def _write_container(tmp_path, decoder, width=4, height=2, n_entries=2):
 
 def _make_config(tmp_path, set_file, num_images=2):
     """A real Config pointing one camera at the .set container."""
-    cfg = {
-        "paths": {
-            "base_paths": [str(tmp_path / "out")],
-            "source_paths": [str(set_file)],
-            "camera_count": 1,
-            "camera_numbers": [1],
-            "camera_subfolders": [],
+    config_path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "base_paths": [str(tmp_path / "out")],
+                "source_paths": [str(set_file)],
+                "camera_count": 1,
+                "camera_numbers": [1],
+                "camera_subfolders": [],
+            },
+            "images": {
+                "image_type": "lavision_set",
+                "image_format": [set_file.name],
+                "num_images": num_images,
+                "start_index": 1,
+                "frame_stride": 0,
+                "pair_stride": 1,
+                "pairing_preset": "pre_paired",
+                "num_loops": 1,
+                "use_camera_subfolders": False,
+            },
         },
-        "images": {
-            "image_type": "lavision_set",
-            "image_format": [set_file.name],
-            "num_images": num_images,
-            "start_index": 1,
-            "frame_stride": 0,
-            "pair_stride": 1,
-            "pairing_preset": "pre_paired",
-            "num_loops": 1,
-            "use_camera_subfolders": False,
-        },
-    }
-    config_path = tmp_path / "config.yaml"
-    with open(config_path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
+    )
     return Config(path=str(config_path))
 
 

@@ -37,7 +37,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
+from fixtures.configs import make_test_config
 from fixtures.lavision import build_set, clean_set_cache, write_manifest  # noqa: F401
 
 from pivtools_core.config import Config
@@ -165,43 +165,44 @@ def _set_config(
     """A ``.set`` config ready for an instantaneous run, loaded as ``Config``."""
     base = tmp_path / "output"
     base.mkdir()
-    cfg = {
-        "calibration": {"active": "scale_factor"},
-        "paths": {
-            "source_paths": [str(set_file)],
-            "base_paths": [str(base)],
-            "camera_count": camera_count,
-            "camera_numbers": list(camera_numbers),
+    config_path = make_test_config(
+        tmp_path,
+        {
+            "calibration": {"active": "scale_factor"},
+            "paths": {
+                "source_paths": [str(set_file)],
+                "base_paths": [str(base)],
+                "camera_count": camera_count,
+                "camera_numbers": list(camera_numbers),
+            },
+            "images": {
+                "num_images": num_images,
+                "image_format": [set_file.name],
+                "image_type": "lavision_set",
+                "start_index": 1,
+                "frame_stride": 0 if pre_paired else 1,
+                "pair_stride": 1,
+                "vector_format": ["B%05d.mat"],
+            },
+            "processing": {
+                "backend": "cpu",
+                "omp_threads": 1,
+                "dask_workers_per_node": 1,
+                "dask_memory_limit": "2GB",
+                "dask_max_in_flight_per_worker": 2,
+            },
+            "batches": {"size": 1},
+            "instantaneous_piv": {
+                "window_size": [[32, 32]],
+                "overlap": [50],
+                "runs": [1],
+                "peak_finder": "gauss3",
+            },
+            "outlier_detection": {"enabled": False},
+            "filters": [],
+            "masking": {"enabled": False},
         },
-        "images": {
-            "num_images": num_images,
-            "image_format": [set_file.name],
-            "image_type": "lavision_set",
-            "start_index": 1,
-            "frame_stride": 0 if pre_paired else 1,
-            "pair_stride": 1,
-            "vector_format": ["B%05d.mat"],
-        },
-        "processing": {
-            "backend": "cpu",
-            "omp_threads": 1,
-            "dask_workers_per_node": 1,
-            "dask_memory_limit": "2GB",
-            "dask_max_in_flight_per_worker": 2,
-        },
-        "batches": {"size": 1},
-        "instantaneous_piv": {
-            "window_size": [[32, 32]],
-            "overlap": [50],
-            "runs": [1],
-            "peak_finder": "gauss3",
-        },
-        "outlier_detection": {"enabled": False},
-        "filters": [],
-        "masking": {"enabled": False},
-    }
-    config_path = tmp_path / "config.yaml"
-    config_path.write_text(yaml.dump(cfg, default_flow_style=False))
+    )
     return Config(path=str(config_path))
 
 

@@ -13,15 +13,15 @@ Always ``normalize=False`` semantics (no peak normalization): that is the
 model-P convention, where the per-window level is absorbed by the fitted N0.
 """
 
+from collections.abc import Callable
+
 import numpy as np
 
 from pivtools_cli.piv.piv_backend.kspace_common import _fft_planes
 from pivtools_cli.piv.piv_backend.kspace_floor_psd import KERNEL_TAPS
 
 
-def frac_shift(
-    img: np.ndarray, f: float, kernel: str = "lanczos", axis: int = 1
-) -> np.ndarray:
+def frac_shift(img: np.ndarray, f: float, kernel: str, axis: int = 1) -> np.ndarray:
     """Shift img by fractional f along axis with the fused-warp kernel taps."""
     if f == 0.0:
         return img
@@ -56,9 +56,10 @@ def simulate_floor(
     rng: np.random.Generator,
     *,
     weights: tuple[np.ndarray, np.ndarray] | None = None,
-    kernel: str = "lanczos",
+    kernel: str,
     fy: float = 0.0,
     window_mean: bool = True,
+    shift: Callable[[np.ndarray, float, float], np.ndarray] | None = None,
 ) -> np.ndarray:
     """Median F_ref(k) floor over windows for white noise at warp fraction (fx, fy).
 
@@ -69,7 +70,14 @@ def simulate_floor(
     the sum window, central (h, w) crop, then the stored envelope divide.
     ``window_mean=False`` skips the per-pair (weighted) window-mean removal in
     both chains (background methods without 'window_mean').
+    ``shift(img, fx, fy)`` warps one white-noise frame; the default applies
+    ``kernel``'s ``KERNEL_TAPS`` weights along x then y (circular).
     """
+    if shift is None:
+
+        def shift(img: np.ndarray, sx: float, sy: float) -> np.ndarray:
+            return frac_shift(frac_shift(img, sx, kernel), sy, kernel, axis=0)
+
     if weights is not None:
         # weights[0] (w_A, the singlepix weight) is unused: both frames are
         # weighted by w_B. Whether that matches the C accumulator is an open
@@ -81,18 +89,8 @@ def simulate_floor(
         S_AA = S_BB = None
         M_Ab = M_B = None
         for _ in range(n_pairs):
-            A = frac_shift(
-                frac_shift(rng.standard_normal((img_size, img_size)), fx, kernel),
-                fy,
-                kernel,
-                axis=0,
-            )
-            B = frac_shift(
-                frac_shift(rng.standard_normal((img_size, img_size)), fx, kernel),
-                fy,
-                kernel,
-                axis=0,
-            )
+            A = shift(rng.standard_normal((img_size, img_size)), fx, fy)
+            B = shift(rng.standard_normal((img_size, img_size)), fx, fy)
             wa = extract_windows(A, sh, sw, sy, sx).copy()
             wb = extract_windows(B, sh, sw, sy, sx).copy()
             if window_mean:
@@ -129,18 +127,8 @@ def simulate_floor(
         S_AA = S_BB = None
         S_A = S_B = None
         for _ in range(n_pairs):
-            A = frac_shift(
-                frac_shift(rng.standard_normal((img_size, img_size)), fx, kernel),
-                fy,
-                kernel,
-                axis=0,
-            )
-            B = frac_shift(
-                frac_shift(rng.standard_normal((img_size, img_size)), fx, kernel),
-                fy,
-                kernel,
-                axis=0,
-            )
+            A = shift(rng.standard_normal((img_size, img_size)), fx, fy)
+            B = shift(rng.standard_normal((img_size, img_size)), fx, fy)
             wa = extract_windows(A, h, w, sy, sx).copy()
             wb = extract_windows(B, h, w, sy, sx).copy()
             if window_mean:

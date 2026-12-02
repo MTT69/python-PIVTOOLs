@@ -193,6 +193,14 @@ class TestNoisePSD2D:
         k_y = fftshift(fftfreq(64))
         return np.meshgrid(k_x, k_y, indexing="xy")
 
+    @pytest.mark.parametrize("kernel", ["lanczos4", "lanczos", "cubic", "bspline"])
+    def test_unmodelled_kernel_raises(self, grids_32, kernel):
+        """Only bicubic and Lanczos-3 have a transfer function here; any other name
+        raises instead of silently getting the bicubic one."""
+        K_X, K_Y = grids_32
+        with pytest.raises(ValueError, match=f"'{kernel}'"):
+            compute_noise_psd_2d(K_X, K_Y, 0.25, 0.25, kernel=kernel)
+
     @pytest.mark.parametrize("kernel", ["bicubic", "lanczos3"])
     def test_f_zero_gives_flat_one(self, grids_64, kernel):
         """At f=0 (pass 0), P_noise = 1 everywhere — white noise."""

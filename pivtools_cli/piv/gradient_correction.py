@@ -217,7 +217,7 @@ def apply_gradient_correction_to_pass(
     win_ctrs_x: np.ndarray,
     win_ctrs_y: np.ndarray,
     image_height: int,
-    window_size: Optional[Tuple[int, int]] = None,
+    window_size: Tuple[int, int],
     pred_x: Optional[np.ndarray] = None,
     pred_y: Optional[np.ndarray] = None,
 ) -> Tuple[
@@ -261,9 +261,9 @@ def apply_gradient_correction_to_pass(
         Window center y coordinates (1D, pixel coords)
     image_height : int
         Image height for coordinate conversion
-    window_size : tuple of (int, int), optional
-        Particle window dimensions (L_y, L_x) in pixels. Required for full correction.
-        If not provided, only particle extent correction is applied (window correction = 0).
+    window_size : tuple of (int, int)
+        Interrogation window dimensions (L_y, L_x) in pixels, for the window
+        averaging term (L²/12).
     pred_x : np.ndarray, optional
         Per-window predictor of ux for this pass (image coords, same grid as
         ux) — the field the images were deformed by (±pred/2). Supply for
@@ -298,10 +298,6 @@ def apply_gradient_correction_to_pass(
 
     if UU_stress is None or VV_stress is None or UV_stress is None:
         logging.warning("Stress fields not available, skipping gradient correction")
-        return UU_stress, VV_stress, UV_stress, None, None, None, None, None, None
-
-    if window_size is None:
-        logging.warning("window_size not provided, skipping gradient correction")
         return UU_stress, VV_stress, UV_stress, None, None, None, None, None, None
 
     # Compute grid spacing from window centers

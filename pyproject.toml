@@ -100,6 +100,18 @@ exclude = ["tests*", "manual_tools*", "logs*", "env*"]
 ]
 pivtools_gui = ["static/**/*", "templates/**/*"]
 
+[tool.pytest.ini_options]
+testpaths = ["unit-tests"]
+# Unregistered marker names are an error, and an xfail that starts passing fails the run
+# (the prompt to delete its marker). Accuracy tiers: fast `-m "accuracy and not slow"`,
+# CLI `-m "accuracy and slow"`; neither runs in pre-commit.
+addopts = "--strict-markers"
+xfail_strict = true
+markers = [
+    "slow: CLI subprocess or long-running test (deselect with '-m \"not slow\"')",
+    "accuracy: numerical accuracy against a known synthetic truth (fast tier: -m 'accuracy and not slow'; CLI tier: -m 'accuracy and slow')",
+]
+
 [tool.ruff]
 line-length = 88
 

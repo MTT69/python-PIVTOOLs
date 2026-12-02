@@ -16,6 +16,7 @@ from pivtools_cli.piv.piv_backend.nan_reason_codes import (
     NAN_FIT_FAIL,
     NAN_LARGE_DISP,
     NAN_MASKED,
+    NAN_NO_DATA,
     NAN_OUTLIER,
     NAN_PEAK_MAG_NAN,
     NAN_SECONDARY_OUTLIER,
@@ -26,6 +27,7 @@ from pivtools_cli.piv.save_results import save_piv_result_distributed
 
 ALLOWED_NONZERO = {
     NAN_MASKED,
+    NAN_NO_DATA,
     NAN_FIT_FAIL,
     NAN_LARGE_DISP,
     NAN_UNCLASSIFIED,
@@ -77,6 +79,50 @@ class TestNanReasonCodes:
         _assert_invariant(pr)
         assert np.all(pr.nan_reason[mask.astype(bool)] == NAN_MASKED)
         assert not np.any(pr.nan_reason[~mask.astype(bool)] == NAN_MASKED)
+
+    @pytest.mark.parametrize(
+        "piv_overrides",
+        [{}, {"secondary_peak": True, "num_peaks": 2}],
+        ids=["primary_peak", "secondary_peak"],
+    )
+    def test_pixel_mask_gives_masked_and_too_little_data_windows(
+        self, tmp_path, clean_pair, piv_overrides
+    ):
+        """A mask over the top 49 rows: the first window row (centre 31.5, on masked
+        pixel row 32) is masked; the second (rows 32-95) has 17 of its 64 rows masked,
+        over a quarter, so it is dropped with reason 7; the rest are correlated. The
+        secondary-peak loop leaves the dropped windows alone (they have no peaks)."""
+        from pivtools_cli.piv.piv_backend.no_data import pixel_validity_map
+        from pivtools_core.image_handling.load_images import compute_vector_mask
+
+        config = make_config(tmp_path, clean_pair, piv_overrides=piv_overrides)
+        pixel_mask = np.zeros(clean_pair.shape[1:], bool)
+        pixel_mask[:49, :] = True
+        vector_masks = compute_vector_mask(pixel_mask, config, 1, ensemble=False)
+        pr = run_correlator(
+            config,
+            clean_pair,
+            vector_masks=vector_masks,
+            pixel_valid=pixel_validity_map(pixel_mask),
+        ).passes[0]
+        _assert_invariant(pr)
+        assert np.all(pr.nan_reason[0] == NAN_MASKED)
+        assert np.all(pr.nan_reason[1] == NAN_NO_DATA)
+        assert not np.isin(pr.nan_reason[2:], [NAN_MASKED, NAN_NO_DATA]).any()
+        assert (pr.nan_reason[2:] == NAN_VALID).mean() > 0.8
+
+    def test_a_non_finite_pixel_from_preprocessing_is_refused(
+        self, tmp_path, clean_pair
+    ):
+        """Pixels without data come only from the mask and the warp; a NaN in the
+        frames handed in is a preprocessing fault, not a pixel to leave out."""
+        config = make_config(tmp_path, clean_pair)
+        images = clean_pair.astype(np.float32)
+        images[1, 100, 120] = np.nan
+        with pytest.raises(
+            ValueError, match=r"1 pixel\(s\) of the preprocessed frames"
+        ):
+            run_correlator(config, images)
 
     def test_corrupted_region(self, tmp_path, clean_pair):
         # Decorrelate a block of image B: those windows must fail with codes

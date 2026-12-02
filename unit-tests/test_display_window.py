@@ -26,7 +26,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
+from fixtures.configs import make_test_config
 from flask import Flask
 from PIL import Image
 
@@ -268,27 +268,27 @@ def test_manual_encode_keeps_auto_stats(rng):
 
 
 def _make_config(tmp_path) -> Config:
-    cfg = {
-        "paths": {
-            "base_paths": [str(tmp_path / "out")],
-            "source_paths": [str(tmp_path / "src")],
-            "camera_count": 1,
-            "camera_numbers": [1],
-            "camera_subfolders": [],
+    path = make_test_config(
+        tmp_path,
+        {
+            "paths": {
+                "base_paths": [str(tmp_path / "out")],
+                "source_paths": [str(tmp_path / "src")],
+                "camera_count": 1,
+                "camera_numbers": [1],
+                "camera_subfolders": [],
+            },
+            "images": {
+                "image_type": "standard",
+                "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
+                "num_images": 10,
+                "start_index": 1,
+                "pairing_preset": "pre_paired",
+                "num_loops": 1,
+                "use_camera_subfolders": False,
+            },
         },
-        "images": {
-            "image_type": "standard",
-            "image_format": ["B%05d_A.tif", "B%05d_B.tif"],
-            "num_images": 10,
-            "start_index": 1,
-            "pairing_preset": "pre_paired",
-            "num_loops": 1,
-            "use_camera_subfolders": False,
-        },
-    }
-    path = tmp_path / "config.yaml"
-    with open(path, "w") as f:
-        yaml.dump(cfg, f, default_flow_style=False)
+    )
     return Config(path=str(path))
 
 

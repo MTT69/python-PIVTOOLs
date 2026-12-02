@@ -42,7 +42,7 @@ def test_square_std_is_triangle_product():
     assert E[0, 0] == pytest.approx(0.25)  # (1 - 1/2)^2 at the stored-plane corner
 
 
-@pytest.mark.parametrize("wtype", ["square", "blackman", "gaussian"])
+@pytest.mark.parametrize("wtype", ["square", "gaussian"])
 def test_matches_bruteforce_std(wtype):
     win = (32, 32)
     W = CrossCorrelator._window_weight_fun(win, wtype)

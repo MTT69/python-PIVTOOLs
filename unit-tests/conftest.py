@@ -22,11 +22,16 @@ def pytest_addoption(parser):
     )
 
 
-def pytest_configure(config):
-    """Register custom markers."""
-    config.addinivalue_line(
-        "markers", "slow: marks tests as slow (deselect with '-m \"not slow\"')"
-    )
+@pytest.fixture(autouse=True)
+def no_cached_config():
+    """Clear the shared Config (``pivtools_core.config.get_config``'s cache) before
+    and after every test, so no test is served a Config another test read, from
+    another folder or changed in memory, and none leaks into the next."""
+    import pivtools_core.config as config_module
+
+    config_module._CONFIG = None
+    yield
+    config_module._CONFIG = None
 
 
 @pytest.fixture

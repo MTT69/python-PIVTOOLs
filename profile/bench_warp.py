@@ -8,7 +8,7 @@ regression shows up immediately. No Dask, no production pipeline — just the ke
 synthetic data, so it iterates in seconds while tuning the C.
 
 Usage:
-    python profile/bench_warp.py [--size 2048] [--pairs 1] [--iters 7] [--mode both]
+    python profile/bench_warp.py [--size 2048] [--pairs 1] [--iters 7] [--mode all]
 
 Run it from inside the worktree so it loads *that* tree's freshly-built libfusedwarp.
 """
@@ -27,7 +27,9 @@ import numpy as np
 
 _PROFILE_DIR = Path(__file__).resolve().parent
 _WORKTREE = _PROFILE_DIR.parent
-# Reuse the synthetic-data generators from the test (single source of truth).
+# This worktree's package (the test module imports it), then the synthetic-data
+# generators from the test (single source of truth).
+sys.path.insert(0, str(_WORKTREE))
 sys.path.insert(0, str(_WORKTREE / "unit-tests"))
 sys.path.insert(0, str(_PROFILE_DIR))
 from test_fused_warp import (  # noqa: E402
@@ -38,8 +40,8 @@ from test_fused_warp import (  # noqa: E402
 
 # Taps per output pixel: Phase A (2× bicubic 4×4 = 32) + Phase C (2× sample).
 _PHASE_A_TAPS = 32
-_TAPS_PHASE_C = {0: 2 * 16, 1: 2 * 36}  # bicubic 2×16, lanczos 2×36
-_MODE_NAME = {0: "bicubic", 1: "lanczos"}
+_TAPS_PHASE_C = {0: 2 * 16, 1: 2 * 36, 2: 2 * 64}  # bicubic 2×16, L3 2×36, L4 2×64
+_MODE_NAME = {0: "bicubic", 1: "lanczos3", 2: "lanczos4"}
 _NDP = np.ctypeslib.ndpointer(dtype=np.float32, flags="C_CONTIGUOUS")
 
 
@@ -147,7 +149,9 @@ def main(argv=None):
     p.add_argument("--size", type=int, default=2048, help="image side (square)")
     p.add_argument("--pairs", type=int, default=1, help="N image pairs in the batch")
     p.add_argument("--iters", type=int, default=7, help="timed repeats (median)")
-    p.add_argument("--mode", choices=["bicubic", "lanczos", "both"], default="both")
+    p.add_argument(
+        "--mode", choices=["bicubic", "lanczos3", "lanczos4", "all"], default="all"
+    )
     p.add_argument(
         "--threads",
         type=int,
@@ -164,7 +168,8 @@ def main(argv=None):
     N = args.pairs
     lib, lib_path = _load_lib()
     data = _make_batch(N, H, W)
-    modes = [0, 1] if args.mode == "both" else [0 if args.mode == "bicubic" else 1]
+    name_to_mode = {name: mode for mode, name in _MODE_NAME.items()}
+    modes = sorted(_MODE_NAME) if args.mode == "all" else [name_to_mode[args.mode]]
 
     try:
         import bench_common as bc

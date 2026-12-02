@@ -13,22 +13,18 @@ paths:
   camera_count: 4
   camera_subfolders: []
 images:
+  num_images: 20
   image_format:
   - B%05d.im7
   vector_format:
   - '%05d.mat'
-  dtype: float32
-  image_type: lavision_im7
-  use_camera_subfolders: false
   start_index: 1
   frame_stride: 0
   pair_stride: 1
   pairing_preset: pre_paired
+  image_type: lavision_im7
+  use_camera_subfolders: false
   num_loops: 1
-  num_images: 20
-  image_shape:
-  - 3248
-  - 4872
 batches:
   size: 5
 logging:
@@ -43,6 +39,7 @@ processing:
   dask_workers_per_node: 4
   dask_memory_limit: 12GB
   dask_max_in_flight_per_worker: 2
+  cluster_type: local
   open_dashboard: false
   dask_nanny: false
   post_processing_workers: 16
@@ -57,13 +54,14 @@ outlier_detection:
   - type: median_2d
     epsilon: 0.1
     threshold: 2
+    size: 5
 infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 ensemble_outlier_detection:
   enabled: true
@@ -74,11 +72,11 @@ ensemble_outlier_detection:
     size: 5
 ensemble_infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 plots:
   save_extension: .png
@@ -93,35 +91,30 @@ video:
   run: 3
   piv_type: instantaneous
   cmap: default
+  source_endpoint: regular
   lower: ''
   upper: ''
   fps: 30
   crf: 15
   resolution: 4k
-  source_endpoint: regular
 statistics:
   enabled_methods:
-    inst_vorticity: true
-    gamma2: false
-    inst_divergence: false
     mean_velocity: false
-    vorticity: false
-    mean_vorticity: false
-    tke: false
-    inst_gamma: true
-    mean_tke: false
-    correlation_quality: true
-    inst_stresses: false
-    divergence: false
-    inst_velocity: false
-    gamma1: false
     mean_stresses: false
+    mean_tke: false
+    mean_vorticity: false
     mean_divergence: false
-    fluctuating_velocity: false
+    correlation_quality: true
+    inst_velocity: false
+    inst_stresses: false
+    inst_vorticity: true
+    inst_divergence: false
+    inst_gamma: true
   gamma_radius: 4
   save_figures: true
   type_name: instantaneous
   source_endpoint: regular
+  process_uncalibrated: false
 instantaneous_piv:
   window_size:
   - - 64
@@ -136,27 +129,27 @@ instantaneous_piv:
   - 50
   runs:
   - 3
-  time_resolved: false
   window_type: gaussian
   num_peaks: 1
   peak_finder: gauss6
+  peak_fit_impl: batch
   secondary_peak: false
   predictor_smoothing: false
+  image_warp_interpolation: lanczos3
   save_mode: full
   save_compression: false
-  image_warp_interpolation: lanczos
   dump_correlation_planes: false
 ensemble_piv:
   fit_method: kspace
   kspace_shape: kx4
   kspace_floor: coloured
+  envelope_divide: false
   skip_background_subtraction: false
-  gradient_correction: true
-  persist_images: false
-  predictor_smoothing: false
-  image_warp_interpolation: lanczos
-  mask_center_pixel: true
+  image_warp_interpolation: lanczos3
   background_subtraction_method: correlation+dc_zero
+  per_pair_normalization: false
+  predictor_rounding: false
+  gradient_correction: true
   window_size:
   - - 64
     - 64
@@ -186,14 +179,13 @@ ensemble_piv:
   - 16
   - 16
   resume_from_pass: 3
+  predictor_smoothing: false
+  persist_images: false
   window_type: square
-  predictor_boundary_conditions: []
-  per_pair_normalization: false
-  predictor_rounding: false
-  envelope_divide: false
 calibration:
   calibration_sources:
   - ' E:\zef-stepped-calibration'
+  source_idx: 0
   active: stereo_stepped
 filters:
 - type: ssmin
@@ -201,16 +193,22 @@ filters:
   - 7
   - 7
 - type: clahe
+  clip_limit: 2.0
+  tile_grid_size:
+  - 8
+  - 8
+preprocessing:
+  gain_normalisation: false
 masking:
   enabled: true
   mask_file_pattern: mask_Cam%d.mat
-  mask_threshold: 0.01
   mode: file
   rectangular:
     top: 0
     bottom: 0
     left: 0
     right: 0
+  predictor_fill: harmonic
 merging:
   type_name: instantaneous
   base_path_idx: 0

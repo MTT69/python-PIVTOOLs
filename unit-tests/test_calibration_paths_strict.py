@@ -13,11 +13,11 @@ Covers, in order:
 4. The CINE extension-mismatch text survives the PIV ``validate_files`` route.
 5. ``zero_based_indexing`` on a container calibration source is refused, not
    silently ignored.
-6. A null ``calibration:`` block reads as empty, so the designed
-   "calibration.active is required" message fires.
+6. A null ``calibration:`` block is refused when the config is read, naming
+   the section.
 10. The live pairing-key migration is gone: a config still carrying
     ``time_resolved`` / ``pairing_mode`` fails naming the keys to rewrite.
-11. ``images.num_images: null`` raises instead of flowing on as None.
+11. ``images.num_images: null`` is refused when the config is read.
 
 Usage:
     pytest unit-tests/test_calibration_paths_strict.py -v
@@ -30,8 +30,12 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
+from fixtures.configs import (
+    make_refused_test_config,
+    make_test_config,
+)
 from fixtures.diagnosis import make_ctx
+from fixtures.refusals import issues_at_read
 from flask import Flask
 
 from pivtools_core.calibration_settings import save_settings
@@ -47,11 +51,9 @@ from pivtools_core.image_handling.readers import cine_reader, set_reader
 STANDARD_FMT = "cal_%03d.tif"
 
 
-def _write_config(tmp_path: Path, data: dict) -> Config:
-    """Write ``data`` as config.yaml under ``tmp_path`` and load it."""
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(data, default_flow_style=False), encoding="utf-8")
-    return Config(path=str(path))
+def _write_config(tmp_path: Path, overrides: dict) -> Config:
+    """Write the template config with ``overrides`` under ``tmp_path`` and load it."""
+    return Config(path=str(make_test_config(tmp_path, overrides)))
 
 
 def _piv_config(
@@ -403,11 +405,9 @@ def test_zero_based_container_refused(tmp_path, image_type, fmt):
 # ---------------------------------------------------------------------------
 
 
-def test_null_calibration_block_reads_as_empty(tmp_path):
-    cfg = _write_config(tmp_path, {"calibration": None})
-    assert cfg.calibration == {}
-    with pytest.raises(ValueError, match="calibration.active is required"):
-        cfg.active_calibration_method
+def test_null_calibration_block_is_refused_at_read(tmp_path):
+    path = make_refused_test_config(tmp_path, None, {"calibration": None})
+    assert [issue.path for issue in issues_at_read(path)] == ["calibration"]
 
 
 # ---------------------------------------------------------------------------
@@ -417,18 +417,19 @@ def test_null_calibration_block_reads_as_empty(tmp_path):
 
 @pytest.mark.parametrize("key", ["time_resolved", "pairing_mode"])
 def test_legacy_pairing_keys_refused(tmp_path, key):
-    with pytest.raises(ValueError, match=key):
-        _write_config(tmp_path, {"images": {key: True, "num_images": 4}})
+    path = make_refused_test_config(
+        tmp_path, {"images": {"num_images": 4}}, {"images": {key: True}}
+    )
+    assert [issue.path for issue in issues_at_read(path)] == [f"images.{key}"]
 
 
 def test_legacy_pairing_config_not_rewritten(tmp_path):
     """No migration: the file on disk is left exactly as the user wrote it."""
-    data = {"images": {"time_resolved": True, "num_images": 4}}
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.dump(data), encoding="utf-8")
+    path = make_refused_test_config(
+        tmp_path, {"images": {"num_images": 4}}, {"images": {"time_resolved": True}}
+    )
     before = path.read_text(encoding="utf-8")
-    with pytest.raises(ValueError):
-        Config(path=str(path))
+    issues_at_read(path)
     assert path.read_text(encoding="utf-8") == before
 
 
@@ -441,10 +442,9 @@ def test_zero_based_indexing_shim_removed():
 # ---------------------------------------------------------------------------
 
 
-def test_num_images_null_raises(tmp_path):
-    cfg = _write_config(tmp_path, {"images": {"num_images": None}})
-    with pytest.raises(ValueError, match="images.num_images is required"):
-        cfg.num_images
+def test_num_images_null_is_refused_at_read(tmp_path):
+    path = make_refused_test_config(tmp_path, None, {"images": {"num_images": None}})
+    assert [issue.path for issue in issues_at_read(path)] == ["images.num_images"]
 
 
 if __name__ == "__main__":

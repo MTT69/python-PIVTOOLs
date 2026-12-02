@@ -61,18 +61,18 @@ infilling:
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 ensemble_outlier_detection:
   enabled: true
   methods: []
 ensemble_infilling:
   mid_pass:
-    method: biharmonic
+    method: harmonic
     parameters: {}
   final_pass:
     enabled: true
-    method: biharmonic
+    method: harmonic
     parameters: {}
 plots:
   save_extension: .png
@@ -142,7 +142,7 @@ instantaneous_piv:
   predictor_smoothing: false
   save_mode: full
   save_compression: false
-  image_warp_interpolation: lanczos
+  image_warp_interpolation: lanczos3
   dump_correlation_planes: false
 ensemble_piv:
   fit_method: kspace
@@ -152,7 +152,7 @@ ensemble_piv:
   gradient_correction: true
   persist_images: false
   predictor_smoothing: false
-  image_warp_interpolation: lanczos
+  image_warp_interpolation: lanczos3
   mask_center_pixel: true
   background_subtraction_method: correlation+window_mean
   window_size:
@@ -180,11 +180,6 @@ ensemble_piv:
   - 32
   resume_from_pass: 0
   window_type: square
-  predictor_boundary_conditions:
-  - y_position: 0
-    ux: 0
-    uy: 0
-    edge: bottom
   per_pair_normalization: false
   predictor_rounding: false
 calibration:
@@ -259,7 +254,6 @@ filters: []
 masking:
   enabled: true
   mask_file_pattern: mask_Cam%d.mat
-  mask_threshold: 0.01
   mode: file
   rectangular:
     top: 0

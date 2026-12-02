@@ -240,7 +240,7 @@ def test_malformed_calibration_settings_are_refused_by_name(tmp_path, text):
     path.parent.mkdir(parents=True)
     path.write_text(text, encoding="utf-8")
     config_path = tmp_path / "config.yaml"
-    with pytest.raises(cs.CalibrationSettingsError) as excinfo:
+    with pytest.raises(cs.CalibrationSettingsRefused) as excinfo:
         import_run(run, config_path)
     assert str(path) in str(excinfo.value)
     assert not config_path.exists()
@@ -308,3 +308,27 @@ def test_cli_refusal_exits_non_zero_with_the_reason(tmp_path, monkeypatch, capsy
     assert excinfo.value.code == 1
     assert "Camera2 run trigger 1" in capsys.readouterr().err
     assert not (work / "config.yaml").exists()
+
+
+def test_a_failed_folder_cleanup_does_not_hide_the_import_error(
+    tmp_path, monkeypatch, caplog
+):
+    """The settings write's error is the one raised; a folder left behind is logged."""
+    import logging
+    from pathlib import Path
+
+    project, run = _project_run(tmp_path, "df_2cam_clean")
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text("paths: {}\n")
+    monkeypatch.setattr(cs, "save_settings", _failing_save)
+
+    def held(self):
+        raise OSError(16, "folder held open", str(self))
+
+    monkeypatch.setattr(Path, "rmdir", held)
+    with caplog.at_level(logging.WARNING, logger="pivtools_cli.run_import"):
+        with pytest.raises(PermissionError, match="Permission denied"):
+            import_run(run, config_path, force=True)
+
+    assert "folder held open" in caplog.text
+    assert config_path.read_text() == "paths: {}\n"

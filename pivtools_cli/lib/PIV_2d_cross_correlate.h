@@ -13,12 +13,26 @@
 /* fPkRatio (per window, no nPeaks dimension: [N_images * nWindowsTotal]):
  * peak detectability = tallest / second-tallest 3x3 local max on the raw
  * plane (PIVware SNR type 2; 0 when no second positive peak). Diagnostic
- * output only — never gated on in C. Written on the instantaneous path
- * (!bEnsemble); ensemble callers receive zeros. */
+ * output only — never gated on in C.
+ *
+ * No-data pixels are NaN in fImageA/fImageB (outside the frame after the
+ * warp, or under the mask). An instantaneous window is correlated on the
+ * pixels valid in both frames (mean and energy over them, the others 0), and
+ * its plane takes the full-window compensation; a window with more than
+ * fMaxMissingFraction of its pixels missing in either frame is not
+ * correlated: it is written as a failed peak and flagged 1 in bDroppedNoData ([N_images * nWindowsTotal], which the caller
+ * zeroes). A window with no missing pixel takes the full-window path
+ * unchanged. (The ensemble pipeline uses bulkxcorr2d_accumulate_triple.)
+ *
+ * Returns ERROR_WINDOW_TOO_SMALL on the instantaneous path when the window is
+ * too small for the peak search region (peak_search_fits_plane), and
+ * ERROR_BAD_NO_DATA_ARGS when fMaxMissingFraction is outside [0, 1) or
+ * bDroppedNoData is NULL, before any output is written. */
 EXPORT unsigned char bulkxcorr2d(const float *fImageA, const float *fImageB,const float *fMask, const int *nImageSize, int N_images,
-                           const float *fWinCtrsX, const float *fWinCtrsY, const int *nWindows, float * fWindowWeightA, bool bEnsemble,
+                           const float *fWinCtrsX, const float *fWinCtrsY, const int *nWindows, const float *fWindowWeightA,
                            const float *fWindowWeightB, const int *nWindowSize, int nPeaks, int iPeakFinder,
-                           float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy, float *fPkRatio, float *fCorrelPlane_Out);
+                           float *fPkLocX, float *fPkLocY, float *fPkHeight, float *fSx, float *fSy, float *fSxy, float *fPkRatio, float *fCorrelPlane_Out,
+                           float fMaxMissingFraction, unsigned char *bDroppedNoData);
 
 /**
  * Ensemble-optimized cross-correlation with internal accumulation.

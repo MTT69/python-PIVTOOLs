@@ -1,9 +1,7 @@
 """CLI honesty fixes (triage items A3, A4).
 
-A3 — the CLI's native datum key is ``datum_index`` (0-based view position); the GUI
-persists ``datum_frame`` (1-based, ``index = frame - 1``). ``_resolve_datum_index``
-bridges the two so a config written by either tool resolves the same way, and refuses
-to guess when both are present and disagree.
+A3 — the datum view is the settings sidecar's ``rig.datum_frame`` (1-based, as the
+GUI writes it); the CLI's 0-based view index is ``datum_frame - 1``.
 
 A4 — board geometry (dot spacing, square count/size) has no safe default: a wrong value
 silently rescales every world coordinate. The CLI param builders now raise an actionable
@@ -28,28 +26,10 @@ from pivtools_cli.calibration_cli import (
 # ---------------------------------------------------------------------------
 
 
-def test_datum_index_used_when_present():
-    assert _resolve_datum_index({"datum_index": 3}) == 3
-
-
 def test_datum_frame_bridges_to_index():
-    # Config with only the GUI's 1-based datum_frame -> 0-based index.
+    # The sidecar's 1-based rig.datum_frame -> the 0-based view index.
     assert _resolve_datum_index({"datum_frame": 5}) == 4
-
-
-def test_datum_neither_defaults_to_first_view():
-    assert _resolve_datum_index({}) == 0
-
-
-def test_datum_both_consistent_is_accepted():
-    # Template default datum_index:0 + GUI default datum_frame:1 agree (index 0).
-    assert _resolve_datum_index({"datum_index": 0, "datum_frame": 1}) == 0
-    assert _resolve_datum_index({"datum_index": 4, "datum_frame": 5}) == 4
-
-
-def test_datum_both_conflicting_raises():
-    with pytest.raises(SystemExit, match="disagree"):
-        _resolve_datum_index({"datum_index": 0, "datum_frame": 5})
+    assert _resolve_datum_index({"datum_frame": 1}) == 0
 
 
 # ---------------------------------------------------------------------------

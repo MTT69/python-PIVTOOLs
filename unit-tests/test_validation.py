@@ -19,6 +19,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from pivtools_core.config_schema import template_document
 from pivtools_core.fft_sizes import (
     BUILT_FFT_SIZES,
     SINGLE_MODE_A_SIZES,
@@ -43,45 +44,24 @@ def _make_config(
     sum_window=None,
     sum_fitting_window_enabled=False,
     sum_fitting_window=None,
-    fit_method="kspace",
-    kspace_shape="gaussian",
-    kspace_floor="coloured",
     background_subtraction_method="correlation",
     per_pair_normalization=False,
     resume_from_pass=0,
     num_passes=None,
     filters=None,
-    type_raise=None,
-    window_raise=None,
-    overlap_raise=None,
     sum_window_raise=None,
     sum_fitting_window_raise=None,
-    fit_method_raise=None,
-    kspace_shape_raise=None,
-    kspace_floor_raise=None,
 ):
     """Create a mock Config object with the specified ensemble properties."""
     cfg = MagicMock()
 
-    # ensemble_type
-    if type_raise:
-        type(cfg).ensemble_type = PropertyMock(side_effect=type_raise)
-    else:
-        type(cfg).ensemble_type = PropertyMock(return_value=ensemble_type or ["std"])
-
-    # window_sizes
-    if window_raise:
-        type(cfg).ensemble_window_sizes = PropertyMock(side_effect=window_raise)
-    else:
-        type(cfg).ensemble_window_sizes = PropertyMock(
-            return_value=window_sizes or [[64, 64]]
-        )
+    type(cfg).ensemble_type = PropertyMock(return_value=ensemble_type or ["std"])
+    type(cfg).ensemble_window_sizes = PropertyMock(
+        return_value=window_sizes or [[64, 64]]
+    )
 
     # overlaps
-    if overlap_raise:
-        type(cfg).ensemble_overlaps = PropertyMock(side_effect=overlap_raise)
-    else:
-        type(cfg).ensemble_overlaps = PropertyMock(return_value=overlaps or [50])
+    type(cfg).ensemble_overlaps = PropertyMock(return_value=overlaps or [50])
 
     # sum_window
     if sum_window_raise:
@@ -104,25 +84,7 @@ def _make_config(
             return_value=sum_fitting_window or [64, 64]
         )
 
-    # fit_method
-    if fit_method_raise:
-        type(cfg).ensemble_fit_method = PropertyMock(side_effect=fit_method_raise)
-    else:
-        type(cfg).ensemble_fit_method = PropertyMock(return_value=fit_method)
-
-    # kspace_shape (check 7b: quartic terms are LM-fitter-only)
-    if kspace_shape_raise:
-        type(cfg).ensemble_kspace_shape = PropertyMock(side_effect=kspace_shape_raise)
-    else:
-        type(cfg).ensemble_kspace_shape = PropertyMock(return_value=kspace_shape)
-
-    # kspace_floor (check 7c: coloured analytic floor is LM-fitter-only)
-    if kspace_floor_raise:
-        type(cfg).ensemble_kspace_floor = PropertyMock(side_effect=kspace_floor_raise)
-    else:
-        type(cfg).ensemble_kspace_floor = PropertyMock(return_value=kspace_floor)
-
-    # background subtraction / per-pair normalization consistency (check 8)
+    # background subtraction / per-pair normalization consistency
     type(cfg).ensemble_background_subtraction_method = PropertyMock(
         return_value=background_subtraction_method
     )
@@ -162,41 +124,6 @@ class TestValidateEnsembleConfig:
         assert valid
         assert len(errors) == 0
 
-    def test_invalid_ensemble_type_raises(self):
-        """ValueError from ensemble_type property produces error."""
-        cfg = _make_config(type_raise=ValueError("bad type list"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("Ensemble type" in e for e in errors)
-
-    def test_invalid_window_sizes_raises(self):
-        """ValueError from ensemble_window_sizes produces error."""
-        cfg = _make_config(window_raise=ValueError("bad window"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("window sizes" in e for e in errors)
-
-    def test_invalid_overlaps_raises(self):
-        """ValueError from ensemble_overlaps produces error."""
-        cfg = _make_config(overlap_raise=ValueError("bad overlap"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("overlap" in e.lower() for e in errors)
-
-    def test_overlap_out_of_range(self):
-        """Overlap < 0 or > 95 should produce error."""
-        cfg = _make_config(overlaps=[110])
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("out of range" in e for e in errors)
-
-    def test_overlap_negative(self):
-        """Negative overlap should produce error."""
-        cfg = _make_config(overlaps=[-5])
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("out of range" in e for e in errors)
-
     def test_increasing_window_size_warns(self):
         """Window sizes that increase across passes produce a warning."""
         cfg = _make_config(
@@ -227,87 +154,6 @@ class TestValidateEnsembleConfig:
         valid, errors, warnings = validate_ensemble_config(cfg)
         assert not valid
         assert any("sum fitting window" in e.lower() for e in errors)
-
-    def test_invalid_fit_method(self):
-        """ValueError from ensemble_fit_method produces error."""
-        cfg = _make_config(fit_method_raise=ValueError("bad fit method"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("fit method" in e.lower() for e in errors)
-
-    def test_kspace_valid_passes(self):
-        """A valid k-space config passes validation with no errors."""
-        cfg = _make_config(fit_method="kspace")
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert valid
-
-    def test_invalid_kspace_shape(self):
-        """ValueError from ensemble_kspace_shape produces error."""
-        cfg = _make_config(kspace_shape_raise=ValueError("bad shape"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("kspace shape" in e.lower() for e in errors)
-
-    @pytest.mark.parametrize("shape", ["gaussian", "kx4", "ky4", "kx4+ky4"])
-    def test_kspace_shape_valid_with_lm_fitter(self, shape):
-        """All four shapes pass with fit_method kspace."""
-        cfg = _make_config(fit_method="kspace", kspace_shape=shape)
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert valid, errors
-
-    def test_kspace_shape_requires_lm_fitter(self):
-        """Non-gaussian shape + kspace_linear is an error, not a silent no-op."""
-        cfg = _make_config(fit_method="kspace_linear", kspace_shape="kx4+ky4")
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("kspace_shape" in e for e in errors)
-
-    def test_gaussian_shape_fine_with_linear_fitter(self):
-        """The default shape never conflicts with kspace_linear (floor pinned
-        to flat here — the coloured default carries its own kspace-only rule,
-        tested separately)."""
-        cfg = _make_config(
-            fit_method="kspace_linear",
-            kspace_shape="gaussian",
-            kspace_floor="flat",
-        )
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert valid, errors
-
-    def test_invalid_kspace_floor(self):
-        """ValueError from ensemble_kspace_floor produces error."""
-        cfg = _make_config(kspace_floor_raise=ValueError("bad floor"))
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("kspace floor" in e.lower() for e in errors)
-
-    @pytest.mark.parametrize("floor", ["coloured", "flat"])
-    def test_kspace_floor_valid_with_lm_fitter(self, floor):
-        """Both floors pass with fit_method kspace."""
-        cfg = _make_config(fit_method="kspace", kspace_floor=floor)
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert valid, errors
-
-    def test_kspace_floor_requires_lm_fitter(self):
-        """Coloured floor + a non-LM fitter is an error, not a silent no-op."""
-        cfg = _make_config(
-            fit_method="kspace_linear",
-            kspace_shape="gaussian",
-            kspace_floor="coloured",
-        )
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert not valid
-        assert any("kspace_floor" in e for e in errors)
-
-    def test_flat_floor_fine_with_linear_fitter(self):
-        """The legacy flat floor never conflicts with kspace_linear."""
-        cfg = _make_config(
-            fit_method="kspace_linear",
-            kspace_shape="gaussian",
-            kspace_floor="flat",
-        )
-        valid, errors, warnings = validate_ensemble_config(cfg)
-        assert valid, errors
 
     def test_resume_from_pass_out_of_range(self):
         """resume_from_pass beyond num_passes should produce error."""
@@ -401,36 +247,32 @@ def _window_config(
     ensemble_enabled=False,
     ensemble_types=None,
     sum_window=None,
-    ensemble_type_error=None,
 ):
     """Minimal mock Config exposing only what validate_window_sizes reads.
 
-    ``ensemble_type`` mirrors the real property: it defaults to all-'std' with
-    one entry per pass, and raises ValueError on a bad/mismatched type list.
-    Pass ``ensemble_type_error`` to simulate that raise.
+    ``ensemble_type`` defaults to all-'std', one entry per pass.
     """
     cfg = MagicMock()
     ensemble_sizes = ensemble if ensemble is not None else instantaneous
     type(cfg).window_sizes = PropertyMock(return_value=instantaneous)
     type(cfg).ensemble_window_sizes = PropertyMock(return_value=ensemble_sizes)
-    if ensemble_type_error is not None:
-        type(cfg).ensemble_type = PropertyMock(
-            side_effect=ValueError(ensemble_type_error)
-        )
-    else:
-        type(cfg).ensemble_type = PropertyMock(
-            return_value=ensemble_types
-            if ensemble_types is not None
-            else ["std"] * len(ensemble_sizes or [])
-        )
-    data = {"processing": {"ensemble": ensemble_enabled}}
-    ensemble_piv = {}
+    type(cfg).ensemble_type = PropertyMock(
+        return_value=ensemble_types
+        if ensemble_types is not None
+        else ["std"] * len(ensemble_sizes or [])
+    )
+    # The keys validate_window_sizes reads raw: Config always holds them, so a
+    # test that sets none gets the template's values.
+    data = {
+        "processing": {"instantaneous": True, "ensemble": ensemble_enabled},
+        "ensemble_piv": {
+            "sum_window": sum_window
+            if sum_window is not None
+            else template_document()["ensemble_piv"]["sum_window"]
+        },
+    }
     if ensemble_types is not None:
-        ensemble_piv["type"] = ensemble_types
-    if sum_window is not None:
-        ensemble_piv["sum_window"] = sum_window
-    if ensemble_piv:
-        data["ensemble_piv"] = ensemble_piv
+        data["ensemble_piv"]["type"] = ensemble_types
     cfg.data = data
     return cfg
 
@@ -665,17 +507,6 @@ class TestSingleModeFrameASizes:
         )
         assert any("ensemble_piv.window_size" in e for e in validate_window_sizes(cfg))
 
-    def test_malformed_type_list_is_collected_not_raised(self):
-        cfg = _window_config(
-            instantaneous=[[64, 64]],
-            ensemble=[[16, 16], [16, 16]],
-            ensemble_enabled=True,
-            ensemble_type_error="ensemble_type list length (1) must match number of ensemble passes (2)",
-        )
-        errors = validate_window_sizes(cfg)
-        assert len(errors) == 1
-        assert "ensemble_piv.type" in errors[0]
-
     def test_existing_16_at_48_config_unchanged(self):
         # The production single-mode config must validate exactly as before
         cfg = _window_config(
@@ -739,12 +570,18 @@ class TestSingleModeSizesOnRealCliConfig:
         errors = validate_window_sizes(cfg)
         assert any("ensemble_piv.window_size pass 3" in e for e in errors)
 
-    def test_real_type_length_mismatch_is_collected(self, tmp_path):
-        cfg = self._cli_config(tmp_path, (4, 4), "single")
-        cfg.data["ensemble_piv"]["type"] = ["single"]  # 1 type, 3 passes
-        errors = validate_window_sizes(cfg)
-        assert len(errors) == 1
-        assert "ensemble_piv.type" in errors[0]
+    def test_real_type_length_mismatch_is_refused_at_read(self, tmp_path):
+        from fixtures.configs import make_refused_test_config
+        from fixtures.refusals import issues_at_read
+
+        path = make_refused_test_config(
+            tmp_path,
+            {"processing": {"ensemble": True}},
+            {"ensemble_piv": {"type": ["single"]}},
+        )
+        issues = issues_at_read(path)  # 1 type, 3 passes
+        assert [issue.path for issue in issues] == ["ensemble_piv.type"]
+        assert "1 entries for 3 passes" in issues[0].message
 
     def test_size_1_rejected_on_real_single_pass(self, tmp_path):
         cfg = self._cli_config(tmp_path, (1, 1), "single")

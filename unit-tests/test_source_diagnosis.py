@@ -12,9 +12,11 @@ import pytest
 from flask import Flask
 
 sys.path.insert(0, os.path.dirname(__file__))
+from fixtures.configs import OUTPUT_FOLDER, make_refused_test_config  # noqa: E402
 from fixtures.diagnosis import (  # noqa: E402
     _inp,
     calibration_client,
+    davis_im7_project,
     detected_start_index_of,
     frame_names,
     make_ctx,
@@ -31,6 +33,7 @@ from fixtures.lavision import (  # noqa: E402,F401
 
 import pivtools_core.image_handling.source_diagnosis as SD  # noqa: E402
 from pivtools_core.calibration_settings import save_settings  # noqa: E402
+from pivtools_core.config import Config  # noqa: E402
 from pivtools_core.image_handling.path_utils import (  # noqa: E402
     _append_folder_contents,
     infer_image_type,
@@ -109,12 +112,13 @@ def test_scan_lists_families_one_level_and_skips_hidden(tmp_path):
     )
     touch(tmp_path / "camera1", ["B00001.im7", "B00002.im7"])
     touch(tmp_path / "camera1" / "nested", ["deep.tif"])
+    touch(tmp_path / "run", ["Frame0-0.ims"])
     touch(tmp_path / ".git", ["x.tif"])
     scan = scan_source(f"  '{tmp_path}/'  ")
     assert scan.exists and scan.is_dir and scan.listed == tmp_path
     assert scan.root_names == ("B00001.tif", "B00002.TIF", "run.set")
     assert dict(scan.root_ext_counts) == {".tif": 2, ".set": 1}
-    assert [s.name for s in scan.subdirs] == ["camera1"]
+    assert [s.name for s in scan.subdirs] == ["camera1", "run"]
     assert scan.subdirs[0].camera_number == 1 and dict(scan.subdirs[0].ext_counts) == {
         ".im7": 2
     }
@@ -133,6 +137,107 @@ def test_scan_marks_davis_companion(tmp_path):
         and picked.listed == tmp_path / "run"
         and picked.companion_of == tmp_path / "run.set"
     )
+
+
+@pytest.mark.parametrize(
+    "data_files, expected",
+    [
+        (["StreamSet.xml"], True),
+        (["Frame0-0.ims", "Frame0-1.ims"], True),
+        (["FRAME0-0.IMS"], True),
+        (["B00001.im7", "B00002.im7", "MarkTable.xml"], False),
+        ([], False),
+    ],
+)
+def test_is_recording_needs_frame_streams_in_its_data_folder(
+    tmp_path, data_files, expected
+):
+    touch(tmp_path / "run", data_files)
+    (tmp_path / "run.set").write_bytes(b"stub")
+    assert SD.is_recording(tmp_path / "run.set") is expected
+
+
+def test_is_recording_false_without_a_data_folder(tmp_path):
+    (tmp_path / "Properties.set").write_bytes(b"stub")
+    assert SD.is_recording(tmp_path / "Properties.set") is False
+
+
+@pytest.mark.parametrize(
+    "folder, reason",
+    [
+        (None, "no data folder run/ beside it"),
+        (
+            ["B00001.im7"],
+            "its folder run/ holds no frame streams (StreamSet.xml or *-0.ims)",
+        ),
+        (["Frame0-0.ims"], None),
+    ],
+    ids=["no folder", "folder without streams", "recording"],
+)
+def test_a_set_that_is_not_a_recording_says_why(tmp_path, folder, reason):
+    (tmp_path / "run.set").write_bytes(b"stub")
+    if folder is not None:
+        touch(tmp_path / "run", folder)
+    assert SD.not_a_recording_reason(tmp_path / "run.set") == reason
+
+
+def test_the_scan_names_a_set_whose_data_folder_is_missing(tmp_path):
+    """A recording copied without its folder is named, not silently skipped."""
+    (tmp_path / "run1.set").write_bytes(b"stub")
+    scan = scan_source(tmp_path)
+    assert scan.root_names == ()
+    assert scan.sets_without_data_folder == ("run1.set",)
+    assert scan_sentence(scan) == (
+        f"In {tmp_path.as_posix()}: no images here and no folders. run1.set is "
+        "not a recording: no data folder run1/ beside it."
+    )
+
+
+def test_the_scan_names_several_sets_whose_data_folders_are_missing(tmp_path):
+    for name in ("run2.set", "run10.set"):
+        (tmp_path / name).write_bytes(b"stub")
+    assert scan_sentence(scan_source(tmp_path)).endswith(
+        " run2.set, run10.set are not recordings: no data folder of the same name "
+        "beside them."
+    )
+
+
+def test_scan_leaves_non_recording_set_files_out(tmp_path):
+    export = davis_im7_project(tmp_path)
+    project = scan_source(tmp_path)
+    assert project.root_names == () and dict(project.root_ext_counts) == {}
+    scan = scan_source(export)
+    assert scan.root_names == () and dict(scan.root_ext_counts) == {}
+    assert scan.companion_of is None and not scan.listed_is_companion
+    assert scan_source(export / "camera1").companion_of is None
+    assert scan_source(export / "camera1" / "B00001.im7").companion_of is None
+
+
+def test_scan_keeps_a_recording_beside_project_files(tmp_path):
+    (tmp_path / "Properties.set").write_bytes(b"stub")
+    (tmp_path / "run.set").write_bytes(b"stub")
+    touch(tmp_path / "run", ["Frame0-0.ims", "Frame0-1.ims"])
+    scan = scan_source(tmp_path)
+    assert scan.root_names == ("run.set",)
+    assert dict(scan.root_ext_counts) == {".set": 1}
+    assert scan_source(tmp_path / "run").companion_of == tmp_path / "run.set"
+
+
+def test_scan_reports_an_unlistable_data_folder(tmp_path, monkeypatch):
+    (tmp_path / "run.set").write_bytes(b"stub")
+    touch(tmp_path / "run", ["Frame0-0.ims"])
+    real_scandir = os.scandir
+    locked = tmp_path / "run"
+
+    def scandir(path):
+        if Path(path) == locked:
+            raise PermissionError(13, "Permission denied", str(path))
+        return real_scandir(path)
+
+    monkeypatch.setattr(SD.os, "scandir", scandir)
+    scan = scan_source(tmp_path)
+    assert scan.root_names == ()
+    assert scan.errors == (f"could not list {locked.as_posix()}: Permission denied",)
 
 
 def test_scan_missing_records_ancestor_and_tail(tmp_path):
@@ -186,13 +291,8 @@ def test_scan_path_beneath_unsearchable_dir_records_error(tmp_path):
         locked.chmod(0o755)
 
 
-def test_ims_infers_lavision_set(tmp_path):
+def test_ims_infers_lavision_set():
     assert infer_image_type("frame.ims") == "lavision_set"
-    # Config._detect_image_type: config.yaml with images.image_format ["run.ims"] and no image_type
-    assert (
-        write_config(tmp_path, images={"image_format": ["run.ims"]}).image_type
-        == "lavision_set"
-    )
 
 
 def test_config_readers_normalise_quoted_paths(tmp_path):
@@ -243,6 +343,7 @@ def _scan(**fields):
         subdirs_truncated=False,
         listed_is_companion=False,
         companion_of=None,
+        sets_without_data_folder=(),
         truncated=False,
         errors=(),
     )
@@ -500,22 +601,23 @@ def test_set_in_folder_one_set(tmp_path):
     )
 
 
-def test_set_in_folder_several_ranked_by_companion_and_capped(tmp_path):
-    for n in ("a", "b", "c", "d", "e", "f"):
+def test_set_in_folder_several_in_natural_order_and_capped(tmp_path):
+    for n in ("run10", "run2", "run1", "run3", "run4", "run5"):
         (tmp_path / f"{n}.set").write_bytes(b"stub")
-    touch(tmp_path / "e", ["Frame0-0.ims"])
+        touch(tmp_path / n, ["Frame0-0.ims"])
     out = rule_set_in_folder(_inp(tmp_path, image_type="lavision_set"))
     assert [s["label"] for s in out] == [
-        'Use "e.set"',
-        'Use "a.set"',
-        'Use "b.set"',
-        'Use "c.set"',
-        'Use "d.set"',
+        'Use "run1.set"',
+        'Use "run2.set"',
+        'Use "run3.set"',
+        'Use "run4.set"',
+        'Use "run5.set"',
     ]
 
 
 def test_set_in_folder_missing_set_names_sibling(tmp_path):
     (tmp_path / "recording.set").write_bytes(b"stub")
+    touch(tmp_path / "recording", ["StreamSet.xml"])
     [s] = rule_set_in_folder(_inp(tmp_path / "missing.set", image_type="lavision_set"))
     assert s["apply"] == {"source_path": str(tmp_path / "recording.set")}
 
@@ -542,6 +644,63 @@ def test_set_companion_dir_and_picked_ims(tmp_path):
 def test_set_companion_without_sibling_set_is_silent(tmp_path):
     touch(tmp_path / "run", ["Frame0-0.ims"])
     assert rule_set_companion(_inp(tmp_path / "run", image_type="lavision_set")) == []
+
+
+def _offers_set(suggestions) -> bool:
+    """True when any suggestion points the source at a ``.set`` or switches to one."""
+    return any(
+        str(s["apply"].get("source_path", "")).lower().endswith(".set")
+        or s["apply"].get("image_type") == "lavision_set"
+        for s in suggestions
+    )
+
+
+# Where a user lands in a DaVis .im7 project: the project root, the export
+# folder, a camera folder and a frame in it; each with the type a user might hold.
+_IM7_PROJECT_TARGETS = (
+    "",
+    "Calibration",
+    "Calibration/camera1",
+    "Calibration/camera1/B00001.im7",
+)
+
+
+@pytest.mark.parametrize("target", _IM7_PROJECT_TARGETS)
+@pytest.mark.parametrize("image_type", ["lavision_im7", "standard", "lavision_set"])
+def test_set_rules_offer_no_set_in_an_im7_project(tmp_path, target, image_type):
+    davis_im7_project(tmp_path)
+    source = tmp_path / target
+    inp = _inp(source, image_type=image_type, image_format=("B%05d.im7",))
+    assert rule_set_in_folder(inp) == []
+    assert rule_set_companion(inp) == []
+    assert not _offers_set(rule_wrong_type(inp))
+    suggestions = diagnose(
+        inp.scan,
+        inp.ctx,
+        1,
+        inp.camera_path,
+        inp.expected_count,
+        False,
+        detected_start_index=inp.detected_start_index,
+    )
+    assert not _offers_set(suggestions)
+
+
+def test_set_rules_still_offer_a_recording_beside_project_files(tmp_path):
+    (tmp_path / "Properties.set").write_bytes(b"stub")
+    (tmp_path / "run.set").write_bytes(b"stub")
+    touch(tmp_path / "run", ["Frame0-0.ims", "Frame0-1.ims"])
+    run = {"source_path": str(tmp_path / "run.set")}
+    assert [
+        s["apply"]
+        for s in rule_set_in_folder(_inp(tmp_path, image_type="lavision_set"))
+    ] == [run]
+    assert [s["apply"] for s in rule_wrong_type(_inp(tmp_path))] == [
+        {**run, "image_type": "lavision_set"}
+    ]
+    assert [s["apply"] for s in rule_set_companion(_inp(tmp_path / "run"))] == [
+        {**run, "image_type": "lavision_set"}
+    ]
 
 
 @pytest.mark.parametrize("count", [1, 2])
@@ -1163,7 +1322,7 @@ def tree_picked_file(root):
 
 
 def tree_set_in_folder(root):
-    root.mkdir(parents=True, exist_ok=True)
+    touch(root / "run", ["Frame0-0.ims"])
     (root / "run.set").write_bytes(b"stub")
     ctx = make_ctx(root, image_type="lavision_set", image_format=("data.set",))
     return root, ctx, root, 1
@@ -1503,29 +1662,40 @@ def test_validate_files_plif_pairing_error_is_not_a_read_failure(
     ]
 
 
-def test_preview_frame_pairs_no_camera_selected_is_400(tmp_path, monkeypatch):
-    # A hand-edited ``camera_numbers: []`` on a container source: the preview names
-    # the container by camera number, so with none selected it is a 400, not an
-    # IndexError 500.
+def test_preview_frame_pairs_no_camera_selected_is_refused(tmp_path, monkeypatch):
+    # A hand-edited ``camera_numbers: []`` on a container source is refused when the
+    # route reads the config: the GUI receives the refused-file body naming the key.
     import pivtools_gui.app as gui_app
+    from pivtools_gui.errors import register_json_error_handlers
 
-    config = write_config(
+    path = make_refused_test_config(
         tmp_path,
-        paths={"source_paths": [str(tmp_path / "run.set")], "camera_numbers": []},
-        images={
-            "image_type": "lavision_set",
-            "image_format": ["run.set"],
-            "pairing_preset": "pre_paired",
-            "frame_stride": 0,
-            "num_images": 3,
+        {
+            "paths": {
+                "source_paths": [str(tmp_path / "run.set")],
+                "base_paths": [str(tmp_path / OUTPUT_FOLDER)],
+                "camera_count": 1,
+            },
+            "images": {
+                "image_type": "lavision_set",
+                "image_format": ["run.set"],
+                "pairing_preset": "pre_paired",
+                "frame_stride": 0,
+                "num_images": 3,
+            },
         },
+        {"paths": {"camera_numbers": []}},
     )
-    monkeypatch.setattr(gui_app, "get_config", lambda: config)
+    monkeypatch.setattr(gui_app, "get_config", lambda: Config(path=str(path)))
     app = Flask(__name__)
     app.register_blueprint(gui_app.api_bp)
+    register_json_error_handlers(app)
     r = app.test_client().get("/backend/preview_frame_pairs")
-    assert r.status_code == 400
-    assert r.get_json()["error"] == "No cameras selected for processing."
+    assert r.status_code == 503
+    body = r.get_json()
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["paths.camera_numbers"]
+    assert body["text"].startswith("config.yaml was refused: 1 problem.")
 
 
 def test_validate_files_flat_files_suggest_one_camera(tmp_path, monkeypatch):
@@ -1951,9 +2121,15 @@ def _count_scans(monkeypatch) -> list:
 
 
 def test_validate_files_passing_multi_camera_does_not_scan(tmp_path, monkeypatch):
+    """Readable frames: an unreadable first frame fails validation, which scans."""
+    import numpy as np
+    import tifffile
+
     src = tmp_path / "src"
     for c in (1, 2, 3):
-        touch(src / f"Cam{c}", frame_names("B%05d.tif", 1, 3))
+        (src / f"Cam{c}").mkdir(parents=True)
+        for name in frame_names("B%05d.tif", 1, 3):
+            tifffile.imwrite(src / f"Cam{c}" / name, np.zeros((8, 12), np.uint16))
     calls = _count_scans(monkeypatch)
     body = piv_route_response(
         tmp_path,
@@ -1968,7 +2144,7 @@ def test_validate_files_passing_multi_camera_does_not_scan(tmp_path, monkeypatch
     assert calls == []
     for c in (1, 2, 3):
         cam = body["details"][f"camera_{c}"]
-        assert cam["found"] == "3 cameras × 3 .tif, image size could not be read."
+        assert cam["found"] == "3 cameras × 3 .tif, 12×8."
         assert cam["suggestions"] == []
 
 

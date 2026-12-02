@@ -35,6 +35,7 @@ from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E
 
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.detection.stepped_levels import (
     SteppedBoardSpec,
@@ -197,7 +198,7 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
 def test_mono_generate_solves_the_requested_camera(client, scene):
     sid, _ = _detect(client, [1, 2])
 
-    r = _generate(client, scene, sid, (2,), False)
+    r = _generate(client, scene, sid, (2,), False, model_type="pinhole")
 
     body = r.get_json()
     assert r.status_code == 200, body
@@ -210,7 +211,7 @@ def test_mono_generate_solves_the_requested_camera(client, scene):
 def test_mono_generate_refuses_a_camera_not_in_the_sequence(client, scene):
     sid, _ = _detect(client, [1])
 
-    r = _generate(client, scene, sid, (2,), False)
+    r = _generate(client, scene, sid, (2,), False, model_type="pinhole")
 
     assert r.status_code == 400
     assert "camera 2" in r.get_json()["error"]
@@ -448,3 +449,64 @@ def test_try_load_inputs_lets_a_read_error_through(tmp_path, monkeypatch):
     with pytest.raises(OSError) as info:
         INP.try_load_inputs(tmp_path)
     assert not isinstance(info.value, INP.InputsCorrupt)
+
+
+# ---------------------------------------------------------------------------
+# The stepped fit's model type: the request's, else the stored file's
+# ---------------------------------------------------------------------------
+
+
+def test_mono_generate_without_a_model_type_is_refused(client, scene):
+    """The settings file keeps a stepped model type for the stereo fit only, so a
+    mono request must name one: none is assumed."""
+    sid, _ = _detect(client, [1])
+
+    r = _generate(client, scene, sid, (1,), False)
+
+    assert r.status_code == 400
+    assert r.get_json() == {
+        "error": "model_type is required for a mono stepped fit (pinhole or "
+        "polynomial3d): the settings file keeps a stepped model type for the "
+        "stereo fit only"
+    }
+
+
+def test_stereo_generate_takes_the_stored_model_type(client, scene, tmp_path):
+    """No request model_type: the stereo fit takes methods.stepped_stereo.model_type.
+    The stored polynomial3d is the one value a stereo fit refuses, so the refusal
+    shows the stored value was read (it was 'pinhole' from the request default)."""
+    cs.save_settings(
+        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
+    )
+    sid, _ = _detect(client, [1, 2])
+
+    r = _generate(client, scene, sid, (1, 2), True)
+
+    assert r.status_code == 400
+    assert (
+        "stereo polynomial3d calibration is temporarily disabled"
+        in r.get_json()["error"]
+    )
+
+
+def test_stereo_generate_request_model_type_wins_over_the_file(client, scene, tmp_path):
+    cs.save_settings(
+        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
+    )
+    sid, _ = _detect(client, [1, 2])
+
+    r = _generate(client, scene, sid, (1, 2), True, model_type="pinhole")
+
+    assert r.status_code == 200, r.get_json()
+
+
+def test_stereo_generate_without_a_model_type_or_a_settings_file_is_refused(
+    client, scene, tmp_path
+):
+    sid, _ = _detect(client, [1, 2])
+    cs.settings_path(tmp_path).unlink()
+
+    r = _generate(client, scene, sid, (1, 2), True)
+
+    assert r.status_code == 400
+    assert r.get_json() == {"error": cs.missing_settings_message(tmp_path)}

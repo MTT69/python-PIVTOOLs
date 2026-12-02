@@ -26,6 +26,7 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
+import yaml
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_cli import cli as top_cli
@@ -258,12 +259,14 @@ def test_apply_calibration_dispatches_stereo_active(tmp_path, monkeypatch):
     )
     seen = {}
 
-    def _stereo(args):
+    def _stereo(args, *, command):
         seen["args"] = args
+        seen["command"] = command
         return 7
 
     monkeypatch.setattr(cli, "apply_stereo_command", _stereo)
     assert cli.apply_calibration_command(_apply_args()) == 7
+    assert seen["command"] == "apply-calibration"
     stereo_args = seen["args"]
     assert stereo_args.board == "charuco"
     assert stereo_args.all_paths is True
@@ -411,6 +414,416 @@ def test_apply_stereo_zero_units_exits(source, monkeypatch):
     )
     with pytest.raises(SystemExit, match="no datasets/cameras configured"):
         cli.apply_stereo_command(args)
+
+
+def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
+    """What apply-stereo plans and reconstructs with, for one unit: the planner's
+    ``camera_pair`` and ``model_type`` and the reconstruction's ``interpolator``."""
+    unit = {
+        "frame_warnings": [],
+        "record": SimpleNamespace(
+            sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
+        ),
+        "uncal1": Path("u1"),
+        "uncal2": Path("u2"),
+        "out": Path("out"),
+        "label": "run",
+    }
+    seen = {}
+
+    def plan(
+        config, source, board, stereo, type_name, *, camera_pair, model_type, **kw
+    ):
+        seen.update(camera_pair=camera_pair, model_type=model_type)
+        seen["type_name"] = type_name
+        return [unit]
+
+    monkeypatch.setattr(cli.runio, "plan_apply_units", plan)
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+
+    def reconstruct(*args, interpolator, **kwargs):
+        seen["interpolator"] = interpolator
+        raise _Stop
+
+    monkeypatch.setattr(cli.runio, "reconstruct_stereo_run", reconstruct)
+    fields = dict(
+        board="charuco",
+        camera_pair=None,
+        interpolator=interpolator_flag,
+        uncalibrated_dir_cam1=None,
+        uncalibrated_dir_cam2=None,
+    )
+    fields.update(over)
+    with pytest.raises(_Stop):
+        cli.apply_stereo_command(_apply_args(**fields))
+    return seen
+
+
+def _stereo_apply_kernel(monkeypatch, interpolator_flag):
+    """The resample kernel apply-stereo hands the reconstruction, for one unit."""
+    return _stereo_apply_inputs(monkeypatch, interpolator_flag)["interpolator"]
+
+
+def test_apply_stereo_resamples_with_the_sidecar_interpolator(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"interpolator": "linear"}})
+    assert _stereo_apply_kernel(monkeypatch, None) == "linear"
+
+
+def test_apply_stereo_interpolator_flag_wins_over_the_sidecar(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"interpolator": "linear"}})
+    assert _stereo_apply_kernel(monkeypatch, "cubic") == "cubic"
+
+
+def test_apply_stereo_refuses_a_hand_edited_interpolator_naming_the_file(
+    source, monkeypatch
+):
+    path = cs.settings_path(source)
+    doc = yaml.safe_load(path.read_text(encoding="utf-8"))
+    doc["rig"]["interpolator"] = "bicubic"
+    path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    with pytest.raises(cs.CalibrationSettingsRefused) as info:
+        _stereo_apply_kernel(monkeypatch, None)
+    assert [i.path for i in info.value.issues] == ["rig.interpolator"]
+    assert str(path) in str(info.value)
+
+
+def _bare_source(tmp_path, monkeypatch) -> Path:
+    """A calibration source with no settings.yaml."""
+    src = tmp_path / "bare"
+    src.mkdir()
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    return src
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        {},
+        {"interpolator": "linear"},
+        {"interpolator": "linear", "camera_pair": "1,2", "model_type": "pinhole"},
+    ],
+)
+def test_apply_stereo_without_settings_refuses_whatever_the_flags(
+    tmp_path, monkeypatch, flags
+):
+    """No settings.yaml: refused naming the file, even with every stereo flag given.
+
+    The stereo apply takes its camera pair, model type and kernel from the file, so
+    a source with none would run on the defaults template's values."""
+    src = _bare_source(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
+    )
+    fields = dict(
+        board="charuco",
+        camera_pair=None,
+        interpolator=None,
+        uncalibrated_dir_cam1=None,
+        uncalibrated_dir_cam2=None,
+    )
+    fields.update(flags)
+    with pytest.raises(SystemExit) as info:
+        cli.apply_stereo_command(_apply_args(**fields))
+    assert str(info.value) == f"apply-stereo: {cs.missing_settings_message(src)}"
+    assert str(cs.settings_path(src)) in str(info.value)
+    assert not cs.settings_path(src).exists()
+
+
+def test_apply_calibration_stereo_without_settings_refuses_naming_the_file(
+    tmp_path, monkeypatch
+):
+    """apply-calibration dispatching to the stereo apply refuses a source with no
+    settings.yaml in its own name."""
+    src = tmp_path / "bare"
+    src.mkdir()
+    monkeypatch.setattr(
+        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
+    )
+    monkeypatch.setattr(
+        cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
+    )
+    with pytest.raises(SystemExit) as info:
+        cli.apply_calibration_command(_apply_args())
+    assert str(info.value) == f"apply-calibration: {cs.missing_settings_message(src)}"
+
+
+def _mono_apply_plan(monkeypatch, **over) -> dict:
+    """The model type, camera and PIV result type apply-calibration hands the
+    planner (mono)."""
+    seen = {}
+
+    def plan(config, source, board, stereo, type_name, *, camera, model_type, **kw):
+        seen.update(camera=camera, model_type=model_type, type_name=type_name)
+        raise _Stop
+
+    monkeypatch.setattr(cli.runio, "plan_apply_units", plan)
+    with pytest.raises(_Stop):
+        cli.apply_calibration_command(_apply_args(**over))
+    return seen
+
+
+@pytest.mark.parametrize("board", ["charuco", "dotboard", "stepped"])
+@pytest.mark.parametrize("flags", [{}, {"model_type": "pinhole"}])
+def test_apply_calibration_mono_without_settings_refuses_whatever_the_flags(
+    tmp_path, monkeypatch, board, flags
+):
+    """No settings.yaml: a mono apply of a board fitted from calibration images is
+    refused naming the file, even with --model-type given. With no file the model
+    type would come from the defaults template."""
+    src = _bare_source(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
+    )
+    with pytest.raises(SystemExit) as info:
+        cli.apply_calibration_command(_apply_args(board=board, **flags))
+    assert str(info.value) == f"apply-calibration: {cs.missing_settings_message(src)}"
+    assert not cs.settings_path(src).exists()
+
+
+def test_apply_calibration_mono_reads_the_model_type_from_a_file_with_the_image_unset(
+    tmp_path, monkeypatch
+):
+    """The mono apply calibrates vectors, not images: a settings file whose image
+    format and type are unset (as init-settings writes it) gives the model type."""
+    src = _bare_source(tmp_path, monkeypatch)
+    cs.save_settings(src, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    assert cs.read_stored_settings(src)["image"]["image_format"] is None
+    seen = _mono_apply_plan(monkeypatch, board="charuco")
+    assert seen["model_type"] == "polynomial"
+
+
+def test_apply_calibration_mono_model_type_flag_wins_over_the_file(source, monkeypatch):
+    cs.save_settings(source, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    seen = _mono_apply_plan(monkeypatch, board="charuco", model_type="pinhole")
+    assert seen["model_type"] == "pinhole"
+
+
+def test_apply_calibration_explicit_dirs_take_the_files_camera(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"camera": 2}})
+    seen = _mono_apply_plan(
+        monkeypatch,
+        board="charuco",
+        all_paths=False,
+        uncalibrated_dir="u",
+        calibrated_dir="c",
+    )
+    assert seen["camera"] == 2
+
+
+EXPLICIT_DIRS = {"all_paths": False, "uncalibrated_dir": "u", "calibrated_dir": "c"}
+
+
+@pytest.mark.parametrize(
+    "flags, planned",
+    [
+        (
+            {"type_name": "ensemble"},
+            {"camera": None, "model_type": None, "type_name": "ensemble"},
+        ),
+        (
+            {**EXPLICIT_DIRS, "camera": 2},
+            {"camera": 2, "model_type": None, "type_name": None},
+        ),
+    ],
+)
+def test_apply_calibration_scale_factor_without_settings_plans_image_less(
+    tmp_path, monkeypatch, flags, planned
+):
+    """A scale factor typed in without calibration images has no settings.yaml,
+    which is how the calibration frame check tells it apart: its apply plans with
+    no value from the defaults template, only what the flags name (the single
+    record present; an explicit run reads no result type)."""
+    src = _bare_source(tmp_path, monkeypatch)
+    seen = _mono_apply_plan(monkeypatch, board="scale_factor", **flags)
+    assert seen == planned
+    assert not cs.settings_path(src).exists()
+
+
+def test_apply_calibration_takes_the_result_type_from_the_file(source, monkeypatch):
+    """With no --type-name, --all-paths calibrates the result type the GUI's apply
+    selector saved (rig.piv_type), not a fixed 'instantaneous'."""
+    cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
+    assert _mono_apply_plan(monkeypatch, board="charuco")["type_name"] == "ensemble"
+
+
+def test_apply_calibration_type_name_flag_wins_over_the_file(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
+    seen = _mono_apply_plan(monkeypatch, board="charuco", type_name="instantaneous")
+    assert seen["type_name"] == "instantaneous"
+
+
+def test_apply_stereo_takes_the_result_type_from_the_file(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
+    assert _stereo_apply_inputs(monkeypatch, None)["type_name"] == "ensemble"
+
+
+def test_apply_calibration_scale_factor_without_settings_needs_a_type_name(
+    tmp_path, monkeypatch
+):
+    _bare_source(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
+    )
+    with pytest.raises(SystemExit) as info:
+        cli.apply_calibration_command(_apply_args(board="scale_factor"))
+    assert str(info.value) == (
+        "apply-calibration: --all-paths needs the PIV result type to calibrate: "
+        "pass --type-name instantaneous or --type-name ensemble (the source has no "
+        "settings.yaml to give rig.piv_type)"
+    )
+
+
+def test_apply_calibration_scale_factor_without_settings_needs_a_camera(
+    tmp_path, monkeypatch
+):
+    """An explicit run applies one camera's model: with no --camera and no file to
+    give rig.camera, none is assumed."""
+    _bare_source(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
+    )
+    with pytest.raises(SystemExit) as info:
+        cli.apply_calibration_command(
+            _apply_args(board="scale_factor", **EXPLICIT_DIRS)
+        )
+    assert str(info.value) == (
+        "apply-calibration: --uncalibrated-dir applies one camera's model: pass "
+        "--camera (the source has no settings.yaml to give rig.camera)"
+    )
+
+
+def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    subparsers = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    apply = subparsers.choices["apply-calibration"]
+    helps = {flag: a.help for a in apply._actions for flag in a.option_strings}
+    assert helps["--camera"] == (
+        "camera whose model an explicit --uncalibrated-dir run applies (default: "
+        "rig.camera in the source's settings.yaml); --all-paths applies every "
+        "configured camera, so it takes no --camera"
+    )
+    assert helps["--type-name"] == (
+        "PIV result type --all-paths calibrates, instantaneous or ensemble "
+        "(default: rig.piv_type in the source's settings.yaml)"
+    )
+
+
+def _global_frame_args(**over) -> SimpleNamespace:
+    base = dict(source=None, board="charuco", model_type=None)
+    base.update(over)
+    return SimpleNamespace(**base)
+
+
+def test_global_frame_without_settings_refuses_naming_the_file(tmp_path, monkeypatch):
+    """global-frame reads the datum chain and the model type from settings.yaml: a
+    source with none is refused naming the file, not run on the template."""
+    src = _bare_source(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        cli.rec, "load_mono", lambda *a, **k: pytest.fail("loaded a model")
+    )
+    with pytest.raises(SystemExit) as info:
+        cli.global_frame_command(_global_frame_args(model_type="pinhole"))
+    assert str(info.value) == f"global-frame: {cs.missing_settings_message(src)}"
+    assert not cs.settings_path(src).exists()
+
+
+def test_global_frame_reads_a_settings_file_whose_image_is_unset(tmp_path, monkeypatch):
+    """global-frame writes an offset into model records and reads no calibration
+    image: a file whose image format and type are unset gives the datum and the
+    model type."""
+    src = _bare_source(tmp_path, monkeypatch)
+    cs.save_settings(
+        src,
+        {
+            "global_coordinates": {"datum_camera": 2, "datum_pixel": [10.0, 20.0]},
+            "methods": {"charuco": {"model_type": "polynomial"}},
+        },
+    )
+    assert cs.read_stored_settings(src)["image"]["image_format"] is None
+    seen = {}
+
+    def load(model_dir, model_type):
+        seen["model_type"] = model_type
+        raise _Stop
+
+    monkeypatch.setattr(cli.rec, "load_mono", load)
+    with pytest.raises(_Stop):
+        cli.global_frame_command(_global_frame_args())
+    assert seen == {"model_type": "polynomial"}
+
+
+def test_apply_stereo_reads_a_settings_file_whose_image_is_unset(tmp_path, monkeypatch):
+    """The stereo apply resamples vectors, not calibration images: a file whose
+    image format and type are still unset (as init-settings writes it) gives the
+    camera pair, model type and kernel."""
+    src = _bare_source(tmp_path, monkeypatch)
+    cs.save_settings(
+        src,
+        {
+            "rig": {"interpolator": "cubic", "camera_pair": [2, 3]},
+            "methods": {"charuco": {"model_type": "pinhole"}},
+        },
+    )
+    assert cs.read_stored_settings(src)["image"]["image_format"] is None
+    seen = _stereo_apply_inputs(monkeypatch, None)
+    assert seen == {
+        "camera_pair": [2, 3],
+        "model_type": "pinhole",
+        "interpolator": "cubic",
+        "type_name": "instantaneous",
+    }
+
+
+def test_apply_stereo_flags_win_over_the_settings_file(source, monkeypatch):
+    cs.save_settings(source, {"rig": {"interpolator": "linear", "camera_pair": [2, 3]}})
+    cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
+    seen = _stereo_apply_inputs(
+        monkeypatch,
+        "cubic",
+        camera_pair="1,4",
+        model_type="pinhole",
+        type_name="instantaneous",
+    )
+    assert seen == {
+        "camera_pair": [1, 4],
+        "model_type": "pinhole",
+        "interpolator": "cubic",
+        "type_name": "instantaneous",
+    }
+
+
+def _interpolator_flag():
+    """The ``apply-stereo --interpolator`` argparse action."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    subparsers = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    stereo = subparsers.choices["apply-stereo"]
+    action = next(a for a in stereo._actions if "--interpolator" in a.option_strings)
+    return parser, action
+
+
+def test_the_interpolator_flag_takes_every_kernel_the_settings_file_takes():
+    from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
+
+    parser, action = _interpolator_flag()
+    assert tuple(action.choices) == INTERPOLATORS
+    for kernel in INTERPOLATORS:
+        args = parser.parse_args(["apply-stereo", "--interpolator", kernel])
+        assert args.interpolator == kernel
+    assert action.help == (
+        "stereo cam2 resample kernel (default: rig.interpolator in the source's "
+        "settings.yaml, which apply-stereo always needs: it also gives the camera "
+        "pair and the model type)"
+    )
 
 
 def test_camera_with_all_paths_refused(source, monkeypatch):
