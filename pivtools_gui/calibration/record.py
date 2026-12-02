@@ -23,10 +23,12 @@ model can never be silently misread.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import cv2
 import numpy as np
 from scipy.io import loadmat, savemat
 from scipy.io.matlab import MatReadError
@@ -49,6 +51,11 @@ from .frames import CONTRACT_VERSION
 # apply path treats them identically; the pinhole and 3D polynomial additionally
 # expose ``project`` / ``jacobian`` for stereo reconstruction.
 MonoModel = Union[CameraModel, PolynomialModel, Polynomial3DModel, ScaleFactorModel]
+
+# Oldest OpenCV whose ChArUco corners a record may hold. Before 4.14, CharucoDetector
+# added 0.5 px to every corner in x and y (opencv #28380), so a ChArUco model made
+# with it is offset by half a pixel against every other calibration path.
+CHARUCO_MIN_OPENCV = (4, 14)
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +429,30 @@ def _check_contract(mat: dict, path: Path) -> int:
     return v
 
 
+def _opencv_stamp(board_type: str) -> Dict[str, str]:
+    """The ``opencv_version`` variable a ChArUco record is written with (empty otherwise)."""
+    return {"opencv_version": cv2.__version__} if board_type == "charuco" else {}
+
+
+def _check_opencv_stamp(mat: dict, board_type: str, path: Path) -> None:
+    """Refuse a ChArUco record written with OpenCV older than ``CHARUCO_MIN_OPENCV``.
+
+    A record with no stamp predates the stamp, so it was made with the older OpenCV too.
+    Other board types carry no stamp and pass.
+    """
+    if board_type != "charuco":
+        return
+    refusal = f"{path} was made by an older PIVTOOLs, please recalibrate"
+    if "opencv_version" not in mat:
+        raise ValueError(refusal)
+    stamp = str(_scalar(mat["opencv_version"]))
+    m = re.match(r"(\d+)\.(\d+)", stamp)
+    if m is None:
+        raise ValueError(f"{path}: unreadable opencv_version stamp {stamp!r}")
+    if (int(m.group(1)), int(m.group(2))) < CHARUCO_MIN_OPENCV:
+        raise ValueError(refusal)
+
+
 def _scalar(v):
     """Coerce a squeeze_me=loadmat scalar/0-d array to a python scalar/str."""
     a = np.asarray(v)
@@ -698,6 +729,7 @@ def save_mono(record: MonoRecord, model_dir: Path) -> Path:
             1, -1
         ),
         "board_meta": _meta_to_dict(record.board_meta),
+        **_opencv_stamp(record.board_type),
     }
     _model_to_dict(cm, data)
     savemat(str(path), data, oned_as="row")
@@ -733,6 +765,7 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     if model_type is not None and tag != model_type:
         raise ValueError(f"requested {model_type!r} model but {path} stores {tag!r}")
     model: MonoModel = _model_from(mat, tag)
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     return MonoRecord(
         camera=int(_scalar(mat["camera"])),
         board_type=str(_scalar(mat["board_type"])),
@@ -787,6 +820,7 @@ def save_stereo(record: StereoRecord, model_dir: Path) -> Path:
         ),
         "board_meta": _meta_to_dict(record.board_meta),
         "self_cal": _meta_to_dict(record.self_cal),
+        **_opencv_stamp(record.board_type),
     }
     savemat(str(path), data, oned_as="row")
     return path
@@ -823,6 +857,7 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
             f"unknown stereo model_type tag {model_type!r} "
             f"(known for stereo: {', '.join(STEREO_MODEL_TYPES)})"
         )
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     R_raw = np.asarray(_require(mat, "R_stereo", path), dtype=np.float64).reshape(-1)
     T_raw = np.asarray(_require(mat, "T_stereo", path), dtype=np.float64).reshape(-1)
     if model_type == "polynomial3d":
@@ -918,6 +953,7 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),
         "pose_diversity": _meta_to_dict(record.pose_diversity),
+        **_opencv_stamp(record.board_type),
     }
     savemat(str(path), data, oned_as="row")
     return path
@@ -938,6 +974,7 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         raise ValueError(
             f"requested {model_type!r} joint model but {path} stores {tag!r}"
         )
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     cams = [int(c) for c in np.asarray(mat["cameras"], dtype=np.int64).reshape(-1)]
     cm_raw = mat["camera_models"]
     cm_list = list(np.atleast_1d(cm_raw))  # struct array -> list of mat_structs
