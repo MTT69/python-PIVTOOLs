@@ -49,6 +49,7 @@ logger = logging.getLogger(__name__)
 # A record's geometry key -> the board block key it seeds, per board kind.
 _CUSTOM_DOT_KEYS = {
     "dot_spacing_mm": "pitch_mm",
+    "dot_diameter_mm": "dot_diameter_mm",
     "step_height_mm": "step_mm",
     "level_offset_mm": "level_offset_mm",
     "board_thickness_mm": "thickness_mm",
