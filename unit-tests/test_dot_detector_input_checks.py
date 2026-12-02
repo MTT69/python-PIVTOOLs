@@ -62,3 +62,128 @@ def test_the_smallest_image_that_can_hold_a_board_is_searched():
     """Nine pixels a side holds three sites of the smallest resolved mark: the search runs and finds no lattice."""
     det = detect_dots(_noise((9, 9)), _board("lavision-qr7-560-21.2"))
     assert (det.status, det.reason) == (REFUSED, "no lattice of marks was found")
+
+
+TINY = np.zeros(
+    (8, 8), np.uint16
+)  # refused by size, so a test below exercises only the input checks
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "lavision-309-15-3",
+        "lavision-qr7-560-21.2",
+        "lavision-type-11",
+        "ntnu-unknown-flat",
+        "user-glass-15mm",
+    ],
+)
+def test_every_shipped_board_drawing_passes_the_drawing_checks(name):
+    assert detect_dots(TINY, _board(name)).status == REFUSED
+
+
+def _level(board: dict, side: str = "front", n: int = 0) -> dict:
+    return board["sides"][side]["levels"][n]
+
+
+def _malformed_boards():
+    """(id, edit to a valid drawing, the key the error must name)."""
+    cases = [
+        ("kind misspelt", lambda b: b.update(kind="Stepped"), "kind"),
+        ("kind absent", lambda b: b.pop("kind"), "kind"),
+        ("pitch not a number", lambda b: b.update(pitch_mm="15"), "pitch_mm"),
+        ("pitch not positive", lambda b: b.update(pitch_mm=0.0), "pitch_mm"),
+        ("mark not a mapping", lambda b: b.update(mark=3.0), "mark"),
+        (
+            "diameter not a number",
+            lambda b: b["mark"].update(diameter_mm="3"),
+            "diameter_mm",
+        ),
+        ("sides absent", lambda b: b.pop("sides"), "sides"),
+        ("sides empty", lambda b: b.update(sides={}), "sides"),
+        ("levels absent", lambda b: b["sides"]["front"].pop("levels"), "levels"),
+        ("levels empty", lambda b: b["sides"]["front"].update(levels=[]), "levels"),
+        (
+            "level not a mapping",
+            lambda b: b["sides"]["front"]["levels"].append(1),
+            "levels",
+        ),
+        ("lattice absent", lambda b: _level(b).pop("lattice"), "lattice"),
+        ("lattice unknown", lambda b: _level(b).update(lattice="C"), "lattice"),
+        (
+            "offset wrong length",
+            lambda b: _level(b).update(offset_mm=[0.0]),
+            "offset_mm",
+        ),
+        ("nx without ny", lambda b: _level(b).update(ny=None), "ny"),
+        ("nx not an integer", lambda b: _level(b).update(nx=21.5), "nx"),
+        (
+            "missing site not a pair",
+            lambda b: _level(b).update(missing=[[1]]),
+            "missing",
+        ),
+        ("fiducials not a list", lambda b: _level(b).update(fiducials={}), "fiducials"),
+        (
+            "fiducial index absent",
+            lambda b: _level(b)["fiducials"][0].pop("index"),
+            "index",
+        ),
+        (
+            "fiducial index not a pair",
+            lambda b: _level(b)["fiducials"][0].update(index=[1.0, "a"]),
+            "index",
+        ),
+        (
+            "fiducial form absent",
+            lambda b: _level(b)["fiducials"][0].pop("form"),
+            "form",
+        ),
+        (
+            "fiducial form unknown",
+            lambda b: _level(b)["fiducials"][0].update(form="circle"),
+            "form",
+        ),
+    ]
+    return [pytest.param(edit, key, id=name) for name, edit, key in cases]
+
+
+@pytest.mark.parametrize(("edit", "key"), _malformed_boards())
+def test_a_malformed_board_drawing_is_a_caller_error_naming_the_key(edit, key):
+    board = _board("lavision-309-15-3")
+    edit(board)
+    with pytest.raises(ValueError, match=rf"\b{key}\b"):
+        detect_dots(TINY, board)
+
+
+STEPPED_CLICKS = {
+    "origin": (10.0, 10.0),
+    "x_axis": (40.0, 10.0),
+    "y_axis": (10.0, 40.0),
+    "clicked_level": "peak",
+    "side": "front",
+}
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("clicked_level", ["peak"]),
+        ("clicked_level", "top"),
+        ("side", {"front": 1}),
+        ("origin", (1.0, 2.0, 3.0)),
+        ("origin", ("a", 2.0)),
+        ("x_axis", (np.nan, 2.0)),
+        ("y_axis", None),
+        ("origin_mm", (15.0,)),
+    ],
+)
+def test_a_malformed_click_record_is_a_caller_error_naming_the_key(field, value):
+    clicks = {**STEPPED_CLICKS, field: value}
+    with pytest.raises(ValueError, match=rf"\b{field}\b"):
+        detect_dots(TINY, _board("lavision-309-15-3"), clicks)
+
+
+def test_a_click_record_that_is_not_a_mapping_is_a_caller_error():
+    with pytest.raises(ValueError, match="clicks must be a click record dict"):
+        detect_dots(TINY, _board("lavision-309-15-3"), [(10.0, 10.0)])

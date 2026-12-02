@@ -26,6 +26,7 @@ from .fiducials import (
     MIN_FIDUCIALS,
     anchor_rings,
     board_side_levels,
+    check_board,
     drawing_between_site_facts,
     drawing_has_rings,
     level_info,
@@ -129,6 +130,7 @@ def detect_dots(
         raise ValueError(
             f"board must be a board drawing dict, got {type(board).__name__}"
         )
+    check_board(board)
     ck = None if clicks is None else check_clicks(clicks, board)
     return _detect(np.asarray(image), board, ck)
 
@@ -155,7 +157,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
             info,
         )
     info["noise"] = noise
-    stepped = board.get("kind") == "stepped"
+    stepped = board["kind"] == "stepped"
     d_over_p = None
     if board.get("pitch_mm") and (board.get("mark") or {}).get("diameter_mm"):
         d_over_p = board["mark"]["diameter_mm"] / board["pitch_mm"]
