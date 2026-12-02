@@ -3,10 +3,12 @@
 The diagnostic exists for fits whose reprojection rms looks healthy while the poses cannot
 fix the intrinsics (figures/debug/synth3cam_fx-error_fronto-vs-tilted-standoff.png: ~1000 %
 fx error at 0.4 px rms). The last test drives the production solve on such a
-fronto-parallel synthetic, which now fails loudly.
+fronto-parallel synthetic and checks that the failure is visible.
 """
 
 from __future__ import annotations
+
+import re
 
 import cv2
 import numpy as np
@@ -24,6 +26,12 @@ from pivtools_gui.calibration.joint import (
     pose_diversity_to_meta,
     run_joint,
 )
+
+# Reprojection rms (px) below which a fit looks healthy on the fronto-parallel rig, whose
+# detections carry 0.3 px noise.
+_HEALTHY_RMS_PX = 0.5
+# The pose-diversity refusal of a view whose solved pose puts the board behind the camera.
+_BEHIND_CAMERA = r"view \(\d+, \d+\) places the board behind the camera"
 
 _BOARD = np.array(
     [[x * 20.0, y * 20.0, 0.0] for x in range(8) for y in range(6)], dtype=np.float64
@@ -228,24 +236,27 @@ def test_meta_short_view_field_raises_not_truncates():
         pose_diversity_from_meta(meta)
 
 
-def test_fronto_parallel_solve_raises_on_the_view_it_cannot_place():
-    """A fronto-parallel rig cannot fix the focal length, and the solve says so.
+def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
+    """A fronto-parallel rig cannot fix the focal length, and the solve must not hide it.
 
-    With OpenCV >= 4.14 the intrinsic fit on this rig lands a view with the board behind
-    the camera, and the pose-diversity check refuses it naming that view. Which view varies
-    from run to run (the parallel solve is not bit-reproducible), so any view is accepted.
-    Older OpenCV returned a self-consistent wrong fit (measured 2026-08-26, seed 3: fx
-    145 % off at 0.3 px rms) that only the degenerate flag exposed. That the flag fires on
+    The danger is a fit whose rms looks healthy while its intrinsics are wrong and no flag
+    says so. Older OpenCV returned exactly such a self-consistent wrong fit (measured
+    2026-08-26, seed 3: fx 145 % off at 0.3 px rms) that only the degenerate flag exposed.
+
+    OpenCV >= 4.14 lands this rig differently from run to run, because its parallel solve
+    is not bit-reproducible (measured 2026-12-02, true fx 1300): mostly a view with the
+    board behind the camera, which the pose-diversity check refuses naming the view; on
+    some runs a fit returned at 3.6 to 109 px rms with fx from -51 to 100513, sometimes
+    flagged degenerate and sometimes not. Every outcome is either the refusal or a fit that
+    is visibly bad or flagged, and that is what this pins. That the flag fires on
     fronto-parallel poses is pinned on hand-built poses by
     ``test_fronto_parallel_fires_low_tilt_and_azimuth_is_nan`` and
     ``test_degenerate_is_rig_level``.
     """
     detections = _dataset(seed=3, fronto=True, noise_px=0.3)
     grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
-    with pytest.raises(
-        ValueError, match=r"view \(\d+, \d+\) places the board behind the camera"
-    ):
-        run_joint(
+    try:
+        res = run_joint(
             detections,
             grid,
             SPACING,
@@ -254,3 +265,8 @@ def test_fronto_parallel_solve_raises_on_the_view_it_cannot_place():
             board_release="full3d",
             image_size_by_cam=_IMG_SIZES,
         )
+    except ValueError as exc:
+        assert re.search(_BEHIND_CAMERA, str(exc)), exc
+        return
+    pd = res.pose_diversity
+    assert res.rms_px >= _HEALTHY_RMS_PX or pd.degenerate, (res.rms_px, pd)
