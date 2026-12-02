@@ -23,7 +23,6 @@ model can never be silently misread.
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -44,6 +43,7 @@ from .camera_model import (
     PolynomialModel,
     ScaleFactorModel,
 )
+from .detection.charuco import CHARUCO_MIN_OPENCV, opencv_major_minor
 from .frames import CONTRACT_VERSION
 
 # A mono model is a 3D pinhole, a single-plane polynomial, a single-view 3D
@@ -52,10 +52,14 @@ from .frames import CONTRACT_VERSION
 # expose ``project`` / ``jacobian`` for stereo reconstruction.
 MonoModel = Union[CameraModel, PolynomialModel, Polynomial3DModel, ScaleFactorModel]
 
-# Oldest OpenCV whose ChArUco corners a record may hold. Before 4.14, CharucoDetector
-# added 0.5 px to every corner in x and y (opencv #28380), so a ChArUco model made
-# with it is offset by half a pixel against every other calibration path.
-CHARUCO_MIN_OPENCV = (4, 14)
+
+class OutdatedRecordError(ValueError):
+    """A calibration record made by an older PIVTOOLs that this build will not read.
+
+    Its message is the one sentence the user acts on (the file was made by an older
+    PIVTOOLs, please recalibrate), so a route shows it verbatim. A ``ValueError`` so
+    every caller that already refuses a bad record refuses this one too.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -416,17 +420,27 @@ def _check_contract(mat: dict, path: Path) -> int:
 
     Until 2026-08-26 the stamp was written and read but never compared, so the
     module's promise that a stale model can never be silently misread was not
-    implemented. A missing stamp or a different version raises: re-solve the model.
+    implemented. A missing stamp or an older version is an ``OutdatedRecordError``
+    (recalibrate); a newer version was written by a newer PIVTOOLs and says so.
     """
     if "contract_version" not in mat:
-        raise ValueError(f"{path} has no contract_version stamp -- re-solve the model")
+        raise _outdated(path)
     v = int(_scalar(mat["contract_version"]))
-    if v != CONTRACT_VERSION:
+    if v < CONTRACT_VERSION:
+        raise _outdated(path)
+    if v > CONTRACT_VERSION:
         raise ValueError(
-            f"{path} was written with contract_version {v}; this build reads "
-            f"{CONTRACT_VERSION} -- re-solve the model"
+            f"{path} was made by a newer PIVTOOLs (contract_version {v}; this build "
+            f"reads {CONTRACT_VERSION}), please update PIVTOOLs"
         )
     return v
+
+
+def _outdated(path: Path) -> OutdatedRecordError:
+    """The one refusal for a record made by an older PIVTOOLs."""
+    return OutdatedRecordError(
+        f"{path} was made by an older PIVTOOLs, please recalibrate"
+    )
 
 
 def _opencv_stamp(board_type: str) -> Dict[str, str]:
@@ -442,15 +456,14 @@ def _check_opencv_stamp(mat: dict, board_type: str, path: Path) -> None:
     """
     if board_type != "charuco":
         return
-    refusal = f"{path} was made by an older PIVTOOLs, please recalibrate"
     if "opencv_version" not in mat:
-        raise ValueError(refusal)
+        raise _outdated(path)
     stamp = str(_scalar(mat["opencv_version"]))
-    m = re.match(r"(\d+)\.(\d+)", stamp)
-    if m is None:
+    written_with = opencv_major_minor(stamp)
+    if written_with is None:
         raise ValueError(f"{path}: unreadable opencv_version stamp {stamp!r}")
-    if (int(m.group(1)), int(m.group(2))) < CHARUCO_MIN_OPENCV:
-        raise ValueError(refusal)
+    if written_with < CHARUCO_MIN_OPENCV:
+        raise _outdated(path)
 
 
 def _scalar(v):

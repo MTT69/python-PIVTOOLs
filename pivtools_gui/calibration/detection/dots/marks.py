@@ -48,10 +48,12 @@ N_MARK_PARAMS = 12  # cx, cy, log L11, L21, log L22, log blur, b0, bx, by, g0, g
 
 @dataclass
 class MarkFit:
-    """A measured mark: its 12-parameter vector and the covariance of its centre (px^2)."""
+    """A measured mark: its 12-parameter vector, the covariance of its centre (px^2), and whether the outline fit
+    that measured it excluded non-two-level arcs (False: that fit failed and the plain fit measured the mark)."""
 
     params: np.ndarray
     cov_c: np.ndarray
+    arc_excluded: bool
 
 
 def sigma_eff(p5: float) -> float:
@@ -171,7 +173,7 @@ def fit_lattice(
     sites in site order; the reason of every dropped site is counted in `why`, process time in `timings`."""
     keys = list(lat.sites)
     t = time.process_time()
-    outl, fail = {}, {}
+    outl, fail, arcs = {}, {}, {}
     for k in keys:
         j = lat.sites[k]
         o, how = _measure(
@@ -181,6 +183,7 @@ def fit_lattice(
             fail[k] = how
         else:
             outl[k] = o
+            arcs[k] = how == "arcs"
     timings["outline_fit_cpu_s"] = (
         timings.get("outline_fit_cpu_s", 0.0) + time.process_time() - t
     )
@@ -203,7 +206,7 @@ def fit_lattice(
     for k in keys:
         if k in acc:
             o, p = acc[k]
-            out[k] = MarkFit(params=p, cov_c=np.diag(o.sigma**2))
+            out[k] = MarkFit(params=p, cov_c=np.diag(o.sigma**2), arc_excluded=arcs[k])
     return out
 
 
@@ -235,4 +238,11 @@ def fit_ring(
         return None, "levels not sampled (surround or annulus empty)"
     if np.sign(lv[1]) != pol:
         return None, "annulus contrast has the wrong sign"
-    return MarkFit(params=_params_of_outline(o, *lv), cov_c=np.diag(o.sigma**2)), "ok"
+    return (
+        MarkFit(
+            params=_params_of_outline(o, *lv),
+            cov_c=np.diag(o.sigma**2),
+            arc_excluded=how == "arcs",
+        ),
+        "ok",
+    )

@@ -274,6 +274,9 @@ def test_an_image_with_no_board_in_it_is_refused_by_name():
 # The detector's time budget: one 25 MP view on one thread (OpenCV, numba and BLAS each pinned to one).
 SINGLE_THREAD_BUDGET_S = 5.0
 SIZE_25MP = (5800, 4350)
+# The budget is judged on the median of three timed runs: one run slowed by other load on a shared machine does not
+# fail the test, a detector that is slow on most runs does.
+TIMED_RUNS = 3
 WARM_UP_CROP = (
     slice(0, 1200),
     slice(0, 1600),
@@ -306,10 +309,15 @@ def _one_thread():
 def test_a_25_megapixel_view_is_detected_within_the_single_thread_budget(name, bright):
     board = _board(name)
     r = render_board(board, size=SIZE_25MP, bright=bright, seed=11)
+    times = []
     with _one_thread():
         detect_dots(r.image[WARM_UP_CROP], board)
-        t = time.perf_counter()
-        det = detect_dots(r.image, board)
-        elapsed = time.perf_counter() - t
+        for _ in range(TIMED_RUNS):
+            t = time.perf_counter()
+            det = detect_dots(r.image, board)
+            times.append(time.perf_counter() - t)
     assert det.status == OK, det.reason
-    assert elapsed <= SINGLE_THREAD_BUDGET_S, f"{elapsed:.2f} s on one thread"
+    elapsed = float(np.median(times))
+    assert elapsed <= SINGLE_THREAD_BUDGET_S, (
+        f"median {elapsed:.2f} s on one thread (runs {[round(s, 2) for s in times]})"
+    )

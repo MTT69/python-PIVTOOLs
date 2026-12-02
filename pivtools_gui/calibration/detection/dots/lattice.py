@@ -61,6 +61,11 @@ GAUSS_MAX_ITER = 64
 # grid cells searched reach this fraction beyond the search radius (and of a cell), so that the rounding of a point's
 # cell index can never hide a point inside the radius (search only: every decision is the stated test)
 CELL_PAD = 1e-6
+# The k-nearest search stops once the cells left unvisited lie beyond the worst kept distance. That distance is
+# sqrt of a float64 squared distance, which can round below the true distance of a row at exactly the same squared
+# distance; inflating it by a few ulps keeps the search going until such a tie is visited (search only: which rows
+# are kept is decided by the stated order on squared distances).
+KNN_STOP_SLACK = 1e-12
 KNN_K = 12  # same-scale neighbours kept per candidate for the seed search
 # run time only: about this many rows per cell of a scale bin's grid
 KNN_POINTS_PER_CELL = 2.0
@@ -258,7 +263,9 @@ def _nb_knn(
                                 if nbest < k:
                                     nbest += 1
                                 if nbest == k:
-                                    worst = np.sqrt(best_d[k - 1]) * (1.0 + 1e-12)
+                                    worst = np.sqrt(best_d[k - 1]) * (
+                                        1.0 + KNN_STOP_SLACK
+                                    )
                         cx += step
                 # unvisited rows lie outside the searched square of cells, so at least `edge` from the query (less
                 # the padding, which covers the rounding of a row's cell index); stop once the kept set cannot change
