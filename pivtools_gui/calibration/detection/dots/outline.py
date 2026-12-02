@@ -91,6 +91,9 @@ def conic_from_dual(dual: np.ndarray) -> tuple[np.ndarray, np.ndarray] | None:
     S0, s, f = C[:2, :2], C[:2, 2], C[2, 2]
     c = -np.linalg.solve(S0, s)
     k = c @ S0 @ c - f
+    # k == 0 is a degenerate conic (a point or a line pair, det C = 0 up to rounding): not an ellipse
+    if k == 0:
+        return None
     Q = S0 / k
     if not np.all(np.linalg.eigvalsh(Q) > 0):
         return None
