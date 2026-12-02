@@ -23,6 +23,7 @@ import numpy as np
 
 from .clicks import check_clicks, click_frame, click_labels, click_sites
 from .fiducials import (
+    MIDPOINT,
     MIN_FIDUCIALS,
     anchor_rings,
     board_side_levels,
@@ -334,12 +335,15 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     classes = {
         k: (core, rim)
         for k, (core, rim, se_c, se_r) in raw.items()
-        if abs(core - 0.5) > DECISION_Z * se_c and abs(rim - 0.5) > DECISION_Z * se_r
+        if abs(core - MIDPOINT) > DECISION_Z * se_c
+        and abs(rim - MIDPOINT) > DECISION_Z * se_r
     }
     info["sites_undecided"] = len(raw) - len(classes)
     # model classes: a dot has core and rim near 1, a ring core near 0 and rim near 1, no mark both near 0; each
     # decision is taken at the midpoint between the two model values
-    rings = {k for k, (core, rim) in classes.items() if core < 0.5 and rim > 0.5}
+    rings = {
+        k for k, (core, rim) in classes.items() if core < MIDPOINT and rim > MIDPOINT
+    }
     info["site_core_lowest"] = sorted(
         (round(v[0], DIGITS_REPORTED), round(v[1], DIGITS_REPORTED), k)
         for k, v in classes.items()
