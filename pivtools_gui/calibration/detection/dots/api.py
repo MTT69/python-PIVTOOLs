@@ -33,7 +33,7 @@ from .fiducials import (
     read_between_site_fiducials,
     site_classes,
 )
-from .find import find_candidates, pixel_noise, robust_sigma
+from .find import MIN_IMAGE_SIDE_PX, find_candidates, pixel_noise, robust_sigma
 from .geometry import (
     LOCAL_NEIGHBOURS,
     UNION_BASIS,
@@ -139,10 +139,21 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     info: dict = {"timings_s": timings}
     if img.ndim != 2:
         return _refuse("the image is not two-dimensional", info)
+    if min(img.shape) < MIN_IMAGE_SIDE_PX:
+        return _refuse(
+            f"the image is too small to hold a board: its short side is {min(img.shape)} px, the smallest the "
+            f"detector resolves is {MIN_IMAGE_SIDE_PX:.1f} px",
+            info,
+        )
     f = img.astype(np.float32)
     if not np.all(np.isfinite(f)):
         return _refuse("the image holds non-finite values", info)
     noise = pixel_noise(f)
+    if noise is None:
+        return _refuse(
+            "the image has no unclipped neighbouring pixel pairs to estimate the noise from",
+            info,
+        )
     info["noise"] = noise
     stepped = board.get("kind") == "stepped"
     d_over_p = None
