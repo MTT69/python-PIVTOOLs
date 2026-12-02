@@ -1,8 +1,8 @@
 """calibration.global_grid — one global dot index across all cameras and views.
 
-Dotboard grid indices are LOCAL per view: each view's BFS walk normalises to its own
-min-corner (``grid_detection.py``), so the same physical dot carries different indices
-in different views and cameras. The joint shared-board solve needs the opposite — one
+A preset dot board's indices are its drawing's, the same in every view; a custom
+board's are fixed per view by that view's own clicks, so the same physical dot can carry
+different indices in different views and cameras. The joint shared-board solve needs one
 GLOBAL index ``(gx, gy)`` per physical dot, identical everywhere it is seen. This module
 assigns that, tied together by a few user clicks (each snapped to the detected dot
 centroid, so a link names the *same physical dot* to sub-pixel precision):
@@ -486,7 +486,10 @@ def _detection(detections_by_cam: dict, cam: int, view: int) -> DetectionResult:
         )
     det = views[view]
     if not det.success:
-        raise ValueError(f"global_grid: camera {cam} frame {view + 1} failed detection")
+        raise ValueError(
+            f"global_grid: camera {cam} frame {view + 1} was not detected "
+            f"({det.status}: {det.reason})"
+        )
     if det.grid_indices is None or det.n == 0:
         raise ValueError(
             f"global_grid: camera {cam} frame {view + 1} has no grid indices"

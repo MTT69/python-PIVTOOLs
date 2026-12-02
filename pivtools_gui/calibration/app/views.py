@@ -96,7 +96,10 @@ from pivtools_gui.calibration.joint import (
     format_pose_diversity,
     pose_diversity_from_meta,
 )
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import (
+    run_joint_from_spec,
+    view_outcome_text,
+)
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
@@ -3479,8 +3482,10 @@ def _joint_detect(
     blank = [c for c in cameras if not any(d.success for d in detections[c])]
     if blank:
         raise ValueError(
-            f"joint: camera(s) {blank} detected no calibration target in any image — check the "
-            f"image path, format and board parameters"
+            "joint: no usable view of the calibration target — "
+            + "; ".join(
+                f"camera {cam}: {view_outcome_text(detections[cam])}" for cam in blank
+            )
             + "".join(f"; {hint}" for hint in blank_hints)
         )
 
@@ -3657,11 +3662,11 @@ def joint_resolve_grid():
     for cam in cameras:
         for v, d in enumerate(detections[cam]):
             gi = resolved.get((cam, v))
-            # A view that failed detection carries no dots — say so explicitly so the user can skip
-            # that frame rather than wonder why the overlay is empty there.
+            # A view that is not ok carries no dots — give the detector's status and reason so
+            # the user can click it, skip it or replace it rather than wonder why it is empty.
             reason = reason_by_view.get((cam, v))
             if not d.success and reason is None:
-                reason = "detection failed — skip this frame or replace the image"
+                reason = f"{d.status}: {d.reason}"
             # The detector's LOCAL (col, row) grid indices let the overlay draw the dot mesh
             # immediately on Preview — before any anchoring assigns a global index. Per-view
             # connectivity is identical whichever indexing is used.
@@ -3696,6 +3701,7 @@ def joint_resolve_grid():
                         None if gi is None else np.asarray(gi, dtype=int).tolist()
                     ),
                     "resolved": gi is not None,
+                    "status": d.status,
                     "reason": reason,
                     "candidates": candidates,
                 }

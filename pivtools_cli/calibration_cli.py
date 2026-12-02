@@ -85,7 +85,10 @@ from pivtools_gui.calibration.inputs_store import (
     save_inputs,
     try_load_inputs,
 )
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import (
+    run_joint_from_spec,
+    view_outcome_text,
+)
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
 
@@ -1282,20 +1285,23 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # on ChArUco) and the solve uses the views that detected. Only a camera with NO successful view
     # is fatal (almost always a wrong path/format); report the dropped frames so they are not silent.
     failed = [
-        (cam, v)
+        f"camera {cam} view {v + 1} {d.status}: {d.reason}"
         for cam in cameras
         for v, d in enumerate(detections[cam])
         if not d.success
     ]
     if failed:
         print(
-            f"[calibration] joint: dropping {len(failed)} undetected view(s): {failed}"
+            f"[calibration] joint: dropping {len(failed)} view(s) that are not usable: "
+            + "; ".join(failed)
         )
     blank = [cam for cam in cameras if not any(d.success for d in detections[cam])]
     if blank:
         raise SystemExit(
-            f"detect-joint: camera(s) {blank} detected no calibration target in any image — "
-            f"check the image path, format and board parameters"
+            "detect-joint: no usable view of the calibration target — "
+            + "; ".join(
+                f"camera {cam}: {view_outcome_text(detections[cam])}" for cam in blank
+            )
         )
 
     # Persist the detections into the sidecar (merging, so saved coords are untouched) so a

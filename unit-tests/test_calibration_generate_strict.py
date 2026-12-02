@@ -601,6 +601,7 @@ def test_joint_detect_persisted_reports_none(tmp_path, monkeypatch):
 # no click spec is needed). (camera, 0-based view) whose detection fails in the route tests.
 _JOINT_FAILED_VIEW = (2, 3)
 _JOINT_WAIT_S = 120.0
+_JOINT_FAILED_REASON = "too few ChArUco corners"
 
 
 def _joint_route(tmp_path, monkeypatch):
@@ -634,6 +635,7 @@ def _joint_route(tmp_path, monkeypatch):
         board_type="charuco",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        reason=_JOINT_FAILED_REASON,
     )
     monkeypatch.setattr(
         V,
@@ -658,6 +660,46 @@ def _joint_route(tmp_path, monkeypatch):
         "dt": 1.0,
     }
     return app.test_client(), body
+
+
+def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
+    assert out["success"], out
+    by_view = {(v["camera"], v["view"]): v for v in out["views"]}
+    failed = by_view[_JOINT_FAILED_VIEW]
+    assert failed["status"] == "refused"
+    assert failed["reason"] == f"refused: {_JOINT_FAILED_REASON}"
+    assert {v["status"] for k, v in by_view.items() if k != _JOINT_FAILED_VIEW} == {
+        "ok"
+    }
+
+
+def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_reason(
+    tmp_path, monkeypatch
+):
+    from pivtools_gui.calibration.detection.base import DetectionResult
+
+    args = _joint_env(tmp_path, monkeypatch)
+    refused = DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        reason="no lattice of marks was found",
+    )
+    monkeypatch.setattr(
+        V,
+        "_detect_parallel",
+        lambda board, p, imgs, spacing_mm=None, on_done=None: [refused for _ in imgs],
+    )
+    with pytest.raises(ValueError) as info:
+        V._joint_detect(*args)
+    msg = str(info.value)
+    assert "no usable view of the calibration target" in msg
+    assert "camera 1: view 1 refused: no lattice of marks was found" in msg
 
 
 def _wait_joint(client, job_id: str) -> dict:

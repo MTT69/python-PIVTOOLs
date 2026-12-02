@@ -236,14 +236,18 @@ def test_failed_detection_in_anchor_raises():
     """A non-datum anchor view that failed detection must raise a clear error (M5/H3)."""
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
-    detections[2][1]
     detections[2][1] = DetectionResult(
         success=False,
         board_type="dotboard",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        status="needs_clicks",
+        reason="fiducials not found",
     )
-    with pytest.raises(ValueError, match="failed detection"):
+    with pytest.raises(
+        ValueError,
+        match="camera 2 frame 2 was not detected \(needs_clicks: fiducials not found\)",
+    ):
         resolve_global_grid(detections, spec, spacing_mm=SPACING)
 
 
