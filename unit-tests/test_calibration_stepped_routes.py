@@ -1764,17 +1764,6 @@ def test_restore_on_the_stereo_method_restores_the_settings_pair(client):
     assert body["exists"] and body["cameras"] == [1, 2], body
 
 
-def test_the_saved_inputs_on_the_stereo_method_are_the_settings_pairs(client):
-    _detect(client, [1, 2])
-
-    body = client.get(
-        "/calibration/stepped/inputs",
-        query_string={"source_path_idx": 0, "method": "stereo"},
-    ).get_json()
-
-    assert body["exists"] and body["sequence"]["cameras"] == [1, 2], body
-
-
 def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, scene):
     client.unlabelled.add((2, 1))
     _sid, done = _detect(client, [1, 2])
@@ -1797,7 +1786,6 @@ def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, sc
     "method, route",
     [
         ("GET", "/calibration/stepped/restore_sequence"),
-        ("GET", "/calibration/stepped/inputs"),
         ("POST", "/calibration/stepped/inputs/save"),
     ],
 )
@@ -1844,7 +1832,6 @@ _STEPPED_CAMERA_ROUTES = [
     ("POST", "/calibration/stepped/detect_sequence", {}),
     ("POST", "/calibration/stepped/generate_model", {}),
     ("POST", "/calibration/stepped/inputs/save", {"saved": False}),
-    ("GET", "/calibration/stepped/inputs", {}),
     ("GET", "/calibration/stepped/restore_sequence", {}),
     ("GET", "/calibration/stepped/sequence_pose_detection", {}),
     ("POST", "/calibration/stepped/snap_fiducial", {}),

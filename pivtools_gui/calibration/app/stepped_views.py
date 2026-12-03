@@ -1075,41 +1075,6 @@ def detect_sequence_status(job_id: str):
     return _job_status_response(job_id)
 
 
-@calibration_stepped_bp.route("/calibration/stepped/inputs", methods=["GET"])
-def stepped_inputs():
-    """Whether a persisted detection sidecar exists for this source + camera set, and
-    its descriptor + saved clicks. Lets the GUI hydrate the operator's clicks and offer
-    a regenerate without re-detecting. Returns ``{"exists": False}`` when none.
-
-    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
-    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
-    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
-    """
-    try:
-        source = get_config().get_calibration_source(_source_idx(request.args))
-    except ValueError:
-        return jsonify({"exists": False})
-    try:
-        cameras = _request_cameras(request.args)
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    side = try_load_inputs(_sidecar_model_dir(source, cameras))
-    if side is None or not side.detections:
-        return jsonify({"exists": False})
-    coords = side.coords or {}
-    return jsonify(
-        {
-            "exists": True,
-            "det_key": side.det_key,
-            "sequence": coords.get("sequence") or {},
-            "clicks": _clicks_payload(side),
-            "n_detected": {str(c): len(v) for c, v in side.detections.items()},
-        }
-    )
-
-
 def _clicks_payload(side: Optional[InputsRecord]) -> dict:
     """The sidecar's click records as JSON: ``{"<camera>": {"<frame>": record}}``."""
     clicks = side.clicks if side else {}
