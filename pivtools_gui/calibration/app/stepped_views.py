@@ -42,7 +42,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -1086,10 +1086,15 @@ def stepped_inputs_save():
     A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
     its labels, and its clicks are taken only on camera 1's datum, as the world frame
     (``click_records.view_record``). A stored pose has its record (each click with the
-    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it.
-    Answers ``{saved, views, origin_mm}``, each view's ``status``, ``reason``, ``record``
-    (null unless stored) and ``n_dots``; a pose the clicks cannot label is answered with
-    its reason and nothing is stored for it. A typed origin_mm beside camera 1's saved
+    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it. A
+    cleared pose is detected again without clicks, and that detection replaces its stored
+    one (a Detect after a click save stores the pose labelled from its clicks), in the
+    sidecar and in every live sequence of the same set; that write is a new detection
+    set, whose stamp the answer carries.
+    Answers ``{saved, views, origin_mm, detection_stamp}``, each view's ``status``,
+    ``reason``, ``record`` (null unless stored) and ``n_dots``; a pose the clicks cannot
+    label, or a cleared pose whose image cannot be read, is answered with its reason and
+    nothing is stored or cleared for it. A typed origin_mm beside camera 1's saved
     datum clicks is refused (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is
     saved.
 
@@ -1129,7 +1134,9 @@ def stepped_inputs_save():
         typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
-        board = c2._board_params(_settings(data), "stepped").board
+        params = c2._board_params(_settings(data), "stepped")
+        board = params.board
+        detector = c2._build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,
@@ -1142,13 +1149,11 @@ def stepped_inputs_save():
 
     views: Dict[str, Dict[str, dict]] = {}
     labelled: Dict[int, Dict[int, Optional[dict]]] = {}
+    # A cleared pose's detection without clicks, which replaces its stored one.
+    redetected: Dict[int, Dict[int, DetectionResult]] = {}
     for camera, by_frame in requests.items():
         for frame, req in by_frame.items():
             out = views.setdefault(str(camera), {})
-            if req is None:
-                labelled.setdefault(camera, {})[frame] = None
-                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
-                continue
 
             def _image(camera=camera, frame=frame) -> np.ndarray:
                 try:
@@ -1164,6 +1169,15 @@ def stepped_inputs_save():
                         f"the image could not be read: {exc}"
                     ) from exc
 
+            if req is None:
+                try:
+                    redetected.setdefault(camera, {})[frame] = detector.detect(_image())
+                except CR.ClicksRefused as exc:
+                    out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
+                    continue
+                labelled.setdefault(camera, {})[frame] = None
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
             frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
             try:
@@ -1195,12 +1209,17 @@ def stepped_inputs_save():
             prev.origin_mm,
             clicks.get(cameras[0], {}).get(int(seq["datum_frame_idx"])),
         )
-        return {
+        fields: Dict[str, Any] = {
             "path_type": "stepped",
             "board_type": "stepped",
             "clicks": {c: v for c, v in clicks.items() if v},
             "origin_mm": origin_mm,
         }
+        if redetected:
+            fields["detections"] = _with_poses(
+                prev.detections, seq["frame_indices"], redetected
+            )
+        return fields
 
     try:
         written = update_inputs(model_dir, _mutate)
@@ -1219,7 +1238,49 @@ def stepped_inputs_save():
         )
     if written is None:
         return jsonify({**outcome, "views": views})
-    return jsonify({"saved": True, "views": views, "origin_mm": written.origin_mm})
+    if redetected:
+        _replace_live_poses(request_stamp, written.detection_stamp, redetected)
+    return jsonify(
+        {
+            "saved": True,
+            "views": views,
+            "origin_mm": written.origin_mm,
+            "detection_stamp": written.detection_stamp,
+        }
+    )
+
+
+def _with_poses(
+    detections: Dict[int, List[DetectionResult]],
+    frames: Sequence[int],
+    poses: Dict[int, Dict[int, DetectionResult]],
+) -> Dict[int, List[DetectionResult]]:
+    """``detections`` (per camera, in ``frames`` order) with each pose in ``poses``
+    (camera -> frame -> detection) replaced."""
+    out = {int(c): list(dets) for c, dets in detections.items()}
+    for camera, by_frame in poses.items():
+        for frame, det in by_frame.items():
+            out[camera][list(frames).index(frame)] = det
+    return out
+
+
+def _replace_live_poses(
+    old_stamp: str, new_stamp: str, poses: Dict[int, Dict[int, DetectionResult]]
+) -> None:
+    """Carry a saved pose replacement into every live sequence of the replaced set.
+
+    A live sequence holding ``old_stamp`` is the set just rewritten, so it takes the
+    replaced poses and ``new_stamp`` and stays the saved set (generate and inputs/save
+    check it). A sequence of any other set is left as it is.
+    """
+    with _sequence_lock:
+        for entry in _sequence_cache.values():
+            if entry.get("detection_stamp") != old_stamp:
+                continue
+            entry["detections"] = _with_poses(
+                entry["detections"], entry["frame_indices"], poses
+            )
+            entry["detection_stamp"] = new_stamp
 
 
 @calibration_stepped_bp.route("/calibration/stepped/restore_sequence", methods=["GET"])
