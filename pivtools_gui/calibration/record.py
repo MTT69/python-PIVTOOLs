@@ -153,7 +153,9 @@ class WorldFrame:
     image-up) or ``scale_factor``. ``origin_px`` / ``x_axis_px`` / ``y_axis_px`` are, on
     camera 1's datum view, the origin and one point along each of +X and +Y: the clicked
     dots in ``clicks`` mode, otherwise the frame's origin and one pitch along each axis
-    mapped into the image (for drawing the frame's arrows).
+    mapped into the image (for drawing the frame's arrows). They are for drawing only:
+    when the datum view cannot map them (too few points on the origin's plane, or points
+    in line) they are None and ``arrows_note`` says why; ``arrows_note`` is "" otherwise.
     """
 
     mode: str
@@ -166,6 +168,7 @@ class WorldFrame:
     origin_px: Optional[np.ndarray] = None
     x_axis_px: Optional[np.ndarray] = None
     y_axis_px: Optional[np.ndarray] = None
+    arrows_note: str = ""
     # Per-camera (X, Y) mm placement into the SHARED multi-camera rig frame, computed
     # post-fit by the global-coordinate chain (datum + overlap pairs) and added to
     # every calibrated coordinate at apply time. None / absent == (0, 0) == this camera
@@ -282,6 +285,7 @@ def _world_frame_to_dict(wf: WorldFrame) -> Dict[str, Any]:
         "origin_px": _empty_if_none(wf.origin_px),
         "x_axis_px": _empty_if_none(wf.x_axis_px),
         "y_axis_px": _empty_if_none(wf.y_axis_px),
+        "arrows_note": str(wf.arrows_note),
         "rotation": np.asarray(wf.rotation, dtype=np.float64),
         "origin_board_mm": np.asarray(wf.origin_board_mm, dtype=np.float64),
         "origin_mm": np.asarray(wf.origin_mm, dtype=np.float64),
@@ -300,11 +304,16 @@ def _world_frame_from(obj, path: Path) -> WorldFrame:
     def req(name):
         return _require_attr(obj, name, path, "world_frame")
 
+    def text(v) -> str:
+        # loadmat reads an empty string back as an empty char array.
+        return "" if np.asarray(v).size == 0 else str(_scalar(v))
+
     return WorldFrame(
         mode=str(_scalar(req("mode"))),
         origin_px=arr_or_none(req("origin_px")),
         x_axis_px=arr_or_none(req("x_axis_px")),
         y_axis_px=arr_or_none(req("y_axis_px")),
+        arrows_note=text(req("arrows_note")),
         rotation=np.asarray(req("rotation"), dtype=np.float64),
         origin_board_mm=np.asarray(req("origin_board_mm"), dtype=np.float64),
         origin_mm=np.asarray(req("origin_mm"), dtype=np.float64),
@@ -381,7 +390,6 @@ def _polynomial3d_to_dict(pm: Polynomial3DModel) -> Dict[str, Any]:
         "image_height": int(pm.image_size[1]),
         "rms_px": float(pm.rms_px),
         "plane_rms_px": np.asarray(pm.plane_rms_px, dtype=np.float64).reshape(1, -1),
-        "world_z_toward_camera": float(pm.world_z_toward_camera),
     }
 
 
@@ -398,7 +406,6 @@ def _polynomial3d_from(obj) -> Polynomial3DModel:
         image_size=(int(_scalar(obj.image_width)), int(_scalar(obj.image_height))),
         rms_px=float(_scalar(obj.rms_px)),
         plane_rms_px=tuple(np.asarray(obj.plane_rms_px, dtype=np.float64).reshape(-1)),
-        world_z_toward_camera=float(_scalar(obj.world_z_toward_camera)),
     )
 
 
@@ -411,12 +418,15 @@ def _scale_factor_to_dict(sf: ScaleFactorModel) -> Dict[str, Any]:
     }
 
 
-def _scale_factor_from(obj) -> ScaleFactorModel:
+def _scale_factor_from(obj, path: Path) -> ScaleFactorModel:
+    def req(name):
+        return _require_attr(obj, name, path, "scale_factor_model")
+
     return ScaleFactorModel(
         origin_px=np.asarray(obj.origin_px, dtype=np.float64).reshape(2),
         mm_per_pixel=float(_scalar(obj.mm_per_pixel)),
-        x_dir=str(_scalar(obj.x_dir)),
-        y_dir=str(_scalar(obj.y_dir)),
+        x_dir=str(_scalar(req("x_dir"))),
+        y_dir=str(_scalar(req("y_dir"))),
     )
 
 
@@ -757,7 +767,7 @@ def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Pat
     )
 
 
-def _model_from(mat, model_type: str) -> MonoModel:
+def _model_from(mat, model_type: str, path: Path) -> MonoModel:
     """Reconstruct a model from a loaded ``.mat`` given its ``model_type`` tag.
 
     Unknown tags raise rather than silently loading as pinhole — a corrupted or
@@ -765,7 +775,7 @@ def _model_from(mat, model_type: str) -> MonoModel:
     sites (``load_mono`` / ``load_stereo``); there is no legacy pinhole default.
     """
     if model_type == "scale_factor":
-        return _scale_factor_from(mat["scale_factor_model"])
+        return _scale_factor_from(mat["scale_factor_model"], path)
     if model_type == "polynomial3d":
         return _polynomial3d_from(mat["polynomial3d_model"])
     if model_type == "polynomial":
@@ -822,6 +832,9 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type record"
@@ -829,7 +842,7 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     tag = str(_scalar(mat["model_type"]))
     if model_type is not None and tag != model_type:
         raise ValueError(f"requested {model_type!r} model but {path} stores {tag!r}")
-    model: MonoModel = _model_from(mat, tag)
+    model: MonoModel = _model_from(mat, tag, path)
     _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     return MonoRecord(
         camera=int(_scalar(mat["camera"])),
@@ -840,7 +853,7 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
             np.asarray(mat["per_view_rms"], dtype=np.float64).reshape(-1)
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -901,6 +914,9 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration stereo model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type stereo record"
@@ -961,7 +977,7 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         # Always written; an empty block means no self-calibration was run.
         self_cal=_meta_from(_require(mat, "self_cal", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -1032,6 +1048,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration joint model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(f"{path} has no model_type tag — not a PIVTOOLs joint record")
     tag = str(_scalar(mat["model_type"]))
@@ -1066,7 +1085,7 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
         model_type=tag,
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 

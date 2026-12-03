@@ -29,6 +29,7 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
 from __future__ import annotations
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
+import dataclasses
 import time
 
 import numpy as np
@@ -325,16 +326,21 @@ def test_stereo_regenerates_from_the_saved_clicks_and_detections(env):
     assert again["detections_cached"] is True
 
 
+def _clicked(det):
+    """``det`` as its clicks alone would have labelled it."""
+    return dataclasses.replace(det, diagnostics={CR.ANCHORED_BY: CR.ANCHORED_BY_CLICKS})
+
+
 def _label_by_clicks(monkeypatch, *views) -> None:
     """Detect each ``(camera, frame)`` in ``views`` as a view its clicks alone label."""
     detect = V._detect_parallel
 
     def _detect(board, p, imgs, spacing_mm=None, on_done=None):
         dets = detect(board, p, imgs, spacing_mm, on_done)
-        for img, det in zip(imgs, dets, strict=True):
-            if (int(img[0, 1]), int(img[0, 0])) in views:
-                det.diagnostics = {CR.ANCHORED_BY: CR.ANCHORED_BY_CLICKS}
-        return dets
+        return [
+            _clicked(det) if (int(img[0, 1]), int(img[0, 0])) in views else det
+            for img, det in zip(imgs, dets, strict=True)
+        ]
 
     monkeypatch.setattr(V, "_detect_parallel", _detect)
 
@@ -384,7 +390,7 @@ def test_a_stereo_regenerate_refuses_stored_detections_the_cameras_label_differe
     _save_frame(client, stereo=True)
     assert _gen(client, stereo=True, camera_pair=[1, 2]).get_json()["success"]
     side = INP.load_inputs(_stereo_dir(base))
-    side.detections[2][1].diagnostics = {CR.ANCHORED_BY: CR.ANCHORED_BY_CLICKS}
+    side.detections[2][1] = _clicked(side.detections[2][1])
     INP.save_inputs(
         _stereo_dir(base),
         path_type="stereo",
@@ -762,8 +768,9 @@ _JOINT_WAIT_S = 120.0
 _JOINT_FAILED_REASON = "too few ChArUco corners"
 
 
-def _joint_route(tmp_path, monkeypatch):
-    """Real joint routes over the synthetic ChArUco rig with one failed view.
+def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
+    """Real joint routes over the synthetic ChArUco rig with one failed view (``failed_view``,
+    (camera, 0-based view)).
 
     ``_joint_env`` supplies the source path and the per-(frame, camera) tagged images;
     ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
@@ -787,7 +794,7 @@ def _joint_route(tmp_path, monkeypatch):
         },
     )
     dets = _dataset(seed=3, flat=False)
-    cam, view = _JOINT_FAILED_VIEW
+    cam, view = failed_view
     dets[cam][view] = DetectionResult(
         success=False,
         board_type="charuco",
@@ -833,6 +840,42 @@ def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
     assert {v["status"] for k, v in by_view.items() if k != _JOINT_FAILED_VIEW} == {
         "ok"
     }
+
+
+def test_joint_resolve_grid_reports_an_undetected_datum_view_as_its_reason(
+    tmp_path, monkeypatch
+):
+    """The datum view failed detection: the overlay still answers with every view's dots,
+    nothing is placed, and the datum view's reason says to pick another datum view."""
+    client, body = _joint_route(tmp_path, monkeypatch, failed_view=(1, 0))
+    out = client.post(
+        "/calibration/joint/resolve_grid",
+        json={**body, "datum_camera": 1, "datum_view": 0},
+    ).get_json()
+    assert out["success"], out
+    assert out["errors"] == []
+    assert out["n_resolved"] == 0
+    by_view = {(v["camera"], v["view"]): v for v in out["views"]}
+    datum = by_view[(1, 0)]
+    assert datum["status"] == "refused"
+    assert "camera 1 frame 1 was not detected" in datum["reason"]
+    assert "pick another datum view" in datum["reason"]
+    assert all(v["n"] > 0 for k, v in by_view.items() if k != (1, 0))
+
+
+def test_joint_resolve_grid_reports_a_datum_on_another_camera_as_its_reason(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post(
+        "/calibration/joint/resolve_grid",
+        json={**body, "datum_camera": 2, "datum_view": 0},
+    ).get_json()
+    assert out["success"], out
+    assert out["errors"] == []
+    assert out["n_resolved"] == 0
+    reason = {(v["camera"], v["view"]): v["reason"] for v in out["views"]}[(2, 0)]
+    assert "pick the datum view on camera 1" in reason
 
 
 def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_reason(

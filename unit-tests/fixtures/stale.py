@@ -35,6 +35,7 @@ WORLD_FRAME_FIELDS: Tuple[str, ...] = (
     "origin_px",
     "x_axis_px",
     "y_axis_px",
+    "arrows_note",
     "rotation",
     "origin_board_mm",
     "origin_mm",
@@ -93,16 +94,26 @@ def _restore_empty_blocks(value):
     return value
 
 
-def rewrite_mat(path: Path, drop: Optional[FieldPath] = None) -> Path:
+def rewrite_mat(
+    path: Path,
+    drop: Optional[FieldPath] = None,
+    replace: Optional[Dict[str, object]] = None,
+) -> Path:
     """Re-save ``path`` through ``scipy.io``, optionally deleting one (nested) field.
 
     ``drop`` is a top-level variable name, or a tuple descending into struct fields,
     e.g. ``("world_frame", "origin_px")`` or ``("camera_models", "cam_rms")``.
-    With ``drop=None`` the file is rewritten unchanged — the control that shows the
+    ``replace`` maps top-level variable names to the value written in their place (each
+    must already be in the file), e.g. a block in an older writer's layout.
+    With neither the file is rewritten unchanged — the control that shows the
     rewrite itself does not break the loader.
     """
     path = Path(path)
     mat = scipy.io.loadmat(str(path))
+    for name, value in (replace or {}).items():
+        if name not in mat:
+            raise KeyError(f"{path.name}: variable {name!r} not present to replace")
+        mat[name] = value
     if drop is not None:
         fp = (drop,) if isinstance(drop, str) else tuple(drop)
         if len(fp) == 1:

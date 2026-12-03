@@ -48,7 +48,12 @@ from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
 from pivtools_core.coordinate_utils import image_order_meshgrid
 
 from .apply import local_jacobians
-from .camera_model import CameraModel, DistortionModel, fit_intrinsics
+from .camera_model import (
+    CameraModel,
+    DistortionModel,
+    Polynomial3DModel,
+    fit_intrinsics,
+)
 from .click_records import check_stereo_labelling
 from .detection.base import BoardDetector, DetectionResult
 from .pipeline import Calibrator, not_detected, view_diagnostics_summary
@@ -63,6 +68,9 @@ from .world_frame import BoardParams, frame_axes_world, world_points
 MIN_STEREO_VIEWS = 1  # raise below this many usable shared views
 MIN_SHARED_POINTS = 6  # a view must share >= this many features to contribute
 _STEREO_VIEWS_WEAK = 3  # warn below this many shared views (pose weakly constrained)
+# The sign of world +Z relative to camera 1: +1, because every world frame is built with
+# +Z = +X x +Y pointing toward camera 1 (``world_frame.resolve_frame``).
+WORLD_Z_TOWARD_CAMERA_1 = 1.0
 
 
 def compose_stereo(
@@ -87,20 +95,13 @@ def camera_z_sign(model1, model2) -> float:
     lie on the -Z side of the measurement plane the reconstructed w is negated.
 
     Polynomial (``Polynomial3DModel``): there is no camera centre, so the sign is the
-    convention stored at fit time (``world_z_toward_camera``) -- for the stepped board
-    the dotted peak face (Z=0) is nearer the camera than the trough (Z=-step), so +Z
-    is toward the cameras (+1). Both models carry the same shared-frame convention.
+    world frame's own: its +Z points toward camera 1 by construction
+    (``world_frame.resolve_frame``), so +1.
 
     Returns +1 (no change) or -1 (negate w). Leaves the in-plane u,v untouched.
     """
-    if hasattr(model1, "world_z_toward_camera") or hasattr(
-        model2, "world_z_toward_camera"
-    ):
-        s1 = getattr(model1, "world_z_toward_camera", None)
-        s2 = getattr(model2, "world_z_toward_camera", None)
-        signs = [s for s in (s1, s2) if s is not None]
-        # Average the carried convention; agreement is expected in the shared frame.
-        return 1.0 if float(np.mean(signs)) >= 0.0 else -1.0
+    if isinstance(model1, Polynomial3DModel) or isinstance(model2, Polynomial3DModel):
+        return WORLD_Z_TOWARD_CAMERA_1
     c1 = (-model1.R.T @ model1.t).ravel()
     c2 = (-model2.R.T @ model2.t).ravel()
     return 1.0 if (c1[2] + c2[2]) >= 0.0 else -1.0

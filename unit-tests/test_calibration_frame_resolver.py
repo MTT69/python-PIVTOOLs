@@ -474,3 +474,76 @@ def test_origin_mm_given_twice_is_refused():
     }
     with pytest.raises(ValueError, match="origin_mm"):
         resolve_frame(det, params, clicks, origin_mm=(1.0, 2.0))
+
+
+# ---------------------------------------------------------------------------
+# The frame's arrows are for drawing only
+# ---------------------------------------------------------------------------
+
+
+def test_a_view_too_small_to_map_the_arrows_still_gives_its_frame():
+    """Three corners give the image-anchored frame but not the homography that maps its
+    arrows: the frame resolves, with no arrows and the reason recorded."""
+    det = _charuco_view(30.0, keep=lambda c, r: (c, r) in {(0, 0), (1, 0), (0, 1)})
+    full = resolve_frame(_charuco_view(30.0), CHARUCO)
+    frame = resolve_frame(det, CHARUCO)
+    assert frame.mode == FRAME_IMAGE
+    np.testing.assert_allclose(frame.rotation, full.rotation)
+    np.testing.assert_allclose(frame.origin_board_mm, full.origin_board_mm)
+    assert frame.origin_px is None
+    assert frame.x_axis_px is None and frame.y_axis_px is None
+    assert "only 3 detected points" in frame.arrows_note
+    assert full.arrows_note == ""
+
+
+def test_a_view_whose_points_are_in_line_still_gives_its_frame():
+    """Dots along one line give no homography: the drawing frame resolves without arrows."""
+    params = _params(QR7)
+    det = _dot_view(params.board, keep=lambda i, j, lattice: j == 3 and lattice == "A")
+    frame = resolve_frame(det, params)
+    assert frame.mode == FRAME_FIDUCIALS
+    assert frame.origin_px is None
+    assert "degenerate" in frame.arrows_note
+
+
+def test_a_frame_without_arrows_round_trips_through_a_record(tmp_path):
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.pipeline import build_scale_factor_record
+
+    det = _charuco_view(30.0, keep=lambda c, r: (c, r) in {(0, 0), (1, 0), (0, 1)})
+    frame = resolve_frame(det, CHARUCO)
+    record = build_scale_factor_record(
+        camera=1, origin_px=(1.0, 2.0), px_per_mm=4.0, dt=1.0
+    )
+    record.world_frame = frame
+    loaded = REC.load_mono(REC.save_mono(record, tmp_path)).world_frame
+    assert loaded.origin_px is None and loaded.x_axis_px is None
+    assert loaded.arrows_note == frame.arrows_note
+
+
+def test_the_frame_figure_without_arrows_is_drawn_with_the_reason(
+    tmp_path, monkeypatch
+):
+    """The figure skips the arrows it cannot draw and says why in its title."""
+    from pivtools_gui.calibration import figures as FIG
+
+    det = _charuco_view(30.0, keep=lambda c, r: (c, r) in {(0, 0), (1, 0), (0, 1)})
+    frame = resolve_frame(det, CHARUCO)
+    titles = []
+    real_set_title = FIG.plt.Axes.set_title
+
+    def _record_title(self, label, *args, **kwargs):
+        titles.append(label)
+        return real_set_title(self, label, *args, **kwargs)
+
+    monkeypatch.setattr(FIG.plt.Axes, "set_title", _record_title)
+    out = tmp_path / "frame.png"
+    FIG.write_world_frame_figure(
+        np.zeros((IMAGE_SIZE[1], IMAGE_SIZE[0]), np.uint8),
+        det,
+        frame,
+        CHARUCO.square_size_mm,
+        out,
+    )
+    assert out.exists()
+    assert any("arrows not drawn" in t and frame.arrows_note in t for t in titles)

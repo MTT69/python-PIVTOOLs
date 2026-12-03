@@ -1693,12 +1693,6 @@ def generate_model():
                     method=method,
                     datum_anchor=anchors,
                     figures=_list_figures(fig_dir),
-                    # +1 / -1: the board frame's +Z toward / away from camera 1.
-                    world_z_toward_camera=float(
-                        _require_meta(
-                            record.board_meta, "world_z_toward_camera", "stepped solve"
-                        )
-                    ),
                 )
                 if model_type == "pinhole":
                     # Per-camera intrinsics so the card fills without a second fetch.
@@ -1751,11 +1745,6 @@ def generate_model():
                     plane_rms=_plane_rms(cm),
                     datum_anchor=anchors,
                     figures=_list_figures(fig_dir),
-                    world_z_toward_camera=float(
-                        _require_meta(
-                            record.board_meta, "world_z_toward_camera", "stepped solve"
-                        )
-                    ),
                 )
                 if model_type == "pinhole":
                     # Intrinsics are pinhole-only; a polynomial has no K.

@@ -260,6 +260,57 @@ def test_generate_route_reports_the_direction_pair(env):
     assert "swap_axes" not in data and "col_sign" not in data
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_generate_route_refuses_swap_axes_by_name(env, value):
+    """``swap_axes`` is gone: the frame is an (x_dir, y_dir) pair. A request still
+    carrying it is refused, naming it and the pairs, and nothing is saved."""
+    client, base = env
+    data = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_GENERATE_BODY, "use_image": False, "swap_axes": value},
+    ).get_json()
+    assert data["success"] is False
+    assert "swap_axes" in data["error"]
+    assert "x_dir" in data["error"] and "y_dir" in data["error"]
+    assert "(right, up)" in data["error"]
+    assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()
+
+
+def test_model_route_refuses_a_contract_1_scale_factor_record(env):
+    """A scale-factor record in the older layout answers with the recalibrate sentence,
+    not a server error."""
+    from fixtures.stale import rewrite_mat
+
+    client, base = env
+    path = rec.save_mono(
+        build_scale_factor_record(
+            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+        ),
+        rec.mono_model_dir_for_source(base, 1, "scale_factor"),
+    )
+    rewrite_mat(
+        path,
+        replace={
+            "contract_version": 1,
+            "scale_factor_model": {
+                "origin_px": np.array([[10.0, 20.0]]),
+                "mm_per_pixel": 0.5,
+                "swap_axes": 1,
+                "col_sign": 1,
+                "row_sign": -1,
+            },
+        },
+    )
+    r = client.get(
+        "/calibration/model",
+        query_string={"method": "scale_factor", "camera": 1, "source_path_idx": 0},
+    )
+    assert r.status_code == 200
+    m = r.get_json()
+    assert m["exists"] is False
+    assert "made by an older PIVTOOLs, please recalibrate" in m["error"]
+
+
 # ---- dt must be finite and > 0 (velocity ~ 1/dt) -------------------------------------
 
 

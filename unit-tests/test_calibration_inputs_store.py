@@ -11,6 +11,7 @@ clobbering each other.
 
 from __future__ import annotations
 
+import dataclasses
 import re
 import threading
 import time
@@ -162,13 +163,15 @@ def test_large_diagnostics_array_is_dropped_not_stored(tmp_path):
     """A detector may park a full-frame debug image in diagnostics (e.g. flat_field on a failed
     view). It must NOT be serialised — it would bloat the sidecar by tens of MB — while the small
     scalar diagnostics are kept."""
-    d = _good_detection(charuco=False)
-    d.diagnostics = {
-        "method": "bfs",
-        "n_blobs_detected": 192,
-        "flat_field": np.zeros((4600, 5312), dtype=np.float64),  # ~195 MB raw
-        "error": None,
-    }
+    d = dataclasses.replace(
+        _good_detection(charuco=False),
+        diagnostics={
+            "method": "bfs",
+            "n_blobs_detected": 192,
+            "flat_field": np.zeros((4600, 5312), dtype=np.float64),  # ~195 MB raw
+            "error": None,
+        },
+    )
     save_inputs(tmp_path, path_type="joint", board_type="dotboard", detections={1: [d]})
     assert inputs_path(tmp_path).stat().st_size < 1_000_000  # well under 1 MB
     kept = load_inputs(tmp_path).detections[1][0].diagnostics
