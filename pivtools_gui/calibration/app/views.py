@@ -72,6 +72,8 @@ from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.board_setup import (
+    BoardDetector,
+    BoardParams,
     board_params,
     build_detector,
     spacing_mm,
@@ -490,7 +492,9 @@ def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
     return c2runio.require_positive_dt(dt, "settings rig.dt")
 
 
-def _resolve_board(get: Callable[[str], Any]):
+def _resolve_board(
+    get: Callable[[str], Any],
+) -> Tuple[dict, str, BoardParams, BoardDetector]:
     """Resolve (cfg, board, params, detector).
 
     ``cfg`` (the YAML calibration block) supplies only the ``active`` pointer;
@@ -1683,7 +1687,9 @@ def snap_fiducial():
     )
 
 
-def _click_requests(raw: Any, cameras: List[int], frame_total: int, stepped: bool):
+def _click_requests(
+    raw: Any, cameras: List[int], frame_total: int, stepped: bool
+) -> Dict[int, Dict[int, Optional[dict]]]:
     """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
     naming the first malformed camera, frame or field."""
     if not isinstance(raw, dict):
@@ -3422,7 +3428,30 @@ def _joint_int_list(value) -> List[int]:
     return [int(x) for x in value]
 
 
-def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
+# (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type, params,
+# spacing, datum_camera, datum_view, origin_mm, clicks_ignored), as _joint_setup returns it.
+JointSetup = Tuple[
+    dict,
+    dict,
+    str,
+    Path,
+    int,
+    List[int],
+    int,
+    Optional[str],
+    Optional[str],
+    BoardParams,
+    float,
+    int,
+    int,
+    Tuple[float, float],
+    Optional[str],
+]
+
+
+def _joint_setup(
+    get: Callable[[str], Any], *, fresh_detect: bool = False
+) -> JointSetup:
     """Resolve the shared joint inputs from a request.
 
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,

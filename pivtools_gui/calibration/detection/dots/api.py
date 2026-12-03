@@ -141,6 +141,19 @@ def detect_dots(
 
 
 def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
+    """The detection of a validated board and click record, in its stages.
+
+    1. Image checks: two-dimensional, large enough, finite, with a measurable pixel noise.
+    2. Find: scale-space candidates of both polarities.
+    3. Lattices: grown from verified seeds; conflict-free ones kept, strongest first.
+    4. The board: the strongest lattice of each polarity in turn, kept when a majority of its marks fit.
+    5. Metric alignment and the square gate: the grid must be one square lattice in the marks' circle metric.
+    6. Levels: on a stepped board the diameter-to-spacing ratio or a half-cell merge gives the A+B lattice.
+    7. Rings: every site of the index box classified as dot, ring or no mark.
+    8. Anchoring: rings by hypothesis enumeration, else between-site fiducials, else the clicks.
+    9. Measure: partly hidden far-level marks dropped, each centre moved to the pole of the local vanishing line,
+       and marks a local projective map of their neighbours does not predict dropped.
+    """
     t_start = time.perf_counter()
     timings: dict[str, float] = {}
     info: dict = {"timings_s": timings}

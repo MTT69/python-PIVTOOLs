@@ -8,6 +8,8 @@ cross between two sites, told apart by central symmetry.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
@@ -69,6 +71,13 @@ PLATE_INDEX_TOL = (
     1e-6  # a plate position on a drawing site is an integer up to rounding
 )
 
+Site = tuple[int, int]
+"""An index (i, j) of the grown grid."""
+Label = tuple[tuple[int, int], str, int]
+"""A mark's drawing label: (index, lattice name, level)."""
+Level = tuple[str, np.ndarray, list, int | None, int | None, list]
+"""One level of a drawing side: (lattice, offset in pitches, fiducials, nx, ny, missing)."""
+
 
 def is_number(v) -> bool:
     """A finite real number (a bool is not one)."""
@@ -96,7 +105,7 @@ def check_board(board: dict) -> None:
         )
 
 
-def board_side_levels(board: dict):
+def board_side_levels(board: dict) -> list[tuple[str, list[Level]]]:
     """List of (side, [(lattice, offset_pitch, fiducials, nx, ny, missing), ...]) from the board drawing."""
     out = []
     pitch = board.get("pitch_mm")
@@ -124,7 +133,14 @@ def level_info(levels: list) -> list:
     return [(lv[0], lv[1], lv[3], lv[4], lv[5]) for lv in levels]
 
 
-def site_classes(img, sites_pos, shape_L, bg_contrast, r_win_frac, noise):
+def site_classes(
+    img: np.ndarray,
+    sites_pos: dict[Site, np.ndarray],
+    shape_L: dict[Site, np.ndarray],
+    bg_contrast: dict[Site, float],
+    r_win_frac: float,
+    noise: float,
+) -> dict[Site, tuple[float, float, float, float]]:
     """Core and rim signal of each site in units of the contrast, with their standard errors.
 
     Model values: dot (1, 1), ring (0, 1), no mark (0, 0).
@@ -170,7 +186,7 @@ def site_classes(img, sites_pos, shape_L, bg_contrast, r_win_frac, noise):
     return out
 
 
-def plate_label(X: np.ndarray, lat_info: list):
+def plate_label(X: np.ndarray, lat_info: list) -> Label | None:
     """(index, lattice name, level) of a plate position (pitch units) on one side of the drawing, or None."""
     for lvl, (lat_name, off, nx, ny, miss) in enumerate(lat_info):
         idx = X - off
@@ -184,7 +200,7 @@ def plate_label(X: np.ndarray, lat_info: list):
 
 def anchor_rings(
     board: dict, union: bool, labelled: dict, rings: set, examined: set, why: dict
-):
+) -> list[tuple[str, np.ndarray, np.ndarray, set[Site]]]:
     """Every (side, symmetry, translation, marks off the drawing) consistent with the observed rings and the drawing.
 
     labelled maps current index -> mark for every measured mark (dots and rings). A hypothesis must place every
@@ -309,7 +325,9 @@ def _sample_dot_contrast(img: np.ndarray, m, polarity: int):
     return polarity * (float(np.median(inner)) - float(np.median(bg)))
 
 
-def _local_map(points: dict, m: int, n: int):
+def _local_map(
+    points: dict, m: int, n: int
+) -> tuple[str, Callable[[tuple], np.ndarray], np.ndarray, list[Site]] | None:
     """Map index -> image from the labelled points within NEIGHBOUR_RADIUS of (m, n).
 
     Returns (kind, predict, Jacobian at (m, n), keys) or None. A homography (normalised DLT) when the keys span three
@@ -411,7 +429,7 @@ def _between_site_marks(
     polarity: int,
     lattice_rows: set,
     c_dot: float,
-):
+) -> tuple[dict[tuple[int, int], tuple[str, float]], set[tuple[int, int]]]:
     """Between-site marks of one level class: ({U: (form, px from prediction)}, U positions tested).
 
     class_marks maps the level's own integer index (m, n) to its mark. At the half-site of every labelled neighbour
