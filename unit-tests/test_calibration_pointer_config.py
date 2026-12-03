@@ -35,7 +35,7 @@ from pivtools_cli.calibration_cli import _generate_dt_cli
 from pivtools_core.config import Config
 from pivtools_core.config_schema import template_document
 from pivtools_gui.calibration.app.views import _generate_dt
-from pivtools_gui.calibration.record import StereoRecord
+from pivtools_gui.calibration.record import StereoRecord, WorldFrame
 
 # The source and output folders the config points at; nothing here reads them.
 _PATHS = {"base_paths": ["/tmp/results"], "source_paths": ["/tmp/source"]}
@@ -323,6 +323,7 @@ def test_settings_post_persists_seed_before_partial(tmp_path):
 def test_stereo_record_self_cal_defaults_to_zero():
     # model/R/T payloads are irrelevant to the sc_* properties under test
     rec = StereoRecord(
+        world_frame=WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type="dotboard",

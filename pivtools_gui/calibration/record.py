@@ -135,33 +135,37 @@ def stereo_model_dir(
 
 @dataclass
 class WorldFrame:
-    """How the world frame was defined (provenance, stored in the record).
+    """The world frame of a calibration, stored once in its record.
 
-    ``mode`` is ``"clicks"`` (origin/+X/+Y picked on camera 1 and snapped to dots)
-    or ``"default"`` (board-local min-corner origin, +X along the longer grid axis,
-    +Y completing right-handed in the image-down sense). The clicks are stored for
-    provenance; the resulting transform is baked into the camera ``R, t``.
+    Made by ``world_frame.resolve_frame`` (or, for the scale factor, from its direction
+    pair). The world point of a board-frame point ``p`` (mm) is
+
+        world = rotation @ (p - origin_board_mm) + (origin_mm[0], origin_mm[1], 0)
+
+    ``rotation`` is a proper signed permutation (det +1) taking the board frame's axes to
+    the world's, so the world frame is right-handed, and its +Z = +X x +Y points toward
+    camera 1. The board frame is the board drawing's own (DaVis's world frame for a
+    LaVision plate; for ChArUco x along the corner columns, y up the printed board).
+
+    ``mode`` names the source: ``clicks`` (origin, +X, +Y clicked on camera 1's datum
+    view), ``fiducials`` (the drawing's frame, read from a preset's fiducials), ``image``
+    (the image-anchored default: +X the board axis nearest image-right, +Y the one nearest
+    image-up) or ``scale_factor``. ``origin_px`` / ``x_axis_px`` / ``y_axis_px`` are, on
+    camera 1's datum view, the origin and one point along each of +X and +Y: the clicked
+    dots in ``clicks`` mode, otherwise the frame's origin and one pitch along each axis
+    mapped into the image (for drawing the frame's arrows).
     """
 
-    mode: str = "default"
+    mode: str
+    rotation: np.ndarray = field(default_factory=lambda: np.eye(3))
+    origin_board_mm: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    # World (X, Y) mm of the origin. A non-zero value translates every world point
+    # before the pose fit, so the baked R, t (and the calibrated PIV coordinates) read
+    # in the user's frame.
+    origin_mm: np.ndarray = field(default_factory=lambda: np.zeros(2))
     origin_px: Optional[np.ndarray] = None
     x_axis_px: Optional[np.ndarray] = None
     y_axis_px: Optional[np.ndarray] = None
-    # Resolved board-grid orientation. The world point for a feature at grid
-    # (col, row) is, with du=col-origin_col, dv=row-origin_row:
-    #   not swap_axes:  X = col_sign*du*spacing,  Y = row_sign*dv*spacing
-    #       swap_axes:  X = col_sign*dv*spacing,  Y = row_sign*du*spacing
-    # so col_sign is the +X sign, row_sign the +Y sign, swap selects which grid
-    # delta feeds X. origin_grid is the (col,row) of the clicked origin dot,
-    # letting the same frame be re-applied to other views/cameras by grid index.
-    swap_axes: bool = False
-    col_sign: int = 1
-    row_sign: int = 1
-    origin_grid: Optional[np.ndarray] = None
-    # World (X, Y) mm assigned to the origin dot. None / absent == (0, 0). A non-zero
-    # value translates every world point by this offset before the pose fit, so the
-    # baked R, t (and hence the calibrated PIV coordinates) read in the user's frame.
-    origin_mm: Optional[np.ndarray] = None
     # Per-camera (X, Y) mm placement into the SHARED multi-camera rig frame, computed
     # post-fit by the global-coordinate chain (datum + overlap pairs) and added to
     # every calibrated coordinate at apply time. None / absent == (0, 0) == this camera
@@ -169,6 +173,13 @@ class WorldFrame:
     # world_offset_mm is applied AFTER back-projection. Regenerating the model builds a
     # fresh WorldFrame, so a stale global placement can never bleed into the next run.
     world_offset_mm: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        self.rotation = np.asarray(self.rotation, dtype=np.float64).reshape(3, 3)
+        self.origin_board_mm = np.asarray(
+            self.origin_board_mm, dtype=np.float64
+        ).reshape(3)
+        self.origin_mm = np.asarray(self.origin_mm, dtype=np.float64).reshape(2)
 
 
 # ---------------------------------------------------------------------------
@@ -181,7 +192,7 @@ class MonoRecord:
     camera: int
     board_type: str  # 'dotboard' | 'charuco'
     camera_model: MonoModel  # CameraModel (pinhole) or PolynomialModel
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    world_frame: WorldFrame
     per_view_rms: List[float] = field(default_factory=list)
     board_meta: Dict[str, Any] = field(default_factory=dict)
     contract_version: int = CONTRACT_VERSION
@@ -201,7 +212,7 @@ class JointRecord:
     board_type: str  # 'dotboard' | 'charuco'
     models: Dict[int, CameraModel]  # per-camera pinhole (datum-view pose)
     board: Dict[Tuple[int, int], np.ndarray]  # global index -> released (x,y,z) mm
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    world_frame: WorldFrame
     spacing_mm: float = 0.0
     board_release: str = "full3d"
     per_camera_rms: Dict[int, float] = field(default_factory=dict)
@@ -228,7 +239,7 @@ class StereoRecord:
     model2: Union[CameraModel, Polynomial3DModel]
     R_stereo: Optional[np.ndarray]  # cam1 -> cam2; None for a polynomial pair
     T_stereo: Optional[np.ndarray]  # cam1 -> cam2 (3,1); None for a polynomial pair
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    world_frame: WorldFrame
     per_view_rms1: List[float] = field(default_factory=list)
     per_view_rms2: List[float] = field(default_factory=list)
     board_meta: Dict[str, Any] = field(default_factory=dict)
@@ -271,11 +282,9 @@ def _world_frame_to_dict(wf: WorldFrame) -> Dict[str, Any]:
         "origin_px": _empty_if_none(wf.origin_px),
         "x_axis_px": _empty_if_none(wf.x_axis_px),
         "y_axis_px": _empty_if_none(wf.y_axis_px),
-        "swap_axes": int(bool(wf.swap_axes)),
-        "col_sign": int(wf.col_sign),
-        "row_sign": int(wf.row_sign),
-        "origin_grid": _empty_if_none(wf.origin_grid),
-        "origin_mm": _empty_if_none(wf.origin_mm),
+        "rotation": np.asarray(wf.rotation, dtype=np.float64),
+        "origin_board_mm": np.asarray(wf.origin_board_mm, dtype=np.float64),
+        "origin_mm": np.asarray(wf.origin_mm, dtype=np.float64),
         "world_offset_mm": _empty_if_none(wf.world_offset_mm),
     }
 
@@ -296,11 +305,9 @@ def _world_frame_from(obj, path: Path) -> WorldFrame:
         origin_px=arr_or_none(req("origin_px")),
         x_axis_px=arr_or_none(req("x_axis_px")),
         y_axis_px=arr_or_none(req("y_axis_px")),
-        swap_axes=bool(int(_scalar(req("swap_axes")))),
-        col_sign=int(_scalar(req("col_sign"))),
-        row_sign=int(_scalar(req("row_sign"))),
-        origin_grid=arr_or_none(req("origin_grid")),
-        origin_mm=arr_or_none(req("origin_mm")),
+        rotation=np.asarray(req("rotation"), dtype=np.float64),
+        origin_board_mm=np.asarray(req("origin_board_mm"), dtype=np.float64),
+        origin_mm=np.asarray(req("origin_mm"), dtype=np.float64),
         world_offset_mm=arr_or_none(req("world_offset_mm")),
     )
 
@@ -399,9 +406,8 @@ def _scale_factor_to_dict(sf: ScaleFactorModel) -> Dict[str, Any]:
     return {
         "origin_px": np.asarray(sf.origin_px, dtype=np.float64).reshape(1, 2),
         "mm_per_pixel": float(sf.mm_per_pixel),
-        "swap_axes": int(sf.swap_axes),
-        "col_sign": int(sf.col_sign),
-        "row_sign": int(sf.row_sign),
+        "x_dir": str(sf.x_dir),
+        "y_dir": str(sf.y_dir),
     }
 
 
@@ -409,9 +415,8 @@ def _scale_factor_from(obj) -> ScaleFactorModel:
     return ScaleFactorModel(
         origin_px=np.asarray(obj.origin_px, dtype=np.float64).reshape(2),
         mm_per_pixel=float(_scalar(obj.mm_per_pixel)),
-        swap_axes=int(_scalar(obj.swap_axes)),
-        col_sign=int(_scalar(obj.col_sign)),
-        row_sign=int(_scalar(obj.row_sign)),
+        x_dir=str(_scalar(obj.x_dir)),
+        y_dir=str(_scalar(obj.y_dir)),
     )
 
 

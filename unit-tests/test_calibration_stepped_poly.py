@@ -187,11 +187,7 @@ def test_mono_record_round_trips(model, world, tmp_path):
         mode="clicks",
         origin_px=np.array([10.0, 10]),
         x_axis_px=np.array([20.0, 10]),
-        y_axis_px=np.array([10.0, 20]),
-        swap_axes=False,
-        col_sign=1,
-        row_sign=1,
-        origin_grid=np.array([0.0, 0]),
+        y_axis_px=np.array([10.0, 0]),
         origin_mm=np.array([0.0, 0]),
     )
     mr = rec.MonoRecord(
@@ -231,11 +227,7 @@ def test_stereo_record_round_trips_without_pose(world, tmp_path):
         mode="clicks",
         origin_px=np.array([10.0, 10]),
         x_axis_px=np.array([20.0, 10]),
-        y_axis_px=np.array([10.0, 20]),
-        swap_axes=False,
-        col_sign=1,
-        row_sign=1,
-        origin_grid=np.array([0.0, 0]),
+        y_axis_px=np.array([10.0, 0]),
         origin_mm=np.array([0.0, 0]),
     )
     sr = rec.StereoRecord(

@@ -64,7 +64,11 @@ from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration import self_cal as c2sc
-from pivtools_gui.calibration.camera_model import DistortionModel
+from pivtools_gui.calibration.camera_model import (
+    IMAGE_DIRECTIONS,
+    SCALE_FACTOR_PAIRS,
+    DistortionModel,
+)
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import (
     CharucoBoardDetector,
@@ -91,6 +95,7 @@ from pivtools_gui.calibration.joint_driver import (
 )
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
+from pivtools_gui.calibration.world_frame import clicks_from_picks
 
 logger = logging.getLogger(__name__)
 
@@ -723,10 +728,8 @@ def detect_mono_command(args):
             stored.clicks.get(camera, {}) if stored else {},
         )
     )
-    clicks_payload = side.coords if side else None
-    origin_mm = (
-        clicks_payload.get("origin_mm") if isinstance(clicks_payload, dict) else None
-    )
+    clicks_payload = stored.coords if stored else None
+    frame_clicks, origin_mm = clicks_from_picks(dets[datum_index], clicks_payload)
 
     calr = Calibrator(
         detector=detector,
@@ -737,7 +740,7 @@ def detect_mono_command(args):
     record = calr.run_mono(
         images,
         camera=camera,
-        clicks=clicks_payload,
+        clicks=frame_clicks,
         datum_index=datum_index,
         spacing_mm=_spacing_mm(board, params),
         figure_dir=fig_dir,
@@ -766,25 +769,16 @@ def detect_mono_command(args):
     return path
 
 
-def _stereo_picks(
-    model_dir: Path, cam1: int, cam2: int
-) -> Tuple[Optional[dict], Optional[dict], Optional[Tuple[float, float]]]:
-    """``(clicks1, clicks2, origin_mm)`` for a stereo run, read from the model's inputs.mat.
-
-    The clicks are made in the GUI and stored only in the model dir's ``inputs.mat``; the
-    CLI reads them with the same helpers as the GUI routes. None for a camera with none.
-    """
-    from pivtools_gui.calibration.app.views import _stereo_clicks, _stereo_origin_mm
+def _stereo_picks(model_dir: Path, cam1: int) -> Tuple[Optional[dict], Optional[dict]]:
+    """``(picks1, coords)`` for a stereo run: camera 1's world-frame picks and the sidecar blob,
+    read from the model dir's ``inputs.mat``."""
+    from pivtools_gui.calibration.app.views import _stereo_camera_picks
 
     side = try_load_inputs(model_dir)
     coords = side.coords if side else None
     if not coords:
-        return None, None, None
-    return (
-        _stereo_clicks(coords, cam1),
-        _stereo_clicks(coords, cam2),
-        _stereo_origin_mm(coords),
-    )
+        return None, None
+    return _stereo_camera_picks(coords, cam1), coords
 
 
 def detect_stereo_command(args):
@@ -813,16 +807,7 @@ def detect_stereo_command(args):
 
     # Always re-solve, as the GUI does (see detect_mono_command).
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
-    clicks, clicks2, origin_mm = _stereo_picks(model_dir, cam1, cam2)
-    if board == "dotboard" and clicks2 is None:
-        # Camera 2's features are labelled into camera 1's frame from camera 2's own
-        # clicks; run_stereo refuses without them. Fail here, before loading and
-        # detecting every view.
-        raise SystemExit(
-            f"detect-stereo: a dotboard pair needs camera {cam2}'s world-frame clicks, "
-            f"and {model_dir / 'inputs.mat'} holds none: click both cameras in the GUI "
-            "Calibration tab"
-        )
+    picks1, coords = _stereo_picks(model_dir, cam1)
 
     fig_dir = (
         None if getattr(args, "no_figures", False) else model_dir.parent / "figures"
@@ -894,13 +879,13 @@ def detect_stereo_command(args):
         board_type=board,
         **knobs,
     )
+    frame_clicks, origin_mm = clicks_from_picks(det1[datum_index], picks1)
     record = sc.run_stereo(
         imgs1,
         imgs2,
         cam1=cam1,
         cam2=cam2,
-        clicks=clicks,
-        clicks2=clicks2,
+        clicks=frame_clicks,
         origin_mm=origin_mm,
         datum_index=datum_index,
         spacing_mm=_spacing_mm(board, params),
@@ -1636,7 +1621,6 @@ def scale_factor_command(args):
         dt=dt,
         x_dir=args.x_dir,
         y_dir=args.y_dir,
-        swap_axes=bool(args.swap),
         frame_idx=frame,
         origin_mm=origin_mm,
     )
@@ -1658,9 +1642,8 @@ def scale_factor_command(args):
             fig_dir,
             image=image,
             origin_px=record.world_frame.origin_px,
-            col_sign=sf.col_sign,
-            row_sign=sf.row_sign,
-            swap_axes=bool(sf.swap_axes),
+            x_dir=sf.x_dir,
+            y_dir=sf.y_dir,
             mm_per_pixel=sf.mm_per_pixel,
             dt=dt,
             origin_mm=origin_mm,
@@ -1670,7 +1653,7 @@ def scale_factor_command(args):
     print(
         f"[calibration] scale_factor cam{camera} "
         f"origin=({origin[0]:.1f},{origin[1]:.1f})px{mm_msg} {px_per_mm:.4f}px/mm "
-        f"+X={args.x_dir} +Y={args.y_dir}{' swap' if args.swap else ''} dt={dt:g}s "
+        f"+X={args.x_dir} +Y={args.y_dir} dt={dt:g}s "
         f"-> {path}{figmsg}"
     )
     return path
@@ -2074,11 +2057,18 @@ def register_calibration_subparsers(subparsers):
         help="world (X, Y) mm assigned to the origin pixel (default 0 0)",
     )
     p.add_argument(
-        "--x-dir", default="right", choices=["right", "left"], help="+X direction"
+        "--x-dir",
+        default="right",
+        choices=sorted(IMAGE_DIRECTIONS),
+        help="+X image direction",
     )
-    p.add_argument("--y-dir", default="up", choices=["up", "down"], help="+Y direction")
     p.add_argument(
-        "--swap", action="store_true", help="+X follows the vertical pixel axis"
+        "--y-dir",
+        default="up",
+        choices=sorted(IMAGE_DIRECTIONS),
+        help="+Y image direction; with --x-dir one of the right-handed pairs "
+        + ", ".join(f"{x}/{y}" for x, y in SCALE_FACTOR_PAIRS)
+        + " (the others are mirrored and refused)",
     )
     p.add_argument("--no-figures", action="store_true", help="skip the proof figure")
     p.set_defaults(func=scale_factor_command)

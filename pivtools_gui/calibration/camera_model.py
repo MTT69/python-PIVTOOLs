@@ -308,43 +308,81 @@ class Polynomial3DModel:
         return np.column_stack([x, y, z])
 
 
+# Image-down unit vector of each direction a scale-factor axis can point on the image.
+IMAGE_DIRECTIONS = {
+    "right": (1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "up": (0.0, -1.0),
+    "down": (0.0, 1.0),
+}
+# The (+X, +Y) direction pairs that make a right-handed frame with +Z toward the camera:
+# +Y a quarter turn counter-clockwise from +X on the screen. The other four perpendicular
+# pairs are mirrored and refused.
+SCALE_FACTOR_PAIRS = (
+    ("right", "up"),
+    ("left", "down"),
+    ("up", "left"),
+    ("down", "right"),
+)
+
+
+def scale_factor_axes(x_dir: str, y_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Image-down unit vectors of +X and +Y for a scale-factor direction pair.
+
+    Raises ``ValueError`` naming why a pair is refused: an unknown direction, two
+    directions along one image axis, or a mirrored pair (+X x +Y away from the camera).
+    """
+    for name, d in (("x_dir", x_dir), ("y_dir", y_dir)):
+        if d not in IMAGE_DIRECTIONS:
+            raise ValueError(
+                f"{name} must be one of {sorted(IMAGE_DIRECTIONS)}, got {d!r}"
+            )
+    ex = np.array(IMAGE_DIRECTIONS[x_dir])
+    ey = np.array(IMAGE_DIRECTIONS[y_dir])
+    if float(ex @ ey) != 0.0:
+        raise ValueError(
+            f"+X {x_dir} and +Y {y_dir} lie along one image axis; +Y must be "
+            "perpendicular to +X"
+        )
+    if (x_dir, y_dir) not in SCALE_FACTOR_PAIRS:
+        raise ValueError(
+            f"+X {x_dir} with +Y {y_dir} is a mirrored frame (+X x +Y points away from "
+            f"the camera); the right-handed pairs are "
+            + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
+        )
+    return ex, ey
+
+
 @dataclass
 class ScaleFactorModel:
     """A uniform pixel->world scale (the simplest planar map, no board, no fit).
 
-    The world point of an image-down pixel is a single scale about a user-picked
-    origin, with axis-aligned signs the user chooses on the image:
+    The world point of an image-down pixel is a single scale about a picked origin,
+    along the +X and +Y image directions the user chose (one of ``SCALE_FACTOR_PAIRS``):
 
-        du = px_x - origin_px[0],  dv = px_y - origin_px[1]
-        not swap:  X = col_sign*du*mm_per_pixel,  Y = row_sign*dv*mm_per_pixel
-            swap:  X = col_sign*dv*mm_per_pixel,  Y = row_sign*du*mm_per_pixel
+        d = px - origin_px,  X = (d . e_x) * mm_per_pixel,  Y = (d . e_y) * mm_per_pixel
 
-    This is the same sign algebra as ``world_frame.apply_world_frame`` (col_sign is
-    the +X sign, row_sign the +Y sign, swap selects which pixel delta feeds X), so
-    the convention matches the board path exactly. ``mm_per_pixel = 1/px_per_mm``;
-    fed through ``apply.calibrate_displacements`` it reproduces the v1 scale-factor
-    velocity ``disp_px/px_per_mm/dt/1000`` exactly.
-
-    Image-down y means the user's "+Y up" choice is ``row_sign = -1`` (world Y grows
-    as the pixel row decreases). It exposes the same ``back_project_to_plane``
-    signature as ``CameraModel`` so the mono apply / global-coords paths
-    are shared verbatim; ``z_world`` / ``tilt_*`` are accepted and ignored (the map
-    is a single flat plane). No ``project`` / ``jacobian`` — those are stereo only.
+    with ``e_x``, ``e_y`` the image-down unit vectors of ``x_dir``, ``y_dir``.
+    ``mm_per_pixel = 1/px_per_mm``; fed through ``apply.calibrate_displacements`` it
+    reproduces the scale-factor velocity ``disp_px/px_per_mm/dt/1000`` exactly. It
+    exposes the same ``back_project_to_plane`` signature as ``CameraModel`` so the mono
+    apply / global-coords paths are shared verbatim; ``z_world`` / ``tilt_*`` are
+    accepted and ignored (the map is a single flat plane). No ``project`` /
+    ``jacobian`` — those are stereo only.
     """
 
     origin_px: np.ndarray  # (2,) image-down pixel of world (0, 0)
     mm_per_pixel: float
-    swap_axes: int = 0
-    col_sign: int = 1
-    row_sign: int = 1
+    x_dir: str
+    y_dir: str
     model_type: str = "scale_factor"
 
     def __post_init__(self) -> None:
         self.origin_px = np.asarray(self.origin_px, dtype=np.float64).reshape(2)
         self.mm_per_pixel = float(self.mm_per_pixel)
-        self.swap_axes = int(self.swap_axes)
-        self.col_sign = int(self.col_sign)
-        self.row_sign = int(self.row_sign)
+        self.x_dir = str(self.x_dir)
+        self.y_dir = str(self.y_dir)
+        self._ex, self._ey = scale_factor_axes(self.x_dir, self.y_dir)
 
     def back_project_to_plane(
         self,
@@ -361,16 +399,14 @@ class ScaleFactorModel:
         pts = np.asarray(pts_px, dtype=np.float64).reshape(-1, 2)
         if pts.size == 0:
             return np.empty((0, 3), dtype=np.float64)
-        du = pts[:, 0] - self.origin_px[0]
-        dv = pts[:, 1] - self.origin_px[1]
-        mmpp = self.mm_per_pixel
-        if not self.swap_axes:
-            wx = self.col_sign * du * mmpp
-            wy = self.row_sign * dv * mmpp
-        else:
-            wx = self.col_sign * dv * mmpp
-            wy = self.row_sign * du * mmpp
-        return np.column_stack([wx, wy, np.zeros(len(pts))])
+        d = pts - self.origin_px
+        return np.column_stack(
+            [
+                (d @ self._ex) * self.mm_per_pixel,
+                (d @ self._ey) * self.mm_per_pixel,
+                np.zeros(len(pts)),
+            ]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +441,7 @@ def fit_polynomial(
     ----------
     image_points : (N,2) image-down pixels (detector convention, 0-based y-down).
     world_xy : (N,2) or (N,3) world mm in the resolved frame (only X, Y are used).
-        Comes from ``world_frame.apply_world_frame`` so the clicked origin / +X / +Y
+        Comes from ``world_frame.world_points`` so the resolved origin / +X / +Y
         / origin_mm is already encoded in the targets.
     image_size : (width, height); normalisation is centred (x0,y0 = w/2,h/2) and
         scaled by the half-dimensions, so s, t are ~[-1, 1].

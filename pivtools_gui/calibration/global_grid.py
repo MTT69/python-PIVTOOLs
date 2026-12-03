@@ -7,9 +7,9 @@ GLOBAL index ``(gx, gy)`` per physical dot, identical everywhere it is seen. Thi
 assigns that, tied together by a few user clicks (each snapped to the detected dot
 centroid, so a link names the *same physical dot* to sub-pixel precision):
 
-  - **datum view**: origin / +X / +Y clicks fix the global axes and origin (3 clicks).
-    Reuses ``world_frame.resolve_world_frame`` — the global index of a datum dot is just
-    its grid index re-expressed through that frame.
+  - **datum view**: the world frame, from ``world_frame.resolve_frame`` (origin / +X / +Y
+    clicks, else a preset's drawing frame or ChArUco's image frame). The global index of a
+    datum dot is its world (X, Y) less ``origin_mm``, in pitches.
   - **every other view**: one or more reference-dot correspondences to an already-anchored
     view. One correspondence pins the translation; orientation (the signed permutation of
     the two grid axes) is then resolved by the planar homography that best maps candidate
@@ -37,8 +37,8 @@ joint solve's single-rigid-board residual blows up, and the GUI overlay shows th
 numbers. So this module raises on everything it can see and never *silently* mislabels, but
 "raises on every possible mis-click" is not claimed.
 
-ChArUco needs none of this: corner ids are already globally consistent, so the grid indices a
-ChArUco detection carries ARE the global indices.
+ChArUco needs none of this: corner ids are already globally consistent, so every view's
+global indices follow from the datum view's frame applied to its corners.
 """
 
 from __future__ import annotations
@@ -50,8 +50,15 @@ import cv2
 import numpy as np
 
 from .detection.base import DetectionResult
+from .detection.charuco import CharucoParams
 from .record import WorldFrame
-from .world_frame import resolve_world_frame
+from .world_frame import (
+    BoardParams,
+    FrameError,
+    frame_grid_index,
+    label_clicks,
+    resolve_frame,
+)
 
 # A view is addressed by (camera, view_index); view_index is 0-based within a camera.
 ViewKey = Tuple[int, int]
@@ -139,11 +146,16 @@ class Anchor:
 
 @dataclass
 class GlobalGridSpec:
-    """The full click record needed to rebuild the global grid headlessly."""
+    """The full click record needed to rebuild the global grid headlessly.
+
+    The datum view defines the world frame: ``datum_clicks`` holds its origin / +X / +Y
+    pixel clicks, or is None to take the frame without clicks (a preset's drawing frame,
+    ChArUco's image frame). A ChArUco spec has no anchors (its corner ids are global).
+    """
 
     datum_camera: int
     datum_view: int
-    datum_clicks: dict  # {origin, x_axis, y_axis, origin_mm}
+    datum_clicks: Optional[dict]  # {origin, x_axis, y_axis} pixels, or None
     anchors: list = field(default_factory=list)
     # Optional coarse rig arrangement: {camera: (dx, dy)} unit-ish direction, in GLOBAL index
     # space, along which that camera's coverage extends relative to the cameras it bridges to.
@@ -190,25 +202,6 @@ def _snap(pts: np.ndarray, click_xy, max_dist: float, what: str) -> int:
 # ---------------------------------------------------------------------------
 # Index algebra
 # ---------------------------------------------------------------------------
-
-
-def _global_from_frame(grid_indices: np.ndarray, wf: WorldFrame) -> np.ndarray:
-    """Datum view: re-express local grid indices as global (gx, gy) through ``wf``.
-
-    Same swap/sign logic as ``world_frame.apply_world_frame`` but in integer index units
-    (no spacing, no origin_mm) — the global index is what every other view aligns to.
-    """
-    gi = np.asarray(grid_indices, dtype=np.float64).reshape(-1, 2)
-    og = np.asarray(wf.origin_grid, dtype=np.float64).reshape(2)
-    du = gi[:, 0] - og[0]
-    dv = gi[:, 1] - og[1]
-    if not wf.swap_axes:
-        gx = wf.col_sign * du
-        gy = wf.row_sign * dv
-    else:
-        gx = wf.col_sign * dv
-        gy = wf.row_sign * du
-    return np.rint(np.column_stack([gx, gy])).astype(np.int64)
 
 
 def _map_indices(
@@ -497,85 +490,91 @@ def _detection(detections_by_cam: dict, cam: int, view: int) -> DetectionResult:
     return det
 
 
-def _classify_boards(detections_by_cam: dict) -> str:
-    """Return 'charuco' if every successful detection has global ids, 'dotboard' if none do.
+@dataclass
+class GlobalGrid:
+    """A resolved global grid: per-view integer indices and the world frame they are in.
 
-    Raises on a mixed set (some with ids, some without) — that has no single resolution path.
+    ``index[(camera, view)]`` is (N, 2), row-aligned with that detection's points: the
+    dot's world (X, Y) less ``frame.origin_mm``, in pitches.
     """
-    with_ids = without_ids = 0
-    for views in detections_by_cam.values():
-        for d in views:
-            if not d.success:
-                continue
-            if d.point_ids is not None:
-                with_ids += 1
-            else:
-                without_ids += 1
-    if with_ids and without_ids:
-        raise ValueError(
-            "global_grid: mixed detections — some carry global ids (ChArUco), some do not "
-            "(dotboard); resolve one board type at a time"
-        )
-    if with_ids:
-        return "charuco"
-    return "dotboard"
+
+    index: Dict[ViewKey, np.ndarray]
+    frame: WorldFrame
 
 
-def global_grid_from_charuco(detections_by_cam: dict) -> dict:
-    """ChArUco: grid indices are already global (derived from corner ids).
+def _datum_frame(
+    detections_by_cam: dict,
+    spec: GlobalGridSpec,
+    board_params: BoardParams,
+    origin_mm: Optional[Sequence[float]],
+) -> Tuple[DetectionResult, WorldFrame, np.ndarray]:
+    """The datum view, the world frame it defines, and its global indices.
 
-    Emits one entry per successfully-detected (cam, view). A view that failed detection (or carries
-    no grid indices) is skipped, not raised on: one bad frame must not abort the whole grid — the
-    solve simply uses the views that detected.
+    A click, frame or board problem is a ``global_grid:`` ValueError naming the datum view.
+    """
+    datum = _detection(detections_by_cam, spec.datum_camera, spec.datum_view)
+    where = f"datum camera {spec.datum_camera} frame {spec.datum_view + 1}"
+    try:
+        if spec.datum_clicks is None:
+            frame = resolve_frame(datum, board_params, None, origin_mm)
+        else:
+            clicks = label_clicks(datum, spec.datum_clicks, origin_mm)
+            frame = resolve_frame(datum, board_params, clicks)
+        return datum, frame, frame_grid_index(frame, datum, board_params)
+    except FrameError as err:
+        raise ValueError(f"global_grid: {where}: {err.reason}") from err
+    except (KeyError, ValueError) as err:
+        raise ValueError(f"global_grid: {where}: {err}") from err
+
+
+def _charuco_grid(
+    detections_by_cam: dict, frame: WorldFrame, board_params: CharucoParams
+) -> Dict[ViewKey, np.ndarray]:
+    """ChArUco: every detected view's corners under the datum frame (corner ids are global).
+
+    A view that failed detection (or carries no corners) is skipped, not raised on: one bad
+    frame must not abort the whole grid — the solve uses the views that detected.
     """
     out = {}
     for cam, views in detections_by_cam.items():
-        for v in range(len(views)):
-            det = views[v]
+        for v, det in enumerate(views):
             if not det.success or det.grid_indices is None or det.n == 0:
                 continue
-            out[(cam, v)] = np.asarray(det.grid_indices, dtype=np.int64).reshape(-1, 2)
+            out[(cam, v)] = frame_grid_index(frame, det, board_params)
     return out
 
 
 def resolve_global_grid(
     detections_by_cam: dict,
-    spec: Optional[GlobalGridSpec] = None,
-    spacing_mm: Optional[float] = None,
+    spec: GlobalGridSpec,
+    board_params: BoardParams,
+    origin_mm: Optional[Sequence[float]] = None,
     tol_px: float = DEFAULT_CONSISTENCY_TOL_PX,
-) -> dict:
+) -> GlobalGrid:
     """Assign a global (gx, gy) index to every detected dot in every (camera, view).
 
     Parameters
     ----------
     detections_by_cam : {camera: [DetectionResult per view]}
-    spec : the click record (datum clicks + per-view anchors). Not needed for ChArUco.
-    spacing_mm : board spacing; defaults to the datum detection's ``spacing_mm``.
+    spec : the click record (datum view and its clicks, per-view anchors).
+    board_params : the detector's board (``DotBoardParams`` or ``CharucoParams``).
+    origin_mm : the world (X, Y) mm of the frame origin.
     tol_px : per-view homography consistency tolerance.
 
     Returns
     -------
-    {(camera, view): (N,2) int global indices}, index-aligned with that detection's points.
+    The global grid: per-view (N,2) int indices, index-aligned with that detection's
+    points, and the world frame.
     """
-    if _classify_boards(detections_by_cam) == "charuco":
-        return global_grid_from_charuco(detections_by_cam)
-
-    if spec is None:
-        raise ValueError(
-            "resolve_global_grid: a GlobalGridSpec is required for dotboard"
-        )
-
     datum_key = (spec.datum_camera, spec.datum_view)
-    datum = _detection(detections_by_cam, spec.datum_camera, spec.datum_view)
-    sp = float(spacing_mm if spacing_mm is not None else datum.spacing_mm)
+    datum, frame, datum_global = _datum_frame(
+        detections_by_cam, spec, board_params, origin_mm
+    )
+    if isinstance(board_params, CharucoParams):
+        return GlobalGrid(_charuco_grid(detections_by_cam, frame, board_params), frame)
+    sp = float(datum.spacing_mm)
 
-    # 1. Datum view -> global axes and origin via the clicked world frame. Gate the three
-    #    datum clicks so an off-grid click is caught here rather than silently snapping.
-    gate = SNAP_FRACTION * _local_spacing_px(datum.image_points)
-    for name in ("origin", "x_axis", "y_axis"):
-        _snap(datum.image_points, spec.datum_clicks[name], gate, f"datum {name}")
-    wf = resolve_world_frame(datum.grid_indices, datum.image_points, spec.datum_clicks)
-    datum_global = _global_from_frame(datum.grid_indices, wf)
+    # 1. The datum view's indices must fit one planar homography.
     datum_rms, datum_H = _homography_fit(datum_global, datum.image_points, sp)
     if datum_H is None or datum_rms > tol_px:
         raise ValueError(
@@ -688,7 +687,7 @@ def resolve_global_grid(
                     f"to {got} but a correspondence requires {want}"
                 )
 
-    return global_index
+    return GlobalGrid(global_index, frame)
 
 
 def _is_spec_failure(exc: BaseException) -> bool:
@@ -705,16 +704,18 @@ def _is_spec_failure(exc: BaseException) -> bool:
 
 def resolve_global_grid_partial(
     detections_by_cam: dict,
-    spec: Optional[GlobalGridSpec] = None,
-    spacing_mm: Optional[float] = None,
+    spec: GlobalGridSpec,
+    board_params: BoardParams,
+    origin_mm: Optional[Sequence[float]] = None,
     tol_px: float = DEFAULT_CONSISTENCY_TOL_PX,
-) -> Tuple[Dict[ViewKey, np.ndarray], List[Tuple[int, int, str]]]:
+) -> Tuple[Dict[ViewKey, np.ndarray], List[Tuple[int, int, str]], Optional[WorldFrame]]:
     """Non-raising sibling of :func:`resolve_global_grid`: resolve every view that *can* be
     resolved from a (possibly half-built or partly-invalid) spec, and report why the rest could
     not — instead of failing the whole call on the first bad anchor.
 
-    Returns ``(global_index, unresolved)`` where ``unresolved`` is a list of
-    ``(camera, view, reason)``. ``resolve_global_grid`` stays the authority used by the solve
+    Returns ``(global_index, unresolved, frame)`` where ``unresolved`` is a list of
+    ``(camera, view, reason)`` and ``frame`` the world frame (None when the datum view
+    cannot give one). ``resolve_global_grid`` stays the authority used by the solve
     (``run_joint_from_spec``); this one drives the GUI live overlay while the user is still
     clicking, where a partial spec is the normal state and one mis-clicked camera must not blank
     the whole grid. Both share every geometric primitive (``_snap``/``_resolve_view``/
@@ -722,13 +723,6 @@ def resolve_global_grid_partial(
     cannot drift between them. Only *intentional* resolve failures (see :func:`_is_spec_failure`)
     are turned into reasons; an unexpected error is re-raised so bugs stay visible.
     """
-    if _classify_boards(detections_by_cam) == "charuco":
-        return global_grid_from_charuco(detections_by_cam), []
-    if spec is None:
-        raise ValueError(
-            "resolve_global_grid_partial: a GlobalGridSpec is required for dotboard"
-        )
-
     unresolved: List[Tuple[int, int, str]] = []
     datum_key = (spec.datum_camera, spec.datum_view)
 
@@ -736,34 +730,22 @@ def resolve_global_grid_partial(
     #    report it against the datum view and return an empty grid (the overlay shows the dots,
     #    the status shows "fix origin/+X/+Y").
     try:
-        datum = _detection(detections_by_cam, spec.datum_camera, spec.datum_view)
-        sp = float(spacing_mm if spacing_mm is not None else datum.spacing_mm)
-        gate = SNAP_FRACTION * _local_spacing_px(datum.image_points)
-        for name in ("origin", "x_axis", "y_axis"):
-            _snap(datum.image_points, spec.datum_clicks[name], gate, f"datum {name}")
-        wf = resolve_world_frame(
-            datum.grid_indices, datum.image_points, spec.datum_clicks
+        datum, frame, datum_global = _datum_frame(
+            detections_by_cam, spec, board_params, origin_mm
         )
-        datum_global = _global_from_frame(datum.grid_indices, wf)
+        if isinstance(board_params, CharucoParams):
+            return _charuco_grid(detections_by_cam, frame, board_params), [], frame
+        sp = float(datum.spacing_mm)
         datum_rms, datum_H = _homography_fit(datum_global, datum.image_points, sp)
         if datum_H is None or datum_rms > tol_px:
             raise ValueError(
                 f"global_grid: datum world frame does not fit a planar homography "
                 f"(RMS {datum_rms:.2f}px > {tol_px}px) — check the origin/+X/+Y clicks"
             )
-    except KeyError as exc:
-        # A missing datum click key (origin/x_axis/y_axis) — malformed spec, report terminally.
-        return {}, [
-            (
-                spec.datum_camera,
-                spec.datum_view,
-                f"global_grid: datum is missing a click ({exc})",
-            )
-        ]
     except ValueError as exc:
         if not _is_spec_failure(exc):
             raise
-        return {}, [(spec.datum_camera, spec.datum_view, str(exc))]
+        return {}, [(spec.datum_camera, spec.datum_view, str(exc))], None
 
     global_index: Dict[ViewKey, np.ndarray] = {datum_key: datum_global}
     prior_by_cam = {spec.datum_camera: _axis_screen_dirs(datum_H, datum_global, sp)}
@@ -919,15 +901,16 @@ def resolve_global_grid_partial(
                     changed = True
                     break
 
-    return global_index, unresolved
+    return global_index, unresolved, frame
 
 
 def first_view_orientation_candidates(
     detections_by_cam: dict,
     spec: GlobalGridSpec,
+    board_params: BoardParams,
     camera: int,
     view: int,
-    spacing_mm: Optional[float] = None,
+    origin_mm: Optional[Sequence[float]] = None,
     tol_px: float = DEFAULT_CONSISTENCY_TOL_PX,
 ) -> List[dict]:
     """The orientations a new camera's first-view anchor allows, for the confirm-on-overlay picker.
@@ -943,18 +926,16 @@ def first_view_orientation_candidates(
     has nothing to ask. Candidates are ordered by descending homography fit (best first), though
     for a true lattice fold the fits are equal and the order is immaterial.
 
-    ``spec`` is ``None`` on the ChArUco path (corner ids are absolute, so there is no click
-    anchor and no mirror ambiguity); a failed ChArUco frame then has no candidates to offer.
+    A ChArUco spec has no anchors (corner ids are absolute, so there is no mirror ambiguity),
+    so it has no candidates to offer.
     """
-    if spec is None:
-        return []
     anchor = next(
         (a for a in spec.anchors if a.camera == camera and a.view == view), None
     )
     if anchor is None:
         return []
-    resolved, _ = resolve_global_grid_partial(
-        detections_by_cam, spec, spacing_mm, tol_px
+    resolved, _, _ = resolve_global_grid_partial(
+        detections_by_cam, spec, board_params, origin_mm, tol_px
     )
     if (camera, view) in resolved:
         return []  # resolved unambiguously (single orientation, or a prior/hint settled it)
@@ -963,7 +944,7 @@ def first_view_orientation_candidates(
         det = _detection(detections_by_cam, camera, view)
     except ValueError:
         return []
-    sp = float(spacing_mm if spacing_mm is not None else det.spacing_mm)
+    sp = float(det.spacing_mm)
     det_gate = SNAP_FRACTION * _local_spacing_px(det.image_points)
 
     corr = []

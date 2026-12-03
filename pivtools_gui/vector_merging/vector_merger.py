@@ -22,6 +22,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
 from pivtools_core.config import get_config, reload_config
+from pivtools_core.coordinate_utils import image_order_meshgrid
 from pivtools_core.paths import get_data_paths
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
@@ -357,7 +358,8 @@ class VectorMerger:
             }
 
         Returns:
-            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged)
+            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged), laid out
+            like camera 1's image (``image_order_meshgrid``: row 0 = y_max).
 
         Raises:
             ValueError: If fewer than 2 cameras provided
@@ -392,9 +394,9 @@ class VectorMerger:
         # Create unified grid
         nx = int(np.round((x_max - x_min) / dx)) + 1
         ny = int(np.round((y_max - y_min) / dy)) + 1
-        x_grid = np.linspace(x_min, x_max, nx)
-        y_grid = np.linspace(y_min, y_max, ny)
-        xg, yg = np.meshgrid(x_grid, y_grid, indexing="xy")
+        xg, yg = image_order_meshgrid(
+            np.linspace(x_min, x_max, nx), np.linspace(y_min, y_max, ny)
+        )
 
         logger.debug(
             f"Unified grid: {nx} x {ny}, X:[{x_min:.2f}, {x_max:.2f}], Y:[{y_min:.2f}, {y_max:.2f}]"
@@ -731,14 +733,12 @@ class VectorMerger:
 
                 b_mask_merged = np.isnan(ux_merged) | np.isnan(uy_merged)
 
-                ux_merged_save = np.nan_to_num(ux_merged, nan=0.0)[::-1, :]
-                uy_merged_save = np.nan_to_num(uy_merged, nan=0.0)[::-1, :]
+                ux_merged_save = np.nan_to_num(ux_merged, nan=0.0)
+                uy_merged_save = np.nan_to_num(uy_merged, nan=0.0)
                 uz_merged_save = np.nan_to_num(
                     uz_merged if uz_merged is not None else np.zeros_like(ux_merged),
                     nan=0.0,
-                )[::-1, :]
-                b_mask_merged = b_mask_merged[::-1, :]
-                Y_merged = Y_merged[::-1, :]
+                )
 
                 merged_runs[run_num] = {
                     "ux": ux_merged_save,
@@ -767,9 +767,7 @@ class VectorMerger:
                             _, _, stress_merged, _, _ = (
                                 VectorMerger.merge_n_camera_fields(stress_camera_data)
                             )
-                            stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)[
-                                ::-1, :
-                            ]
+                            stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)
                             merged_runs[run_num][stress_name] = stress_merged_save
 
             if not merged_runs:
@@ -1088,13 +1086,6 @@ class VectorMerger:
                 nan=0.0,
             )
 
-            # Flip arrays vertically to match Cartesian coordinates (smallest y at bottom)
-            ux_merged_save = ux_merged_save[::-1, :]
-            uy_merged_save = uy_merged_save[::-1, :]
-            uz_merged_save = uz_merged_save[::-1, :]
-            b_mask_merged = b_mask_merged[::-1, :]
-            Y_merged = Y_merged[::-1, :]
-
             # Store with run_num as key to preserve run indices
             merged_runs[run_num] = {
                 "ux": ux_merged_save,
@@ -1128,7 +1119,6 @@ class VectorMerger:
                             stress_camera_data
                         )
                         stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)
-                        stress_merged_save = stress_merged_save[::-1, :]  # Flip
                         merged_runs[run_num][stress_name] = stress_merged_save
 
         return merged_runs

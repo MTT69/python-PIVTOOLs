@@ -66,7 +66,6 @@ from .camera_model import (
     fit_pose,
 )
 from .detection.base import DetectionResult
-from .record import WorldFrame
 
 log = logging.getLogger(__name__)
 
@@ -83,7 +82,7 @@ _CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 300, 1e-11)
 
 @dataclass
 class JointResult:
-    """Output of the joint solve, in one shared world frame."""
+    """Output of the joint solve, in the global grid's world frame (offset by ``origin_mm``)."""
 
     cameras: List[int]
     models: Dict[
@@ -93,7 +92,6 @@ class JointResult:
     view_poses: Dict[
         ViewKey, Tuple[np.ndarray, np.ndarray]
     ]  # (cam,view) -> rig_c o board_v
-    world_frame: WorldFrame
     spacing_mm: float
     board_release: str
     rms_px: float  # overall reprojection RMS
@@ -1470,7 +1468,6 @@ def run_joint(
     diversity = pose_diversity(board, pose_by_view, rows_of_view, view_rms_px)
 
     board_dict = {keys[i]: board[i].copy() for i in range(N)}
-    wf = WorldFrame(mode="global_grid", origin_mm=np.array([ox, oy], dtype=np.float64))
     # Cross-camera board agreement is EXACTLY 0: every camera references the one shared ``board``
     # object above, so there is no second board to disagree with (this is the DaVis 0.0000mm
     # property by construction, not a measured residual). It is surfaced so a consumer can assert
@@ -1480,7 +1477,6 @@ def run_joint(
         models=models,
         board=board_dict,
         view_poses=pose_by_view,
-        world_frame=wf,
         spacing_mm=float(spacing_mm),
         board_release=board_release,
         rms_px=float(rms_final),

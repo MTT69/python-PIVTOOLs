@@ -327,7 +327,7 @@ def test_the_cli_detect_labels_each_clicked_view_from_its_stored_record(
             ["needs_clicks", "needs_clicks", "ok"],
         ]
         # The pair's world-frame picks are read by the old picks reader, not under test.
-        monkeypatch.setattr(cli, "_stereo_picks", lambda *a: ({}, {}, None))
+        monkeypatch.setattr(cli, "_stereo_picks", lambda *a: (None, None))
         monkeypatch.setattr(cli, "StereoCalibrator", _Stereo)
         command = cli.detect_stereo_command
     else:

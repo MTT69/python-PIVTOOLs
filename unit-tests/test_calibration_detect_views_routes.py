@@ -76,6 +76,9 @@ def _tilt(frame: int, camera: int) -> float:
 class _FakeDetector:
     """Deterministic per view: the tilt is read from the frame + camera the image carries."""
 
+    board_type = "dotboard"
+    params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
+
     def detect(self, img):
         return _detection(_tilt(int(img[0, 0]), int(img[0, 1])))[0]
 

@@ -84,6 +84,7 @@ from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
+    GlobalGridSpec,
     first_view_orientation_candidates,
     resolve_global_grid_partial,
 )
@@ -778,26 +779,6 @@ def _png_response(img: np.ndarray):
     return Response(buf.tobytes(), mimetype="image/png")
 
 
-def _clicks_from(payload) -> Optional[dict]:
-    if not payload:
-        return None
-    return {
-        "origin": np.asarray(payload["origin"], dtype=float),
-        "x_axis": np.asarray(payload["x_axis"], dtype=float),
-        "y_axis": np.asarray(payload["y_axis"], dtype=float),
-    }
-
-
-def _origin_mm_from(payload) -> Optional[tuple]:
-    """World (X, Y) mm of the origin dot, carried inside the clicks payload."""
-    if not payload:
-        return None
-    om = payload.get("origin_mm")
-    if om is None:
-        return None
-    return (float(om[0]), float(om[1]))
-
-
 _PICK_ROLES = ("origin", "x_axis", "y_axis")
 
 
@@ -852,23 +833,20 @@ def _stereo_cameras_block(coords) -> Optional[dict]:
     return coords["cameras"]
 
 
-def _stereo_clicks(coords, camera: int) -> Optional[dict]:
-    """One camera's picks from a stereo ``coords`` blob, as ``_clicks_from`` returns them.
+def _stereo_camera_picks(coords, camera: int) -> Optional[dict]:
+    """One camera's picks from a stereo ``coords`` blob with the pair's ``origin_mm``.
 
-    None when the blob is empty or holds no picks for ``camera``.
+    Shaped as a mono sidecar's coords (``{origin, x_axis, y_axis, origin_mm}`` pixels),
+    for ``world_frame.clicks_from_picks``. None when the blob is empty or holds no picks
+    for ``camera``.
     """
     cams = _stereo_cameras_block(coords)
     if cams is None:
         return None
-    return _clicks_from(cams.get(str(int(camera))))
-
-
-def _stereo_origin_mm(coords) -> Optional[tuple]:
-    """The shared frame's world ``origin_mm`` of a stereo ``coords`` blob (None if unset)."""
-    if _stereo_cameras_block(coords) is None:
+    picks = cams.get(str(int(camera)))
+    if not picks:
         return None
-    om = coords.get("origin_mm")
-    return None if om is None else (float(om[0]), float(om[1]))
+    return {**picks, "origin_mm": coords.get("origin_mm")}
 
 
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
@@ -1090,11 +1068,8 @@ def _scale_factor_summary(
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
         "dt": float(dt) if dt is not None else None,
-        "col_sign": int(sf.col_sign),
-        "row_sign": int(sf.row_sign),
-        "swap_axes": int(sf.swap_axes),
-        "x_dir": "right" if sf.col_sign >= 0 else "left",
-        "y_dir": "up" if sf.row_sign < 0 else "down",
+        "x_dir": sf.x_dir,
+        "y_dir": sf.y_dir,
     }
     if frame_idx is not None:
         out["frame_idx"] = int(frame_idx)
@@ -1751,6 +1726,8 @@ def restore_detections():
 def snap_fiducial():
     """Snap a click to the nearest dot of a camera's datum view.
 
+    A click more than half the dot spacing from every detected dot is refused (400).
+
     ``click_x``/``click_y`` are required. The camera, source, board and datum frame resolve
     exactly as in ``detect_datum`` (request, else settings rig / calibration pointer), and
     the cached datum detection must have been made for that same key -- a detection of
@@ -1798,7 +1775,10 @@ def snap_fiducial():
                 "reason": det.reason,
             }
         )
-    idx = WF._snap(det.image_points, (cx, cy))
+    try:
+        idx = WF.snap_index(det, (cx, cy), "clicked")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
     return jsonify(
@@ -2118,11 +2098,14 @@ def _generate_mono_camera(
             side.clicks.get(camera, {}) if side else {},
         )
     )
+    frame_clicks, frame_origin_mm = WF.clicks_from_picks(
+        dets[datum_index], clicks_payload
+    )
     record = calr.run_mono(
         imgs,
         camera=camera,
-        clicks=_clicks_from(clicks_payload),
-        origin_mm=_origin_mm_from(clicks_payload),
+        clicks=frame_clicks,
+        origin_mm=frame_origin_mm,
         datum_index=datum_index,
         spacing_mm=spacing,
         image_size=cached_size,
@@ -2184,17 +2167,6 @@ def _generate_mono_camera(
     return resp
 
 
-def _stereo_dotboard_missing_picks(cam1: int, cam2: int, missing: List[int]) -> str:
-    """Refusal text for a stereo dotboard generate without picks on every camera."""
-    which = " and ".join(str(c) for c in missing)
-    noun = "camera" if len(missing) == 1 else "cameras"
-    return (
-        f"stereo dotboard needs world-frame picks on {noun} {which}: dotboard grid indices "
-        f"are re-zeroed per view, so camera {cam2}'s origin/+X/+Y must mark the same "
-        f"physical dots as camera {cam1}'s"
-    )
-
-
 @calibration_bp.route("/calibration/generate_model", methods=["POST"])
 def generate_model():
     """Run the full calibration (mono or stereo), save it + proof figures into the source.
@@ -2202,10 +2174,10 @@ def generate_model():
     Mono: one ``camera`` (else the rig camera); the GUI solves several cameras with one
     request each.
 
-    Stereo: ``clicks`` (camera 1, carries ``origin_mm``) and ``clicks2`` (camera 2). A
-    dotboard pair needs both (grid indices are re-zeroed per view) and is refused with a
-    400 naming the camera without picks; ChArUco needs at most camera 1's. Without picks in
-    the request the sidecar's per-camera picks are used.
+    Stereo: ``clicks`` (camera 1's world-frame picks, carrying ``origin_mm``) set the
+    world frame; camera 2's features are placed in it by their board labels. ``clicks2``
+    (camera 2's picks) are stored for the GUI to restore. Without picks in the request
+    the sidecar's are used.
     """
     data = request.get_json() or {}
     try:
@@ -2261,24 +2233,6 @@ def generate_model():
                 cam1, cam2, data.get("clicks"), data.get("clicks2")
             )
             coords = request_coords if request_coords is not None else used_coords
-            clicks1 = _stereo_clicks(coords, cam1)
-            clicks2 = _stereo_clicks(coords, cam2)
-            if board == "dotboard":
-                missing = [
-                    c for c, k in ((cam1, clicks1), (cam2, clicks2)) if k is None
-                ]
-                if missing:
-                    return (
-                        jsonify(
-                            {
-                                "success": False,
-                                "error": _stereo_dotboard_missing_picks(
-                                    cam1, cam2, missing
-                                ),
-                            }
-                        ),
-                        400,
-                    )
             imgs1 = _load_views(cam1, frame_total, source_idx, image_format, image_type)
             imgs2 = _load_views(cam2, frame_total, source_idx, image_format, image_type)
             fig_dir = (model_dir.parent / "figures") if make_figs else None
@@ -2326,14 +2280,16 @@ def generate_model():
                 board_type=board,
                 **_fit_knobs(source_idx, frame_total),
             )
+            frame_clicks, frame_origin_mm = WF.clicks_from_picks(
+                det1[datum_index], _stereo_camera_picks(coords, cam1)
+            )
             record = sc.run_stereo(
                 imgs1,
                 imgs2,
                 cam1=cam1,
                 cam2=cam2,
-                clicks=clicks1,
-                clicks2=clicks2,
-                origin_mm=_stereo_origin_mm(coords),
+                clicks=frame_clicks,
+                origin_mm=frame_origin_mm,
                 datum_index=datum_index,
                 spacing_mm=spacing,
                 figure_dir=fig_dir,
@@ -2453,7 +2409,6 @@ def scale_factor_generate():
             raise ValueError("origin_px must be [x, y] pixels — click the origin first")
         x_dir = str(data.get("x_dir", "right"))
         y_dir = str(data.get("y_dir", "up"))
-        swap = bool(data.get("swap_axes", False))
         frame_idx = int(data.get("frame_idx", 1))
         origin_mm_raw = data.get("origin_mm")
         if origin_mm_raw is not None and len(origin_mm_raw) != 2:
@@ -2485,7 +2440,6 @@ def scale_factor_generate():
             dt=dt,
             x_dir=x_dir,
             y_dir=y_dir,
-            swap_axes=swap,
             frame_idx=frame_idx,
             origin_mm=origin_mm,
         )
@@ -2501,9 +2455,8 @@ def scale_factor_generate():
                 fig_dir,
                 image=image,
                 origin_px=record.world_frame.origin_px,
-                col_sign=sf.col_sign,
-                row_sign=sf.row_sign,
-                swap_axes=bool(sf.swap_axes),
+                x_dir=sf.x_dir,
+                y_dir=sf.y_dir,
                 mm_per_pixel=sf.mm_per_pixel,
                 dt=dt,
                 origin_mm=origin_mm,
@@ -3878,12 +3831,14 @@ def joint_resolve_grid():
     unresolved = []
     errors = []
     try:
-        spec = _joint_spec(get, gg, board)
+        spec = _joint_spec(get, gg, board) or GlobalGridSpec(
+            datum_camera=datum_camera, datum_view=datum_view, datum_clicks=None
+        )
         # Partial (non-raising) resolve: a half-built dotboard spec resolves the datum + linked
         # views and reports a per-view reason for the rest, so the overlay fills in as the user
         # clicks instead of blanking on the first unresolved view. ChArUco resolves every view.
-        resolved, unresolved = resolve_global_grid_partial(
-            detections, spec, spacing_mm=spacing
+        resolved, unresolved, _ = resolve_global_grid_partial(
+            detections, spec, params, _joint_origin_mm(board, gg)
         )
     except ValueError as exc:
         errors.append(
@@ -3918,7 +3873,7 @@ def joint_resolve_grid():
                     []
                     if gi is not None
                     else first_view_orientation_candidates(
-                        detections, spec, cam, v, spacing_mm=spacing
+                        detections, spec, params, cam, v, _joint_origin_mm(board, gg)
                     )
                 )
                 if not errors

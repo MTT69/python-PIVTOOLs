@@ -71,6 +71,7 @@ def _pinhole() -> CameraModel:
 
 def _mono_record(vd) -> rec.MonoRecord:
     return rec.MonoRecord(
+        world_frame=rec.WorldFrame(mode="image"),
         camera=1,
         board_type="dotboard",
         camera_model=_pinhole(),
@@ -93,6 +94,7 @@ def test_stereo_record_nested_single_view_outcomes_roundtrip(tmp_path):
     vd1 = view_diagnostics_summary([_detection()])
     vd2 = view_diagnostics_summary([_detection("needs_clicks", CLICK_REASON)])
     record = rec.StereoRecord(
+        world_frame=rec.WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type="dotboard",

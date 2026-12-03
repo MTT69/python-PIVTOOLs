@@ -22,6 +22,12 @@ from pathlib import Path
 import cv2
 import numpy as np
 import pytest
+from fixtures.frames import (
+    ParamsOnlyDetector,
+    custom_dot_params,
+    drawing_points,
+    front_labels,
+)
 
 from pivtools_cli.generate_synthetic_charuco import generate_charuco_dataset
 from pivtools_cli.generate_synthetic_stereo import (
@@ -163,89 +169,31 @@ def test_distortion_recovery_exact():
     assert np.allclose(dist[:4], dist_true[:4], atol=1e-3)
 
 
-def test_world_frame_orthogonal(charuco_planar):
-    imgs, _ = charuco_planar
-    det = CharucoBoardDetector(CHARUCO)
-    d0 = det.detect(imgs[0])
-    ids = d0.point_ids.tolist()
-    cols = CHARUCO.interior_cols
-
-    def px(cid):
-        return d0.image_points[ids.index(cid)]
-
-    clicks = {"origin": px(0), "x_axis": px(1), "y_axis": px(cols)}
-    wf = WF.resolve_world_frame(d0.grid_indices, d0.image_points, clicks)
-    w = WF.apply_world_frame(d0.grid_indices, CHARUCO.square_size_mm, wf)
-    w_o, w_x, w_y = w[ids.index(0)], w[ids.index(1)], w[ids.index(cols)]
-    assert np.allclose(w_o[:2], [0, 0], atol=1e-6)
-    assert np.dot(w_x[:2] - w_o[:2], w_y[:2] - w_o[:2]) == pytest.approx(0.0, abs=1e-6)
-    assert w_x[0] > 0 and abs(w_x[1]) < 1e-6
-    assert w_y[1] > 0 and abs(w_y[0]) < 1e-6
-
-
-@pytest.mark.parametrize(
-    "x_gi, y_gi, swap, sx, sy",
-    [
-        ((1, 0), (0, 1), False, 1, 1),
-        ((-1, 0), (0, 1), False, -1, 1),
-        ((1, 0), (0, -1), False, 1, -1),
-        ((-1, 0), (0, -1), False, -1, -1),
-        ((0, 1), (1, 0), True, 1, 1),
-        ((0, -1), (1, 0), True, -1, 1),
-        ((0, 1), (-1, 0), True, 1, -1),
-        ((0, -2), (-3, 0), True, -1, -1),
-    ],
-)
-def test_world_frame_every_sign_and_swap(x_gi, y_gi, swap, sx, sy):
-    """Every click direction resolves to the documented sign/swap and maps the +X dot
-    to +x, the +Y dot to +y (until 2026-08-26 only the (+,+, no swap) case was tested).
-    """
-    wf = WF.resolve_world_frame_from_grid(
-        (3, 3), (3 + x_gi[0], 3 + x_gi[1]), (3 + y_gi[0], 3 + y_gi[1])
-    )
-    assert (wf.swap_axes, wf.col_sign, wf.row_sign) == (swap, sx, sy)
-    gi = np.array([[3, 3], [3 + x_gi[0], 3 + x_gi[1]], [3 + y_gi[0], 3 + y_gi[1]]])
-    w = WF.apply_world_frame(gi, 10.0, wf)
-    assert np.allclose(w[0, :2], 0.0)
-    assert w[1, 0] > 0 and abs(w[1, 1]) < 1e-9
-    assert w[2, 1] > 0 and abs(w[2, 0]) < 1e-9
-
-
-@pytest.mark.parametrize(
-    "x_gi, y_gi, match",
-    [
-        ((3, 3), (3, 4), "snapped to the origin"),
-        ((4, 3), (3, 3), "snapped to the origin"),
-        ((5, 5), (3, 4), "diagonal"),
-        ((5, 3), (6, 3), "along the \\+X axis"),
-    ],
-)
-def test_world_frame_rejects_undecidable_clicks(x_gi, y_gi, match):
-    """A tied, zero, or collinear click raises instead of resolving to +1 / column."""
-    with pytest.raises(ValueError, match=match):
-        WF.resolve_world_frame_from_grid((3, 3), x_gi, y_gi)
-
-
 def test_charuco_y_not_inverted(charuco_planar):
-    """Regression: calibration output must be physics-correct in Y (no inversion)."""
+    """Regression: calibrated Y increases up the image (no inversion).
+
+    Of two corners one board row apart, the one higher in the image back-projects to the
+    larger world Y, and the solved camera sits on the +Z side of the board.
+    """
     imgs, _ = charuco_planar
     det = CharucoBoardDetector(CHARUCO)
     rec = Calibrator(det, "charuco").run_mono(
         imgs, camera=1, spacing_mm=CHARUCO.square_size_mm
     )
     d0 = det.detect(imgs[0])
-    ids = d0.point_ids.tolist()
-    cols = CHARUCO.interior_cols
-    w = WF.apply_world_frame(d0.grid_indices, CHARUCO.square_size_mm, rec.world_frame)
+    w = WF.world_points(rec.world_frame, d0, CHARUCO)
     R, t = fit_pose(
         w, d0.image_points, rec.camera_model.K, rec.camera_model.dist, planar=True
     )
     cam = CameraModel(
         rec.camera_model.K, rec.camera_model.dist, R, t, rec.camera_model.image_size
     )
-    # A feature one row in +Y must back-project to world Y > 0.
-    wb = cam.back_project_to_plane(d0.image_points[ids.index(cols)][None, :])[0]
-    assert wb[1] > 0
+    ids = d0.point_ids.tolist()
+    a, b = ids.index(0), ids.index(CHARUCO.interior_cols)
+    upper, lower = (a, b) if d0.image_points[a, 1] < d0.image_points[b, 1] else (b, a)
+    wb = cam.back_project_to_plane(d0.image_points[[upper, lower]])
+    assert wb[0, 1] > wb[1, 1]
+    assert float((-R.T @ t).ravel()[2]) > 0
 
 
 def test_charuco_stereo_recovery(stereo_render):
@@ -310,28 +258,22 @@ def test_stereo_origin_mm_reaches_cam2(stereo_render):
 
 _DOT_COLS, _DOT_ROWS = 14, 10
 _DOT_SPACING_MM = 6.0
-# Camera 2 misses the board's first columns: its grid walk starts there, so its indices
-# are re-zeroed, as a detector that labels each view by its own grid walk numbers them.
+# Camera 2 misses the board's first columns.
 _CAM2_CLIP_COLS = 3
-# The physical dots both cameras pick as origin / +X / +Y (full-board col, row).
-_PICK_DOTS = {"origin": (5, 2), "x_axis": (9, 2), "y_axis": (5, 6)}
-
-
-class _NoDetect:
-    """Detector stand-in: the test hands run_stereo its detections, so nothing detects."""
-
-    def detect(self, img):  # pragma: no cover - must never be called
-        raise AssertionError("run_stereo was handed detections; it must not re-detect")
+# The dots camera 1 picks as origin / +X / +Y (col, row); rows grow down the board, so +Y
+# is the lower row number.
+_PICK_DOTS = {"origin": (5, 6), "x_axis": (9, 6), "y_axis": (5, 2)}
 
 
 def _clipped_dotboard_pair(n_views: int = 6):
     """Synthetic dotboard detections for a stereo pair whose camera 2 is clipped.
 
     Exact projections (no image rendering, so no aliasing): cam1 sees every dot, cam2
-    sees columns >= ``_CAM2_CLIP_COLS`` with its grid indices re-zeroed, as a real
-    clipped detection would report them. Returns per-camera DetectionResult lists, the
-    image size, the ground-truth (R_stereo, T_stereo mm), and the full-board pixel
-    position of every dot in each camera's datum view (view 0).
+    sees columns >= ``_CAM2_CLIP_COLS``, each dot carrying its drawing label as the dot
+    detector reports it (fixed by the board's fiducials or the user's detection clicks).
+    Returns per-camera DetectionResult lists, the image size, the ground-truth
+    (R_stereo, T_stereo mm), and the full-board pixel position of every dot in each
+    camera's datum view (view 0).
     """
     from pivtools_gui.calibration.detection.base import DetectionResult
 
@@ -351,7 +293,7 @@ def _clipped_dotboard_pair(n_views: int = 6):
     poses2 = compose_stereo_poses(poses1, Rs, Ts)
 
     keep2 = gi_full[:, 0] >= _CAM2_CLIP_COLS
-    gi_clip = gi_full[keep2] - np.array([_CAM2_CLIP_COLS, 0])
+    gi_clip = gi_full[keep2]
     det1, det2, datum_px = [], [], {}
     for v, ((rv1, tv1), (rv2, tv2)) in enumerate(zip(poses1, poses2, strict=True)):
         p1, _ = cv2.projectPoints(obj_m, rv1, tv1, K, np.zeros(5))
@@ -359,30 +301,20 @@ def _clipped_dotboard_pair(n_views: int = 6):
         p1, p2 = p1.reshape(-1, 2), p2.reshape(-1, 2)
         assert (p1 > 0).all() and (p1[:, 0] < W).all() and (p1[:, 1] < H).all()
         assert (p2 > 0).all() and (p2[:, 0] < W).all() and (p2[:, 1] < H).all()
-        det1.append(
-            DetectionResult(
-                success=True,
-                board_type="dotboard",
-                image_points=p1,
-                board_local_points=np.column_stack(
-                    [gi_full * _DOT_SPACING_MM, np.zeros(len(gi_full))]
-                ),
-                grid_indices=gi_full,
-                spacing_mm=_DOT_SPACING_MM,
+        for dets, px, gi in ((det1, p1, gi_full), (det2, p2[keep2], gi_clip)):
+            lattice, level = front_labels(len(gi))
+            dets.append(
+                DetectionResult(
+                    success=True,
+                    board_type="dotboard",
+                    image_points=px,
+                    board_local_points=drawing_points(gi, _DOT_SPACING_MM),
+                    grid_indices=gi,
+                    spacing_mm=_DOT_SPACING_MM,
+                    lattice=lattice,
+                    level=level,
+                )
             )
-        )
-        det2.append(
-            DetectionResult(
-                success=True,
-                board_type="dotboard",
-                image_points=p2[keep2],
-                board_local_points=np.column_stack(
-                    [gi_clip * _DOT_SPACING_MM, np.zeros(len(gi_clip))]
-                ),
-                grid_indices=gi_clip,
-                spacing_mm=_DOT_SPACING_MM,
-            )
-        )
         if v == 0:
             datum_px = {1: p1, 2: p2}
     return det1, det2, (W, H), (Rs, Ts.reshape(3) * 1000.0), gi_full, datum_px
@@ -397,43 +329,29 @@ def _picks(gi_full, px):
     return out
 
 
-def test_stereo_dotboard_clipped_cam2_requires_clicks2():
-    """A clipped camera 2 re-zeroes its dot indices, so camera 1's frame cannot label it.
+def test_stereo_dotboard_clipped_cam2_is_placed_by_its_labels():
+    """Camera 2 sees part of the board; camera 1's clicked frame places it by its labels.
 
-    Without ``clicks2`` the solve must refuse naming camera 2 (until 2026-10-19 it silently
-    reused camera 1's frame and corresponded dots ``_CAM2_CLIP_COLS`` columns apart). With
-    picks on the same physical dots in both cameras the pair recovers the rig exactly.
+    Camera 1's clicks set the world frame; camera 2's dots carry the board's own labels,
+    so the shared dots correspond without camera 2 clicks and the pair recovers the rig.
     """
     det1, det2, (W, H), (R_gt, T_gt_mm), gi_full, datum_px = _clipped_dotboard_pair()
     imgs = [np.zeros((H, W), np.uint8)] * len(det1)
-    sc = StereoCalibrator(_NoDetect(), "dotboard")
-    clicks1 = _picks(gi_full, datum_px[1])
-
-    with pytest.raises(ValueError, match="camera 2"):
-        sc.run_stereo(
-            imgs,
-            imgs,
-            1,
-            2,
-            clicks=clicks1,
-            spacing_mm=_DOT_SPACING_MM,
-            det1=det1,
-            det2=det2,
-        )
-
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)), "dotboard"
+    )
     rec = sc.run_stereo(
         imgs,
         imgs,
         1,
         2,
-        clicks=clicks1,
-        clicks2=_picks(gi_full, datum_px[2]),
+        clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
         spacing_mm=_DOT_SPACING_MM,
         det1=det1,
         det2=det2,
     )
-    # Exact projections: correctly labelled dots correspond to ~0.005 px. Mislabelled
-    # dots (3 columns apart) would sit tens of pixels off.
+    # Exact projections: correctly labelled dots correspond to ~0.005 px. Dots
+    # corresponded 3 columns apart would sit tens of pixels off.
     assert rec.board_meta["stereo_rms_px"] < 0.05
     assert rec.board_meta["n_stereo_views"] == len(det1)
     ang = np.degrees(
@@ -449,10 +367,13 @@ def test_stereo_correspondence_refuses_unequal_view_counts():
     """Views pair by index; a shorter camera-2 list must raise, not truncate (zip)."""
     from pivtools_gui.calibration.stereo_model import _stereo_correspondence
 
-    det1, det2, *_ = _clipped_dotboard_pair(n_views=4)
-    wf = WF.resolve_world_frame(det1[0].grid_indices, det1[0].image_points, None)
+    det1, det2, _, _, gi_full, datum_px = _clipped_dotboard_pair(n_views=4)
+    params = custom_dot_params(_DOT_SPACING_MM)
+    wf = WF.resolve_frame(
+        det1[0], params, WF.label_clicks(det1[0], _picks(gi_full, datum_px[1]))
+    )
     with pytest.raises(ValueError, match="4 views and camera 2 has 3"):
-        _stereo_correspondence(det1, det2[:3], wf, wf, _DOT_SPACING_MM)
+        _stereo_correspondence(det1, det2[:3], wf, params)
 
 
 # ---------------------------------------------------------------------------
@@ -467,7 +388,7 @@ def test_3c_reconstruction(stereo_render):
         imgs1, imgs2, 1, 2, clicks=None, spacing_mm=CHARUCO.square_size_mm
     )
     d1 = det.detect(imgs1[0])
-    wp = WF.apply_world_frame(d1.grid_indices, CHARUCO.square_size_mm, rec.world_frame)
+    wp = WF.world_points(rec.world_frame, d1, CHARUCO)
     s = (wp[:, 1] - wp[:, 1].min()) / (np.ptp(wp[:, 1]) + 1e-9)
     vel = np.column_stack([0.2 + 0.6 * s, 0.1 + 0.8 * s, -0.1 + 0.5 * s])
     m1, m2 = rec.model1, rec.model2
@@ -480,6 +401,30 @@ def test_3c_reconstruction(stereo_render):
     assert np.nanmax(np.abs(vr - vel)) < 0.02
 
 
+def test_stereo_w_is_positive_toward_camera_1(stereo_render):
+    """+Z points toward camera 1, so motion toward camera 1 reconstructs to W > 0.
+
+    Each datum corner moves 0.3 mm straight at camera 1's centre; the reconstructed W is
+    positive and equals that motion's world z component.
+    """
+    imgs1, imgs2 = stereo_render["charuco"]
+    det = CharucoBoardDetector(CHARUCO)
+    rec = StereoCalibrator(det, "charuco").run_stereo(
+        imgs1, imgs2, 1, 2, clicks=None, spacing_mm=CHARUCO.square_size_mm
+    )
+    m1, m2 = rec.model1, rec.model2
+    centre1 = (-m1.R.T @ m1.t).ravel()
+    assert centre1[2] > 0
+    wp = WF.world_points(rec.world_frame, det.detect(imgs1[0]), CHARUCO)
+    toward = centre1 - wp
+    vel = 0.3 * toward / np.linalg.norm(toward, axis=1, keepdims=True)
+    d1px = m1.project(wp + vel) - m1.project(wp)
+    d2px = m2.project(wp + vel) - m2.project(wp)
+    vr = reconstruct_3c_at_points(m1, m2, wp, d1px, d2px)
+    assert np.all(vr[:, 2] > 0)
+    np.testing.assert_allclose(vr[:, 2], vel[:, 2], atol=0.01)
+
+
 def test_apply_mono_fileio(tmp_path):
     """Round-trip the production coordinates.mat + B*.mat apply path; no Y flip."""
     import scipy.io
@@ -489,7 +434,10 @@ def test_apply_mono_fileio(tmp_path):
         K, np.zeros(5), np.eye(3), np.array([[-50.0], [-40.0], [1000.0]]), (1600, 1200)
     )
     rec = REC.MonoRecord(
-        camera=1, board_type="dotboard", camera_model=cam, world_frame=REC.WorldFrame()
+        camera=1,
+        board_type="dotboard",
+        camera_model=cam,
+        world_frame=REC.WorldFrame(mode="image"),
     )
     X, Y = np.meshgrid(np.linspace(200, 1400, 20) + 1, np.linspace(150, 1050, 16) + 1)
     ud, od = tmp_path / "u", tmp_path / "c"
@@ -525,7 +473,10 @@ def test_apply_mono_skips_diagnostic_mats(tmp_path):
         K, np.zeros(5), np.eye(3), np.array([[-50.0], [-40.0], [1000.0]]), (1600, 1200)
     )
     rec = REC.MonoRecord(
-        camera=1, board_type="dotboard", camera_model=cam, world_frame=REC.WorldFrame()
+        camera=1,
+        board_type="dotboard",
+        camera_model=cam,
+        world_frame=REC.WorldFrame(mode="image"),
     )
     X, Y = np.meshgrid(np.linspace(200, 1400, 20) + 1, np.linspace(150, 1050, 16) + 1)
     ud, od = tmp_path / "u", tmp_path / "c"
@@ -580,7 +531,10 @@ def test_apply_mono_parallel_pool(tmp_path, monkeypatch):
         K, np.zeros(5), np.eye(3), np.array([[-50.0], [-40.0], [1000.0]]), (1600, 1200)
     )
     rec = REC.MonoRecord(
-        camera=1, board_type="dotboard", camera_model=cam, world_frame=REC.WorldFrame()
+        camera=1,
+        board_type="dotboard",
+        camera_model=cam,
+        world_frame=REC.WorldFrame(mode="image"),
     )
     X, Y = np.meshgrid(np.linspace(200, 1400, 20) + 1, np.linspace(150, 1050, 16) + 1)
     ud, od = tmp_path / "u", tmp_path / "c"
@@ -627,7 +581,10 @@ def test_apply_mono_worker_failure_raises(tmp_path, monkeypatch):
         K, np.zeros(5), np.eye(3), np.array([[-50.0], [-40.0], [1000.0]]), (1600, 1200)
     )
     rec = REC.MonoRecord(
-        camera=1, board_type="dotboard", camera_model=cam, world_frame=REC.WorldFrame()
+        camera=1,
+        board_type="dotboard",
+        camera_model=cam,
+        world_frame=REC.WorldFrame(mode="image"),
     )
     X, Y = np.meshgrid(np.linspace(200, 1400, 20) + 1, np.linspace(150, 1050, 16) + 1)
     ud, od = tmp_path / "u", tmp_path / "c"
@@ -666,7 +623,7 @@ def test_reconstruct_stereo_run_parallel(stereo_render, tmp_path, monkeypatch):
     )
     # Pixel coordinate grids: project one world-mm grid on the sheet through each model.
     d1 = det.detect(imgs1[0])
-    wp = WF.apply_world_frame(d1.grid_indices, CHARUCO.square_size_mm, rec.world_frame)
+    wp = WF.world_points(rec.world_frame, d1, CHARUCO)
     gx = np.linspace(wp[:, 0].min(), wp[:, 0].max(), 12)
     gy = np.linspace(wp[:, 1].min(), wp[:, 1].max(), 10)
     Xw, Yw = np.meshgrid(gx, gy)
@@ -774,15 +731,16 @@ def test_record_save_load_roundtrip(tmp_path):
         np.array([[1.0], [2.0], [900.0]]),
         (800, 600),
     )
+    # A quarter turn: board +x -> world +Y, board +y -> world -X.
+    rotation = np.array([[0.0, -1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, 1.0]])
     wf = REC.WorldFrame(
         mode="clicks",
+        rotation=rotation,
+        origin_board_mm=np.array([60.0, -90.0, 0.0]),
+        origin_mm=np.array([5.0, -3.0]),
         origin_px=np.array([1.0, 2.0]),
         x_axis_px=np.array([3.0, 4.0]),
         y_axis_px=np.array([5.0, 6.0]),
-        swap_axes=True,
-        col_sign=-1,
-        row_sign=1,
-        origin_grid=np.array([2.0, 3.0]),
     )
     rec = REC.MonoRecord(
         camera=2,
@@ -796,8 +754,11 @@ def test_record_save_load_roundtrip(tmp_path):
     r2 = REC.load_mono(p)
     assert np.allclose(r2.camera_model.K, cam.K)
     assert np.allclose(r2.camera_model.dist, cam.dist)
-    assert r2.world_frame.swap_axes and r2.world_frame.col_sign == -1
-    assert np.allclose(r2.world_frame.origin_grid, [2.0, 3.0])
+    assert r2.world_frame.mode == "clicks"
+    np.testing.assert_array_equal(r2.world_frame.rotation, rotation)
+    np.testing.assert_array_equal(r2.world_frame.origin_board_mm, [60.0, -90.0, 0.0])
+    np.testing.assert_array_equal(r2.world_frame.origin_mm, [5.0, -3.0])
+    np.testing.assert_array_equal(r2.world_frame.y_axis_px, [5.0, 6.0])
     assert r2.board_meta["spacing_mm"] == pytest.approx(30.0)
 
 
@@ -807,37 +768,34 @@ def test_stereo_correspondence_matches_and_empties():
     pair)."""
     from pivtools_gui.calibration.detection.base import DetectionResult
     from pivtools_gui.calibration.stereo_model import _stereo_correspondence
-    from pivtools_gui.calibration.world_frame import resolve_world_frame_from_grid
 
-    wf = resolve_world_frame_from_grid([0, 0], [1, 0], [0, 1])
+    params = custom_dot_params(1.0)
+    wf = REC.WorldFrame(mode="clicks")
 
     def det(grid):
         gi = np.asarray(grid, dtype=np.int64)
+        lattice, level = front_labels(len(gi))
         return DetectionResult(
             success=True,
             board_type="dotboard",
             image_points=gi.astype(np.float64) * 10.0,
-            board_local_points=np.column_stack(
-                [gi.astype(np.float64), np.zeros(len(gi))]
-            ),
+            board_local_points=drawing_points(gi, 1.0),
             grid_indices=gi,
-            point_ids=None,
-            board_to_pixel=None,
             spacing_mm=1.0,
-            synthetic_mask=None,
-            diagnostics={},
+            lattice=lattice,
+            level=level,
         )
 
     shared = [
         [c, r] for r in range(3) for c in range(3)
     ]  # 9 shared dots (> MIN_SHARED_POINTS)
-    obj, i1, i2 = _stereo_correspondence([det(shared)], [det(shared)], wf, wf, 1.0)
+    obj, i1, i2 = _stereo_correspondence([det(shared)], [det(shared)], wf, params)
     assert len(obj) == 1 and obj[0].shape == (9, 3)
     assert i1[0].shape == (9, 2) and i2[0].shape == (9, 2)
 
     # cam2 sees a board shifted far away -> no shared world coordinates -> empty.
     disjoint = [[c + 100, r + 100] for r in range(3) for c in range(3)]
-    obj2, _, _ = _stereo_correspondence([det(shared)], [det(disjoint)], wf, wf, 1.0)
+    obj2, _, _ = _stereo_correspondence([det(shared)], [det(disjoint)], wf, params)
     assert obj2 == []
 
 

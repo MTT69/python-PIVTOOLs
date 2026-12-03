@@ -6,9 +6,14 @@ board imaged at several poses, and each view's grid indices RELABELLED by an arb
 signed permutation + offset (what a per-view BFS produces). The resolver must invert all
 that and recover the one true global index for every dot in every (camera, view).
 
+The datum view carries the board's own labels (as the dot detector reports them); its
+origin / +X / +Y clicks set the world frame, +Y up the board, so a dot's global index is
+its world (X, Y) in pitches: (col, ORIGIN_ROW - row) with the origin clicked on the bottom
+row.
+
 Covers: the datum 3-click frame, within-camera 1-click anchors resolved by the same-camera
 orientation prior, cross-camera links via >=2 overlap correspondences, the consistency
-guard (inconsistent clicks raise, not mislabel), and the ChArUco short-circuit.
+guard (inconsistent clicks raise, not mislabel), and ChArUco's corner ids.
 """
 
 from __future__ import annotations
@@ -16,8 +21,10 @@ from __future__ import annotations
 import cv2
 import numpy as np
 import pytest
+from fixtures.frames import custom_dot_params, drawing_points, front_labels
 
 from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.charuco import CharucoParams
 from pivtools_gui.calibration.global_grid import (
     _ORIENTATIONS,
     Anchor,
@@ -40,6 +47,17 @@ _CAM_POSES = {
 _CAM_WINDOWS = {1: range(7), 2: range(4, 10), 3: range(7, 12)}
 _ROWS = range(9)
 _N_VIEWS = 4
+# The datum's origin is clicked on the bottom row of the board (rows grow down it).
+ORIGIN_ROW = max(_ROWS)
+PARAMS = custom_dot_params(SPACING)
+# The datum view keeps the board's own labels: identity orientation, no offset.
+_IDENTITY = (False, 1, 1)
+
+
+def _global(gidx: np.ndarray) -> np.ndarray:
+    """Global index of board dots (col, row): world (X, Y) in pitches from the origin."""
+    g = np.asarray(gidx, dtype=np.int64)
+    return np.column_stack([g[:, 0], ORIGIN_ROW - g[:, 1]])
 
 
 def _orient_map(gidx: np.ndarray, orient, offset) -> np.ndarray:
@@ -93,21 +111,23 @@ def _make_dataset(seed: int = 0):
 
             orient = _ORIENTATIONS[int(rng.integers(len(_ORIENTATIONS)))]
             offset = (int(rng.integers(-5, 5)), int(rng.integers(-5, 5)))
+            if (cam, v) == (1, 0):
+                orient, offset = _IDENTITY, (0, 0)
             local = _orient_map(gidx, orient, offset)
-            local_mm = np.column_stack(
-                [local[:, 0] * SPACING, local[:, 1] * SPACING, np.zeros(len(local))]
-            )
+            lattice, level = front_labels(len(local))
             detections[cam].append(
                 DetectionResult(
                     success=True,
                     board_type="dotboard",
                     image_points=px,
-                    board_local_points=local_mm,
+                    board_local_points=drawing_points(local, SPACING),
                     grid_indices=local,
                     spacing_mm=SPACING,
+                    lattice=lattice,
+                    level=level,
                 )
             )
-            truth[(cam, v)] = gidx
+            truth[(cam, v)] = _global(gidx)
             pixel_of[(cam, v)] = {
                 (int(gx), int(gy)): px[i] for i, (gx, gy) in enumerate(gidx)
             }
@@ -118,15 +138,16 @@ def _spec(pixel_of) -> GlobalGridSpec:
     """The realistic click record: 3-click datum, 1-click within-camera, 2-click cross-camera."""
     p = pixel_of
     datum_clicks = {
-        "origin": p[(1, 0)][(0, 0)],
-        "x_axis": p[(1, 0)][(1, 0)],
-        "y_axis": p[(1, 0)][(0, 1)],
-        "origin_mm": [0.0, 0.0],
+        "origin": p[(1, 0)][(0, ORIGIN_ROW)],
+        "x_axis": p[(1, 0)][(1, ORIGIN_ROW)],
+        "y_axis": p[(1, 0)][(0, ORIGIN_ROW - 1)],
     }
     anchors = []
     # Camera 1 other views: the global origin dot is in-window -> one click each.
     for v in range(1, _N_VIEWS):
-        anchors.append(Anchor(1, v, [Correspondence(p[(1, v)][(0, 0)], "origin")]))
+        anchors.append(
+            Anchor(1, v, [Correspondence(p[(1, v)][(0, ORIGIN_ROW)], "origin")])
+        )
     # Camera 2 first view: two overlap dots shared with cam1 view0 (cols 4..6). Their delta
     # (1,3) has distinct non-zero components, so it fixes orientation outright (not diagonal).
     anchors.append(
@@ -168,7 +189,7 @@ def _spec(pixel_of) -> GlobalGridSpec:
 def test_resolve_global_grid_multicam(seed):
     """Every dot in every (camera, view) recovers its true global index, across seeds."""
     detections, truth, pixel_of = _make_dataset(seed)
-    resolved = resolve_global_grid(detections, _spec(pixel_of), spacing_mm=SPACING)
+    resolved = resolve_global_grid(detections, _spec(pixel_of), PARAMS).index
     assert set(resolved) == set(truth)
     for key, g_true in truth.items():
         np.testing.assert_array_equal(
@@ -179,12 +200,13 @@ def test_resolve_global_grid_multicam(seed):
 def test_cross_camera_dots_agree():
     """Two cameras seeing the same physical dot must assign it the same global index."""
     detections, truth, pixel_of = _make_dataset(7)
-    resolved = resolve_global_grid(detections, _spec(pixel_of), spacing_mm=SPACING)
+    resolved = resolve_global_grid(detections, _spec(pixel_of), PARAMS).index
     # Dot (5,3) is in both cam1 (cols 0..6) and cam2 (cols 4..9) windows, view 0.
-    g1 = resolved[(1, 0)][list(map(tuple, truth[(1, 0)])).index((5, 3))]
-    g2 = resolved[(2, 0)][list(map(tuple, truth[(2, 0)])).index((5, 3))]
+    want = tuple(_global(np.array([[5, 3]]))[0])
+    g1 = resolved[(1, 0)][list(map(tuple, truth[(1, 0)])).index(want)]
+    g2 = resolved[(2, 0)][list(map(tuple, truth[(2, 0)])).index(want)]
     np.testing.assert_array_equal(g1, g2)
-    np.testing.assert_array_equal(g1, [5, 3])
+    np.testing.assert_array_equal(g1, want)
 
 
 def test_inconsistent_correspondences_raise():
@@ -199,7 +221,7 @@ def test_inconsistent_correspondences_raise():
         pixel_of[(1, 0)][(4, 5)],  # mismatched ref dot
     )
     with pytest.raises(ValueError):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_broken_chain_raises():
@@ -219,7 +241,7 @@ def test_broken_chain_raises():
         )
     )
     with pytest.raises(ValueError):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_snap_distance_gate_rejects_offgrid_click():
@@ -227,9 +249,11 @@ def test_snap_distance_gate_rejects_offgrid_click():
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
     # Move the +X datum click way off the grid (1000 px away from any dot).
-    spec.datum_clicks["x_axis"] = pixel_of[(1, 0)][(1, 0)] + np.array([1000.0, 1000.0])
+    spec.datum_clicks["x_axis"] = pixel_of[(1, 0)][(1, ORIGIN_ROW)] + np.array(
+        [1000.0, 1000.0]
+    )
     with pytest.raises(ValueError, match="click is"):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_failed_detection_in_anchor_raises():
@@ -248,7 +272,7 @@ def test_failed_detection_in_anchor_raises():
         ValueError,
         match="camera 2 frame 2 was not detected \(needs_clicks: fiducials not found\)",
     ):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_out_of_range_datum_raises():
@@ -257,7 +281,7 @@ def test_out_of_range_datum_raises():
     spec = _spec(pixel_of)
     spec.datum_view = 99
     with pytest.raises(ValueError, match="out of range"):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_self_referential_anchor_raises():
@@ -276,7 +300,7 @@ def test_self_referential_anchor_raises():
         )
     )
     with pytest.raises(ValueError, match="references itself"):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_correspondence_missing_ref_pixel_raises():
@@ -291,43 +315,33 @@ def test_empty_anchor_raises():
         Anchor(2, 1, [])
 
 
-def test_mixed_board_types_raise():
-    """A dataset mixing ChArUco (ids) and dotboard (no ids) detections raises (H3)."""
-    detections, truth, pixel_of = _make_dataset(0)
-    # Give one camera-view global ids -> mixed set.
-    d = detections[1][0]
-    detections[1][0] = DetectionResult(
+# A ChArUco board of 5 x 4 interior corners, 15 mm squares.
+CHARUCO = CharucoParams(6, 5, SPACING / 1000.0, 0.5, "DICT_4X4_1000", 6)
+CHARUCO_SPEC = GlobalGridSpec(datum_camera=1, datum_view=0, datum_clicks=None)
+
+
+def _charuco_view(offset_px: float = 0.0) -> DetectionResult:
+    """Every corner of ``CHARUCO`` seen square-on: columns right, rows down the image."""
+    ids = np.arange(CHARUCO.interior_cols * CHARUCO.interior_rows)
+    grid = np.column_stack(
+        [ids % CHARUCO.interior_cols, ids // CHARUCO.interior_cols]
+    ).astype(np.int64)
+    return DetectionResult(
         success=True,
         board_type="charuco",
-        image_points=d.image_points,
-        board_local_points=d.board_local_points,
-        grid_indices=d.grid_indices,
-        point_ids=np.arange(d.n),
+        image_points=100.0 + offset_px + 40.0 * grid.astype(np.float64),
+        board_local_points=np.column_stack([grid * SPACING, np.zeros(len(grid))]),
+        grid_indices=grid,
+        point_ids=ids,
         spacing_mm=SPACING,
     )
-    with pytest.raises(ValueError, match="mixed"):
-        resolve_global_grid(detections, _spec(pixel_of), spacing_mm=SPACING)
 
 
 def test_charuco_failed_view_skipped():
     """A failed ChArUco view is skipped, not raised on: one bad frame must not abort the grid —
     the good view resolves and the failed one is simply omitted (the solve uses what detected).
     """
-    rng = np.random.default_rng(0)
-    detections = {1: []}
-    ids = np.arange(20)
-    grid = np.column_stack([ids % 5, ids // 5]).astype(np.int64)
-    detections[1].append(
-        DetectionResult(
-            success=True,
-            board_type="charuco",
-            image_points=rng.uniform(0, 1000, (20, 2)),
-            board_local_points=np.column_stack([grid * SPACING, np.zeros(20)]),
-            grid_indices=grid,
-            point_ids=ids,
-            spacing_mm=SPACING,
-        )
-    )
+    detections = {1: [_charuco_view()]}
     detections[1].append(
         DetectionResult(
             success=False,
@@ -337,37 +351,28 @@ def test_charuco_failed_view_skipped():
             point_ids=np.empty((0,)),
         )
     )
-    out = resolve_global_grid(detections)
+    out = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
     assert (1, 0) in out  # the good view resolved
     assert (1, 1) not in out  # the failed view was skipped, not raised on
 
 
-def test_charuco_shortcircuit():
-    """ChArUco detections (global corner ids) resolve with no spec and no clicks."""
-    rng = np.random.default_rng(0)
-    detections = {1: [], 2: []}
-    for cam in (1, 2):
-        for _v in range(2):
-            ids = np.arange(20)
-            grid = np.column_stack([ids % 5, ids // 5]).astype(np.int64)
-            px = rng.uniform(0, 1000, size=(20, 2))
-            detections[cam].append(
-                DetectionResult(
-                    success=True,
-                    board_type="charuco",
-                    image_points=px,
-                    board_local_points=np.column_stack([grid * SPACING, np.zeros(20)]),
-                    grid_indices=grid,
-                    point_ids=ids,
-                    spacing_mm=SPACING,
-                )
-            )
-    resolved = resolve_global_grid(detections)  # no spec needed
+def test_charuco_corner_ids_are_global():
+    """ChArUco resolves with no clicks: every view's corners take the datum's image frame.
+
+    The datum sees columns right and rows down, so +X runs along the columns, +Y up the
+    rows, and the origin is the board's bottom-left corner: corner (col, row) is global
+    (col, last row - row) in every view of every camera.
+    """
+    detections = {
+        cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (1, 2)
+    }
+    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO)
+    assert grid.frame.mode == "image"
     for cam in (1, 2):
         for v in range(2):
-            np.testing.assert_array_equal(
-                resolved[(cam, v)], detections[cam][v].grid_indices
-            )
+            gi = detections[cam][v].grid_indices
+            want = np.column_stack([gi[:, 0], CHARUCO.interior_rows - 1 - gi[:, 1]])
+            np.testing.assert_array_equal(grid.index[(cam, v)], want)
 
 
 # ---------------------------------------------------------------------------
@@ -382,10 +387,8 @@ def test_partial_matches_strict_on_complete_spec():
     and an empty unresolved list — the overlay and the solve see the same grid."""
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
-    strict = resolve_global_grid(detections, spec, spacing_mm=SPACING)
-    resolved, unresolved = resolve_global_grid_partial(
-        detections, spec, spacing_mm=SPACING
-    )
+    strict = resolve_global_grid(detections, spec, PARAMS).index
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
     assert unresolved == []
     assert set(resolved) == set(strict)
     for k in strict:
@@ -398,9 +401,7 @@ def test_partial_resolves_datum_only_with_no_anchors():
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
     spec.anchors = []
-    resolved, unresolved = resolve_global_grid_partial(
-        detections, spec, spacing_mm=SPACING
-    )
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
     assert set(resolved) == {(1, 0)}
     assert unresolved == []
 
@@ -419,9 +420,7 @@ def test_partial_isolates_a_misclicked_anchor():
         )
         for a in spec.anchors
     ]
-    resolved, unresolved = resolve_global_grid_partial(
-        detections, spec, spacing_mm=SPACING
-    )
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
     assert (1, 0) in resolved  # datum unaffected
     assert (1, 1) not in resolved  # the bad anchor's view is dropped
     assert (2, 0) in resolved and (
@@ -439,9 +438,7 @@ def test_partial_flags_broken_chain_without_raising():
     spec = _spec(pixel_of)
     # Drop every cam2 anchor: cam2 never resolves, so cam3's links (which reference cam2) dangle.
     spec.anchors = [a for a in spec.anchors if a.camera != 2]
-    resolved, unresolved = resolve_global_grid_partial(
-        detections, spec, spacing_mm=SPACING
-    )
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
     assert (1, 0) in resolved and (1, 3) in resolved  # cam1 fully resolved
     assert all(
         c != 2 for c, _ in [(k[0], k[1]) for k in resolved]
@@ -460,9 +457,7 @@ def test_partial_bad_datum_returns_empty_with_reason():
         **spec.datum_clicks,
         "origin": [3.0, 3.0],
     }  # off-grid origin click
-    resolved, unresolved = resolve_global_grid_partial(
-        detections, spec, spacing_mm=SPACING
-    )
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
     assert resolved == {}
     assert len(unresolved) == 1 and unresolved[0][0] == 1 and unresolved[0][1] == 0
 
@@ -482,13 +477,12 @@ def _collinear_bridge_spec(pixel_of) -> GlobalGridSpec:
     """Datum + cam1 views + a cam2 view0 bridge of two dots in the SAME column (collinear)."""
     p = pixel_of
     datum_clicks = {
-        "origin": p[(1, 0)][(0, 0)],
-        "x_axis": p[(1, 0)][(1, 0)],
-        "y_axis": p[(1, 0)][(0, 1)],
-        "origin_mm": [0.0, 0.0],
+        "origin": p[(1, 0)][(0, ORIGIN_ROW)],
+        "x_axis": p[(1, 0)][(1, ORIGIN_ROW)],
+        "y_axis": p[(1, 0)][(0, ORIGIN_ROW - 1)],
     }
     anchors = [
-        Anchor(1, v, [Correspondence(p[(1, v)][(0, 0)], "origin")])
+        Anchor(1, v, [Correspondence(p[(1, v)][(0, ORIGIN_ROW)], "origin")])
         for v in range(1, _N_VIEWS)
     ]
     # Two shared dots in column gx=4 (delta (0,3) — collinear), so orientation is ambiguous from
@@ -512,9 +506,7 @@ def test_collinear_bridge_is_ambiguous_without_hint():
     """A single-column overlap leaves a mirror ambiguity the clicks can't resolve — raise, not guess."""
     detections, _truth, pixel_of = _make_dataset(0)
     with pytest.raises(ValueError, match="ambiguous"):
-        resolve_global_grid(
-            detections, _collinear_bridge_spec(pixel_of), spacing_mm=SPACING
-        )
+        resolve_global_grid(detections, _collinear_bridge_spec(pixel_of), PARAMS).index
 
 
 def test_collinear_bridge_resolved_by_extend_hint():
@@ -525,7 +517,7 @@ def test_collinear_bridge_resolved_by_extend_hint():
     spec.camera_extends = {
         2: (1.0, 0.0)
     }  # cam2 sees cols 4..9 — its coverage extends +X
-    resolved = resolve_global_grid(detections, spec, spacing_mm=SPACING)
+    resolved = resolve_global_grid(detections, spec, PARAMS).index
     np.testing.assert_array_equal(resolved[(2, 0)], truth[(2, 0)])
 
 
@@ -536,7 +528,7 @@ def test_extend_hint_pointing_the_wrong_way_picks_the_fold():
     detections, truth, pixel_of = _make_dataset(0)
     spec = _collinear_bridge_spec(pixel_of)
     spec.camera_extends = {2: (-1.0, 0.0)}
-    resolved = resolve_global_grid(detections, spec, spacing_mm=SPACING)
+    resolved = resolve_global_grid(detections, spec, PARAMS).index
     assert not np.array_equal(resolved[(2, 0)], truth[(2, 0)])
 
 
@@ -548,9 +540,7 @@ def test_orientation_candidates_expose_both_layouts_for_the_picker():
 
     detections, _truth, pixel_of = _make_dataset(0)
     spec = _collinear_bridge_spec(pixel_of)
-    cands = first_view_orientation_candidates(
-        detections, spec, 2, 0, spacing_mm=SPACING
-    )
+    cands = first_view_orientation_candidates(detections, spec, PARAMS, 2, 0)
     assert len(cands) == 2
     ex = sorted(c["extend"][0] for c in cands)
     assert ex[0] < 0 < ex[1]  # one extends -X, the other +X (the fold)
@@ -566,15 +556,13 @@ def test_picking_a_candidate_extend_resolves_that_layout():
 
     detections, truth, pixel_of = _make_dataset(0)
     spec = _collinear_bridge_spec(pixel_of)
-    cands = first_view_orientation_candidates(
-        detections, spec, 2, 0, spacing_mm=SPACING
-    )
+    cands = first_view_orientation_candidates(detections, spec, PARAMS, 2, 0)
     truth_max = int(truth[(2, 0)][:, 0].max())
     correct = next(
         c for c in cands if c["gx_range"][1] == truth_max
     )  # the layout matching truth
     spec.camera_extends = {2: tuple(correct["extend"])}
-    resolved = resolve_global_grid(detections, spec, spacing_mm=SPACING)
+    resolved = resolve_global_grid(detections, spec, PARAMS).index
     np.testing.assert_array_equal(resolved[(2, 0)], truth[(2, 0)])
 
 
@@ -584,10 +572,7 @@ def test_no_candidates_when_bridge_is_unambiguous():
 
     detections, _truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)  # the realistic 2-non-collinear-dot bridge
-    assert (
-        first_view_orientation_candidates(detections, spec, 2, 0, spacing_mm=SPACING)
-        == []
-    )
+    assert first_view_orientation_candidates(detections, spec, PARAMS, 2, 0) == []
 
 
 def test_extend_hint_along_ambiguous_axis_still_raises():
@@ -599,7 +584,7 @@ def test_extend_hint_along_ambiguous_axis_still_raises():
         2: (0.0, 1.0)
     }  # along the shared column — does not break the tie
     with pytest.raises(ValueError, match="does not clearly pick|ambiguous"):
-        resolve_global_grid(detections, spec, spacing_mm=SPACING)
+        resolve_global_grid(detections, spec, PARAMS).index
 
 
 def test_pick_by_extend_separates_same_direction_folds():

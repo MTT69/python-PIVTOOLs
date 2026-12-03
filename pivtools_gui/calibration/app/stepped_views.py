@@ -1323,7 +1323,10 @@ def snap_fiducial():
             ),
             400,
         )
-    idx = WF._snap(det.image_points, (cx, cy))
+    try:
+        idx = WF.snap_index(det, (cx, cy), "clicked")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
     return jsonify(
@@ -1618,8 +1621,6 @@ def generate_model():
                     model_type=model_type,
                     fix_k2=fix_k2,
                     distortion_model=_MODEL,
-                    datum_clicks1=datum_px[cam1],
-                    datum_clicks2=datum_px[cam2],
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
@@ -1688,7 +1689,6 @@ def generate_model():
                     distortion_model=_MODEL,
                     model_type=model_type,
                     fix_k2=fix_k2,
-                    datum_clicks=datum_px[camera],
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
                 )

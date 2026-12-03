@@ -35,10 +35,8 @@ WORLD_FRAME_FIELDS: Tuple[str, ...] = (
     "origin_px",
     "x_axis_px",
     "y_axis_px",
-    "swap_axes",
-    "col_sign",
-    "row_sign",
-    "origin_grid",
+    "rotation",
+    "origin_board_mm",
     "origin_mm",
     "world_offset_mm",
 )
@@ -206,7 +204,6 @@ def _world_frame() -> REC.WorldFrame:
         origin_px=np.array([10.0, 20.0]),
         x_axis_px=np.array([110.0, 20.0]),
         y_axis_px=np.array([10.0, 120.0]),
-        origin_grid=np.array([0.0, 0.0]),
         origin_mm=np.array([5.0, -3.0]),
         world_offset_mm=np.array([1.0, 2.0]),
     )

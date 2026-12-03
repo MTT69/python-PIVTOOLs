@@ -18,7 +18,9 @@ have measured. So each DaVis test checks three things, and only the first is exa
 * Shared fraction. The share of DaVis's marks the detector labels, against a floor per
   view set from the measured value (quoted, with its date, at each floor).
 * World positions (Andre and Type 11, whose DaVis world frame is the board drawing's): the
-  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``.
+  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``. On Bailey
+  and Merle, whose DaVis origin is a dot chosen per run, clicks on that dot and its +X and
+  +Y neighbours give the same world positions on every view of the run.
 * Centres. The distance to DaVis is printed (median, mean offset, 95th percentile), not
   gated. One gate catches a broken detector without tuning on DaVis: the median distance
   left after removing the view's own shift and isotropic scale.
@@ -50,6 +52,12 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
     board_frame_points,
+)
+from pivtools_gui.calibration.world_frame import (
+    board_pitch,
+    label_clicks,
+    resolve_frame,
+    world_points,
 )
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
@@ -455,6 +463,97 @@ def test_merle_camera2_labels_match_davis(real_calibration_data, view):
         _davis_marks(folder / "MarkPositionTable.xml", 2, view),
         MERLE_CAM2_MIN_SHARED[view],
     )
+
+
+# ---------------------------------------------------------------------------
+# Bailey and Merle: clicks at DaVis's origin give DaVis's world frame
+# ---------------------------------------------------------------------------
+
+# A clicked world position equals DaVis's WorldPos up to float rounding of the mm sums
+# (measured 2026-12-03: at most 6e-14 mm on every view).
+CLICKED_WORLD_TOL_MM = 1e-9
+# Per run: (data folder, camera count, the view the clicks are made on, the views checked).
+# The clicked view is the first that shows DaVis's origin dot with its +X and +Y
+# neighbours; the frame resolved there is applied to every anchored view of the run,
+# including the other camera's, which is how a stereo run places camera 2.
+DAVIS_ORIGIN_RUNS = {
+    "bailey": (
+        "bailey_calibration/Calibration",
+        BAILEY_NUM_CAMERAS,
+        (1, 1),
+        BAILEY_ANCHORED_VIEWS,
+    ),
+    "merle": (
+        "merle/Calibration",
+        MERLE_NUM_CAMERAS,
+        (2, 2),
+        tuple((2, v) for v in MERLE_CAM2_VIEWS),
+    ),
+}
+
+
+def _davis_origin_clicks(
+    result: DetectionResult, world: np.ndarray, pitch: float
+) -> dict:
+    """Pixel clicks on DaVis's origin mark and the marks one pitch along its +X and +Y.
+
+    The clicks are DaVis's own ``RawPos`` of those marks; the world X, Y of the origin is
+    DaVis's, so ``origin_mm`` is (0, 0).
+    """
+    spacing = _spacing_px(result.image_points)
+    dist, _ = cKDTree(result.image_points).query(world[:, :2])
+    marks = world[dist <= DAVIS_MATCH_PITCH * spacing]
+
+    def mark_at(x_mm: float, y_mm: float) -> list:
+        k = np.nonzero(np.hypot(marks[:, 2] - x_mm, marks[:, 3] - y_mm) < 1e-6)[0]
+        assert len(k) == 1, f"no detected DaVis mark at world ({x_mm}, {y_mm}) mm"
+        return [float(v) for v in marks[k[0], :2]]
+
+    return {
+        "origin": mark_at(0.0, 0.0),
+        "x_axis": mark_at(pitch, 0.0),
+        "y_axis": mark_at(0.0, pitch),
+    }
+
+
+@pytest.mark.parametrize("run", sorted(DAVIS_ORIGIN_RUNS))
+def test_clicks_at_the_davis_origin_reproduce_davis_world(real_calibration_data, run):
+    folder, num_cameras, (cam0, view0), views = DAVIS_ORIGIN_RUNS[run]
+    params = DotBoardParams(boards.load_preset(QR7_PRESET))
+    pitch = board_pitch(params)
+
+    def camera_folder(camera: int) -> Path:
+        return real_calibration_data / folder / f"camera{camera}"
+
+    def detect(camera: int, view: int) -> DetectionResult:
+        image = _read_im7_native(camera_folder(camera), camera, view, num_cameras)
+        return DotBoardDetector(params).detect(image)
+
+    def davis(camera: int, view: int) -> np.ndarray:
+        table = camera_folder(camera) / "MarkPositionTable.xml"
+        return _davis_world(table, camera, view)
+
+    datum = detect(cam0, view0)
+    clicks = label_clicks(
+        datum, _davis_origin_clicks(datum, davis(cam0, view0), pitch), (0.0, 0.0)
+    )
+    frame = resolve_frame(datum, params, clicks=clicks)
+    assert frame.mode == "clicks"
+
+    for camera, view in views:
+        result = datum if (camera, view) == (cam0, view0) else detect(camera, view)
+        assert result.success, f"cam{camera} view{view}: {result.reason}"
+        world = davis(camera, view)
+        dist, idx = cKDTree(result.image_points).query(world[:, :2])
+        near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+        assert near.sum() > 0, f"cam{camera} view{view}: no dot matches a DaVis mark"
+        np.testing.assert_allclose(
+            world_points(frame, result, params)[idx[near]],
+            world[near, 2:],
+            rtol=0,
+            atol=CLICKED_WORLD_TOL_MM,
+            err_msg=f"{run} cam{camera} view{view}",
+        )
 
 
 # ---------------------------------------------------------------------------

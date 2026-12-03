@@ -1,7 +1,7 @@
 """Scale-factor method tests for the calibration package.
 
 C-extension-free, runs everywhere. Covers the ``ScaleFactorModel`` back-projection
-algebra, the axis-toggle sign mapping, the ``.mat`` record round-trip, the
+algebra, the right-handed direction pairs, the ``.mat`` record round-trip, the
 multi-camera global-shift stitch, and — the load-bearing guard — that velocity
 through the shared ``apply.calibrate_displacements`` reproduces the v1 scale-factor
 formula ``disp_px / px_per_mm / dt / 1000`` exactly (no silent algorithm change).
@@ -10,6 +10,7 @@ formula ``disp_px / px_per_mm / dt / 1000`` exactly (no silent algorithm change)
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 from pivtools_gui.calibration import apply as APPLY
 from pivtools_gui.calibration import global_coords as GC
@@ -44,47 +45,62 @@ def test_back_project_known_points():
     assert np.allclose(world[:, 2], 0.0)  # planar
 
 
-def test_axis_toggles():
-    """+Y up vs down flips row_sign; +X left flips col_sign; swap swaps axes."""
-    yup = build_scale_factor_record(
-        camera=1,
-        origin_px=(0.0, 0.0),
-        px_per_mm=1.0,
-        dt=1.0,
-        y_dir="up",
-    ).camera_model
-    ydown = build_scale_factor_record(
-        camera=1,
-        origin_px=(0.0, 0.0),
-        px_per_mm=1.0,
-        dt=1.0,
-        y_dir="down",
-    ).camera_model
-    p = np.array([[0.0, 10.0]])  # 10 px down the image
-    assert yup.back_project_to_plane(p)[0, 1] == -10.0  # +Y up -> world Y negative
-    assert ydown.back_project_to_plane(p)[0, 1] == +10.0
+# Each right-handed (+X, +Y) pair, and the world (X, Y) mm of the pixel 3 right and 7 down of the origin at 1 px/mm.
+RIGHT_HANDED_PAIRS = [
+    ("right", "up", (3.0, -7.0)),
+    ("left", "down", (-3.0, 7.0)),
+    ("up", "left", (-7.0, -3.0)),
+    ("down", "right", (7.0, 3.0)),
+]
+# The mirrored pairs: +X x +Y points away from the camera.
+MIRRORED_PAIRS = [("right", "down"), ("left", "up"), ("up", "right"), ("down", "left")]
 
-    xleft = build_scale_factor_record(
-        camera=1,
-        origin_px=(0.0, 0.0),
-        px_per_mm=1.0,
-        dt=1.0,
-        x_dir="left",
-    ).camera_model
-    assert xleft.back_project_to_plane(np.array([[10.0, 0.0]]))[0, 0] == -10.0
 
-    swapped = build_scale_factor_record(
+@pytest.mark.parametrize("x_dir,y_dir,expected", RIGHT_HANDED_PAIRS)
+def test_right_handed_direction_pairs_map_pixels_along_the_chosen_axes(
+    x_dir, y_dir, expected
+):
+    rec = build_scale_factor_record(
         camera=1,
         origin_px=(0.0, 0.0),
         px_per_mm=1.0,
         dt=1.0,
-        x_dir="right",
-        y_dir="down",
-        swap_axes=True,
-    ).camera_model
-    # swap: X follows the row delta, Y follows the column delta.
-    w = swapped.back_project_to_plane(np.array([[3.0, 7.0]]))[0]
-    assert w[0] == 7.0 and w[1] == 3.0
+        x_dir=x_dir,
+        y_dir=y_dir,
+    )
+    w = rec.camera_model.back_project_to_plane(np.array([[3.0, 7.0]]))[0]
+    np.testing.assert_allclose(w, [expected[0], expected[1], 0.0])
+    # +X x +Y toward the camera: on the image-down screen +Y is a quarter turn counter-clockwise from +X
+    ex = rec.world_frame.x_axis_px - rec.world_frame.origin_px
+    ey = rec.world_frame.y_axis_px - rec.world_frame.origin_px
+    assert ex[0] * ey[1] - ex[1] * ey[0] < 0.0
+    assert rec.world_frame.mode == "scale_factor"
+
+
+@pytest.mark.parametrize("x_dir,y_dir", MIRRORED_PAIRS)
+def test_mirrored_direction_pairs_are_refused(x_dir, y_dir):
+    with pytest.raises(ValueError, match="mirrored"):
+        build_scale_factor_record(
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=1.0,
+            dt=1.0,
+            x_dir=x_dir,
+            y_dir=y_dir,
+        )
+
+
+@pytest.mark.parametrize("x_dir,y_dir", [("right", "left"), ("up", "up")])
+def test_direction_pairs_along_one_image_axis_are_refused(x_dir, y_dir):
+    with pytest.raises(ValueError, match="one image axis"):
+        build_scale_factor_record(
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=1.0,
+            dt=1.0,
+            x_dir=x_dir,
+            y_dir=y_dir,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -93,30 +109,27 @@ def test_axis_toggles():
 
 
 def test_origin_mm_maps_picked_pixel():
-    """The picked pixel back-projects to origin_mm, for every sign/swap combination.
+    """The picked pixel back-projects to origin_mm, for every direction pair.
 
     The offset is baked in by shifting the model's world-zero pixel; the world frame
     keeps the PICKED pixel + origin_mm so the GUI restores what the user entered.
     """
     picked = (321.0, 654.0)
     origin_mm = (12.5, -7.25)
-    for x_dir in ("right", "left"):
-        for y_dir in ("up", "down"):
-            for swap in (False, True):
-                rec = build_scale_factor_record(
-                    camera=1,
-                    origin_px=picked,
-                    px_per_mm=3.2,
-                    dt=1.0,
-                    x_dir=x_dir,
-                    y_dir=y_dir,
-                    swap_axes=swap,
-                    origin_mm=origin_mm,
-                )
-                w = rec.camera_model.back_project_to_plane(np.array([picked]))[0]
-                assert np.allclose(w[:2], origin_mm), (x_dir, y_dir, swap)
-                assert np.allclose(rec.world_frame.origin_px, picked)
-                assert np.allclose(rec.world_frame.origin_mm, origin_mm)
+    for x_dir, y_dir, _ in RIGHT_HANDED_PAIRS:
+        rec = build_scale_factor_record(
+            camera=1,
+            origin_px=picked,
+            px_per_mm=3.2,
+            dt=1.0,
+            x_dir=x_dir,
+            y_dir=y_dir,
+            origin_mm=origin_mm,
+        )
+        w = rec.camera_model.back_project_to_plane(np.array([picked]))[0]
+        assert np.allclose(w[:2], origin_mm), (x_dir, y_dir)
+        assert np.allclose(rec.world_frame.origin_px, picked)
+        assert np.allclose(rec.world_frame.origin_mm, origin_mm)
 
 
 def test_origin_mm_displacement_invariant():
@@ -152,6 +165,7 @@ def test_origin_mm_roundtrip(tmp_path):
         origin_px=(640.0, 512.0),
         px_per_mm=12.5,
         dt=0.0005,
+        x_dir="left",
         y_dir="down",
         origin_mm=(3.0, 4.0),
     )
@@ -170,9 +184,9 @@ def test_origin_mm_roundtrip(tmp_path):
 def test_velocity_matches_v1():
     """apply.calibrate_displacements on a ScaleFactorModel == v1 scale-factor math.
 
-    v1: ux_ms = ux_px / px_per_mm / dt / 1000. Default frame (+X right, +Y up) gives
-    col_sign +1, row_sign -1; v1 operated on y-up coordinates, so its uy carries the
-    same sign as our row_sign=-1 frame on y-up displacement. The two are algebraically
+    v1: ux_ms = ux_px / px_per_mm / dt / 1000. In the default frame (+X right, +Y up)
+    v1 operated on y-up coordinates, so its uy carries the same sign as our +Y-up frame
+    on y-up displacement. The two are algebraically
     identical; they differ only in float operation order (we carry mm_per_pixel =
     1/px_per_mm and subtract two back-projected positions), so equality holds to
     ~1e-14 absolute, far below any physical significance. We check X (no sign
@@ -213,9 +227,8 @@ def test_record_roundtrip(tmp_path):
         origin_px=(640.0, 512.0),
         px_per_mm=12.5,
         dt=0.0005,
-        x_dir="left",
-        y_dir="down",
-        swap_axes=True,
+        x_dir="up",
+        y_dir="left",
     )
     path = REC.save_mono(rec, tmp_path)
     loaded = REC.load_mono(path)
@@ -225,11 +238,7 @@ def test_record_roundtrip(tmp_path):
     assert isinstance(m1, ScaleFactorModel)
     assert np.allclose(m1.origin_px, m0.origin_px)
     assert m1.mm_per_pixel == m0.mm_per_pixel
-    assert (m1.col_sign, m1.row_sign, m1.swap_axes) == (
-        m0.col_sign,
-        m0.row_sign,
-        m0.swap_axes,
-    )
+    assert (m1.x_dir, m1.y_dir) == (m0.x_dir, m0.y_dir) == ("up", "left")
     assert loaded.camera == 3
     assert float(loaded.board_meta["px_per_mm"]) == 12.5
     assert float(loaded.board_meta["dt"]) == 0.0005
