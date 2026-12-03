@@ -144,6 +144,8 @@ def test_origin_mm_displacement_invariant():
         origin_px=(800.0, 600.0),
         px_per_mm=px_per_mm,
         dt=dt,
+        x_dir="right",
+        y_dir="up",
     ).camera_model
     offset = build_scale_factor_record(
         camera=1,
@@ -151,6 +153,8 @@ def test_origin_mm_displacement_invariant():
         px_per_mm=px_per_mm,
         dt=dt,
         origin_mm=(1000.0, -42.0),
+        x_dir="right",
+        y_dir="up",
     ).camera_model
     u0, v0 = APPLY.calibrate_displacements(base, coords, disp, dt)
     u1, v1 = APPLY.calibrate_displacements(offset, coords, disp, dt)
@@ -250,7 +254,12 @@ def test_frame_idx_stamped_and_roundtrips(tmp_path):
     Omitted when not given (no spurious key), preserved through save/load when given.
     """
     rec_no = build_scale_factor_record(
-        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     assert "frame_idx" not in rec_no.board_meta
 
@@ -260,6 +269,8 @@ def test_frame_idx_stamped_and_roundtrips(tmp_path):
         px_per_mm=10.0,
         dt=1.0,
         frame_idx=37,
+        x_dir="right",
+        y_dir="up",
     )
     assert rec.board_meta["frame_idx"] == 37
     loaded = REC.load_mono(REC.save_mono(rec, tmp_path))
@@ -280,16 +291,15 @@ def test_global_shift_scale_factor():
     feature reads identically in both.
     """
     r1 = build_scale_factor_record(
-        camera=1,
-        origin_px=(0.0, 0.0),
-        px_per_mm=1.0,
-        dt=1.0,
+        camera=1, origin_px=(0.0, 0.0), px_per_mm=1.0, dt=1.0, x_dir="right", y_dir="up"
     )
     r2 = build_scale_factor_record(
         camera=2,
         origin_px=(100.0, 50.0),
         px_per_mm=1.0,
         dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     records = {1: r1, 2: r2}
     # Datum: cam1 pixel (0,0) -> physical (10, 5).
@@ -318,3 +328,14 @@ def test_global_shift_scale_factor():
     g1 = w1 + np.asarray(shifts[1])
     g2 = w2 + np.asarray(shifts[2])
     assert np.allclose(g1, g2)
+
+
+@pytest.mark.parametrize("missing", ["x_dir", "y_dir"])
+def test_the_record_builder_holds_no_default_axes(missing):
+    """The axis pair has one default, the settings template; the builder takes it from
+    its caller and has none of its own."""
+    kwargs = dict(camera=1, origin_px=(0.0, 0.0), px_per_mm=4.0, dt=0.5)
+    kwargs.update({"x_dir": "right", "y_dir": "up"})
+    del kwargs[missing]
+    with pytest.raises(TypeError, match=missing):
+        build_scale_factor_record(**kwargs)

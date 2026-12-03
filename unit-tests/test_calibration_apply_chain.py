@@ -131,7 +131,12 @@ def save_stereo_source(source: Path) -> None:
 def _save_scale_factor_models(source: Path) -> None:
     for cam, (ppm, dt) in SCALE_FACTOR_RIG.items():
         rec = build_scale_factor_record(
-            camera=cam, origin_px=(0.0, 0.0), px_per_mm=ppm, dt=dt
+            camera=cam,
+            origin_px=(0.0, 0.0),
+            px_per_mm=ppm,
+            dt=dt,
+            x_dir="right",
+            y_dir="up",
         )
         REC.save_mono(rec, REC.mono_model_dir_for_source(source, cam, "scale_factor"))
 

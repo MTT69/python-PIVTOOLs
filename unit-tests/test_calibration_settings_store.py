@@ -212,6 +212,8 @@ def test_seed_recovers_board_meta_from_mono_record(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=10.0,
         dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {
         "geometry": {
@@ -239,7 +241,12 @@ def test_seed_recovers_a_charuco_board_from_its_record(tmp_path):
     """The record stamps metres as square_size_m; the board block holds square_size."""
     src = _source(tmp_path)
     record = build_scale_factor_record(
-        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {
         "geometry": {
@@ -273,6 +280,8 @@ def test_seed_scale_factor_px_per_mm(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=13.65,
         dt=0.0057,
+        x_dir="right",
+        y_dir="up",
     )
     REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "scale_factor"))
     seeded = seed_settings(src)
@@ -304,6 +313,8 @@ def test_seed_shared_rig_keys_come_from_newest_record(tmp_path):
             origin_px=(0.0, 0.0),
             px_per_mm=10.0,
             dt=dt,
+            x_dir="right",
+            y_dir="up",
         )
         record.board_meta["geometry"] = {"board_type": board}
         model_dir = REC.mono_model_dir_for_source(src, camera, board)

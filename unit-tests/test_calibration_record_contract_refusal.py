@@ -85,7 +85,12 @@ _V1_SCALE_FACTOR = {
 
 def _save_scale_factor(model_dir, board_type):
     record = build_scale_factor_record(
-        camera=1, origin_px=(30.0, 40.0), px_per_mm=4.0, dt=1e-4
+        camera=1,
+        origin_px=(30.0, 40.0),
+        px_per_mm=4.0,
+        dt=1e-4,
+        x_dir="right",
+        y_dir="up",
     )
     return REC.save_mono(record, model_dir)
 

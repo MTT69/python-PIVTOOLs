@@ -278,8 +278,8 @@ def build_scale_factor_record(
     origin_px: Tuple[float, float],
     px_per_mm: float,
     dt: float,
-    x_dir: str = "right",
-    y_dir: str = "up",
+    x_dir: str,
+    y_dir: str,
     frame_idx: Optional[int] = None,
     origin_mm: Tuple[float, float] = (0.0, 0.0),
 ) -> MonoRecord:
@@ -287,7 +287,9 @@ def build_scale_factor_record(
 
     The user picks the origin pixel and the +X / +Y image directions, one of the four
     right-handed pairs (``calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS``); a mirrored pair raises
-    ``ValueError``. ``px_per_mm`` and ``dt`` are stamped into ``board_meta`` for
+    ``ValueError``. The pair has no default here: the caller passes the request's or the
+    source's stored ``methods.scale_factor`` pair, whose one default is the settings
+    template. ``px_per_mm`` and ``dt`` are stamped into ``board_meta`` for
     provenance (``mm_per_pixel = 1/px_per_mm`` is what the model carries; ``dt`` is
     consumed at apply time like every other method). ``frame_idx`` (1-based), when
     given, is stamped too so the GUI can restore the origin/axis overlay on the SAME

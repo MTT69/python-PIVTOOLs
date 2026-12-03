@@ -98,7 +98,12 @@ def test_load_model_without_stamped_dt_reports_none(env):
     """A record with no dt in board_meta shows dt None — never a fabricated 1.0."""
     client, base = env
     record = build_scale_factor_record(
-        camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+        camera=1,
+        origin_px=(10.0, 20.0),
+        px_per_mm=2.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     del record.board_meta["dt"]
     rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
@@ -117,7 +122,12 @@ def test_generate_no_image_overwrites_existing_model(env, monkeypatch):
     model_dir = rec.mono_model_dir_for_source(base, 1, "scale_factor")
     rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         model_dir,
     )
@@ -178,7 +188,12 @@ def test_record_with_removed_image_size_fields_still_loads(tmp_path, monkeypatch
     monkeypatch.setattr(rec, "_scale_factor_to_dict", _pre_change_writer)
     path = rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         tmp_path / "model",
     )
@@ -347,7 +362,12 @@ def test_model_route_refuses_a_contract_1_scale_factor_record(env):
     client, base = env
     path = rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         rec.mono_model_dir_for_source(base, 1, "scale_factor"),
     )
@@ -403,7 +423,14 @@ def test_resolve_dt_accepts_positive():
 @pytest.mark.parametrize("bad", [0, -1e-3, float("nan")])
 def test_build_scale_factor_record_rejects_bad_dt(bad):
     with pytest.raises(ValueError, match="dt"):
-        build_scale_factor_record(camera=1, origin_px=(0.0, 0.0), px_per_mm=4.0, dt=bad)
+        build_scale_factor_record(
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=4.0,
+            dt=bad,
+            x_dir="right",
+            y_dir="up",
+        )
 
 
 def test_generate_route_rejects_zero_dt(env):
