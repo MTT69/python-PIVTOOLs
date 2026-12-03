@@ -189,11 +189,16 @@ def run_joint_from_spec(
     # Board geometry stamped into every record so the joint model is self-describing (the
     # GUI/CLI read it back instead of config).
     geo = rec.geometry_meta(board, board_params, model_type=model_type)
+    # The view the world frame was set on, as every record names it
+    # (``record.stamp_datum_view``): the GUI numbers frames from 1, the joint solve
+    # numbers views from 0.
+    datum_frame = datum_view + 1
 
     if model_type == "polynomial":
-        # board_release and datum_camera are pinhole-only (the polynomial map has no released
-        # board and no datum-camera pose — only datum_view matters); they are intentionally not
-        # consulted here, not silently mis-applied. Callers pass them with their defaults.
+        # board_release is pinhole-only (the polynomial map has no released board), so it is
+        # intentionally not consulted here, not silently mis-applied. The polynomial map has
+        # no datum-camera pose either: each camera is fitted on its own datum_view image, and
+        # datum_camera enters only through the grid's world frame and the datum stamp.
         poly = run_joint_polynomial(
             detections_by_cam,
             global_index,
@@ -229,8 +234,11 @@ def run_joint_from_spec(
                     "view_diagnostics": view_diagnostics_summary(
                         detections_by_cam[cam]
                     ),
-                    "geometry": geo,
+                    "geometry": dict(geo),
                 },
+            )
+            rec.stamp_datum_view(
+                mono.board_meta, datum_frame=datum_frame, datum_camera=datum_camera
             )
             paths.append(
                 rec.save_mono(mono, rec.mono_model_dir_for_source(source, cam, board))
@@ -318,6 +326,9 @@ def run_joint_from_spec(
             },
             "geometry": geo,
         },
+    )
+    rec.stamp_datum_view(
+        record.board_meta, datum_frame=datum_frame, datum_camera=datum_camera
     )
     path = rec.save_joint(record, rec.joint_model_dir_for_source(source, board))
 
