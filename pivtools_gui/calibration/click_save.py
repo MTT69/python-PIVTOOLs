@@ -131,7 +131,7 @@ def save_clicks(
     kind: Tuple[str, str],
     frames: Sequence[int],
     redetected: Mapping[int, Mapping[int, DetectionResult]],
-    count_fit: Callable[[Sequence[DetectionResult], Mapping[int, dict]], int],
+    count_fit: Callable[[int, Sequence[DetectionResult], Mapping[int, dict]], int],
 ) -> ClickSave:
     """Store a click save's records in ``model_dir``'s ``inputs.mat``, under its lock.
 
@@ -141,10 +141,10 @@ def save_clicks(
     itself. ``kind`` is ``(path_type, board_type)``, written when no sidecar exists yet.
     ``redetected`` maps camera and frame to a view's new detection, which replaces the
     stored one (``frames[n]`` is the frame of stored view ``n``); a new detection is a
-    new detection set, whose stamp the written record carries. ``count_fit(detections,
-    records)`` counts the views of one camera's stored detections that its path's
-    generate fits, given the camera's stored click records by frame; the answer carries
-    it per camera (``ClickSave.n_fit_views``).
+    new detection set, whose stamp the written record carries. ``count_fit(camera,
+    detections, records)`` counts the views of one camera's stored detections that its
+    path's generate fits, given the camera's stored click records by frame; the answer
+    carries it per camera (``ClickSave.n_fit_views``).
 
     Nothing is written, and the answer says why, when the clicks were made on another
     detection set (:func:`stamp_refusal`), when a typed origin_mm would sit beside the
@@ -194,7 +194,7 @@ def save_clicks(
     return ClickSave(
         written,
         n_fit_views={
-            str(camera): count_fit(dets, written.clicks.get(camera, {}))
+            str(camera): count_fit(camera, dets, written.clicks.get(camera, {}))
             for camera, dets in sorted(stored.items())
         },
     )

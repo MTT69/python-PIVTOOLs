@@ -882,7 +882,7 @@ def test_a_click_save_before_any_detection_needs_no_stamp(env, renders):
     r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
     assert r["success"] and r["detection_stamp"] is None, r
     # No detections are stored: a generate detects, so no fitted-view count is known.
-    assert r["n_fit_views"] == {}
+    assert r["by_camera"] == {}
 
 
 def test_a_click_save_over_an_outdated_sidecar_is_refused_as_stale(
@@ -910,8 +910,8 @@ def test_a_click_save_answers_the_views_a_generate_would_fit(env, renders):
         {"1": {"2": _world_clicks(renders[1])}},
         detection_stamp=detected["detection_stamp"],
     ).get_json()
-    assert saved["n_fit_views"] == {"1": 1}, saved
+    assert saved["by_camera"] == {"1": {"n_fit_views": 1}}, saved
     cleared = _save(
         client, {"1": {"2": None}}, detection_stamp=saved["detection_stamp"]
     ).get_json()
-    assert cleared["n_fit_views"] == {"1": 0}, cleared
+    assert cleared["by_camera"] == {"1": {"n_fit_views": 0}}, cleared

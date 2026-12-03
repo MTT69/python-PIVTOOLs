@@ -383,30 +383,40 @@ def _n_fit_views(
     entry: dict, clicks: Mapping[int, Mapping[int, dict]]
 ) -> Dict[str, int]:
     """Per camera, the poses a generate from this sequence fits, given the saved click
-    records ``clicks`` (camera -> frame -> record): :func:`_n_fit_saved_poses`. A
-    detect's entry carries the poses its records labelled; a restored one carries the
-    poses as stored, which a save leaves as detected."""
-    frames = [int(f) for f in entry["frame_indices"]]
+    records ``clicks`` (camera -> frame -> record): the camera's poses labelled as the
+    generate labels them (:func:`_labelled_poses`), counted as the fit counts them
+    (``n_fit_poses``)."""
     return {
-        str(c): _n_fit_saved_poses(entry["detections"][c], clicks.get(c, {}), frames)
+        str(c): _n_fit_labelled(
+            entry,
+            int(c),
+            entry["detections"][c],
+            clicks.get(c, {}),
+            entry["params"].board,
+            entry["images"][c],
+        )
         for c in entry["cameras"]
     }
 
 
-def _n_fit_saved_poses(
-    detections: Sequence[Optional[DetectionResult]],
+def _n_fit_labelled(
+    seq: Mapping[str, Any],
+    camera: int,
+    detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
-    frames: Sequence[int],
+    board: Mapping[str, Any],
+    images: Optional[Sequence[Optional[np.ndarray]]] = None,
 ) -> int:
-    """The poses a generate fits from one camera's stored detections and click records
-    (``detections[n]`` is the pose of ``frames[n]``): the ok ones (``n_fit_poses``), and
-    each that needs clicks and has a saved record, which labelled it when it was saved
-    and labels it again in the generate. The sidecar keeps such a pose as detected. A
-    pose whose image could not be read (None) fits in neither way."""
-    return n_fit_poses(detections) + sum(
-        1
-        for frame, det in zip(frames, detections, strict=True)
-        if det is not None and det.status == NEEDS_CLICKS and frame in records
+    """How many of ``detections`` (one camera's poses, in ``seq``'s frame order) a
+    generate fits once its saved click ``records`` label them (:func:`_labelled_poses`).
+
+    A clicked pose whose image cannot be read is not counted: the generate fails on it,
+    naming the image, and a count that failed instead would fail the save or restore
+    answering it."""
+    return n_fit_poses(
+        _labelled_poses(
+            seq, camera, detections, records, board, images, refuse_unreadable=True
+        )
     )
 
 
@@ -1243,8 +1253,8 @@ def stepped_inputs_save():
         kind=("stepped", "stepped"),
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
-        count_fit=lambda dets, records: _n_fit_saved_poses(
-            dets, records, [int(f) for f in seq["frame_indices"]]
+        count_fit=lambda camera, dets, records: _n_fit_labelled(
+            seq, camera, dets, records, board
         ),
     )
     written = outcome.written
@@ -1489,28 +1499,16 @@ def _warn_missing_datum_image(
 def _fit_detections(
     entry: dict, camera: int, records: Dict[int, dict]
 ) -> List[DetectionResult]:
-    """The camera's detections for the fit, in frame order: each pose that needs clicks
-    labelled from its saved click record (``click_records.apply_clicks``), its image read
-    from the source when the entry holds none. The cached detections are not changed."""
-
-    def _image(frame: int) -> np.ndarray:
-        img = entry["images"][camera][entry["frame_indices"].index(frame)]
-        if img is not None:
-            return img
-        return _load_one(
-            camera,
-            frame,
-            entry["source_idx"],
-            entry["image_format"],
-            entry["image_type"],
-        )
-
-    dets = CR.apply_clicks(
+    """The camera's detections for the fit (:func:`_labelled_poses` of the entry's), with
+    its datum view ok."""
+    dets = _labelled_poses(
+        entry,
+        camera,
         entry["detections"][camera],
-        entry["frame_indices"],
         records,
-        _image,
         entry["params"].board,
+        entry["images"][camera],
+        refuse_unreadable=False,
     )
     datum = dets[entry["frame_indices"].index(entry["datum_frame_idx"])]
     if datum.status != OK:
@@ -1518,6 +1516,52 @@ def _fit_detections(
             f"camera {camera}: the datum view is {datum.status}: {datum.reason}"
         )
     return dets
+
+
+def _labelled_poses(
+    seq: Mapping[str, Any],
+    camera: int,
+    detections: Sequence[DetectionResult],
+    records: Mapping[int, dict],
+    board: Mapping[str, Any],
+    images: Optional[Sequence[Optional[np.ndarray]]] = None,
+    *,
+    refuse_unreadable: bool,
+) -> List[DetectionResult]:
+    """One camera's poses as a generate fits them: ``detections`` (in ``seq``'s frame
+    order) with each pose that needs clicks labelled from its saved click record
+    (``click_records.apply_clicks``). Both the fit (:func:`_fit_detections`) and the
+    fitted-pose count (:func:`_n_fit_labelled`) select through this.
+
+    ``seq`` is a live sequence or the sidecar's descriptor of it (``frame_indices``,
+    ``source_idx``, ``image_format``, ``image_type``). A pose's image is the camera's
+    cached one (``images``, in frame order) or, where none is held, read from the
+    source. An image that cannot be read raises (``OSError``/``ValueError``), or with
+    ``refuse_unreadable`` refuses its pose, naming why. The detections passed are not
+    changed."""
+    frames = [int(f) for f in seq["frame_indices"]]
+
+    def _read(frame: int) -> np.ndarray:
+        img = None if images is None else images[frames.index(frame)]
+        if img is not None:
+            return img
+        return _load_one(
+            camera,
+            frame,
+            seq["source_idx"],
+            seq.get("image_format"),
+            seq.get("image_type"),
+        )
+
+    def _image(frame: int) -> np.ndarray:
+        if not refuse_unreadable:
+            return _read(frame)
+        try:
+            return _read(frame)
+        except (OSError, ValueError) as exc:
+            raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
+
+    return CR.apply_clicks(detections, frames, records, _image, board)
 
 
 @calibration_stepped_bp.route("/calibration/stepped/generate_model", methods=["POST"])
