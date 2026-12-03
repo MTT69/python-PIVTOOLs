@@ -194,3 +194,49 @@ def test_the_valid_request_each_case_starts_from_passes_every_field(client, name
         assert "datum view (view 1) was not detected" in answer["error"], answer
     else:
         assert answer["success"] is True, answer
+
+
+# Routes that read the source index with no refusal of their own around it: a malformed
+# one reaches the app's error handlers, which answer a field refusal as bad input.
+_UNGUARDED_SOURCE_READS = [
+    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/joint/model", {}),
+    ("POST", "/calibration/validate", {"camera": 1}),
+    ("POST", "/calibration/snap_fiducial", {"camera": 1, "click_x": 1, "click_y": 1}),
+]
+
+
+@pytest.fixture
+def backend(client):
+    """The calibration blueprints under ``/backend`` with the app's JSON error handlers,
+    as production mounts them (``client`` stubs the config and the images)."""
+    from pivtools_gui.calibration.app.stepped_views import calibration_stepped_bp
+    from pivtools_gui.errors import register_json_error_handlers
+
+    app = Flask(__name__)
+    register_json_error_handlers(app)
+    app.register_blueprint(V.calibration_bp, url_prefix="/backend")
+    app.register_blueprint(calibration_stepped_bp, url_prefix="/backend")
+    return app.test_client()
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest",
+    _UNGUARDED_SOURCE_READS,
+    ids=[f"{v} {p}" for v, p, _ in _UNGUARDED_SOURCE_READS],
+)
+def test_a_field_refusal_no_route_answers_is_bad_input_not_a_server_error(
+    backend, verb, path, rest
+):
+    """A request field of the wrong type is the caller's error wherever it is read: the
+    answer is a 400 naming the field, never a 500."""
+    request = {**rest, "source_path_idx": "abc"}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field="source_path_idx", minimum=0, value="abc"
+    ), answer

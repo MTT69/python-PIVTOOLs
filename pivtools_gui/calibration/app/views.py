@@ -143,6 +143,7 @@ from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
     gate_blueprint,
 )
+from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
     get_display_contrast_stats,
@@ -953,13 +954,6 @@ CAMERA_PAIR_NOT_CAMERAS = (
 # shows, and a default would act on a camera the user never chose.
 CAMERA_REQUIRED = "camera is required: the request names no camera"
 CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
-
-
-class RequestFieldRefused(ValueError):
-    """A request field of the wrong type or out of its range, named in the sentence: a
-    caller error the route answers by name, apart from the source and settings errors it
-    answers its own way. Never read as something else (``"false"`` as true, ``2.5`` as 2,
-    ``true`` as 1)."""
 
 
 class CameraRefused(RequestFieldRefused):
