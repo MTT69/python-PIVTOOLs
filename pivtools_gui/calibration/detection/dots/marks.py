@@ -1,8 +1,7 @@
 """Stage 3, measure: the outline fit at every lattice site and at every ring fiducial, and the gates a site passes.
 
-Every mark is measured by the dual-conic outline fit (`outline.fit_outline`), seeded from the LoG candidate circle:
-first with the two-level arc exclusion, and where that fails or does not converge, without it. A site is kept when
-the fit converged; its axes are within AXES_ACCEPT_FRAC of the median of its neighbours' (same level on a stepped
+Every mark is measured by the dual-conic outline fit (`outline.fit_outline`) on its whole band, seeded from the LoG
+candidate circle. A site is kept when the fit converged; its axes are within AXES_ACCEPT_FRAC of the median of its neighbours' (same level on a stepped
 board); its sampled centre contrast has the lattice polarity; and its centre lies within the LoG radius of the
 candidate. A site that fails is dropped with its reason.
 
@@ -48,12 +47,10 @@ N_MARK_PARAMS = 12  # cx, cy, log L11, L21, log L22, log blur, b0, bx, by, g0, g
 
 @dataclass
 class MarkFit:
-    """A measured mark: its 12-parameter vector, the covariance of its centre (px^2), and whether the outline fit
-    that measured it excluded non-two-level arcs (False: that fit failed and the plain fit measured the mark)."""
+    """A measured mark: its 12-parameter vector and the covariance of its centre (px^2)."""
 
     params: np.ndarray
     cov_c: np.ndarray
-    arc_excluded: bool
 
 
 def sigma_eff(p5: float) -> float:
@@ -61,25 +58,16 @@ def sigma_eff(p5: float) -> float:
     return float(np.sqrt(np.exp(2 * p5) + PIXEL_BOX_VAR))
 
 
-def _fit(
-    f: np.ndarray, centre: np.ndarray, Q: np.ndarray, pol: int
-) -> tuple[Outline | None, str]:
-    """The outline fit with the arc exclusion; where it fails or does not converge, the refit without it."""
-    o, why = fit_outline(f, centre, Q, pol, exclusion="arcs")
-    if o is not None and o.converged:
-        return o, "arcs"
-    o, why = fit_outline(f, centre, Q, pol, exclusion="none")
-    return o, why or "none"
-
-
 def _measure(f: np.ndarray, centre, Q, pol: int) -> tuple[Outline | None, str]:
-    """(converged outline, how) or (None, why) from a seed (centre, Q)."""
-    o, how = _fit(f, np.asarray(centre, float).copy(), np.asarray(Q, float).copy(), pol)
+    """(converged outline, "") or (None, why) from a seed (centre, Q)."""
+    o, why = fit_outline(
+        f, np.asarray(centre, float).copy(), np.asarray(Q, float).copy(), pol
+    )
     if o is None:
-        return None, f"outline fit: {how}"
+        return None, f"outline fit: {why}"
     if not o.converged:
         return None, "outline fit did not converge"
-    return o, how
+    return o, ""
 
 
 def _levels(
@@ -173,17 +161,16 @@ def fit_lattice(
     sites in site order; the reason of every dropped site is counted in `why`, process time in `timings`."""
     keys = list(lat.sites)
     t = time.process_time()
-    outl, fail, arcs = {}, {}, {}
+    outl, fail = {}, {}
     for k in keys:
         j = lat.sites[k]
-        o, how = _measure(
+        o, why_k = _measure(
             f, c.pos[j], np.eye(2) / (LOG_RADIUS_PER_SIGMA * c.sigma[j]) ** 2, pol
         )
         if o is None:
-            fail[k] = how
+            fail[k] = why_k
         else:
             outl[k] = o
-            arcs[k] = how == "arcs"
     timings["outline_fit_cpu_s"] = (
         timings.get("outline_fit_cpu_s", 0.0) + time.process_time() - t
     )
@@ -206,7 +193,7 @@ def fit_lattice(
     for k in keys:
         if k in acc:
             o, p = acc[k]
-            out[k] = MarkFit(params=p, cov_c=np.diag(o.sigma**2), arc_excluded=arcs[k])
+            out[k] = MarkFit(params=p, cov_c=np.diag(o.sigma**2))
     return out
 
 
@@ -225,9 +212,9 @@ def fit_ring(
         return None, "no seed shape (neighbour L not positive)"
     L = np.array([[np.exp(shape0[0]), 0.0], [shape0[1], np.exp(shape0[2])]])
     Q0 = np.linalg.inv(L @ L.T)
-    o, how = _measure(f, centre, Q0, pol)
+    o, why = _measure(f, centre, Q0, pol)
     if o is None:
-        return None, how
+        return None, why
     seed_axes = np.sort(2.0 / np.sqrt(np.linalg.eigvalsh(Q0)))[::-1]
     if np.hypot(*(o.centre - centre)) > radius:
         return None, "fit left the mark"
@@ -238,11 +225,4 @@ def fit_ring(
         return None, "levels not sampled (surround or annulus empty)"
     if np.sign(lv[1]) != pol:
         return None, "annulus contrast has the wrong sign"
-    return (
-        MarkFit(
-            params=_params_of_outline(o, *lv),
-            cov_c=np.diag(o.sigma**2),
-            arc_excluded=how == "arcs",
-        ),
-        "ok",
-    )
+    return MarkFit(params=_params_of_outline(o, *lv), cov_c=np.diag(o.sigma**2)), "ok"

@@ -583,9 +583,6 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         [np.sqrt(np.clip(np.diag(all_marks[k].cov_c), 0, None)) for k in keep]
     )
     info["n_marks"] = len(keep)
-    info["measured_without_arc_exclusion"] = sum(
-        not all_marks[k].arc_excluded for k in keep
-    )
     info["ring_indices"] = [labels_of[k][0] for k in ring_fits if k in labels_of]
     info["mark_radius_px_median"] = r_med
     info["blur_sigma_px_median"] = s_med

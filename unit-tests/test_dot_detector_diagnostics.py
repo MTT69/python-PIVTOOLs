@@ -1,24 +1,20 @@
 """The dot detector's diagnostics (`DotDetection.info`) account for every mark it measures and every mark it drops.
 
 Some branches never occur on a clean synthetic render (an opposite-polarity texture ranked above the board, a mark
-with no vanishing-line pole, an outline the glint-excluding fit cannot measure). Those tests wrap the one internal
-function that decides the branch, so the branch runs on a real render through `detect_dots`.
+with no vanishing-line pole). Those tests wrap the one internal function that decides the branch, so the branch runs
+on a real render through `detect_dots`.
 """
 
 from __future__ import annotations
 
-from pathlib import Path
-
 import numpy as np
 import pytest
-import yaml
 from dot_board_render import render_board
 
 import pivtools_gui.calibration.detection.dots.api as api
-import pivtools_gui.calibration.detection.dots.marks as marks
+from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dots import OK, detect_dots
 
-BOARDS = Path(__file__).resolve().parent / "fixtures" / "dot_boards"
 # A stepped board seen this steeply grows its two levels as separate lattices: at 40 deg the second level merges by
 # its half-cell offset, at 55 deg its parallax offset is too close to half a cell and the merge is refused.
 STEEP_TILTS = {"merged": (40.0, 0.0, 0.0), "refused": (55.0, 0.0, 5.0)}
@@ -26,13 +22,9 @@ STEPPED_SIZE = (1800, 1600)
 FLAT_SIZE = (1600, 1200)
 
 
-def _board(name: str) -> dict:
-    return yaml.safe_load((BOARDS / f"{name}.yaml").read_text(encoding="utf-8"))
-
-
 @pytest.fixture(scope="module")
 def stepped_board() -> dict:
-    return _board("lavision-309-15-3")
+    return load_preset("lavision-309-15-3")
 
 
 @pytest.fixture(scope="module")
@@ -47,7 +39,7 @@ def steep_images(stepped_board) -> dict:
 
 @pytest.fixture(scope="module")
 def flat_view():
-    board = _board("lavision-qr7-560-21.2")
+    board = load_preset("lavision-qr7-560-21.2")
     return board, render_board(board, size=FLAT_SIZE, bright=False, seed=1).image
 
 
@@ -144,23 +136,3 @@ def test_marks_without_a_usable_vanishing_line_pole_are_counted(flat_view, monke
     assert det.status == OK, det.reason
     assert det.info["dropped_no_pole"] == n_none + n_far
     assert _marks_accounted(det.info) == det.info["n_labelled"]
-
-
-def test_marks_measured_without_the_arc_exclusion_are_counted(flat_view, monkeypatch):
-    """Where the glint-excluding outline fit fails, the plain fit measures the mark; info counts those marks."""
-    board, image = flat_view
-    clean = detect_dots(image, board)
-    assert clean.status == OK, clean.reason
-    assert clean.info["measured_without_arc_exclusion"] == 0
-
-    fit_outline = marks.fit_outline
-
-    def arcs_fail(img, centre, shape, polarity, exclusion):
-        if exclusion == "arcs":
-            return None, "arc exclusion forced to fail"
-        return fit_outline(img, centre, shape, polarity, exclusion)
-
-    monkeypatch.setattr(marks, "fit_outline", arcs_fail)
-    det = detect_dots(image, board)
-    assert det.status == OK, det.reason
-    assert det.info["measured_without_arc_exclusion"] == det.info["n_marks"]
