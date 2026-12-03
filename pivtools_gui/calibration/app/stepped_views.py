@@ -192,22 +192,24 @@ def _request_stereo(data: dict) -> bool:
 
 
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
-    """Resolve the camera list: explicit ``cameras``, else the stereo pair when the
-    request acts on it (:func:`_request_stereo`), else the mono camera.
+    """Resolve the camera list: explicit ``cameras`` (``views._request_camera_list``),
+    else the stereo pair when the request acts on it (:func:`_request_stereo`), else the
+    mono camera.
 
     The stereo pair comes from the request or a real sidecar only
     (``views._require_camera_pair``); the mono camera is the request's ``camera``
     (``views._require_camera``), never a default: every tab names the camera it shows.
 
     Raises:
-        ValueError: The request names no camera (pair), or one that is not a camera.
+        CameraRefused: The request names no camera (pair), or one that is not a camera,
+            or a ``cameras`` that is not a non-empty list of camera numbers.
     """
     # local: views imports this module first
-    from .views import _require_camera, _require_camera_pair
+    from .views import _request_camera_list, _require_camera, _require_camera_pair
 
     cams = data.get("cameras")
-    if cams:
-        return [int(c) for c in cams]
+    if cams is not None:
+        return _request_camera_list(cams)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -829,20 +831,29 @@ def detect_sequence():
     ``start_frame_idx``, ``datum_frame_idx``, ``image_format``, ``image_type``. The
     board is the source settings' ``board`` block; a request carrying ``board_params``
     is refused.
+    ``start_frame_idx`` and ``datum_frame_idx`` are required whole frame numbers from 1
+    (the tab sends both); ``num_frames``, when sent, is one too.
     Returns ``{job_id, sequence_id}``; poll the job for per-pose summaries, each pose
     with the detector's ``status`` and ``reason``.
     """
+    # local: views imports this module first
+    from .views import _required_whole_number, _whole_number
+
     data = request.get_json() or {}
     try:
         cameras = _request_cameras(data)
+        start_frame_idx = _required_whole_number(data.get, "start_frame_idx", 1)
+        datum_frame_idx = _required_whole_number(data.get, "datum_frame_idx", 1)
+        raw_n = data.get("num_frames")
+        requested_n = (
+            None if raw_n in (None, "") else _whole_number(raw_n, "num_frames", 1)
+        )
         params = board_params(_settings(data), "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(data)
-    start_frame_idx = int(data.get("start_frame_idx", 1))
-    datum_frame_idx = int(data.get("datum_frame_idx", start_frame_idx))
     image_format = data.get("image_format")
     image_type = data.get("image_type")
 
@@ -865,11 +876,10 @@ def detect_sequence():
                 ),
                 400,
             )
-    raw_n = data.get("num_frames")
-    if raw_n in (None, ""):
+    if requested_n is None:
         num_frames = min(counts.values()) - start_frame_idx + 1
     else:
-        num_frames = int(raw_n)
+        num_frames = requested_n
     if num_frames < 1:
         return jsonify({"error": "num_frames must be >= 1"}), 400
     last = start_frame_idx + num_frames - 1
@@ -1385,15 +1395,20 @@ def _pose_det(entry: dict, camera: int, frame_idx: int):
     "/calibration/stepped/sequence_pose_detection", methods=["GET"]
 )
 def sequence_pose_detection():
-    """Return one pose's JSON-safe detection: its status and reason, and its labelled dots."""
-    from .views import CameraRefused, _require_camera  # local: views imports this
+    """Return one pose's JSON-safe detection: its status and reason, and its labelled dots.
+
+    ``camera`` and ``frame_idx`` (a whole frame number from 1) are required, each refused
+    by name (400).
+    """
+    # local: views imports this module first
+    from .views import RequestFieldRefused, _require_camera, _required_whole_number
 
     sequence_id = request.args.get("sequence_id")
     try:
         camera = _require_camera(request.args.get)
-    except CameraRefused as exc:
+        frame_idx = _required_whole_number(request.args.get, "frame_idx", 1)
+    except RequestFieldRefused as exc:
         return jsonify({"error": str(exc)}), 400
-    frame_idx = int(request.args.get("frame_idx", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400
     entry, err = _lookup(sequence_id)

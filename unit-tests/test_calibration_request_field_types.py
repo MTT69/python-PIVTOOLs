@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 from dot_board_render import render_board
-from fixtures.calibration_boards import dot_board
+from fixtures.calibration_boards import dot_board, stepped_board
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
@@ -321,3 +321,123 @@ def test_a_snap_click_that_is_not_a_pixel_position_is_refused_by_name(
     answer = r.get_json()
     assert r.status_code == 400, answer
     assert answer["error"] == error.format(field=field, value=value), answer
+
+
+_WHOLE_REQUIRED = "{field} is required: a whole number from 1"
+_WHOLE_FROM_1 = "{field} must be a whole number from 1, got {value!r}"
+_CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
+_SEQUENCE = {
+    "method": "planar",
+    "camera": 1,
+    "source_path_idx": 0,
+    "start_frame_idx": 1,
+    "datum_frame_idx": 1,
+    "image_format": FMT,
+    "image_type": "standard",
+}
+_SEQUENCE_CASES = [
+    *(
+        (field, value, error)
+        for field in ("start_frame_idx", "datum_frame_idx")
+        for value, error in [
+            (_ABSENT, _WHOLE_REQUIRED),
+            (None, _WHOLE_REQUIRED),
+            ("abc", _WHOLE_FROM_1),
+            (True, _WHOLE_FROM_1),
+            (1.5, _WHOLE_FROM_1),
+            (0, _WHOLE_FROM_1),
+            ([1], _WHOLE_FROM_1),
+        ]
+    ),
+    *(("num_frames", v, _WHOLE_FROM_1) for v in ("abc", True, 1.5, 0, [2])),
+    *(
+        ("cameras", v, _CAMERAS_REFUSED)
+        for v in ("abc", 5, [], [0], ["x"], [True], [1.5], {"a": 1})
+    ),
+]
+
+
+class _JobReached(Exception):
+    """Raised where the sequence job would start: every field before it was read."""
+
+
+@pytest.fixture
+def stepped_backend(backend, tmp_path, monkeypatch):
+    """``backend`` on a source whose settings draw a stepped board, the job never run."""
+    from pivtools_gui.calibration.app import stepped_views as S
+
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": stepped_board(),
+            "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
+        },
+    )
+
+    def _reached(*args, **kwargs):
+        raise _JobReached
+
+    monkeypatch.setattr(S, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(
+        S,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
+    )
+    monkeypatch.setattr(S.job_manager, "create_job", _reached)
+    return backend
+
+
+def test_the_valid_sequence_request_each_case_starts_from_reaches_the_job(
+    stepped_backend,
+):
+    r = stepped_backend.post(
+        "/backend/calibration/stepped/detect_sequence", json=_SEQUENCE
+    )
+    assert r.get_json()["error"] == "_JobReached: ", r.get_json()
+
+
+@pytest.mark.parametrize(
+    "field, value, error",
+    _SEQUENCE_CASES,
+    ids=[f"{f}-{'absent' if v is _ABSENT else repr(v)}" for f, v, _ in _SEQUENCE_CASES],
+)
+def test_a_stepped_sequence_frame_or_camera_field_of_the_wrong_type_is_refused_by_name(
+    stepped_backend, field, value, error
+):
+    """The tab sends the first pose and the datum pose it shows: a frame number that is
+    missing, or that is not a whole frame number from 1, is refused by name, never read
+    as frame 1; so is a camera list that is not camera numbers."""
+    body = dict(_SEQUENCE)
+    if value is _ABSENT:
+        del body[field]
+    else:
+        body[field] = value
+    r = stepped_backend.post("/backend/calibration/stepped/detect_sequence", json=body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field=field, value=value), answer
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _WHOLE_REQUIRED),
+        ("", _WHOLE_REQUIRED),
+        ("abc", _WHOLE_FROM_1),
+        ("1.5", _WHOLE_FROM_1),
+        ("0", _WHOLE_FROM_1),
+    ],
+    ids=["absent", "blank", "text", "fraction", "zero"],
+)
+def test_a_pose_request_naming_no_frame_is_refused_by_name(backend, value, error):
+    """A pose is fetched by its frame number: none is refused, never read as frame 0."""
+    query = {"sequence_id": "s", "camera": 1}
+    if value is not _ABSENT:
+        query["frame_idx"] = value
+    r = backend.get(
+        "/backend/calibration/stepped/sequence_pose_detection", query_string=query
+    )
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field="frame_idx", value=value), answer

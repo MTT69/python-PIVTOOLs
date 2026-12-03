@@ -964,6 +964,8 @@ class CameraRefused(RequestFieldRefused):
 
 
 WHOLE_NUMBER_REFUSED = "{field} must be a whole number from {minimum}, got {value!r}"
+WHOLE_NUMBER_REQUIRED = "{field} is required: a whole number from {minimum}"
+CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
 TEXT_REFUSED = "{field} must be text, got {value!r}"
 FLAG_REFUSED = "{field} must be true or false, got {value!r}"
 CLICK_REQUIRED = "{field} is required: the pixel position of the click"
@@ -990,6 +992,37 @@ def _whole_number(value: Any, field: str, minimum: int) -> int:
     if number < minimum:
         raise refused
     return number
+
+
+def _required_whole_number(get: Callable[[str], Any], field: str, minimum: int) -> int:
+    """A request's whole-number ``field`` from ``minimum`` that every caller sends.
+
+    Raises:
+        RequestFieldRefused: The request has none (:data:`WHOLE_NUMBER_REQUIRED`), or it
+            is not a whole number from ``minimum`` (:func:`_whole_number`).
+    """
+    value = get(field)
+    if value is None or value == "":
+        raise RequestFieldRefused(
+            WHOLE_NUMBER_REQUIRED.format(field=field, minimum=minimum)
+        )
+    return _whole_number(value, field, minimum)
+
+
+def _request_camera_list(value: Any) -> List[int]:
+    """A request's ``cameras``: a non-empty list of camera numbers (each a whole number
+    from 1, or its text).
+
+    Raises:
+        CameraRefused: It is not such a list (:data:`CAMERAS_REFUSED`).
+    """
+    refused = CameraRefused(CAMERAS_REFUSED.format(value=value))
+    if not isinstance(value, list) or not value:
+        raise refused
+    try:
+        return [_whole_number(c, "cameras", 1) for c in value]
+    except RequestFieldRefused:
+        raise refused from None
 
 
 def _request_text(get: Callable[[str], Any], field: str) -> Optional[str]:
