@@ -375,6 +375,118 @@ def test_charuco_corner_ids_are_global():
             np.testing.assert_array_equal(grid.index[(cam, v)], want)
 
 
+def _failed_charuco_view() -> DetectionResult:
+    return DetectionResult(
+        success=False,
+        board_type="charuco",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        reason="too few ChArUco corners",
+    )
+
+
+def test_charuco_undetected_datum_view_is_refused_naming_it():
+    """The world frame needs the datum view, so a failed datum view stops the solve with a
+    sentence naming the camera and view and saying to pick another datum view."""
+    detections = {
+        cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (1, 2)
+    }
+    detections[1][0] = _failed_charuco_view()
+    with pytest.raises(ValueError) as exc:
+        resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO)
+    msg = str(exc.value)
+    assert "camera 1 frame 1 was not detected" in msg
+    assert "too few ChArUco corners" in msg
+    assert "pick another datum view" in msg
+
+
+def test_charuco_undetected_datum_view_is_a_reason_for_the_overlay():
+    """The live overlay gets the same refusal as the datum view's reason, not an exception."""
+    detections = {
+        cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (1, 2)
+    }
+    detections[1][0] = _failed_charuco_view()
+    resolved, unresolved, frame = resolve_global_grid_partial(
+        detections, CHARUCO_SPEC, CHARUCO
+    )
+    assert resolved == {} and frame is None
+    assert [(c, v) for c, v, _ in unresolved] == [(1, 0)]
+    assert "pick another datum view" in unresolved[0][2]
+
+
+@pytest.mark.parametrize("resolver", [resolve_global_grid, resolve_global_grid_partial])
+def test_a_datum_view_on_another_camera_is_refused_naming_it(resolver):
+    """The world frame's +Z points toward camera 1, so the datum view must be camera 1's."""
+    detections = {
+        cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (1, 2)
+    }
+    spec = GlobalGridSpec(datum_camera=2, datum_view=0, datum_clicks=None)
+    if resolver is resolve_global_grid:
+        with pytest.raises(ValueError, match="global_grid:") as exc:
+            resolver(detections, spec, CHARUCO)
+        msg = str(exc.value)
+    else:
+        resolved, unresolved, _ = resolver(detections, spec, CHARUCO)
+        assert resolved == {}
+        assert [(c, v) for c, v, _ in unresolved] == [(2, 0)]
+        msg = unresolved[0][2]
+    assert "camera 2" in msg and "camera 1" in msg
+
+
+def test_the_datum_camera_is_the_rigs_first_camera():
+    """A rig that does not include camera 1 takes its frame from its lowest-numbered camera."""
+    detections = {
+        cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (2, 3)
+    }
+    grid = resolve_global_grid(
+        detections,
+        GlobalGridSpec(datum_camera=2, datum_view=0, datum_clicks=None),
+        CHARUCO,
+    )
+    assert set(grid.index) == {(c, v) for c in (2, 3) for v in range(2)}
+    with pytest.raises(ValueError, match="camera 3"):
+        resolve_global_grid(
+            detections,
+            GlobalGridSpec(datum_camera=3, datum_view=0, datum_clicks=None),
+            CHARUCO,
+        )
+
+
+@pytest.mark.parametrize(
+    "target, error",
+    [
+        ("resolve_frame", KeyError("a programming error")),
+        ("frame_grid_index", ValueError("operands could not be broadcast together")),
+    ],
+)
+def test_a_bug_under_the_datum_frame_is_not_shown_as_a_click_problem(
+    monkeypatch, target, error
+):
+    """Only a frame refusal or a click refusal is the user's to fix. Any other error out of
+    the frame code is a bug: the overlay re-raises it rather than report it as a mis-click."""
+    import pivtools_gui.calibration.global_grid as GG
+
+    def _raise(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(GG, target, _raise)
+    detections, truth, pixel_of = _make_dataset(0)
+    with pytest.raises(type(error), match=str(error.args[0])) as exc:
+        resolve_global_grid_partial(detections, _spec(pixel_of), PARAMS)
+    assert not str(exc.value).startswith("global_grid:")
+
+
+def test_a_click_off_every_dot_is_a_reason_for_the_overlay():
+    """A datum click that snaps to no dot is the user's to fix: a datum-view reason."""
+    detections, truth, pixel_of = _make_dataset(0)
+    spec = _spec(pixel_of)
+    spec.datum_clicks = {**spec.datum_clicks, "x_axis": [3.0, 3.0]}
+    resolved, unresolved, _ = resolve_global_grid_partial(detections, spec, PARAMS)
+    assert resolved == {}
+    assert [(c, v) for c, v, _ in unresolved] == [(1, 0)]
+    assert "+X click" in unresolved[0][2]
+
+
 # ---------------------------------------------------------------------------
 # Partial (non-raising) resolver — drives the GUI live overlay while clicking.
 # It must agree with the strict resolver on a complete spec, and degrade gracefully

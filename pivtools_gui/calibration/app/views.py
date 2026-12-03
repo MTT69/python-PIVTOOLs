@@ -32,6 +32,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -72,6 +73,7 @@ from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import (
+    SCALE_FACTOR_PAIRS,
     CameraModel,
     DistortionModel,
     Polynomial3DModel,
@@ -150,7 +152,7 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     def _one(k):
         d = c2._build_detector(board, params).detect(imgs[k])
         if spacing_mm is not None:
-            d.spacing_mm = spacing_mm
+            d = dataclasses.replace(d, spacing_mm=spacing_mm)
         return k, d
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -280,6 +282,12 @@ REQUEST_BOARD_REFUSED = (
 REQUEST_BOARD_PARAMS_REFUSED = (
     "the request carries board_params, and a board's geometry is read from the "
     "calibration source's settings.yaml (its board block) only: save the board there"
+)
+
+REQUEST_SWAP_AXES_REFUSED = (
+    "the request carries swap_axes, and a scale-factor frame is set by its x_dir and "
+    "y_dir only: send one of the right-handed pairs "
+    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
 )
 
 
@@ -865,6 +873,8 @@ def _world_frame_payload(wf) -> dict:
         "origin": lst(wf.origin_px),
         "x_axis": lst(wf.x_axis_px),
         "y_axis": lst(wf.y_axis_px),
+        # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
+        "arrows_note": str(wf.arrows_note),
         "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
     }
 
@@ -2384,6 +2394,8 @@ def scale_factor_generate():
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     make_figs = not bool(data.get("no_figures", False))
     try:
+        if "swap_axes" in data:
+            raise ValueError(REQUEST_SWAP_AXES_REFUSED)
         px_per_mm = float(data["px_per_mm"])
         origin_px = data["origin_px"]
         if origin_px is None or len(origin_px) != 2:
@@ -2575,11 +2587,7 @@ def load_model():
                     "method": stereo_method,
                     "stereo_config": r.board_meta.get("stereo_config"),
                     # Stepped-only (None for the flat boards, which have no levels and
-                    # no reprojection gate): the clicked frame's +Z direction and the
-                    # dots the gate removed per camera.
-                    "world_z_toward_camera": _finite_or_none(
-                        r.board_meta.get("world_z_toward_camera")
-                    ),
+                    # no reprojection gate): the dots the gate removed per camera.
                     "n_gated_points1": r.board_meta.get("n_gated_points1"),
                     "n_gated_points2": r.board_meta.get("n_gated_points2"),
                     "gate_limit_px1": _finite_or_none(

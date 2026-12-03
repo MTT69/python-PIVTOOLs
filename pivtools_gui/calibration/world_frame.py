@@ -278,14 +278,18 @@ def _origin_mm(value: Optional[Sequence[float]]) -> np.ndarray:
     return om
 
 
+Arrows = Tuple[np.ndarray, np.ndarray, np.ndarray]
+
+
 def _frame(
     mode: str,
     rotation: np.ndarray,
     origin_board: np.ndarray,
     origin_mm: np.ndarray,
-    arrows: Tuple[np.ndarray, np.ndarray, np.ndarray],
+    arrows: Optional[Arrows],
+    arrows_note: str = "",
 ) -> WorldFrame:
-    o, x, y = arrows
+    o, x, y = (None, None, None) if arrows is None else arrows
     return WorldFrame(
         mode=mode,
         rotation=rotation,
@@ -294,6 +298,7 @@ def _frame(
         origin_px=o,
         x_axis_px=x,
         y_axis_px=y,
+        arrows_note=arrows_note,
     )
 
 
@@ -314,28 +319,30 @@ def _plane_arrows(
     rotation: np.ndarray,
     origin_board: np.ndarray,
     pitch: float,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> Tuple[Optional[Arrows], str]:
     """Pixels of the frame's origin and of one pitch along +X and +Y, on camera 1's view.
 
     A least-squares homography from the board points on the origin's plane to their
     pixels maps the three points, so an origin outside the detected region is drawn where
-    it lies on the board.
+    it lies on the board. The arrows are for drawing only, so a view that cannot give the
+    homography returns ``(None, reason)`` and the frame stands without them; otherwise
+    ``(arrows, "")``.
     """
     on_plane = np.abs(points_board[:, 2] - origin_board[2]) <= AXIS_TOL_PITCH * pitch
     if int(on_plane.sum()) < MIN_PLANE_POINTS:
-        raise ValueError(
+        return None, (
             f"only {int(on_plane.sum())} detected points lie on the frame origin's plane; "
             f"drawing the frame needs {MIN_PLANE_POINTS}"
         )
+    # cv2.findHomography returns None when the points admit no homography (e.g. in line).
     H, _ = cv2.findHomography(
         points_board[on_plane, :2].astype(np.float64),
         pixels[on_plane].astype(np.float64),
         0,
     )
     if H is None:
-        raise ValueError(
-            "the detected points on the frame origin's plane are degenerate"
-        )
+        return None, "the detected points on the frame origin's plane are degenerate"
+
     targets = np.array(
         [
             origin_board[:2],
@@ -345,7 +352,7 @@ def _plane_arrows(
         dtype=np.float64,
     )
     mapped = cv2.perspectiveTransform(targets.reshape(-1, 1, 2), H).reshape(-1, 2)
-    return mapped[0], mapped[1], mapped[2]
+    return (mapped[0], mapped[1], mapped[2]), ""
 
 
 def _drawing_frame(
@@ -360,14 +367,14 @@ def _drawing_frame(
         )
     rotation = np.eye(3)
     origin_board = np.zeros(3)
-    arrows = _plane_arrows(
+    arrows, note = _plane_arrows(
         board_points(detection, board_params),
         detection.image_points,
         rotation,
         origin_board,
         board_params.dot_spacing_mm,
     )
-    return _frame(FRAME_FIDUCIALS, rotation, origin_board, origin_mm, arrows)
+    return _frame(FRAME_FIDUCIALS, rotation, origin_board, origin_mm, arrows, note)
 
 
 def _image_frame(
@@ -407,14 +414,14 @@ def _image_frame(
         & np.isclose(world_xy[:, 1], world_xy[:, 1].min())
     )[0]
     origin_board = corners[int(bottom_left[0])]
-    arrows = _plane_arrows(
+    arrows, note = _plane_arrows(
         bp,
         detection.image_points,
         rotation,
         origin_board,
         board_params.square_size_mm,
     )
-    return _frame(FRAME_IMAGE, rotation, origin_board, origin_mm, arrows)
+    return _frame(FRAME_IMAGE, rotation, origin_board, origin_mm, arrows, note)
 
 
 def _click_entry(

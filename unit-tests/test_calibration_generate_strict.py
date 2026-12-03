@@ -683,8 +683,9 @@ _JOINT_WAIT_S = 120.0
 _JOINT_FAILED_REASON = "too few ChArUco corners"
 
 
-def _joint_route(tmp_path, monkeypatch):
-    """Real joint routes over the synthetic ChArUco rig with one failed view.
+def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
+    """Real joint routes over the synthetic ChArUco rig with one failed view (``failed_view``,
+    (camera, 0-based view)).
 
     ``_joint_env`` supplies the source path and the per-(frame, camera) tagged images;
     ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
@@ -708,7 +709,7 @@ def _joint_route(tmp_path, monkeypatch):
         },
     )
     dets = _dataset(seed=3, flat=False)
-    cam, view = _JOINT_FAILED_VIEW
+    cam, view = failed_view
     dets[cam][view] = DetectionResult(
         success=False,
         board_type="charuco",
@@ -754,6 +755,42 @@ def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
     assert {v["status"] for k, v in by_view.items() if k != _JOINT_FAILED_VIEW} == {
         "ok"
     }
+
+
+def test_joint_resolve_grid_reports_an_undetected_datum_view_as_its_reason(
+    tmp_path, monkeypatch
+):
+    """The datum view failed detection: the overlay still answers with every view's dots,
+    nothing is placed, and the datum view's reason says to pick another datum view."""
+    client, body = _joint_route(tmp_path, monkeypatch, failed_view=(1, 0))
+    out = client.post(
+        "/calibration/joint/resolve_grid",
+        json={**body, "datum_camera": 1, "datum_view": 0},
+    ).get_json()
+    assert out["success"], out
+    assert out["errors"] == []
+    assert out["n_resolved"] == 0
+    by_view = {(v["camera"], v["view"]): v for v in out["views"]}
+    datum = by_view[(1, 0)]
+    assert datum["status"] == "refused"
+    assert "camera 1 frame 1 was not detected" in datum["reason"]
+    assert "pick another datum view" in datum["reason"]
+    assert all(v["n"] > 0 for k, v in by_view.items() if k != (1, 0))
+
+
+def test_joint_resolve_grid_reports_a_datum_on_another_camera_as_its_reason(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post(
+        "/calibration/joint/resolve_grid",
+        json={**body, "datum_camera": 2, "datum_view": 0},
+    ).get_json()
+    assert out["success"], out
+    assert out["errors"] == []
+    assert out["n_resolved"] == 0
+    reason = {(v["camera"], v["view"]): v["reason"] for v in out["views"]}[(2, 0)]
+    assert "pick the datum view on camera 1" in reason
 
 
 def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_reason(

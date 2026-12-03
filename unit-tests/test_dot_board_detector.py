@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 from dot_board_render import render_board
@@ -369,3 +371,16 @@ def test_a_status_that_contradicts_success_is_a_caller_error(success, status):
 def test_an_unknown_status_is_a_caller_error():
     with pytest.raises(ValueError, match="status"):
         _result(success=False, status="maybe")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("success", False), ("status", "refused"), ("spacing_mm", 15.0)],
+)
+def test_a_detection_cannot_change_after_it_is_made(field, value):
+    """The status/success agreement is checked once, at construction, so a result is
+    frozen: changing a field afterwards would bypass the check."""
+    result = _result(success=True)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(result, field, value)
+    assert result.success and result.status == "ok"
