@@ -1255,6 +1255,15 @@ def test_inputs_save_concurrent_cameras_both_persist(
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_a_generate_reports_no_detection_save(client, stereo):
+    """A generate writes no detections, so its result carries no detection-save fields."""
+    sid, _ = _detect(client, [1, 2] if stereo else [1])
+    done = _generated(client, sid, stereo, no_figures=True)
+    assert done["status"] == "completed", done
+    assert "persisted" not in done and "persist_skipped" not in done
+
+
 def test_detect_reports_persisted(client):
     _sid, done = _detect(client, [1, 2])
     assert done["persisted"] is True and done["persist_skipped"] is None

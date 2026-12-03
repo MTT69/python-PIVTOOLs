@@ -1688,7 +1688,6 @@ def generate_model():
         else ANCHOR_FIDUCIALS
         for c in use_cams
     }
-    persist_skipped: Optional[str] = None
 
     # Figures need pixels. Both the sidecar restore AND restore_sequence cache image-free
     # entries (images=[None]*N); only a freshly-detected sequence carries them. Gate the
@@ -1784,12 +1783,7 @@ def generate_model():
                         done[key] = _require_meta(
                             record.board_meta, key, "stepped solve"
                         )
-                job_manager.complete_job(
-                    job_id,
-                    **done,
-                    persisted=persist_skipped is None,
-                    persist_skipped=persist_skipped,
-                )
+                job_manager.complete_job(job_id, **done)
             else:
                 camera = use_cams[0]
                 record = calibrate_stepped_mono(
@@ -1836,12 +1830,7 @@ def generate_model():
                             record.board_meta, "gate_limit_px", "stepped solve"
                         ),
                     )
-                job_manager.complete_job(
-                    job_id,
-                    **done,
-                    persisted=persist_skipped is None,
-                    persist_skipped=persist_skipped,
-                )
+                job_manager.complete_job(job_id, **done)
         except Exception as exc:
             logger.exception("stepped generate_model job %s failed", job_id)
             job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
