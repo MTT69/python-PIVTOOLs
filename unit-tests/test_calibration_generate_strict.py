@@ -185,6 +185,44 @@ def test_generate_reads_camera_1s_saved_datum_clicks(env, stereo):
     assert frame["mode"] == "clicks" and frame["origin_mm"] == [2.5, 5.0]
 
 
+@pytest.mark.parametrize("stereo", [False, True])
+def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
+    """The GUI draws the frame's arrows on the datum view the RECORD names, whatever the
+    form's datum is now: camera 1's view 1 here (frame numbers count from 1)."""
+    client, _base, _params = env
+    assert _save_frame(client, stereo=stereo).get_json()["success"]
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    assert _gen(client, **where).get_json()["success"]
+
+    query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
+    frame = _load_model(client, **query)["world_frame"]
+    assert (frame["datum_frame"], frame["datum_camera"]) == (1, 1)
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_model_that_does_not_name_its_datum_view_is_refused(env, stereo):
+    client, base, _params = env
+    assert _save_frame(client, stereo=stereo).get_json()["success"]
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    assert _gen(client, **where).get_json()["success"]
+    if stereo:
+        path = rec.resolve_stereo_path(_stereo_dir(base))
+        record = rec.load_stereo(path)
+    else:
+        path = rec.resolve_mono_path(_mono_dir(base))
+        record = rec.load_mono(path)
+    del record.board_meta["geometry"]["datum_frame"]
+    if stereo:
+        rec.save_stereo(record, _stereo_dir(base))
+    else:
+        rec.save_mono(record, _mono_dir(base))
+
+    query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
+    body = _load_model(client, **query)
+    assert body["exists"] is False
+    assert body["error"] == rec.DATUM_VIEW_NOT_RECORDED.format(path=path)
+
+
 def test_generate_without_saved_datum_clicks_on_a_board_without_fiducials_says_to_click(
     env,
 ):

@@ -939,6 +939,8 @@ def test_clearing_a_pose_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
     assert view["reason"] == "the image could not be read: calib00002.tif: no such file"
     model_dir = sv._sidecar_model_dir(sv.get_config().get_calibration_source(0), [1])
     assert set(INP.load_inputs(model_dir).clicks[1]) == {2}
+    # Its clicks cannot label it without its image, so it is not counted as fitted.
+    assert out["n_fit_views"] == {"1": len(FRAMES) - 1}, out
 
 
 # ---------------------------------------------------------------------------
@@ -1017,6 +1019,62 @@ def test_the_fitted_pose_count_is_answered_before_generate(client):
         "1": len(fitted["per_view_rms1"]),
         "2": len(fitted["per_view_rms2"]),
     } == body["n_fit_views"]
+
+
+def test_a_click_save_answers_the_poses_a_generate_would_fit(client, scene):
+    """The fitted pose count after a save and after a clear, as detect answers it."""
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+    n = len(FRAMES)
+    assert done["n_fit_views"] == {"1": n - 1, "2": n - 1}
+    saved = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+    assert saved["n_fit_views"] == {"1": n, "2": n}, saved
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+    ).get_json()
+    assert restored["n_fit_views"] == saved["n_fit_views"], restored
+    cleared = _inputs_save(
+        client, saved["detection_stamp"], {1: {1: None}}, camera_pair="1,2"
+    ).get_json()
+    assert cleared["n_fit_views"] == {"1": n - 1, "2": n}, cleared
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_after_a_click_save_the_restored_count_is_what_the_generate_fits(
+    client, scene, stereo
+):
+    """A pose labelled by saved clicks is fitted: the restore after the save answers, per
+    camera, exactly the poses the generate then fits. Mono clicks its datum; stereo
+    clicks camera 2's second pose (a clicked datum on one camera only is refused)."""
+    cams = [1, 2] if stereo else [1]
+    if stereo:
+        client.unlabelled.add((2, 1))
+        view = scene["views"][2][1]
+        clicks = {2: {2: _clicks(scene, 2, pose=1, at=_clickable(view, -1))}}
+        where = {"camera_pair": "1,2"}
+    else:
+        client.unlabelled.add((1, 0))
+        clicks = {1: {1: _clicks(scene, 1)}}
+        where = {}
+    _sid, done = _detect(client, cams)
+    saved = _inputs_save(client, done["detection_stamp"], clicks, **where).get_json()
+    assert saved["saved"], saved
+    sv._sequence_cache.clear()
+    query = {"camera_pair": "1,2"} if stereo else {"camera": 1}
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={**query, "source_path_idx": 0},
+    ).get_json()
+    assert restored["n_fit_views"] == saved["n_fit_views"], restored
+    fitted = _generated(client, restored["sequence_id"], stereo, no_figures=True)
+    assert fitted["status"] == "completed", fitted
+    if stereo:
+        rms = {"1": fitted["per_view_rms1"], "2": fitted["per_view_rms2"]}
+    else:
+        rms = {"1": fitted["per_view_rms"]}
+    assert {c: len(v) for c, v in rms.items()} == restored["n_fit_views"]
 
 
 def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):

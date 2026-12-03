@@ -601,6 +601,11 @@ def detect_mono_command(args):
         origin_mm=origin_mm,
         detections=dets,
     )
+    rec.stamp_datum_view(
+        record.board_meta,
+        datum_frame=_view_frames(n_views)[datum_index],
+        datum_camera=camera,
+    )
     record.board_meta["dt"] = gen_dt
     if image_format:
         record.board_meta["image_format"] = str(image_format)
@@ -740,6 +745,11 @@ def detect_stereo_command(args):
         figure_dir=fig_dir,
         det1=det1,
         det2=det2,
+    )
+    rec.stamp_datum_view(
+        record.board_meta,
+        datum_frame=_view_frames(n_views)[datum_index],
+        datum_camera=cam1,
     )
     record.board_meta["dt"] = gen_dt
     if image_format:

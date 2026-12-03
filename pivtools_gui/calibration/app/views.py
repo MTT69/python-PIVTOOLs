@@ -963,8 +963,10 @@ def _job_status_response(job_id: str):
     return jsonify(data)
 
 
-def _world_frame_payload(wf) -> dict:
-    """Saved world frame for the GUI to restore the picked origin/+X/+Y + origin mm."""
+def _world_frame_payload(wf, datum: Tuple[int, int]) -> dict:
+    """Saved world frame for the GUI to restore the picked origin/+X/+Y + origin mm, and
+    the view it was set on, ``datum`` = ``(datum_frame, datum_camera)``: the image the
+    GUI draws the frame's arrows on."""
 
     def lst(a):
         return None if a is None else [float(x) for x in np.asarray(a).reshape(-1)]
@@ -977,7 +979,25 @@ def _world_frame_payload(wf) -> dict:
         # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
         "arrows_note": str(wf.arrows_note),
         "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
+        "datum_frame": int(datum[0]),
+        "datum_camera": int(datum[1]),
     }
+
+
+def _mono_datum_view(record, path: Path) -> Tuple[int, int]:
+    """``(datum_frame, datum_camera)`` of a mono record: a scale factor's frame its
+    origin was picked on (``board_meta["frame_idx"]``) on its own camera, else the view
+    its geometry block names (``record.datum_view``).
+
+    Raises:
+        ValueError: The record names no datum view (``record.DATUM_VIEW_NOT_RECORDED``).
+    """
+    if isinstance(record.camera_model, ScaleFactorModel):
+        frame = (record.board_meta or {}).get("frame_idx")
+        if frame is None:
+            raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
+        return int(frame), int(record.camera)
+    return rec.datum_view(record.board_meta, path)
 
 
 def _geometry_payload(board_meta) -> Optional[dict]:
@@ -1961,6 +1981,8 @@ def clicks_save():
         # Stored view n is the view of frame n + 1.
         frames=range(1, frame_total + 1),
         redetected=fresh,
+        # A flat save stores each labelled view's detection: the stored set is the fit's.
+        count_fit=lambda _camera, dets, _records: len(fit_views(dets)),
     )
     written = outcome.written
     if written is None:
@@ -1971,6 +1993,10 @@ def clicks_save():
             "views": views,
             "origin_mm": written.origin_mm,
             "detection_stamp": stored_detection_stamp(written),
+            # As detect_views answers it, per camera whose views are stored.
+            "by_camera": {
+                cam: {"n_fit_views": n} for cam, n in outcome.n_fit_views.items()
+            },
         }
     )
 
@@ -2172,6 +2198,9 @@ def _generate_mono_camera(
         image_size=cached_size,
         figure_dir=fig_dir,
         detections=dets,
+    )
+    rec.stamp_datum_view(
+        record.board_meta, datum_frame=datum_frame, datum_camera=camera
     )
     record.board_meta["dt"] = gen_dt
     if image_format:
@@ -2384,6 +2413,9 @@ def generate_model():
             method = _require_meta(record.board_meta, "stereo_method", "stereo solve")
             n_pairs = int(
                 _require_meta(record.board_meta, "n_stereo_views", "stereo solve")
+            )
+            rec.stamp_datum_view(
+                record.board_meta, datum_frame=datum_frame, datum_camera=cam1
             )
             record.board_meta["dt"] = gen_dt
             if image_format:
@@ -2633,6 +2665,7 @@ def load_model():
                 _require_meta(r.board_meta, "n_stereo_views", str(mpath))
             )
             stereo_method = _require_meta(r.board_meta, "stereo_method", str(mpath))
+            datum = rec.datum_view(r.board_meta, mpath)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         common = {
@@ -2646,7 +2679,7 @@ def load_model():
             "rms_units": "px",
             "num_pairs_used": num_pairs_used,
             "world_frame_mode": r.world_frame.mode,
-            "world_frame": _world_frame_payload(r.world_frame),
+            "world_frame": _world_frame_payload(r.world_frame, datum),
             **_saved_frame_inputs(mdir),
             "image_width": int(r.model1.image_size[0]),
             "image_height": int(r.model1.image_size[1]),
@@ -2710,6 +2743,10 @@ def load_model():
     except ValueError as exc:  # several types saved, none requested
         return jsonify({"exists": False, "error": str(exc)}), 200
     cm = r.camera_model
+    try:
+        datum = _mono_datum_view(r, mpath)
+    except ValueError as exc:
+        return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
         "exists": True,
         "stereo": False,
@@ -2718,7 +2755,7 @@ def load_model():
         "num_images_used": len(r.per_view_rms),
         "per_view_rms": list(r.per_view_rms),
         "world_frame_mode": r.world_frame.mode,
-        "world_frame": _world_frame_payload(r.world_frame),
+        "world_frame": _world_frame_payload(r.world_frame, datum),
         **_saved_frame_inputs(mdir),
         "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
         "n_views": _meta_int(r.board_meta, "n_views"),

@@ -104,6 +104,7 @@ def test_load_model_without_stamped_dt_reports_none(env):
         dt=1.0,
         x_dir="right",
         y_dir="up",
+        frame_idx=1,
     )
     del record.board_meta["dt"]
     rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
@@ -114,6 +115,22 @@ def test_load_model_without_stamped_dt_reports_none(env):
     ).get_json()
     assert m["exists"] is True and m["model_type"] == "scale_factor"
     assert m["dt"] is None
+
+
+def test_the_scale_factor_model_names_the_frame_its_origin_was_picked_on(env):
+    client, _base = env
+    r = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_GENERATE_BODY, "camera": 2, "frame_idx": 3, "use_image": False},
+    )
+    assert r.get_json()["success"] is True, r.get_json()
+
+    m = client.get(
+        "/calibration/model",
+        query_string={"method": "scale_factor", "camera": 2, "source_path_idx": 0},
+    ).get_json()
+    frame = m["world_frame"]
+    assert (frame["datum_frame"], frame["datum_camera"]) == (3, 2)
 
 
 def test_generate_no_image_overwrites_existing_model(env, monkeypatch):

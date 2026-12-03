@@ -18,9 +18,9 @@ made by a newer PIVTOOLs, one the disk would not give up, or one it would not wr
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 from .click_records import ClicksRefused, stored_origin_mm
 from .detection.base import DetectionResult
@@ -51,11 +51,14 @@ class ClickSave:
 
     ``stale`` marks a refusal whose remedy is a detection: the clicks were made on
     another detection set, or the sidecar was made by an older PIVTOOLs or is damaged.
+    ``n_fit_views`` is, per camera (``"<camera>"``) whose views are stored, how many of
+    them a generate from the written record fits: the count the few-view k2 rule reads.
     """
 
     written: Optional[InputsRecord]
     error: Optional[str] = None
     stale: bool = False
+    n_fit_views: Dict[str, int] = field(default_factory=dict)
 
 
 def stored_detection_stamp(side: Optional[InputsRecord]) -> Optional[str]:
@@ -128,6 +131,7 @@ def save_clicks(
     kind: Tuple[str, str],
     frames: Sequence[int],
     redetected: Mapping[int, Mapping[int, DetectionResult]],
+    count_fit: Callable[[int, Sequence[DetectionResult], Mapping[int, dict]], int],
 ) -> ClickSave:
     """Store a click save's records in ``model_dir``'s ``inputs.mat``, under its lock.
 
@@ -137,7 +141,10 @@ def save_clicks(
     itself. ``kind`` is ``(path_type, board_type)``, written when no sidecar exists yet.
     ``redetected`` maps camera and frame to a view's new detection, which replaces the
     stored one (``frames[n]`` is the frame of stored view ``n``); a new detection is a
-    new detection set, whose stamp the written record carries.
+    new detection set, whose stamp the written record carries. ``count_fit(camera,
+    detections, records)`` counts the views of one camera's stored detections that its
+    path's generate fits, given the camera's stored click records by frame; the answer
+    carries it per camera (``ClickSave.n_fit_views``).
 
     Nothing is written, and the answer says why, when the clicks were made on another
     detection set (:func:`stamp_refusal`), when a typed origin_mm would sit beside the
@@ -183,4 +190,11 @@ def save_clicks(
         return _refusal(exc)
     if written is None:
         return ClickSave(None, refused[0], stale=True)
-    return ClickSave(written)
+    stored = {} if written.detections is None else written.detections
+    return ClickSave(
+        written,
+        n_fit_views={
+            str(camera): count_fit(camera, dets, written.clicks.get(camera, {}))
+            for camera, dets in sorted(stored.items())
+        },
+    )

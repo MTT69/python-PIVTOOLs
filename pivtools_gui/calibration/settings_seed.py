@@ -12,6 +12,7 @@ recovers what it can from the newest records:
 - ``methods.planar.model_type``          from the newest mono record that stamps one
 - detector knobs, ``datum_frame``        from ``board_meta["geometry"]``
 - ``dt`` / ``n_views`` / ``px_per_mm``   from ``board_meta``
+- scale factor ``x_dir`` / ``y_dir``     from the scale-factor model
 - ``camera`` / ``camera_pair``           from the record folder names
 
 The image block (format / type / subfolders) is never stamped into records,
@@ -187,6 +188,14 @@ def _stereo_candidates(root: Path) -> List[Tuple[Path, int, int]]:
     return out
 
 
+def _apply_scale_factor(block: Dict[str, Any], record: Any) -> None:
+    """The scale-factor form block from a scale-factor record: its ``px_per_mm`` and the
+    image directions of world +X and +Y the model maps (``ScaleFactorModel``)."""
+    block["px_per_mm"] = float(record.board_meta["px_per_mm"])
+    block["x_dir"] = str(record.camera_model.x_dir)
+    block["y_dir"] = str(record.camera_model.y_dir)
+
+
 def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str, Any]:
     """Settings template for a source with no sidecar, upgraded from records.
 
@@ -235,8 +244,8 @@ def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str
             _skip(path, exc)
             continue
         meta = record.board_meta or {}
-        if board == "scale_factor" and meta.get("px_per_mm") is not None:
-            settings["methods"]["scale_factor"]["px_per_mm"] = float(meta["px_per_mm"])
+        if board == "scale_factor":
+            _apply_scale_factor(settings["methods"]["scale_factor"], record)
         readable.append((_mtime(path), meta, True))
 
     if newest_mono is not None:
