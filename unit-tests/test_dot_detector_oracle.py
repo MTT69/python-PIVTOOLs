@@ -1,9 +1,14 @@
-"""The dot detector against its research oracle on the real calibration views.
+"""A regression lock on the dot detector's output on the real calibration views.
 
-`fixtures/dot_detector_oracle.npz` holds the research detector's output on every development real view of the
-calibration data volume, frozen on 2 Dec 2026: per view its status, reason and anchoring, and the centres, centre
-sigmas, drawing indices, lattices and levels of its marks. The package is a port of that detector, so it must give
-the same status, reason, labels and order, and centres and sigmas equal to ORACLE_TOL_PX.
+`fixtures/dot_detector_oracle.npz` holds this detector's own output on every development real view of the
+calibration data volume, frozen on 3 Dec 2026: per view its status, reason and anchoring, and the centres, centre
+sigmas, drawing indices, lattices and levels of its marks. The detector frozen fits each mark's outline on its
+whole edge band and drops a mark by the relative consistency test alone (no absolute floor).
+
+The detector began as an exact port of a research detector, and was proven equal to it on these views at commit
+30a846f. Since then it departs from that code on purpose, so this fixture no longer pins research equality. It
+pins the decided detector: any change to status, reason, labels or order, or to a centre or sigma beyond
+ORACLE_TOL_PX, is a change in behaviour and must come with a re-freeze and its reason.
 """
 
 from __future__ import annotations
@@ -23,8 +28,7 @@ from pivtools_gui.calibration.detection.dots import detect_dots
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 ORACLE = np.load(FIXTURES / "dot_detector_oracle.npz")
 MANIFEST = json.loads(str(ORACLE["manifest"]))
-# A port of the same floating-point operations in the same order gives the same numbers; this bound only allows
-# for a different BLAS summation order between machines.
+# The same code gives the same numbers; this bound only allows for a different BLAS summation order between machines.
 ORACLE_TOL_PX = 1e-9
 
 
@@ -53,7 +57,7 @@ def _image(root: Path, row: dict) -> np.ndarray:
 @pytest.mark.parametrize(
     "row", MANIFEST["views"], ids=[r["id"] for r in MANIFEST["views"]]
 )
-def test_the_port_reproduces_the_research_detector_on_a_real_view(
+def test_the_detector_reproduces_its_frozen_output_on_a_real_view(
     real_calibration_data, row
 ):
     img = _image(real_calibration_data, row)
