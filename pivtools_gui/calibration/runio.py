@@ -111,8 +111,11 @@ def require_positive_dt(dt, where: str) -> float:
 
     Velocity scales as 1/dt, so a zero dt writes inf/NaN into every vector, a negative
     dt silently flips the velocity sign, and a non-finite dt poisons the whole field.
-    ``where`` names the source of the value (for the error message).
+    ``where`` names the source of the value (for the error message). A bool is not a
+    number here: ``true`` would otherwise be read as a dt of 1 s.
     """
+    if isinstance(dt, bool):
+        raise ValueError(f"dt from {where} must be a number, got {dt!r}")
     try:
         value = float(dt)
     except (TypeError, ValueError):

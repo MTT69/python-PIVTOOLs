@@ -36,7 +36,7 @@ import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -409,13 +409,15 @@ def _request_method(get: Callable[[str], Any]) -> str:
         ValueError: The request names a ``board`` or carries ``board_params`` (the
             board and its geometry are the settings file's), or the method is missing
             or not a method.
+        RequestFieldRefused: The request's ``method`` is not text.
     """
     named = get("board")
     if named not in (None, ""):
         raise ValueError(REQUEST_BOARD_REFUSED.format(board=named))
     if get("board_params") is not None:
         raise ValueError(REQUEST_BOARD_PARAMS_REFUSED)
-    return c2runio.parse_active_method(get("method") or _cfg().get("active"))
+    method = _request_text(get, "method")
+    return c2runio.parse_active_method(method or _cfg().get("active"))
 
 
 # A request acts on the stereo pair when its method is the stereo one; a ``stereo`` flag
@@ -476,8 +478,15 @@ def _stored_settings_for(get: Callable[[str], Any]) -> dict:
 
 
 def _source_idx(get: Callable[[str], Any]) -> int:
+    """The request's ``source_path_idx`` (a whole number from 0), else the config's.
+
+    Raises:
+        RequestFieldRefused: The request's is not a whole number from 0.
+    """
     v = get("source_path_idx")
-    return int(v) if v not in (None, "") else int(_cfg().get("source_idx", 0))
+    if v in (None, ""):
+        return int(_cfg().get("source_idx", 0))
+    return _whole_number(v, "source_path_idx", 0)
 
 
 def _source_path(source_idx: int) -> Path:
@@ -857,16 +866,14 @@ def _frame_total(
     ``FrameCount.source`` (``"files"``, ``".set index"``, ``".cine header"``), so
     the GUI can say where the number came from.
 
-    Raises ``ValueError`` for a non-positive request value, and naming the camera and
-    source when the auto-count fails: a zero or guessed view count would silently
-    detect, persist or solve the wrong set.
+    Raises ``RequestFieldRefused`` (a ``ValueError``) for a request value that is not a
+    whole number from 1, and ``ValueError`` naming the camera and source when the
+    auto-count fails: a zero or guessed view count would silently detect, persist or
+    solve the wrong set.
     """
     v = get("frame_total")
     if v not in (None, ""):
-        n = int(v)
-        if n <= 0:
-            raise ValueError(f"frame_total must be a positive view count, got {v!r}")
-        return n, FRAME_TOTAL_FROM_REQUEST
+        return _whole_number(v, "frame_total", 1), FRAME_TOTAL_FROM_REQUEST
     n = int((_settings_idx(source_idx).get("image") or {}).get("n_views") or 0)
     if n > 0:
         return n, FRAME_TOTAL_FROM_SETTING
@@ -925,8 +932,15 @@ def _frame_count_or_error(
 
 
 def _datum_frame(get: Callable[[str], Any]) -> int:
+    """The request's ``datum_frame`` (a whole frame number from 1), else the rig's.
+
+    Raises:
+        RequestFieldRefused: The request's is not a whole number from 1.
+    """
     v = get("datum_frame")
-    return int(v) if v not in (None, "") else int(_rig(get).get("datum_frame") or 1)
+    if v in (None, ""):
+        return int(_rig(get).get("datum_frame") or 1)
+    return _whole_number(v, "datum_frame", 1)
 
 
 def _png_response(img: np.ndarray):
@@ -946,16 +960,78 @@ CAMERA_PAIR_REQUIRED = (
     "sidecar for this source names rig.camera_pair"
 )
 CAMERA_PAIR_NOT_TWO = "camera_pair must name two cameras, got {pair!r}"
+CAMERA_PAIR_NOT_CAMERAS = (
+    "camera_pair must name two camera numbers (1, 2, ...), got {pair!r}"
+)
 # A mono request that detects, solves or saves names its camera: the tab sends the one it
 # shows, and a default would act on a camera the user never chose.
 CAMERA_REQUIRED = "camera is required: the request names no camera"
 CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
 
 
-class CameraRefused(ValueError):
-    """The cameras a request names are missing or are not cameras: a caller error the
-    route answers by name, apart from the source and settings errors it answers its own
-    way."""
+class RequestFieldRefused(ValueError):
+    """A request field of the wrong type or out of its range, named in the sentence: a
+    caller error the route answers by name, apart from the source and settings errors it
+    answers its own way. Never read as something else (``"false"`` as true, ``2.5`` as 2,
+    ``true`` as 1)."""
+
+
+class CameraRefused(RequestFieldRefused):
+    """The cameras a request names are missing or are not cameras."""
+
+
+WHOLE_NUMBER_REFUSED = "{field} must be a whole number from {minimum}, got {value!r}"
+TEXT_REFUSED = "{field} must be text, got {value!r}"
+FLAG_REFUSED = "{field} must be true or false, got {value!r}"
+
+
+def _whole_number(value: Any, field: str, minimum: int) -> int:
+    """A request's whole-number ``field`` from ``minimum``: a JSON integer, or its text
+    (a query string's).
+
+    Raises:
+        RequestFieldRefused: ``value`` is a bool, a fraction, not a number, or below
+            ``minimum`` (:data:`WHOLE_NUMBER_REFUSED`).
+    """
+    refused = RequestFieldRefused(
+        WHOLE_NUMBER_REFUSED.format(field=field, minimum=minimum, value=value)
+    )
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise refused
+    try:
+        number = int(value)
+    except ValueError:
+        raise refused from None
+    if number < minimum:
+        raise refused
+    return number
+
+
+def _request_text(get: Callable[[str], Any], field: str) -> Optional[str]:
+    """A request's optional text ``field`` (an image format or type), None when absent.
+
+    Raises:
+        RequestFieldRefused: It is not text (:data:`TEXT_REFUSED`).
+    """
+    value = get(field)
+    if value is not None and not isinstance(value, str):
+        raise RequestFieldRefused(TEXT_REFUSED.format(field=field, value=value))
+    return value
+
+
+def _request_flag(data: Mapping[str, Any], field: str, default: bool) -> bool:
+    """A JSON request's true/false ``field``, ``default`` when the body has none.
+
+    Raises:
+        RequestFieldRefused: It is not true or false (:data:`FLAG_REFUSED`), such as the
+            text ``"false"`` or the number 0.
+    """
+    if field not in data:
+        return default
+    value = data[field]
+    if not isinstance(value, bool):
+        raise RequestFieldRefused(FLAG_REFUSED.format(field=field, value=value))
+    return value
 
 
 def _require_camera(get: Callable[[str], Any]) -> int:
@@ -988,7 +1064,9 @@ def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
     ``[1, 2]``. A pair that is not two cameras is refused the same way
     (:func:`_camera_pair_list`).
     """
-    pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
+    pair = get("camera_pair")
+    if pair is None or pair == "":
+        pair = _sidecar_rig(get).get("camera_pair")
     if not pair:
         raise CameraRefused(CAMERA_PAIR_REQUIRED)
     try:
@@ -1002,13 +1080,22 @@ def _camera_pair_list(pair: Any) -> List[int]:
     """A camera pair as a request or settings file gives it (a list, or "a,b").
 
     Raises:
-        ValueError: It does not name exactly two cameras (``CAMERA_PAIR_NOT_TWO``), or a
-            camera is not a whole number.
+        ValueError: It is not a list or text of exactly two cameras
+            (``CAMERA_PAIR_NOT_TWO``), or a camera is not a camera number
+            (``CAMERA_PAIR_NOT_CAMERAS``: a bool or a fraction is not one).
     """
-    items = pair.split(",") if isinstance(pair, str) else list(pair)
+    if isinstance(pair, str):
+        items = pair.split(",")
+    elif isinstance(pair, (list, tuple)):
+        items = list(pair)
+    else:
+        raise ValueError(CAMERA_PAIR_NOT_TWO.format(pair=pair))
     if len(items) != 2:
         raise ValueError(CAMERA_PAIR_NOT_TWO.format(pair=items))
-    return [int(items[0]), int(items[1])]
+    try:
+        return [_whole_number(item, "camera_pair", 1) for item in items]
+    except RequestFieldRefused:
+        raise ValueError(CAMERA_PAIR_NOT_CAMERAS.format(pair=pair)) from None
 
 
 def _require_meta(meta: dict, key: str, what: str):
@@ -1594,13 +1681,15 @@ def detect_views():
         # not documented thread-safe. _resolve_board is still what validates the
         # board geometry and yields the board name + params the pool needs.
         cfg, board, params, _ = _resolve_board(data.get)
+        source_idx = _source_idx(data.get)
+        image_format = _request_text(data.get, "image_format")
+        image_type = _request_text(data.get, "image_type")
+    except RequestFieldRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
         # See detect_datum: incomplete board geometry is routine, not a fault.
         logger.warning("calibration detect_views: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
-    source_idx = _source_idx(data.get)
-    image_format = data.get("image_format")
-    image_type = data.get("image_type")
     try:
         stereo = _request_stereo(data.get)
     except ValueError as exc:
@@ -2271,6 +2360,7 @@ def _generate_mono_camera(
     gen_dt: float,
     image_format: Optional[str],
     image_type: Optional[str],
+    force_redetect: bool,
 ) -> dict:
     """Solve, persist and summarise ONE camera's mono model; returns the response dict.
 
@@ -2283,7 +2373,6 @@ def _generate_mono_camera(
     # the request params still match (det_key), so a model can be regenerated without
     # re-detecting or re-clicking — and, with figures off, without the images on disk.
     # force_redetect bypasses the cached DETECTIONS only; the stored clicks are kept.
-    force_redetect = bool(data.get("force_redetect", False))
     if "origin_mm" in data:
         save_typed_origin_mm(
             model_dir,
@@ -2470,12 +2559,15 @@ def generate_model():
             )
     try:
         cfg, board, params, detector = _resolve_board(data.get)
+        source_idx = _source_idx(data.get)
+        image_format = _request_text(data.get, "image_format")
+        image_type = _request_text(data.get, "image_type")
+    except RequestFieldRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
         # See detect_datum: incomplete board geometry is routine, not a fault.
         logger.warning("calibration generate_model: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
-    source_idx = _source_idx(data.get)
-    image_format, image_type = data.get("image_format"), data.get("image_type")
     try:
         stereo = _request_stereo(data.get)
     except StereoFlagRefused as exc:
@@ -2488,9 +2580,14 @@ def generate_model():
             camera = _require_camera(data.get)
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
-    make_figs = not bool(data.get("no_figures", False))
+    try:
+        make_figs = not _request_flag(data, "no_figures", False)
+        # Read here so a malformed flag is refused before any sidecar write or detection.
+        force_redetect = _request_flag(data, "force_redetect", False)
+        datum_frame = _datum_frame(data.get)
+    except RequestFieldRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     spacing = spacing_mm(board, params)
-    datum_frame = _datum_frame(data.get)
     datum_index = datum_frame - 1  # position within the loaded views (frames 1..N)
 
     try:
@@ -2516,7 +2613,6 @@ def generate_model():
             model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
             # The sidecar is always read: force_redetect bypasses its DETECTIONS only. The
             # saved world-frame clicks beside them survive a Re-detect without a re-click.
-            force_redetect = bool(data.get("force_redetect", False))
             if "origin_mm" in data:
                 save_typed_origin_mm(
                     model_dir,
@@ -2675,6 +2771,7 @@ def generate_model():
                 gen_dt=gen_dt,
                 image_format=image_format,
                 image_type=image_type,
+                force_redetect=force_redetect,
             )
         )
     except APP_ANSWERED_SETTINGS_ERRORS:
@@ -2694,12 +2791,15 @@ def scale_factor_generate():
     frame entirely and no figure is drawn.
     """
     data = request.get_json() or {}
-    source_idx = _source_idx(data.get)
     try:
+        source_idx = _source_idx(data.get)
         camera = _require_camera(data.get)
-    except ValueError as exc:
+        make_figs = not _request_flag(data, "no_figures", False)
+        use_image = _request_flag(data, "use_image", True)
+        image_format = _request_text(data.get, "image_format")
+        image_type = _request_text(data.get, "image_type")
+    except RequestFieldRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
-    make_figs = not bool(data.get("no_figures", False))
     try:
         if "swap_axes" in data:
             raise ValueError(REQUEST_SWAP_AXES_REFUSED)
@@ -2725,14 +2825,13 @@ def scale_factor_generate():
         source = _source_path(source_idx)
         dt = _generate_dt(data.get, source)
         model_dir = rec.mono_model_dir_for_source(source, camera, "scale_factor")
-        use_image = bool(data.get("use_image", True))
         image = (
             _load_one(
                 camera,
                 frame_idx,
                 source_idx,
-                data.get("image_format"),
-                data.get("image_type"),
+                image_format,
+                image_type,
             )
             if use_image
             else None
