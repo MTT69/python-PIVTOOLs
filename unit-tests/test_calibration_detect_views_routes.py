@@ -198,7 +198,7 @@ def test_detect_views_mono_writes_sidecar_and_keeps_clicks(env):
 def test_detect_views_stereo_writes_pair_sidecar_once(env):
     client, base, params = env
 
-    data = _post_views(client, stereo=True, camera_pair=[1, 2])
+    data = _post_views(client, method="stereo", camera_pair=[1, 2])
 
     assert data["success"] is True and data["persisted"] is True
     assert sorted(data["by_camera"]) == ["1", "2"]
@@ -335,7 +335,7 @@ def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "stereo": True,
+            "method": "stereo",
             "camera_pair": [1, 2],
             "image_format": FMT,
             "frame_total": N_VIEWS,
@@ -469,7 +469,7 @@ def test_detect_views_stereo_count_mismatch_is_visible(env, monkeypatch):
     )
     monkeypatch.setattr(V, "get_calibration_frame_count", _uneven_counts)
 
-    data = _post_views(client, stereo=True, camera_pair=[1, 2], frame_total=None)
+    data = _post_views(client, method="stereo", camera_pair=[1, 2], frame_total=None)
 
     assert data["success"] is False
     assert f"Camera 1 has {N_VIEWS} views" in data["error"]
@@ -482,7 +482,7 @@ def test_detect_views_stereo_explicit_count_not_compared(env, monkeypatch):
     client, _base, _params = env
     monkeypatch.setattr(V, "get_calibration_frame_count", _uneven_counts)
 
-    data = _post_views(client, stereo=True, camera_pair=[1, 2])
+    data = _post_views(client, method="stereo", camera_pair=[1, 2])
 
     assert data["success"] is True
     assert data["frame_total"] == N_VIEWS and data["frame_total_source"] == "request"
@@ -502,7 +502,7 @@ def test_generate_stereo_count_mismatch_fails(env, monkeypatch):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "stereo": True,
+            "method": "stereo",
             "camera_pair": [1, 2],
             "image_format": FMT,
             "frame_total": None,

@@ -107,6 +107,12 @@ class GridIndexError(ValueError):
     board cannot be placed on the joint solve's world grid."""
 
 
+class ClickOffDot(ValueError):
+    """A click that snaps to no detected point (:func:`snap_index`): it is farther than
+    ``SNAP_FRACTION`` of the point spacing from every one, or the detection has too few
+    points to snap to. The message names the click; the user clicks again."""
+
+
 # ---------------------------------------------------------------------------
 # Board frame
 # ---------------------------------------------------------------------------
@@ -618,7 +624,7 @@ def label_clicks(
     role of the result is ``{px, index, lattice, level}`` with the snapped point's labels
     (``lattice`` and ``level`` None on a board without them); ``origin_mm`` is carried
     through. Raises ``ValueError`` naming a click that is not within ``SNAP_FRACTION`` of
-    the point spacing of any detected point.
+    the point spacing of any detected point (``ClickOffDot``).
     """
     out: dict = {}
     for role in CLICK_ROLES:
@@ -635,19 +641,21 @@ def label_clicks(
 
 
 def snap_index(detection: DetectionResult, xy: Sequence[float], what: str) -> int:
-    """Index of the detected point nearest pixel ``xy``, or ValueError naming ``what``.
+    """Index of the detected point nearest pixel ``xy``, or ``ClickOffDot`` naming ``what``.
 
     The click must lie within ``SNAP_FRACTION`` of the detection's median point spacing.
     """
     pts = np.asarray(detection.image_points, dtype=np.float64).reshape(-1, 2)
     if len(pts) < 2:
-        raise ValueError(f"the {what} click needs a detection with at least two points")
+        raise ClickOffDot(
+            f"the {what} click needs a detection with at least two points"
+        )
     tree = cKDTree(pts)
     nn, _ = tree.query(pts, k=2)
     gate = SNAP_FRACTION * float(np.median(nn[:, 1]))
     dist, k = tree.query(np.asarray(xy, dtype=np.float64).reshape(2))
     if dist > gate:
-        raise ValueError(
+        raise ClickOffDot(
             f"the {what} click is {dist:.1f} px from the nearest detected point (more "
             f"than {gate:.1f} px); click on a detected point"
         )

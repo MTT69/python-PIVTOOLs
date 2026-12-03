@@ -86,6 +86,13 @@ from pivtools_gui.calibration.camera_model import (
     PolynomialModel,
     ScaleFactorModel,
 )
+from pivtools_gui.calibration.click_save import (
+    ClickSave,
+    load_for_clicks,
+    save_clicks,
+    stamp_refusal,
+    stored_detection_stamp,
+)
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import (
     GUI_ARUCO_DICTS,
@@ -101,6 +108,8 @@ from pivtools_gui.calibration.global_grid import (
 )
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
+    InputsCorrupt,
+    InputsReadError,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -184,10 +193,10 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
 
 def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Path:
     """The model dir whose sidecar holds ``camera``'s click records for a one-view detect:
-    the stereo pair's with ``stereo`` + ``camera_pair``, else the camera's mono dir.
-    ValueError when ``stereo`` names no pair."""
+    the stereo pair's for the stereo method (:func:`_request_stereo`), else the camera's
+    mono dir. ValueError when the stereo request names no pair."""
     source = _source_path(_source_idx(get))
-    if bool(get("stereo") or False):
+    if _request_stereo(get):
         cam1, cam2 = _require_camera_pair(get)
         return rec.stereo_model_dir_for_source(source, cam1, cam2, board)
     return rec.mono_model_dir_for_source(source, camera, board)
@@ -326,8 +335,8 @@ def _request_board(get: Callable[[str], Any]) -> Tuple[str, bool]:
     ``calibration.active``; ``parse_active_method`` raises when both are missing or
     the value is not a method. The board is the detection backend of the request
     source's settings ``board`` block (``runio.active_board``), the scale factor's
-    own for that method. ``method_stereo`` is whether the method is the stereo one; a
-    route's own ``stereo`` flag, when sent, decides instead.
+    own for that method. ``method_stereo`` is whether the method is the stereo one, as
+    :func:`_request_stereo` reads it.
 
     Raises:
         ValueError: The request names a ``board`` (the board is the settings
@@ -357,6 +366,51 @@ def _request_method(get: Callable[[str], Any]) -> str:
     return c2runio.parse_active_method(get("method") or _cfg().get("active"))
 
 
+# A request acts on the stereo pair when its method is the stereo one; a ``stereo`` flag
+# sent beside the method must say the same.
+STEREO_FLAG_DISAGREES = (
+    "the request's stereo flag ({flag!r}) disagrees with its method ({method!r}); the "
+    "method decides whether a request acts on the stereo pair"
+)
+STEREO_FLAG_MALFORMED = "stereo must be true/false or 1/0, got {flag!r}"
+# The spellings of the flag a JSON body or a query string sends.
+_STEREO_FLAGS = {
+    True: True,
+    False: False,
+    "1": True,
+    "0": False,
+    "true": True,
+    "false": False,
+    "True": True,
+    "False": False,
+}
+
+
+class StereoFlagRefused(ValueError):
+    """A request's ``stereo`` flag is malformed or disagrees with its method."""
+
+
+def _request_stereo(get: Callable[[str], Any]) -> bool:
+    """Whether a request acts on the stereo pair: its method (:func:`_request_method`) is
+    the stereo one.
+
+    Raises:
+        StereoFlagRefused: A ``stereo`` flag is sent and is not one, or says otherwise.
+        ValueError: The method is missing or not a method (:func:`_request_method`).
+    """
+    method = _request_method(get)
+    stereo = method == STEREO_CALIBRATION_METHOD
+    flag = get("stereo")
+    if flag is None or flag == "":
+        return stereo
+    # 1 and 0 hash as True and False, so the int spellings resolve through the bool keys.
+    if not isinstance(flag, (bool, int, str)) or flag not in _STEREO_FLAGS:
+        raise StereoFlagRefused(STEREO_FLAG_MALFORMED.format(flag=flag))
+    if _STEREO_FLAGS[flag] != stereo:
+        raise StereoFlagRefused(STEREO_FLAG_DISAGREES.format(flag=flag, method=method))
+    return stereo
+
+
 def _stored_settings_for(get: Callable[[str], Any]) -> dict:
     """The request source's settings as stored, the template when it has no file.
 
@@ -377,6 +431,17 @@ def _source_idx(get: Callable[[str], Any]) -> int:
 def _source_path(source_idx: int) -> Path:
     """Resolved calibration source directory for this index (where the model is saved)."""
     return get_config().get_calibration_source(int(source_idx))
+
+
+def _source_refusal(source_idx: int) -> Optional[str]:
+    """Why ``source_idx`` names no calibration source (unset, blank or out of range), or
+    None. An image route checks it before reading, so its read's failures are the
+    image's alone."""
+    try:
+        _source_path(source_idx)
+    except (ValueError, IndexError) as exc:
+        return f"calibration source not configured ({exc})"
+    return None
 
 
 def _settings_idx(source_idx: int) -> dict:
@@ -1039,17 +1104,11 @@ def _scale_factor_summary(
 
 def _figures_dir(get: Callable[[str], Any]) -> Path:
     """Resolve the figures dir for a model from request locators (mono or stereo)."""
-    board, active_stereo = _request_board(get)
+    board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
     if str(get("joint")) in ("1", "true", "True"):
         return rec.joint_model_dir_for_source(source, board).parent / "figures"
-    stereo_arg = get("stereo")
-    stereo = (
-        str(stereo_arg) in ("1", "true", "True")
-        if stereo_arg not in (None, "")
-        else bool(active_stereo)
-    )
-    if stereo:
+    if _request_stereo(get):
         cam1, cam2 = _require_camera_pair(get)
         return (
             rec.stereo_model_dir_for_source(source, cam1, cam2, board).parent
@@ -1127,8 +1186,8 @@ def detect_datum():
     """Detect the datum view for a camera; cache it and return dot pixels for clicking.
 
     A datum that needs clicks and has a click record stored for its frame
-    (``/calibration/clicks/save``; the pair's sidecar with ``stereo`` + ``camera_pair``,
-    else the camera's mono sidecar) is labelled from it. A sidecar made by an older
+    (``/calibration/clicks/save``; the pair's sidecar for the stereo method with
+    ``camera_pair``, else the camera's mono sidecar) is labelled from it. A sidecar made by an older
     PIVTOOLs or damaged does not block the detection: it runs without stored clicks and
     ``clicks_ignored`` says why (None otherwise). A labelled or needs-clicks datum is
     cached for ``snap_fiducial``. Any other outcome (a refused datum, an unreadable image
@@ -1161,7 +1220,7 @@ def detect_datum():
             data.get("image_type"),
             normalize_uint8=False,
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
     (det,) = CR.with_stored_clicks(
@@ -1197,6 +1256,9 @@ def datum_image():
         request.args.get("camera") or _rig(request.args.get).get("camera") or 1
     )
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     frame = _datum_frame(request.args.get)
     try:
         img = _load_one(
@@ -1206,7 +1268,7 @@ def datum_image():
             request.args.get("image_format"),
             request.args.get("image_type"),
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 404
     return _png_response(img)
 
@@ -1218,6 +1280,9 @@ def frame_image():
         request.args.get("camera") or _rig(request.args.get).get("camera") or 1
     )
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     frame = int(request.args.get("frame", 1))
     try:
         img = _load_one(
@@ -1227,7 +1292,7 @@ def frame_image():
             request.args.get("image_format"),
             request.args.get("image_type"),
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 404
     return _png_response(img)
 
@@ -1245,6 +1310,9 @@ def frame_json():
     camera = camera_number(request.args.get("camera", default=1, type=int))
     idx = request.args.get("idx", default=1, type=int)
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     output_format = (
         request.args.get("format", default="jpeg", type=str) or "jpeg"
     ).lower()
@@ -1274,7 +1342,7 @@ def frame_json():
             request.args.get("image_type"),
             normalize_uint8=False,
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return (
             jsonify(
                 {
@@ -1319,7 +1387,7 @@ def detect_views():
     write the result through to the ``inputs.mat`` sidecar that ``generate_model`` reads.
 
     Backs the "Detect Dots" button. The request shape mirrors ``generate_model``:
-    ``camera`` for mono, ``stereo`` + ``camera_pair`` for stereo, so the detections land in
+    ``camera`` for mono, ``camera_pair`` for the stereo method, so the detections land in
     the same sidecar the solve will look in, under the same ``det_key``. The response carries
     the successful views per camera for the overlay; the sidecar receives the full per-view
     list with failed detections kept in place (a board legitimately absent from a view is
@@ -1351,7 +1419,10 @@ def detect_views():
     source_idx = _source_idx(data.get)
     image_format = data.get("image_format")
     image_type = data.get("image_type")
-    stereo = bool(data.get("stereo", False))
+    try:
+        stereo = _request_stereo(data.get)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     if stereo:
         try:
             cameras = list(_require_camera_pair(data.get))
@@ -1395,7 +1466,7 @@ def detect_views():
                     image_type,
                     normalize_uint8=False,
                 )
-            except (FileNotFoundError, ValueError, IndexError) as exc:
+            except (OSError, ValueError) as exc:
                 unloadable.append(f"cam{camera} frame {frame}: {exc}")
                 continue
             imgs.append(img)
@@ -1432,34 +1503,43 @@ def detect_views():
 
     persisted = False
     persist_skipped: Optional[str] = None
+    # The stamp of the detection set the user now clicks on: the one written here, or
+    # none when nothing was written (a click save is then refused until a detect writes).
+    detection_stamp: Optional[str] = None
     if unloadable:
         persist_skipped = "incomplete set, not persisted: " + "; ".join(unloadable)
     else:
-        det_key = joint_det_key(
-            board,
-            frame_total,
-            image_format,
-            infer_image_type(image_format),
-            cameras,
-            params,
-            zero_based=_zero_based(source_idx),
-        )
+        fields = {
+            "path_type": "stereo" if stereo else "mono",
+            "board_type": board,
+            "detections": detections,
+            "image_size_by_cam": image_size_by_cam,
+            "det_key": joint_det_key(
+                board,
+                frame_total,
+                image_format,
+                infer_image_type(image_format),
+                cameras,
+                params,
+                zero_based=_zero_based(source_idx),
+            ),
+            "board_params": rec.geometry_meta(board, params),
+        }
+        # The overlay stays valid whatever the sidecar does; the next Generate re-detects.
         try:
-            save_inputs(
-                model_dir,
-                path_type="stereo" if stereo else "mono",
-                board_type=board,
-                detections=detections,
-                image_size_by_cam=image_size_by_cam,
-                det_key=det_key,
-                board_params=rec.geometry_meta(board, params),
-                replace_unreadable=True,
+            written = update_inputs(
+                model_dir, lambda _prev: fields, replace_unreadable=True
             )
             persisted = True
+            detection_stamp = written.detection_stamp
+        except InputsReadError as exc:
+            logger.warning("calibration detect_views: sidecar not read: %s", exc)
+            persist_skipped = f"detections were not saved: {exc}"
         except OSError as exc:
-            # A read-only source: the overlay is still valid, the next Generate re-detects.
             logger.warning("calibration detect_views: sidecar not written: %s", exc)
-            persist_skipped = f"sidecar not written: {exc}"
+            persist_skipped = (
+                f"detections were not saved: inputs.mat could not be written ({exc})"
+            )
     return jsonify(
         {
             "success": True,
@@ -1471,6 +1551,7 @@ def detect_views():
             "persisted": persisted,
             "persist_skipped": persist_skipped,
             "clicks_ignored": ignored,
+            "detection_stamp": detection_stamp,
         }
     )
 
@@ -1520,7 +1601,10 @@ def restore_detections():
 
     source_idx = _source_idx(data.get)
     image_format = data.get("image_format")
-    stereo = bool(data.get("stereo", False))
+    try:
+        stereo = _request_stereo(data.get)
+    except StereoFlagRefused as exc:
+        return jsonify({"exists": False, "error": str(exc)}), 200
     if stereo:
         try:
             cameras = list(_require_camera_pair(data.get))
@@ -1632,6 +1716,7 @@ def restore_detections():
                 "n_views": len(side.detections[cameras[0]]),
                 "by_camera": by_camera,
                 "stale_reason": None,
+                "detection_stamp": side.detection_stamp,
             }
         ),
         200,
@@ -1693,7 +1778,7 @@ def snap_fiducial():
         )
     try:
         idx = WF.snap_index(det, (cx, cy), "clicked")
-    except ValueError as exc:
+    except WF.ClickOffDot as exc:
         return jsonify({"error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
@@ -1745,7 +1830,7 @@ def _click_requests(
 def clicks_save():
     """Label views that need clicks from the user's world-frame clicks, and store them.
 
-    Body: ``source_path_idx``, ``camera`` (mono) or ``stereo`` + ``camera_pair``,
+    Body: ``source_path_idx``, ``camera`` (mono) or ``camera_pair`` (the stereo method),
     ``image_format``, ``image_type``, ``datum_frame``, and ``clicks`` = ``{"<camera>":
     {"<frame>": request}}``, each request ``{origin: {px}, x_axis: {px}, y_axis: {px},
     origin_mm}`` (``click_records``: +Y up the board's front face), or null to clear the
@@ -1765,6 +1850,13 @@ def clicks_save():
     reason and nothing is stored or cleared for it. A typed origin_mm beside saved datum clicks is refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is saved. A malformed body
     is a 400 naming the field.
+
+    ``detection_stamp`` echoes the stamp of the detections the clicks were made on (as
+    detect_views, restore_detections, generate_model or the last click save answered it;
+    null while none are saved). Clicks made on another detection set, or over a sidecar
+    that cannot be read or written, store nothing and are answered with the reason
+    (``click_save``), ``stale: true`` when a detection is the remedy. A saved answer
+    carries the new ``detection_stamp``.
     """
     data = request.get_json() or {}
     try:
@@ -1780,7 +1872,7 @@ def clicks_save():
                 "a ChArUco board is labelled by its marker ids; it takes no clicks"
             )
         source_idx = _source_idx(data.get)
-        stereo = bool(data.get("stereo", False))
+        stereo = _request_stereo(data.get)
         cameras = (
             list(_require_camera_pair(data.get))
             if stereo
@@ -1807,6 +1899,14 @@ def clicks_save():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
+    # Checked before any view is detected, and again under the sidecar's lock.
+    request_stamp = data.get("detection_stamp")
+    side, unreadable = load_for_clicks(model_dir)
+    if unreadable is not None:
+        return jsonify(_clicks_not_saved(unreadable))
+    changed = stamp_refusal(side, request_stamp)
+    if changed is not None:
+        return jsonify(_clicks_not_saved(ClickSave(None, changed, stale=True)))
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
@@ -1825,7 +1925,7 @@ def clicks_save():
                     image_type,
                     normalize_uint8=False,
                 )
-            except (FileNotFoundError, ValueError, IndexError) as exc:
+            except (OSError, ValueError) as exc:
                 out[str(frame)] = CR.view_payload(
                     REFUSED, f"the image could not be read: {exc}", None, 0
                 )
@@ -1851,43 +1951,36 @@ def clicks_save():
             fresh.setdefault(camera, {})[frame] = det
             out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
-    def _mutate(prev) -> dict:
-        clicks = {c: dict(v) for c, v in (prev.clicks if prev else {}).items()}
-        for camera, by_frame in stored.items():
-            for frame, record in by_frame.items():
-                if record is None:
-                    clicks.get(camera, {}).pop(frame, None)
-                else:
-                    clicks.setdefault(camera, {})[frame] = record
-        origin_mm = CR.stored_origin_mm(
-            typed_given,
-            typed_origin,
-            prev.origin_mm if prev else None,
-            clicks.get(cameras[0], {}).get(datum_frame),
-        )
-        fields: Dict[str, Any] = {
-            "path_type": prev.path_type if prev else ("stereo" if stereo else "mono"),
-            "board_type": prev.board_type if prev else board,
-            "clicks": {c: v for c, v in clicks.items() if v},
-            "origin_mm": origin_mm,
+    outcome = save_clicks(
+        model_dir,
+        request_stamp=request_stamp,
+        records=stored,
+        typed_origin=(typed_given, typed_origin),
+        datum=(cameras[0], datum_frame),
+        kind=("stereo" if stereo else "mono", board),
+        # Stored view n is the view of frame n + 1.
+        frames=range(1, frame_total + 1),
+        redetected=fresh,
+    )
+    written = outcome.written
+    if written is None:
+        return jsonify({**_clicks_not_saved(outcome), "views": views})
+    return jsonify(
+        {
+            "success": True,
+            "views": views,
+            "origin_mm": written.origin_mm,
+            "detection_stamp": stored_detection_stamp(written),
         }
-        dets = prev.detections if prev else None
-        if dets and fresh:
-            fields["detections"] = {
-                c: [fresh.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
-                for c, views_c in dets.items()
-            }
-        return fields
+    )
 
-    try:
-        written = update_inputs(model_dir, _mutate)
-    except CR.ClicksRefused as exc:
-        return jsonify({"success": False, "error": str(exc), "views": views})
-    except OSError as exc:
-        return jsonify(
-            {"success": False, "error": f"clicks not saved: {exc}", "views": views}
-        )
-    return jsonify({"success": True, "views": views, "origin_mm": written.origin_mm})
+
+def _clicks_not_saved(outcome: ClickSave) -> Dict[str, Any]:
+    """The answer of a click save that wrote nothing (``click_save.ClickSave``)."""
+    body: Dict[str, Any] = {"success": False, "error": outcome.error}
+    if outcome.stale:
+        body["stale"] = True
+    return body
 
 
 # ---------------------------------------------------------------------------
@@ -1921,8 +2014,9 @@ def _frame_inputs(side: Any, camera: int, datum_frame: int) -> Tuple[Any, Any]:
 
 def _persist_generate_inputs(
     model_dir: Path, camera: int, datum_frame: int, used: Tuple[Any, Any], fields: dict
-) -> None:
-    """Write a generate's detections into the sidecar under its lock.
+) -> str:
+    """Write a generate's detections into the sidecar under its lock, and return the
+    ``detection_stamp`` of the detection set written.
 
     The world-frame inputs are the click route's and are never written here. When the
     ones saved now differ from those the solve read (``used``, from
@@ -1940,7 +2034,7 @@ def _persist_generate_inputs(
             )
         return dict(fields)
 
-    update_inputs(model_dir, _mutate)
+    return update_inputs(model_dir, _mutate).detection_stamp
 
 
 REQUEST_MODEL_TYPE_REFUSED = (
@@ -2083,7 +2177,7 @@ def _generate_mono_camera(
     if image_format:
         record.board_meta["image_format"] = str(image_format)
     isz = record.camera_model.image_size
-    _persist_generate_inputs(
+    detection_stamp = _persist_generate_inputs(
         model_dir,
         camera,
         datum_frame,
@@ -2111,6 +2205,7 @@ def _generate_mono_camera(
         "frame_total_source": frame_total_source,
         "views_by_camera": {str(camera): _view_statuses(dets)},
         "figures": _list_figures(fig_dir),
+        "detection_stamp": detection_stamp,
     }
     if isinstance(cm, PolynomialModel):
         resp.update(_polynomial_summary(cm))
@@ -2176,7 +2271,10 @@ def generate_model():
         return jsonify({"success": False, "error": str(exc)}), 200
     source_idx = _source_idx(data.get)
     image_format, image_type = data.get("image_format"), data.get("image_type")
-    stereo = bool(data.get("stereo", False))
+    try:
+        stereo = _request_stereo(data.get)
+    except StereoFlagRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     model_type = None
     if not stereo:  # stereo is pinhole only; model_type selects the mono fit
         try:
@@ -2290,7 +2388,7 @@ def generate_model():
             record.board_meta["dt"] = gen_dt
             if image_format:
                 record.board_meta["image_format"] = str(image_format)
-            _persist_generate_inputs(
+            detection_stamp = _persist_generate_inputs(
                 model_dir,
                 cam1,
                 datum_frame,
@@ -2338,6 +2436,7 @@ def generate_model():
                         record.board_meta.get("stereo_rms_px")
                     ),
                     "method": method,
+                    "detection_stamp": detection_stamp,
                     "detections_cached": bool(cache_hit),
                     "frame_total": frame_total,
                     "frame_total_source": frame_total_source,
@@ -2502,14 +2601,12 @@ def load_model():
         _source_path(_source_idx(request.args.get))
     except (ValueError, IndexError):
         return jsonify({"exists": False}), 200
-    board, active_stereo = _request_board(request.args.get)
+    board = _request_board(request.args.get)[0]
     source = _source_path(_source_idx(request.args.get))
-    stereo_arg = request.args.get("stereo")
-    stereo = (
-        stereo_arg in ("1", "true", "True")
-        if stereo_arg not in (None, "")
-        else bool(active_stereo)
-    )
+    try:
+        stereo = _request_stereo(request.args.get)
+    except StereoFlagRefused as exc:
+        return jsonify({"exists": False, "error": str(exc)}), 400
     if stereo:
         try:
             cam1, cam2 = _required_camera_pair(request.args.get)
@@ -2671,6 +2768,8 @@ def list_figures():
     """List the proof figures written beside a model."""
     try:
         fig_dir = _figures_dir(request.args.get)
+    except StereoFlagRefused as exc:
+        return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
     except (ValueError, IndexError):
         return jsonify({"exists": False, "figures": []}), 200
     figs = _list_figures(fig_dir)
@@ -2685,6 +2784,8 @@ def get_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
+    except StereoFlagRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     except (ValueError, IndexError):
         return jsonify({"error": "source not configured"}), 404
     path = (fig_dir / name).resolve()
@@ -3107,11 +3208,10 @@ def apply_model():
     data = request.get_json() or {}
     full_cfg = get_config()
     method = _request_method(data.get)
-    stereo = (
-        bool(data["stereo"])
-        if data.get("stereo") is not None
-        else method == STEREO_CALIBRATION_METHOD
-    )
+    try:
+        stereo = _request_stereo(data.get)
+    except StereoFlagRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     # Light-sheet plane: request > 0.0 for mono (the board plane, a geometric
     # identity); stereo additionally defaults from the record's self-cal below.
     z = float(data.get("z_world", 0.0))
@@ -3490,9 +3590,10 @@ def _joint_setup(
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
     params, spacing, datum_camera, datum_view, origin_mm, clicks_ignored). ``origin_mm`` is
     the stored record's (``inputs_store.joint_origin_mm``). A sidecar made by an older
-    PIVTOOLs or damaged is refused (ValueError), unless ``fresh_detect`` (a Detect, whose
-    write replaces it): then it is read as absent and ``clicks_ignored`` says why (else
-    None). Raises ValueError for the caller to surface.
+    PIVTOOLs (``OutdatedRecordError``) or damaged (``InputsCorrupt``) is refused, unless
+    ``fresh_detect`` (a Detect, whose write replaces it): then it is read as absent and
+    ``clicks_ignored`` says why (else None). One the disk would not give up raises
+    ``InputsReadError``. Raises ValueError for any other input for the caller to surface.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
@@ -3844,7 +3945,10 @@ def joint_resolve_grid():
         FileNotFoundError,
         ValueError,
         TypeError,
+        InputsCorrupt,
+        InputsReadError,
     ) as exc:  # FileNotFoundError: a missing view image. TypeError: a malformed payload.
+        # InputsCorrupt / InputsReadError: the joint inputs.mat, damaged or unread.
         return jsonify({"success": False, "error": str(exc)}), 200
 
     if detections is None:
@@ -4047,7 +4151,10 @@ def joint_generate():
         FileNotFoundError,
         ValueError,
         TypeError,
+        InputsCorrupt,
+        InputsReadError,
     ) as exc:  # FileNotFoundError: a missing view image. TypeError: a malformed payload.
+        # InputsCorrupt / InputsReadError: the joint inputs.mat, damaged or unread.
         return jsonify({"success": False, "error": str(exc)}), 200
 
     job_id = job_manager.create_job(

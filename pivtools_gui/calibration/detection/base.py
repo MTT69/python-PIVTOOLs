@@ -43,11 +43,8 @@ class DetectionResult:
         matching rescue of a missed dot, or model infill of a droplet-biased dot).
         Synthetic points still enter the fit unchanged — the mask exists so figures
         and diagnostics can show them honestly.
-    diagnostics : free-form detector diagnostics. Debug metadata, never a solve input;
-        stripped before storage and before reaching the frontend. One entry is read: a
-        dot board's ``anchored_by`` names what labelled the dots, and a stereo pair
-        refuses a view labelled by its clicks alone
-        (``click_records.check_stereo_labelling``).
+    diagnostics : free-form detector diagnostics. Debug metadata, never read by the
+        calibration; stripped before storage and before reaching the frontend.
     status : one of :data:`STATUSES`. A detector with no needs-clicks outcome (ChArUco)
         passes only ``success``, and the status follows from it. The result is frozen,
         so the status and ``success`` agree for its whole life; build a changed result
@@ -61,6 +58,11 @@ class DetectionResult:
     anchored : True when ``grid_indices`` are drawing indices fixed by the board's
         fiducials or the user's clicks (dot boards; always True when ok), None for a
         detector that does not report it.
+    anchored_by : what labelled the dots (dot boards): the fiducials' name, ``"clicks"``
+        for the user's clicks alone, or ``"clicks (agrees with <fiducials>)"``; None for
+        a view no labels were fixed on, or a detector that does not report it. A stereo
+        pair refuses a view labelled by its clicks alone
+        (``click_records.check_stereo_labelling``).
     """
 
     success: bool
@@ -78,6 +80,7 @@ class DetectionResult:
     lattice: Optional[np.ndarray] = None
     level: Optional[np.ndarray] = None
     anchored: Optional[bool] = None
+    anchored_by: Optional[str] = None
 
     def __post_init__(self) -> None:
         # Frozen: the status/success agreement checked here holds for the result's life.

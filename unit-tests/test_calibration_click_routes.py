@@ -21,7 +21,7 @@ from flask import Flask
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
-from pivtools_gui.calibration import board_setup
+from pivtools_gui.calibration import board_setup, click_save
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
@@ -98,8 +98,14 @@ def _world_clicks(r, origin=(3, 9), x=(8, 9), y=(3, 4)) -> dict:
     }
 
 
-def _save(client, clicks):
-    body = {"source_path_idx": 0, "image_format": FMT, "camera": 1, "clicks": clicks}
+def _save(client, clicks, **extra):
+    body = {
+        "source_path_idx": 0,
+        "image_format": FMT,
+        "camera": 1,
+        "clicks": clicks,
+        **extra,
+    }
     return client.post("/calibration/clicks/save", json=body)
 
 
@@ -280,10 +286,10 @@ def test_clearing_a_views_clicks_replaces_its_stored_detection_with_one_without_
     reusing the stored detections solves from."""
     client, mdir = env
     _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
-    _detect_views(client)
+    stamp = _detect_views(client)["detection_stamp"]
     assert [d.status for d in INP.load_inputs(mdir).detections[1]] == ["ok"] * N_VIEWS
 
-    cleared = _save(client, {"1": {"3": None}})
+    cleared = _save(client, {"1": {"3": None}}, detection_stamp=stamp)
     assert cleared.get_json()["views"]["1"]["3"]["status"] == "cleared"
     stored = INP.load_inputs(mdir)
     assert [d.status for d in stored.detections[1]] == ["ok", "ok", "needs_clicks"]
@@ -300,16 +306,54 @@ def test_clearing_a_view_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
 ):
     client, mdir = env
     _save(client, {"1": {"1": _world_clicks(renders[0])}})
-    _detect_views(client)
+    stamp = _detect_views(client)["detection_stamp"]
 
     def _unreadable(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
         raise FileNotFoundError(f"cal_{frame:03d}.tif")
 
     monkeypatch.setattr(V, "_load_one", _unreadable)
-    view = _save(client, {"1": {"1": None}}).get_json()["views"]["1"]["1"]
+    view = _save(client, {"1": {"1": None}}, detection_stamp=stamp).get_json()["views"][
+        "1"
+    ]["1"]
     assert view["status"] == "refused"
     assert view["reason"] == "the image could not be read: cal_001.tif"
     assert set(INP.load_inputs(mdir).clicks[1]) == {1}
+
+
+def test_a_click_save_whose_image_the_disk_refuses_answers_that_view_and_saves_the_rest(
+    env, renders, monkeypatch
+):
+    """An image the disk will not give up (a PermissionError) is that view's refusal."""
+    client, mdir = env
+
+    def _one_locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if frame == 1:
+            raise PermissionError(f"cal_{frame:03d}.tif is locked")
+        return renders[frame - 1].image
+
+    monkeypatch.setattr(V, "_load_one", _one_locked)
+    r = _save(
+        client, {"1": {"1": _world_clicks(renders[0]), "2": _world_clicks(renders[1])}}
+    )
+    assert r.status_code == 200, r.get_json()
+    views = r.get_json()["views"]["1"]
+    assert views["1"]["status"] == "refused"
+    assert views["1"]["reason"] == "the image could not be read: cal_001.tif is locked"
+    assert views["2"]["status"] == "ok"
+    assert set(INP.load_inputs(mdir).clicks[1]) == {2}
+
+
+def test_an_indexing_fault_in_the_image_read_is_not_answered_as_an_unread_image(
+    env, renders, monkeypatch
+):
+    client, _ = env
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    r = _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    assert r.status_code == 500
 
 
 def _outdate(mdir) -> bytes:
@@ -385,7 +429,11 @@ def test_an_outdated_sidecar_is_replaced_by_detect_and_the_source_calibrates_aga
     side = INP.load_inputs(mdir)
     assert side.clicks == {} and len(side.detections[1]) == N_VIEWS
 
-    _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
+    _save(
+        client,
+        {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}},
+        detection_stamp=detected["detection_stamp"],
+    )
     solved = _generate(client)
     assert solved["success"], solved
     assert [v["status"] for v in solved["views_by_camera"]["1"]] == ["ok"] * N_VIEWS
@@ -590,3 +638,260 @@ def test_the_cli_detect_force_replaces_an_outdated_sidecar(
     side = INP.load_inputs(mdir)
     assert side.origin_mm is None and side.clicks == {} and side.det_key != "old"
     assert sorted(side.detections) == cameras
+
+
+# ---------------------------------------------------------------------------
+# An image read answers an image it cannot read; an indexing fault is not one
+# ---------------------------------------------------------------------------
+
+
+class _OneSourceConfig(_FakeConfig):
+    """One calibration source: any other index is out of range, as the real config says."""
+
+    def get_calibration_source(self, idx):
+        if int(idx) != 0:
+            raise IndexError(
+                f"calibration_sources index {idx} out of range (have 1 sources)"
+            )
+        return self._base
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
+)
+def test_an_image_route_on_a_source_index_out_of_range_names_the_source(
+    env, monkeypatch, tmp_path, route
+):
+    client, _ = env
+    monkeypatch.setattr(V, "get_config", lambda: _OneSourceConfig(tmp_path))
+    r = client.get(route, query_string={"source_path_idx": 3, "camera": 1})
+    assert r.status_code == 404
+    assert r.get_json()["error"] == (
+        "calibration source not configured (calibration_sources index 3 out of range "
+        "(have 1 sources))"
+    )
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
+)
+def test_an_indexing_fault_in_an_image_route_is_not_answered_as_a_missing_image(
+    env, monkeypatch, route
+):
+    client, _ = env
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    r = client.get(route, query_string={"source_path_idx": 0, "camera": 1})
+    assert r.status_code == 500
+
+
+def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fault(
+    env, renders, monkeypatch
+):
+    client, _ = env
+
+    def _one_locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if frame == 2:
+            raise PermissionError("cal_002.tif is locked")
+        return renders[frame - 1].image
+
+    monkeypatch.setattr(V, "_load_one", _one_locked)
+    body = _detect_views(client)
+    assert "cam1 frame 2: cal_002.tif is locked" in body["persist_skipped"]
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    assert client.post("/calibration/detect_views", json=body).status_code == 500
+
+
+def test_detect_datum_answers_an_image_the_disk_refuses_and_raises_an_indexing_fault(
+    env, monkeypatch
+):
+    client, _ = env
+
+    def _locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise PermissionError("cal_001.tif is locked")
+
+    monkeypatch.setattr(V, "_load_one", _locked)
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    r = client.post("/calibration/detect_datum", json=body)
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "cal_001.tif is locked"
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    assert client.post("/calibration/detect_datum", json=body).status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# The method decides whether a request acts on the stereo pair
+# ---------------------------------------------------------------------------
+
+_PAIR_BODY = {
+    "source_path_idx": 0,
+    "image_format": FMT,
+    "camera": 1,
+    "frame_total": N_VIEWS,
+    "camera_pair": [1, 2],
+    "clicks": {},
+}
+_POST_ROUTES = [
+    "/calibration/detect_datum",
+    "/calibration/detect_views",
+    "/calibration/restore_detections",
+    "/calibration/clicks/save",
+    "/calibration/generate_model",
+    "/calibration/apply",
+]
+_GET_ROUTES = ["/calibration/model", "/calibration/figures", "/calibration/figure"]
+
+
+def _disagrees(flag) -> str:
+    return V.STEREO_FLAG_DISAGREES.format(flag=flag, method="planar")
+
+
+@pytest.mark.parametrize("route", _POST_ROUTES)
+@pytest.mark.parametrize("flag", [True, 1, "true"])
+def test_a_body_whose_stereo_flag_disagrees_with_its_method_is_refused(
+    env, route, flag
+):
+    client, _ = env
+    body = {**_PAIR_BODY, "stereo": flag}
+    if route == "/calibration/generate_model":
+        del body["clicks"]  # a generate takes no clicks of its own
+    r = client.post(route, json=body)
+    assert r.get_json()["error"] == _disagrees(flag), r.get_json()
+
+
+@pytest.mark.parametrize("route", _GET_ROUTES)
+def test_a_query_whose_stereo_flag_disagrees_with_its_method_is_refused(env, route):
+    client, _ = env
+    query = {"source_path_idx": 0, "camera_pair": "1,2", "stereo": "1", "name": "a.png"}
+    r = client.get(route, query_string=query)
+    assert r.get_json()["error"] == _disagrees("1"), r.get_json()
+
+
+@pytest.mark.parametrize("flag", ["yes", 2, [True]])
+def test_a_stereo_flag_that_is_not_a_flag_is_refused(env, flag):
+    client, _ = env
+    r = client.post("/calibration/detect_views", json={**_PAIR_BODY, "stereo": flag})
+    assert r.status_code == 400
+    assert r.get_json()["error"] == V.STEREO_FLAG_MALFORMED.format(flag=flag)
+
+
+@pytest.mark.parametrize("flag", [None, True])
+def test_a_stereo_method_detects_the_pair_with_or_without_the_flag(env, flag):
+    client, _ = env
+    body = {**_PAIR_BODY, "method": "stereo"}
+    if flag is not None:
+        body["stereo"] = flag
+    r = client.post("/calibration/detect_views", json=body).get_json()
+    assert sorted(r["by_camera"]) == ["1", "2"], r
+
+
+def test_a_stereo_method_with_a_mono_flag_is_refused(env):
+    client, _ = env
+    body = {**_PAIR_BODY, "method": "stereo", "stereo": False}
+    r = client.post("/calibration/detect_views", json=body).get_json()
+    assert r["error"] == V.STEREO_FLAG_DISAGREES.format(flag=False, method="stereo")
+
+
+def test_a_planar_method_detects_one_camera_without_the_flag(env):
+    client, _ = env
+    r = client.post("/calibration/detect_views", json=_PAIR_BODY).get_json()
+    assert sorted(r["by_camera"]) == ["1"], r
+
+
+# ---------------------------------------------------------------------------
+# Clicks are saved only over the detections they were made on
+# ---------------------------------------------------------------------------
+
+
+def _restore(client):
+    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    return client.post("/calibration/restore_detections", json=body).get_json()
+
+
+def test_detect_and_restore_answer_the_stamp_of_the_stored_detections(env):
+    client, mdir = env
+    detected = _detect_views(client)
+    stamp = INP.load_inputs(mdir).detection_stamp
+    assert stamp and detected["detection_stamp"] == stamp
+    assert _restore(client)["detection_stamp"] == stamp
+
+
+def test_a_click_save_that_does_not_echo_the_stamp_is_refused_and_stores_nothing(
+    env, renders
+):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert (r["success"], r["error"], r["stale"]) == (
+        False,
+        click_save.DETECTIONS_CHANGED,
+        True,
+    )
+    side = INP.load_inputs(mdir)
+    assert side.clicks == {} and side.detection_stamp == stamp
+
+
+def test_a_click_save_on_detections_replaced_since_is_refused(env, renders):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    _detect_views(client)
+    r = _save(
+        client, {"1": {"2": _world_clicks(renders[1])}}, detection_stamp=stamp
+    ).get_json()
+    assert (r["success"], r["error"]) == (False, click_save.DETECTIONS_CHANGED)
+    assert INP.load_inputs(mdir).clicks == {}
+
+
+def test_a_click_save_echoing_the_stamp_is_stored_and_answers_the_new_one(env, renders):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    first = _save(
+        client, {"1": {"2": _world_clicks(renders[1])}}, detection_stamp=stamp
+    ).get_json()
+    assert first["success"], first
+    side = INP.load_inputs(mdir)
+    assert set(side.clicks[1]) == {2}
+    # The view's labelled detection replaced its stored one: a new detection set.
+    assert first["detection_stamp"] == side.detection_stamp != stamp
+
+    second = _save(
+        client,
+        {"1": {"3": _world_clicks(renders[2])}},
+        detection_stamp=first["detection_stamp"],
+    ).get_json()
+    assert second["success"], second
+    assert set(INP.load_inputs(mdir).clicks[1]) == {2, 3}
+
+
+def test_a_click_save_before_any_detection_needs_no_stamp(env, renders):
+    client, mdir = env
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert r["success"] and r["detection_stamp"] is None, r
+
+
+def test_a_click_save_over_an_outdated_sidecar_is_refused_as_stale(
+    env, renders, monkeypatch
+):
+    client, mdir = env
+    outdated = "inputs.mat was made by an older PIVTOOLs -- detect again"
+
+    def _outdated(model_dir):
+        raise rec.OutdatedRecordError(outdated)
+
+    monkeypatch.setattr(click_save, "try_load_inputs", _outdated)
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert (r["success"], r["error"], r["stale"]) == (False, outdated, True)

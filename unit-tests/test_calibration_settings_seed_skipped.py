@@ -70,3 +70,35 @@ def test_the_settings_route_ships_the_refusal_with_the_seed(tmp_path, monkeypatc
     assert out["exists"] is False
     assert len(out["skipped_records"]) == 1
     assert REFUSAL in out["skipped_records"][0]
+
+
+@pytest.mark.parametrize("loader", ["load_mono", "load_stereo"])
+def test_a_fault_in_the_record_loader_is_raised_not_skipped(
+    tmp_path, monkeypatch, loader
+):
+    """Only the loader's refusals (ValueError) and unreadable files (OSError) are skipped."""
+    _save_mono(REC.mono_model_dir_for_source(tmp_path, 1, "charuco"), "charuco")
+    _save_stereo(REC.stereo_model_dir_for_source(tmp_path, 1, 2, "charuco"), "charuco")
+
+    def _bug(path, model_type=None):
+        raise KeyError("board_meta")
+
+    monkeypatch.setattr(REC, loader, _bug)
+    with pytest.raises(KeyError):
+        seed_settings(tmp_path)
+
+
+@pytest.mark.parametrize("loader", ["load_mono", "load_stereo"])
+def test_a_record_the_disk_will_not_give_up_is_skipped_and_named(
+    tmp_path, monkeypatch, loader
+):
+    _save_mono(REC.mono_model_dir_for_source(tmp_path, 1, "charuco"), "charuco")
+    _save_stereo(REC.stereo_model_dir_for_source(tmp_path, 1, 2, "charuco"), "charuco")
+
+    def _locked(path, model_type=None):
+        raise PermissionError(f"{path} is locked")
+
+    monkeypatch.setattr(REC, loader, _locked)
+    skipped: list = []
+    seed_settings(tmp_path, skipped=skipped)
+    assert len(skipped) == 1 and skipped[0].endswith("is locked")

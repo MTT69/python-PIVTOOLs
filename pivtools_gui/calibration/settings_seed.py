@@ -46,6 +46,11 @@ from . import record as rec
 
 logger = logging.getLogger(__name__)
 
+# What a record loader raises for a record the seed cannot use: its refusals (a
+# ValueError, an older PIVTOOLs' record included) and a file the disk will not give up.
+# Anything else is a fault in the loader and is raised.
+RECORD_UNUSABLE = (ValueError, OSError)
+
 # A record's geometry key -> the board block key it seeds, per board kind.
 _CUSTOM_DOT_KEYS = {
     "dot_spacing_mm": "pitch_mm",
@@ -187,9 +192,10 @@ def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str
 
     Returns the defaults template enriched with whatever the newest model
     records on disk can prove. Never writes to disk and never reads the
-    persisted YAML config (which is presumed stale). A record that cannot be
-    loaded seeds nothing; when ``skipped`` is given, one line per such record
-    (its path and the loader's refusal) is appended to it for the user.
+    persisted YAML config (which is presumed stale). A record the loader refuses
+    or the disk will not give up (``RECORD_UNUSABLE``) seeds nothing; when
+    ``skipped`` is given, one line per such record (its path and the refusal) is
+    appended to it for the user.
     """
 
     def _skip(path: Path, exc: Exception) -> None:
@@ -225,7 +231,7 @@ def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str
             newest_mono = entry
         try:
             record = rec.load_mono(path)
-        except Exception as exc:
+        except RECORD_UNUSABLE as exc:
             _skip(path, exc)
             continue
         meta = record.board_meta or {}
@@ -245,7 +251,7 @@ def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str
         settings["rig"]["camera_pair"] = [cam1, cam2]
         try:
             record = rec.load_stereo(newest_stereo)
-        except Exception as exc:
+        except RECORD_UNUSABLE as exc:
             _skip(newest_stereo, exc)
         else:
             readable.append((_mtime(newest_stereo), record.board_meta or {}, False))

@@ -323,7 +323,7 @@ def _clipped_dotboard_pair(n_views: int = 6):
                     lattice=lattice,
                     level=level,
                     # both cameras carry the drawing's labels, as fiducials give them
-                    diagnostics={"anchored_by": "rings"},
+                    anchored_by="rings",
                 )
             )
         if v == 0:
