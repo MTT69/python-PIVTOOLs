@@ -717,7 +717,7 @@ def align(fits: dict, stepped: bool):
     )
 
 
-def merge_half_cell(fits1: dict, fits2: dict):
+def merge_half_cell(fits1: dict, fits2: dict) -> tuple[dict | None, dict]:
     """Place a second lattice in the square frame of the first, at the half-cell offset of a stepped board.
 
     Every mark of the second lattice is mapped into the first lattice's frame by a local affine fit to its eight
@@ -786,7 +786,7 @@ def merge_half_cell(fits1: dict, fits2: dict):
     return merged, report
 
 
-def parallax_level(centres: dict):
+def parallax_level(centres: dict) -> tuple[int | None, dict]:
     """Which parity class of the A+B centred lattice is the near level, from parallax alone.
 
     Seen through the near plane's homography, a point of a parallel plane at depth s behind it lands where its ray

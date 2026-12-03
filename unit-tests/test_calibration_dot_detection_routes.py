@@ -8,7 +8,7 @@ preset, with only the config and the image reader stood in:
   (``needs_clicks``: not an error, the reason says what to click);
 - frame 3 holds no board (``refused`` with the detector's reason).
 
-``detect_datum``, ``detect_frame``, ``detect_views``, ``restore_detections`` and
+``detect_datum``, ``detect_views``, ``restore_detections`` and
 ``generate_model`` report every view's status and reason; a view that is not ``ok``
 never reaches a solve silently. Board geometry comes from the source's settings.yaml
 only: a request carrying ``board_params`` is refused.
@@ -111,18 +111,18 @@ def test_detect_datum_returns_the_drawing_labels_of_an_ok_view(client, views):
     assert out["n_points"] == len(raw.points_px)
 
 
-def test_detect_frame_reports_a_view_that_needs_clicks_without_calling_it_an_error(
+def test_detect_datum_reports_a_view_that_needs_clicks_without_calling_it_an_error(
     client,
 ):
-    out = client.post("/calibration/detect_frame", json=_body(frame=2)).get_json()
+    out = client.post("/calibration/detect_datum", json=_body(datum_frame=2)).get_json()
     assert (out["success"], out["status"]) == (False, "needs_clicks")
     assert "click the origin, a dot along +x and a dot along +y" in out["reason"]
     assert "error" not in out
     assert out["image_points"] == [] and out["n_points"] == 0
 
 
-def test_detect_frame_reports_a_refused_view_with_its_reason(client):
-    out = client.post("/calibration/detect_frame", json=_body(frame=3)).get_json()
+def test_detect_datum_reports_a_refused_view_with_its_reason(client):
+    out = client.post("/calibration/detect_datum", json=_body(datum_frame=3)).get_json()
     assert (out["success"], out["status"]) == (False, "refused")
     assert out["reason"] == "no lattice of marks was found"
     assert out["error"] == "board not detected — no lattice of marks was found"
@@ -175,9 +175,7 @@ def test_generate_model_refuses_a_datum_view_that_needs_clicks_naming_why(client
     assert "click the origin" in out["error"]
 
 
-@pytest.mark.parametrize(
-    "route", ["detect_datum", "detect_frame", "detect_views", "generate_model"]
-)
+@pytest.mark.parametrize("route", ["detect_datum", "detect_views", "generate_model"])
 def test_a_request_carrying_board_geometry_is_refused(client, route):
     out = client.post(
         f"/calibration/{route}", json=_body(board_params={"dot_spacing_mm": 10.0})

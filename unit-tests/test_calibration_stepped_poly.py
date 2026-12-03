@@ -136,7 +136,7 @@ def test_back_projection_round_trip_tilted_sheet(model, world):
 
 def test_tilt_convention_matches_pinhole_contract(model):
     """Identical (z_world, tilt_x, tilt_y) must mean the SAME sheet through the
-    polynomial3d model as through the pinhole model (the A1 tilt-axis contract).
+    polynomial3d model as through the pinhole model (the shared tilt-axis contract).
 
     Both back-projections must land on Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x);
     a swapped coupling in either model puts its points on the transposed plane.

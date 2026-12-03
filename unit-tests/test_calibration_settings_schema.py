@@ -645,7 +645,7 @@ def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
 def test_a_refused_file_answers_a_post_that_names_its_source(tmp_path, client_for):
     src, path = _refused_source(tmp_path)
     response = client_for(src).post(
-        "/backend/calibration/detect_frame", json={"source_path_idx": 0, "camera": 1}
+        "/backend/calibration/detect_datum", json={"source_path_idx": 0, "camera": 1}
     )
     _assert_refused_file_body(response, path)
 

@@ -1,9 +1,9 @@
-"""The tests' hold-out ruler gives the dot-detection benchmark's own numbers.
+"""The tests' hold-out ruler gives the reference implementation's own numbers.
 
-``holdout_scorer.py`` is the acceptance tests' copy of the benchmark's hold-out ruler, so
-continuous integration needs no research code. ``fixtures/holdout_scorer_proof.json``
+``holdout_scorer.py`` is the acceptance tests' copy of a k-fold hold-out reprojection
+metric, so continuous integration needs no outside code. ``fixtures/holdout_scorer_proof.json``
 holds three real views' detections (points, board index and lattice, in detector order)
-and the numbers the benchmark ruler gave on them: a stepped view with two lattices, a
+and the numbers the reference implementation gave on them: a stepped view with two lattices, a
 flat view with the cubic number, and a clicked flat view too small for the cubic term.
 The copy must reproduce every number exactly, so a hold-out number in the acceptance
 tests means what the frozen production baseline's numbers mean.
@@ -23,7 +23,7 @@ VIEWS = json.loads(PROOF.read_text(encoding="utf-8"))["views"]
 
 
 @pytest.mark.parametrize("view_id", sorted(VIEWS))
-def test_copy_reproduces_the_benchmark_ruler_exactly(view_id):
+def test_copy_reproduces_the_reference_numbers_exactly(view_id):
     view = VIEWS[view_id]
 
     got = HS.holdout_errors(
@@ -33,7 +33,7 @@ def test_copy_reproduces_the_benchmark_ruler_exactly(view_id):
         tuple(view["image_shape"]),
     )
 
-    want = view["benchmark"]
+    want = view["reference"]
     for key in ("n_dots", "n_used", "n_far"):
         assert got[key] == want[key], key
     for folds in HS.FOLD_SCHEMES:
@@ -44,7 +44,7 @@ def test_copy_reproduces_the_benchmark_ruler_exactly(view_id):
 def test_the_proof_covers_two_lattices_and_a_view_without_the_cubic_number():
     lattices = {len(set(v["lattice"])) for v in VIEWS.values()}
     cubic_missing = [
-        v for v in VIEWS.values() if v["benchmark"]["random"]["cubic"] is None
+        v for v in VIEWS.values() if v["reference"]["random"]["cubic"] is None
     ]
     assert len(VIEWS) == 3
     assert lattices == {1, 2}

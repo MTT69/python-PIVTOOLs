@@ -367,7 +367,7 @@ def _compare_notes(camera: int, cal: _CalibrationCamera, piv: _PivCamera) -> Lis
 # What happens for each (calibration kind, PIV kind). Any pair not listed refuses.
 COMPARE_NOTES = "compare notes"  # every calibration note against the app run's camera
 COMPARE_GEOMETRY = "compare geometry"  # each camera's .set geometry transformer
-APPLY = "apply"  # nothing on either side to compare, as before K1
+APPLY = "apply"  # nothing on either side to compare
 WARN = "warn"  # applied, with a warning the user reads in the apply result
 REFUSE = "refuse"
 RULES: Dict[Tuple[str, str], str] = {

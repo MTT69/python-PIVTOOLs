@@ -176,7 +176,7 @@ class CharucoBoardDetector:
         """Explain a failed detection of ``image``: dictionary, board size, or no markers.
 
         Costs up to 13 marker detections, so it is for the single-frame failure
-        path (detect_datum / detect_frame), never the batch detect loop.
+        path (detect_datum), never the batch detect loop.
 
         Returns ``det.diagnostics`` extended with ``n_markers`` (markers found with
         the configured dictionary), ``marker_ids_max`` (their largest id, or None)

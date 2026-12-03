@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "description": "Hold-out error of production's dot detection on the real acceptance sets, frozen before production detection was replaced. Per view: the dot-detection benchmark's hold-out ruler fits its planar model (homography + radial k1, k2 about the image centre) and planar + cubic model to production's points and labels on part of the dots and predicts the rest; random K-fold and blocked folds, RMS/median/p90 of the 2D error norm in pixels. Per set: the median over the set's views of the random-fold RMS (and of the blocked-fold RMS). A refused view has no hold-out.",
+  "description": "Hold-out error of production's dot detection on the real acceptance sets, frozen before production detection was replaced. Per view: a k-fold hold-out reprojection metric fits its planar model (homography + radial k1, k2 about the image centre) and planar + cubic model to production's points and labels on part of the dots and predicts the rest; random K-fold and blocked folds, RMS/median/p90 of the 2D error norm in pixels. Per set: the median over the set's views of the random-fold RMS (and of the blocked-fold RMS). A refused view has no hold-out.",
   "production_commit": "8d593d4fa5471a45500d415e87450ebd4e54061d",
   "date": "2026-12-02",
   "versions": {

@@ -57,6 +57,10 @@ from pivtools_core.image_handling.calibration_loader import (
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import world_frame as WF
+from pivtools_gui.calibration.board_setup import (
+    board_params,
+    build_detector,
+)
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
@@ -157,7 +161,7 @@ def _settings(data: dict) -> dict:
     exists but fails validation raises (silently reverting a corrupt file to
     defaults would be the stale-state class this store eliminates). Required
     keys stay None in the template, so anything that truly needs them still
-    fails loudly downstream (``_board_params`` raises on missing geometry).
+    fails loudly downstream (``board_params`` raises on missing geometry).
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
@@ -620,7 +624,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
         )
     settings = _settings(data)
     try:
-        params = c2._board_params(settings, "stepped")
+        params = board_params(settings, "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -757,7 +761,7 @@ def detect_sequence():
     data = request.get_json() or {}
     try:
         cameras = _resolve_cameras(data)
-        params = c2._board_params(_settings(data), "stepped", data.get("board_params"))
+        params = board_params(_settings(data), "stepped", data.get("board_params"))
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -837,7 +841,7 @@ def detect_sequence():
             job_manager.update_job(
                 job_id, status="running", stage="detecting", progress=0
             )
-            detector = c2._build_detector("stepped", params)
+            detector = build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
             # Each pose that needs clicks is labelled from its saved click record. A
             # sidecar made by an older PIVTOOLs or damaged is detected past without them
@@ -1142,9 +1146,9 @@ def stepped_inputs_save():
         typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
-        params = c2._board_params(_settings(data), "stepped")
+        params = board_params(_settings(data), "stepped")
         board = params.board
-        detector = c2._build_detector("stepped", params)
+        detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,

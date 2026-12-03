@@ -142,7 +142,7 @@ def test_absent_self_cal_defaults_to_zero(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Rebake: world-frame redefinition baked into the extrinsics (plan item 17)
+# Rebake: world-frame redefinition baked into the extrinsics
 # ---------------------------------------------------------------------------
 
 

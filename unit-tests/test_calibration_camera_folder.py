@@ -59,7 +59,7 @@ def test_multi_camera_without_entries_uses_cam_n():
 
 def test_multi_camera_toggle_off_standard_still_uses_subfolders():
     """use_camera_subfolders gates IM7 only: standard multi-camera always uses the
-    explicit entry / Cam{N} (the PIV rule, decision 1 of Calibration P4)."""
+    explicit entry / Cam{N} (the PIV rule)."""
     image = _image(False, ["left", "right"])
     assert calibration_camera_folder(image, "standard", 1, 2) == "left"
     assert calibration_camera_folder(image, "standard", 2, 2) == "right"

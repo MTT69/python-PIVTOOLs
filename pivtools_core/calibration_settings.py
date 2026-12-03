@@ -63,6 +63,7 @@ from pivtools_core.config_schema import (
     Issue,
     yaml_syntax_issue,
 )
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
 from pivtools_core.config_schema.calibration_sidecar import (
     CHARUCO_BOARD_KIND,
     CUSTOM_DOT_BOARD_KIND,
@@ -382,7 +383,7 @@ def board_is_stepped(settings: Dict[str, Any]) -> bool:
     """
     board = _board(settings)
     if board["kind"] == PRESET_BOARD_KIND:
-        return board["geometry"]["kind"] == "stepped"
+        return board["geometry"]["kind"] == STEPPED_BOARD
     if board["kind"] == CUSTOM_DOT_BOARD_KIND:
         return bool(board["stepped"])
     return False

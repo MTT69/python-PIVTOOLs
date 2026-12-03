@@ -18,7 +18,6 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/detect_datum    -> detect the datum view, cache it, return dot pixels
 - GET  /calibration/datum_image     -> datum-view PNG for the click overlay
 - GET  /calibration/frame_image     -> any frame as PNG (frame navigation)
-- POST /calibration/detect_frame    -> detect an arbitrary frame + report frame count
 - POST /calibration/detect_views    -> detect every view, write through to inputs.mat
 - POST /calibration/restore_detections -> stored detections from inputs.mat, detecting nothing
 - POST /calibration/snap_fiducial   -> snap a click to the nearest detected dot
@@ -73,6 +72,13 @@ from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
+from pivtools_gui.calibration.board_setup import (
+    BoardDetector,
+    BoardParams,
+    board_params,
+    build_detector,
+    spacing_mm,
+)
 from pivtools_gui.calibration.camera_model import (
     CameraModel,
     DistortionModel,
@@ -161,7 +167,7 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     max_workers = get_max_workers(len(imgs))
 
     def _one(k):
-        d = c2._build_detector(board, params).detect(imgs[k])
+        d = build_detector(board, params).detect(imgs[k])
         if spacing_mm is not None:
             d = dataclasses.replace(d, spacing_mm=spacing_mm)
         return k, d
@@ -493,7 +499,9 @@ def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
     return c2runio.require_positive_dt(dt, "settings rig.dt")
 
 
-def _resolve_board(get: Callable[[str], Any]):
+def _resolve_board(
+    get: Callable[[str], Any],
+) -> Tuple[dict, str, BoardParams, BoardDetector]:
     """Resolve (cfg, board, params, detector).
 
     ``cfg`` (the YAML calibration block) supplies only the ``active`` pointer;
@@ -501,8 +509,8 @@ def _resolve_board(get: Callable[[str], Any]):
     """
     cfg = _cfg()
     board = _request_board(get)[0]
-    params = c2._board_params(_settings_for(get), board)
-    detector = c2._build_detector(board, params)
+    params = board_params(_settings_for(get), board)
+    detector = build_detector(board, params)
     return cfg, board, params, detector
 
 
@@ -1305,72 +1313,6 @@ def frame_json():
     )
 
 
-@calibration_bp.route("/calibration/detect_frame", methods=["POST"])
-def detect_frame():
-    """Detect one arbitrary frame (browsing/overlay) and report the frame count.
-
-    Does NOT replace the datum cache used by ``snap_fiducial`` — world-frame fiducials
-    are picked on the datum frame; this route is for inspection. Stored clicks are read
-    as in ``detect_datum``, with its ``clicks_ignored``.
-    """
-    data = request.get_json() or {}
-    try:
-        cfg, board, params, detector = _resolve_board(data.get)
-    except ValueError as exc:
-        # See detect_datum: incomplete board geometry is routine, not a fault.
-        logger.warning("calibration detect_frame: %s", exc)
-        return jsonify({"success": False, "error": str(exc)}), 200
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
-    source_idx = _source_idx(data.get)
-    frame = int(data.get("frame", 1))
-    try:
-        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
-    except ValueError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
-    frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
-    try:
-        img = _load_one(
-            camera,
-            frame,
-            source_idx,
-            data.get("image_format"),
-            data.get("image_type"),
-            normalize_uint8=False,
-        )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": str(exc),
-                    "frame_count": frame_count,
-                    "frame_count_error": frame_count_error,
-                }
-            ),
-            200,
-        )
-    (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
-    )
-    h, w = np.asarray(img).shape[:2]
-    out = {
-        "success": det.success,
-        "camera": camera,
-        "board": board,
-        "frame": int(frame),
-        "frame_count": frame_count,
-        "frame_count_error": frame_count_error,
-        "width": int(w),
-        "height": int(h),
-        **_view_payload(det),
-        "clicks_ignored": ignored,
-    }
-    # A view that needs clicks is not an error: its reason says what to click.
-    if det.status == REFUSED:
-        out["error"], out["diagnostics"] = _board_not_detected(detector, img, det)
-    return jsonify(out), 200
-
-
 @calibration_bp.route("/calibration/detect_views", methods=["POST"])
 def detect_views():
     """Detect every calibration view for one camera (mono) or a camera pair (stereo) and
@@ -1392,9 +1334,8 @@ def detect_views():
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
-    overwrite a complete one -- and ``persisted`` is false with the reason. ``detect_frame``
-    (single-frame browsing) stays overlay-only for the same reason. Like ``detect_frame``
-    this does NOT touch the datum cache used by ``snap_fiducial``.
+    overwrite a complete one -- and ``persisted`` is false with the reason. This does NOT
+    touch the datum cache used by ``snap_fiducial``.
     """
     data = request.get_json() or {}
     try:
@@ -1771,7 +1712,9 @@ def snap_fiducial():
     )
 
 
-def _click_requests(raw: Any, cameras: List[int], frame_total: int, stepped: bool):
+def _click_requests(
+    raw: Any, cameras: List[int], frame_total: int, stepped: bool
+) -> Dict[int, Dict[int, Optional[dict]]]:
     """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
     naming the first malformed camera, frame or field."""
     if not isinstance(raw, dict):
@@ -1849,9 +1792,7 @@ def clicks_save():
             else _frame_total(data.get, cameras[0], source_idx)
         )[0]
         requests = (
-            _click_requests(
-                raw_clicks, cameras, frame_total, params.board["kind"] == "stepped"
-            )
+            _click_requests(raw_clicks, cameras, frame_total, params.stepped)
             if dots_board
             else {}
         )
@@ -2243,7 +2184,7 @@ def generate_model():
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
-    spacing = c2._spacing_mm(board, params)
+    spacing = spacing_mm(board, params)
     datum_frame = _datum_frame(data.get)
     datum_index = datum_frame - 1  # position within the loaded views (frames 1..N)
 
@@ -3520,7 +3461,30 @@ def _joint_int_list(value) -> List[int]:
     return [int(x) for x in value]
 
 
-def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
+# (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type, params,
+# spacing, datum_camera, datum_view, origin_mm, clicks_ignored), as _joint_setup returns it.
+JointSetup = Tuple[
+    dict,
+    dict,
+    str,
+    Path,
+    int,
+    List[int],
+    int,
+    Optional[str],
+    Optional[str],
+    BoardParams,
+    float,
+    int,
+    int,
+    Tuple[float, float],
+    Optional[str],
+]
+
+
+def _joint_setup(
+    get: Callable[[str], Any], *, fresh_detect: bool = False
+) -> JointSetup:
     """Resolve the shared joint inputs from a request.
 
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
@@ -3585,8 +3549,8 @@ def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
         raise ValueError("joint: n_views must be >= 1")
     image_format = get("image_format") or image_settings.get("image_format")
     image_type = get("image_type") or image_settings.get("image_type")
-    params = c2._board_params(settings, board)
-    spacing = c2._spacing_mm(board, params)
+    params = board_params(settings, board)
+    spacing = spacing_mm(board, params)
     return (
         cfg,
         gg,
@@ -3711,7 +3675,7 @@ def _joint_detect(
         if not any(d.success for d in detections[cam]):
             # One diagnosis per blank camera (its first view), not per view.
             _err, diag = _board_not_detected(
-                c2._build_detector(board, params), imgs[0], detections[cam][0]
+                build_detector(board, params), imgs[0], detections[cam][0]
             )
             if "hint" in diag:
                 blank_hints.append(f"cam{cam} view 1: {diag['hint']}")
@@ -4546,7 +4510,7 @@ def self_cal_run():
         return jsonify({"success": False, "error": str(exc)}), 200
     overlap = float(data.get("overlap", 50.0))
     apply_filters = bool(data.get("apply_filters", True))
-    # The particle images must be in the model's pixel frame (ticket K1), and a run
+    # The particle images must be in the model's pixel frame, and a run
     # the reader refuses is refused here, before any job, with the reader's text.
     try:
         frame_warnings = list(

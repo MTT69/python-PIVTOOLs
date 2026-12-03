@@ -82,7 +82,7 @@ def apply_h(H: np.ndarray, p: np.ndarray) -> np.ndarray:
     return q[:, :2] / q[:, 2:3]
 
 
-def local_affine(idx: np.ndarray, pos: np.ndarray):
+def local_affine(idx: np.ndarray, pos: np.ndarray) -> np.ndarray | None:
     """Least-squares affine map index -> position (rows: d/di, d/dj, offset), or None when the points are collinear."""
     if len(idx) < 3:
         return None
@@ -124,7 +124,7 @@ def local_jacobians(centres: dict, same_parity: bool) -> dict:
     return out
 
 
-def metric_alignment(shapes: dict, jac: dict):
+def metric_alignment(shapes: dict, jac: dict) -> tuple[np.ndarray, float, float]:
     """Integer basis change T that makes the lattice basis the image of a square (ellipses are images of circles).
 
     The score of a T is the mean Frobenius distance between the grid's local Gram matrix and the mark's ellipse
@@ -171,7 +171,7 @@ def conic_matrix(p: np.ndarray) -> np.ndarray:
 
 def vanishing_pole(
     params: np.ndarray, key: tuple, centres: dict, plate: dict, same_parity: bool
-):
+) -> np.ndarray | None:
     """Image of the circle centre: pole of the local vanishing line with respect to the fitted conic, or None.
 
     The circle centre is the pole of the line at infinity of the board plane; pole and polar are preserved by
