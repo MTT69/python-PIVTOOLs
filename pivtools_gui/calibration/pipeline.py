@@ -277,7 +277,7 @@ def build_scale_factor_record(
     """Build a scale-factor mono record directly from UI/CLI params (no detection).
 
     The user picks the origin pixel and the +X / +Y image directions, one of the four
-    right-handed pairs (``camera_model.SCALE_FACTOR_PAIRS``); a mirrored pair raises
+    right-handed pairs (``calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS``); a mirrored pair raises
     ``ValueError``. ``px_per_mm`` and ``dt`` are stamped into ``board_meta`` for
     provenance (``mm_per_pixel = 1/px_per_mm`` is what the model carries; ``dt`` is
     consumed at apply time like every other method). ``frame_idx`` (1-based), when

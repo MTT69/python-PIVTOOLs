@@ -210,3 +210,24 @@ def test_a_preset_board_from_the_defaults_route_saves_and_round_trips(tmp_path):
         cs.save_settings(tmp_path, {"board": entry["board"]})
         stored = cs.read_stored_settings(tmp_path)
         assert stored["board"]["geometry"] == boards.load_preset(entry["id"])
+
+
+def test_the_defaults_route_answers_the_constants_the_gui_would_otherwise_copy():
+    """The few-view limit, the offered ArUco dictionaries and the scale-factor axis pairs.
+
+    The GUI reads them here, so the backend is their one home.
+    """
+    from pivtools_core import calibration_settings as cs
+    from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
+    from pivtools_gui.calibration.detection.charuco import GUI_ARUCO_DICTS
+
+    body = _defaults_client().get("/backend/calibration/defaults").get_json()
+    assert body["few_view_limit"] == cs.FEW_VIEW_LIMIT
+    assert body["aruco_dicts"] == list(GUI_ARUCO_DICTS)
+    assert body["scale_factor_axis_pairs"] == [
+        {"x_dir": x, "y_dir": y} for x, y in SCALE_FACTOR_AXIS_PAIRS
+    ]
+    template = body["settings"]["methods"]["scale_factor"]
+    assert {"x_dir": template["x_dir"], "y_dir": template["y_dir"]} in body[
+        "scale_factor_axis_pairs"
+    ]

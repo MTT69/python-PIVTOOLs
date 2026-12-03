@@ -115,6 +115,19 @@ PIV_TYPES = ("instantaneous", "ensemble")
 # getattr(cv2.aruco, aruco_dict).
 ARUCO_DICTS = tuple(sorted(name for name in dir(cv2.aruco) if name.startswith("DICT_")))
 
+# The image directions a scale-factor axis can point along.
+SCALE_FACTOR_DIRECTIONS = ("right", "left", "up", "down")
+
+# The (+X, +Y) direction pairs that make a right-handed frame with +Z toward the camera:
+# +Y a quarter turn counter-clockwise from +X on the screen. The other four perpendicular
+# pairs are mirrored and refused.
+SCALE_FACTOR_AXIS_PAIRS = (
+    ("right", "up"),
+    ("left", "down"),
+    ("up", "left"),
+    ("down", "right"),
+)
+
 # OpenCV's CharucoBoard needs at least 2 squares a side (one interior corner) and a
 # marker strictly inside its square (0 < marker/square < 1); checked against
 # opencv-python 4.12, which refuses each value outside these.
@@ -172,6 +185,24 @@ def _preset_id_matches(board: dict, path: str) -> List[Issue]:
             f"is {board.get('preset')!r}, but the copied geometry is preset "
             f"{geometry['id']!r}",
             "pick the preset again in the Calibration tab, which copies its geometry",
+        )
+    ]
+
+
+def _scale_factor_pair_is_right_handed(block: dict, path: str) -> List[Issue]:
+    """The scale-factor ``x_dir``/``y_dir`` pair is one of the four right-handed pairs."""
+    pair = (block.get("x_dir"), block.get("y_dir"))
+    if not all(d in SCALE_FACTOR_DIRECTIONS for d in pair):
+        return []  # an unknown direction is the field's own issue
+    if pair in SCALE_FACTOR_AXIS_PAIRS:
+        return []
+    return [
+        Issue(
+            path,
+            f"has x_dir {pair[0]!r} with y_dir {pair[1]!r}, which is not a "
+            "right-handed frame (+Y a quarter turn counter-clockwise from +X)",
+            "use one of "
+            + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS),
         )
     ]
 
@@ -290,7 +321,10 @@ SCHEMA = Block(
                     fields={
                         "px_per_mm": _positive(nullable=True),
                         "use_images": Field("bool"),
-                    }
+                        "x_dir": Field("str", choices=SCALE_FACTOR_DIRECTIONS),
+                        "y_dir": Field("str", choices=SCALE_FACTOR_DIRECTIONS),
+                    },
+                    checks=(_scale_factor_pair_is_right_handed,),
                 ),
             }
         ),
