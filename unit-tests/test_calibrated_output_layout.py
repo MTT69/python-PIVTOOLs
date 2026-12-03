@@ -253,6 +253,9 @@ def test_a_quarter_turned_merge_writes_nothing(tmp_path, monkeypatch):
         raise AssertionError("no frame may be merged once camera 1's grid is refused")
 
     monkeypatch.setattr(VM, "ProcessPoolExecutor", _no_pool)
+    # The pool's worker count is the machine's config knob: fixed here, so the test
+    # reads no config.yaml.
+    monkeypatch.setattr(VM, "get_max_workers", lambda n_items: 2)
     result = merger.merge_all_frames()
     assert result["success"] is False
     assert re.search(X_VERTICAL, result["error"]), result["error"]
