@@ -189,9 +189,11 @@ BOARD = Tagged(
                 "pitch_mm": _positive(nullable=True),
                 "dot_diameter_mm": _positive(nullable=True),
                 "stepped": Field("bool"),
-                # Stepped boards only: the height between the two levels, the
-                # in-plane shift of the second lattice (null: half the pitch) and
-                # the plate thickness a camera behind the board sees through.
+                # Null until typed; detection refuses a custom board without its
+                # pitch or dot diameter. Stepped boards only: the height between the
+                # two levels and the in-plane shift of the second lattice (both
+                # required at detection), and the plate thickness a camera behind
+                # the board sees through.
                 "step_mm": _positive(nullable=True),
                 "level_offset_mm": Field("float", nullable=True),
                 "thickness_mm": _positive(nullable=True),

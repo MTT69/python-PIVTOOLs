@@ -22,7 +22,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
 from pivtools_core.config import get_config, reload_config
-from pivtools_core.coordinate_utils import image_order_meshgrid
+from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
 from pivtools_core.paths import get_data_paths
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
@@ -359,10 +359,14 @@ class VectorMerger:
 
         Returns:
             Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged), laid out
-            like camera 1's image (``image_order_meshgrid``: row 0 = y_max).
+            like camera 1's image: row 0 at its top and column 0 at its left, in any
+            world frame. Camera 1 is the lowest camera index, and its own ``x``/``y``
+            must be in that layout (a calibrated mono or stereo output is); the axis
+            directions are read from it (``image_axis_directions``).
 
         Raises:
-            ValueError: If fewer than 2 cameras provided
+            ValueError: If fewer than 2 cameras provided, or camera 1's grid gives
+                world x or y no direction across its image
         """
         if len(camera_data_dict) < 2:
             raise ValueError(f"Need at least 2 cameras, got {len(camera_data_dict)}")
@@ -391,11 +395,20 @@ class VectorMerger:
         y_min = min(cam_data["y"].min() for cam_data in camera_data_dict.values())
         y_max = max(cam_data["y"].max() for cam_data in camera_data_dict.values())
 
-        # Create unified grid
+        # Create unified grid, laid out like camera 1's image: camera 1's own grid is
+        # in that layout, so it says which way world x and y run across the image.
+        if x_first.ndim == 1:
+            x_first_2d, y_first_2d = np.meshgrid(x_first_vec, y_first_vec)
+        else:
+            x_first_2d, y_first_2d = x_first, y_first
+        x_right, y_down = image_axis_directions(x_first_2d, y_first_2d)
         nx = int(np.round((x_max - x_min) / dx)) + 1
         ny = int(np.round((y_max - y_min) / dy)) + 1
         xg, yg = image_order_meshgrid(
-            np.linspace(x_min, x_max, nx), np.linspace(y_min, y_max, ny)
+            np.linspace(x_min, x_max, nx),
+            np.linspace(y_min, y_max, ny),
+            x_increases_right=x_right,
+            y_increases_down=y_down,
         )
 
         logger.debug(

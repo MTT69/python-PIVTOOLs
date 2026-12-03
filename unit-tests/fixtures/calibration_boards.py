@@ -23,10 +23,14 @@ def charuco_board(
     return board
 
 
-def dot_board(pitch_mm: Optional[float] = 12.0, **more: Any) -> Dict[str, Any]:
+def dot_board(
+    pitch_mm: Optional[float] = 12.0,
+    dot_diameter_mm: Optional[float] = 4.0,
+    **more: Any,
+) -> Dict[str, Any]:
     """A custom flat dot ``board`` block."""
     board = cs.board_templates()[cs.CUSTOM_DOT_BOARD_KIND]
-    board.update(pitch_mm=pitch_mm, **more)
+    board.update(pitch_mm=pitch_mm, dot_diameter_mm=dot_diameter_mm, **more)
     return board
 
 
@@ -34,15 +38,19 @@ def stepped_board(
     pitch_mm: Optional[float] = 15.0,
     step_mm: Optional[float] = 3.0,
     thickness_mm: Optional[float] = 14.8,
+    dot_diameter_mm: Optional[float] = 3.0,
+    level_offset_mm: Optional[float] = 7.5,
     **more: Any,
 ) -> Dict[str, Any]:
-    """A custom stepped dot ``board`` block."""
+    """A custom stepped dot ``board`` block (by default the 309-15-3 plate's geometry)."""
     board = cs.board_templates()[cs.CUSTOM_DOT_BOARD_KIND]
     board.update(
         stepped=True,
         pitch_mm=pitch_mm,
         step_mm=step_mm,
         thickness_mm=thickness_mm,
+        dot_diameter_mm=dot_diameter_mm,
+        level_offset_mm=level_offset_mm,
         **more,
     )
     return board

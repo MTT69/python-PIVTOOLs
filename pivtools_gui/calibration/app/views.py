@@ -1870,14 +1870,14 @@ def clicks_save():
 # ---------------------------------------------------------------------------
 
 
-def _fit_knobs(source_idx: int, n_views: int) -> dict:
+def _fit_knobs(source_idx: int) -> dict:
     """Fit knobs for the mono/stereo Calibrator, read exactly as the CLI reads them.
 
-    ``cs.fit_knobs`` on the source's settings: every knob from its ``fit`` block,
-    ``fix_k2`` reaching a fit of fewer than ``cs.FEW_VIEW_LIMIT`` views only. The
-    request carries no knob, so the GUI and the CLI calibrate a sidecar alike.
+    ``cs.fit_knobs`` on the source's settings: every knob from its ``fit`` block. The
+    fit applies ``few_view_fix_k2`` to the views that enter it (``cs.fix_k2_applies``).
+    The request carries no knob, so the GUI and the CLI calibrate a sidecar alike.
     """
-    knobs = cs.fit_knobs(_settings_idx(source_idx), n_views)
+    knobs = cs.fit_knobs(_settings_idx(source_idx))
     knobs["distortion_model"] = DistortionModel(knobs["distortion_model"])
     return knobs
 
@@ -2030,7 +2030,7 @@ def _generate_mono_camera(
         detector=detector,
         board_type=board,
         model_type=model_type,
-        **_fit_knobs(source_idx, frame_total),
+        **_fit_knobs(source_idx),
     )
     dets = (
         list(cached)
@@ -2243,7 +2243,7 @@ def generate_model():
             sc = StereoCalibrator(
                 detector=detector,
                 board_type=board,
-                **_fit_knobs(source_idx, frame_total),
+                **_fit_knobs(source_idx),
             )
             record = sc.run_stereo(
                 imgs1,

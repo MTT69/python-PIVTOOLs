@@ -59,8 +59,10 @@ def test_a_custom_flat_board_is_one_unsized_lattice_without_fiducials():
     }
 
 
-def test_a_custom_stepped_board_offsets_its_second_level_by_half_a_pitch_by_default():
-    drawing = detector_board(stepped_board(pitch_mm=10.0, step_mm=2.0))
+def test_a_custom_stepped_board_offsets_its_second_level_by_the_typed_offset():
+    drawing = detector_board(
+        stepped_board(pitch_mm=10.0, step_mm=2.0, level_offset_mm=5.0)
+    )
     assert drawing["kind"] == "stepped" and drawing["step_mm"] == 2.0
     levels = drawing["sides"]["front"]["levels"]
     assert [(lv["lattice"], lv["offset_mm"]) for lv in levels] == [
@@ -80,6 +82,12 @@ def test_a_custom_stepped_board_keeps_a_typed_level_offset():
     [
         (dot_board(pitch_mm=None), "board.pitch_mm"),
         (stepped_board(step_mm=None), "board.step_mm"),
+        # The stepped detector decides from the dot size whether a steep view shows
+        # its two levels as one lattice; a flat board's drawing holds it too.
+        (dot_board(dot_diameter_mm=None), "board.dot_diameter_mm"),
+        (stepped_board(dot_diameter_mm=None), "board.dot_diameter_mm"),
+        # The second level's offset is the board's, never a guessed half pitch.
+        (stepped_board(level_offset_mm=None), "board.level_offset_mm"),
     ],
 )
 def test_a_custom_board_missing_a_dimension_is_refused_by_name(block, key):

@@ -44,8 +44,9 @@ from loguru import logger
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
+from pivtools_core.calibration_settings import fix_k2_applies
 from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
-from pivtools_core.coordinate_utils import image_order_meshgrid
+from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
 
 from .apply import local_jacobians
 from .camera_model import (
@@ -213,7 +214,9 @@ class StereoCalibrator:
     distortion_model: DistortionModel = DistortionModel.STANDARD
     fix_aspect_ratio: bool = True
     fix_k3: bool = True
-    fix_k2: bool = False  # pin r⁴ radial term — set for few-view (<3) fits
+    # The stored fit.fix_k2, applied per camera when fewer than FEW_VIEW_LIMIT of its
+    # views enter its fit (fix_k2_applies).
+    few_view_fix_k2: bool = False
     # Flat same-side dot grids default to the DaVis-style release-object intrinsics fit
     # (Strobl-Hirzinger); ``run_stereo`` downgrades per camera if a board is partial.
     use_release_object: bool = True
@@ -225,7 +228,7 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            few_view_fix_k2=self.few_view_fix_k2,
             use_release_object=(
                 self.use_release_object
                 if use_release_object is None
@@ -341,7 +344,7 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used2)),
             use_release_object=ro2,
         )
 
@@ -621,15 +624,17 @@ def regular_world_grid(
 
     ``coords1_px``/``coords2_px`` are the cameras' PIV grids, (H,W,2) image-down pixel
     meshgrids. Returns ``(X, Y, Z, spacing_mm)``: X/Y are axis-aligned world-mm meshgrids
-    (Hg, Wg) with constant spacing, laid out like camera 1's image
-    (``image_order_meshgrid``: x ascending along columns, row 0 = y_max) — ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
+    (Hg, Wg) with constant spacing, laid out like camera 1's image (row 0 at its top,
+    column 0 at its left, in any world frame: ``image_order_meshgrid`` with the axis
+    directions read from camera 1's PIV grid) — ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
     (the same sheet plane ``back_project_to_plane`` uses), and ``spacing_mm`` is the
     spacing used.
 
     Domain: both PIV grids are back-projected to the plane; the grid spans the
     INTERSECTION of the two finite world bounding boxes, snapped to spacing multiples.
     Raises ``ValueError`` when a camera yields no finite world points, the boxes do not
-    overlap, or the snapped grid would be smaller than 2x2 — never a silent fallback.
+    overlap, the snapped grid would be smaller than 2x2, or camera 1's grid gives world
+    x or y no direction across its image — never a silent fallback.
 
     Spacing is the MEDIAN world-space vector pitch pooled over both cameras' in-overlap
     grid points and both axes. The local pitch is the PIV grid step (px) times the local
@@ -732,8 +737,17 @@ def regular_world_grid(
             f"too small for a regular grid at spacing {spacing:.4g} mm "
             f"({ny}x{nx} points)"
         )
+    # Laid out like camera 1's image: the axis directions are read from camera 1's own
+    # PIV grid (image-ordered) as it lands on the sheet.
+    w1 = np.where(worlds[0][1][:, None], worlds[0][0], np.nan).reshape(
+        grids[0].shape[:2] + (2,)
+    )
+    x_right, y_down = image_axis_directions(w1[..., 0], w1[..., 1])
     X, Y = image_order_meshgrid(
-        x0 + spacing * np.arange(nx), y0 + spacing * np.arange(ny)
+        x0 + spacing * np.arange(nx),
+        y0 + spacing * np.arange(ny),
+        x_increases_right=x_right,
+        y_increases_down=y_down,
     )
     Z = z_world + X * np.tan(tilt_y) + Y * np.tan(tilt_x)
 

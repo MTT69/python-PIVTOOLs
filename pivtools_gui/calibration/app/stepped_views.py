@@ -1521,8 +1521,8 @@ def generate_model():
     file's: ``methods.planar.model_type`` for mono (``cs.planar_model_type``), the
     pinhole for stereo; a stereo fit's configuration is its
     ``methods.stereo.stereo_config``. A pinhole fit's ``fix_k2``, mono or stereo, is
-    the file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
-    (``cs.fit_knobs``). A request naming ``model_type``, ``stereo_config`` or a removed
+    the file's ``fit.fix_k2``, applied when fewer than ``cs.FEW_VIEW_LIMIT`` poses
+    enter the fit (``cs.fix_k2_applies``). A request naming ``model_type``, ``stereo_config`` or a removed
     input (``REMOVED_REQUEST_INPUTS``) is refused. The world frame is camera 1's saved
     datum clicks, else the typed ``origin_mm`` in the sidecar, which a request's
     ``origin_mm`` replaces before the solve (refused beside the datum clicks,
@@ -1604,9 +1604,9 @@ def generate_model():
         stored = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"error": str(exc)}), 400
-    # fix_k2 reaches a pinhole fit of fewer than cs.FEW_VIEW_LIMIT poses only, as on
+    # The fit applies fix_k2 when fewer than cs.FEW_VIEW_LIMIT poses enter it, as on
     # every other pinhole fit; the 3D polynomial has no k2.
-    fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
+    few_view_fix_k2 = cs.fit_knobs(stored)["few_view_fix_k2"]
     if stereo:
         model_type = cs.STEREO_MODEL_TYPE
         stereo_config = str(stored["methods"]["stereo"]["stereo_config"])
@@ -1738,7 +1738,7 @@ def generate_model():
                     datum_index=datum_index,
                     stereo_config=stereo_config,
                     model_type=model_type,
-                    fix_k2=fix_k2,
+                    few_view_fix_k2=few_view_fix_k2,
                     distortion_model=_MODEL,
                     frame_clicks=frame_clicks,
                     origin_mm=typed_origin_mm,
@@ -1798,7 +1798,7 @@ def generate_model():
                     datum_index=datum_index,
                     distortion_model=_MODEL,
                     model_type=model_type,
-                    fix_k2=fix_k2,
+                    few_view_fix_k2=few_view_fix_k2,
                     frame_clicks=frame_clicks,
                     origin_mm=typed_origin_mm,
                     images=entry["images"][camera],
