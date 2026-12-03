@@ -42,7 +42,6 @@ from .camera_model import (
     per_view_rms,
 )
 from .detection.base import DetectionResult
-from .detection.dot_board import BACK_SIDE, FRONT_SIDE
 from .detection.dots import OK
 from .record import MonoRecord, StereoRecord, WorldFrame
 from .stereo_model import camera_z_sign, compose_stereo
@@ -53,79 +52,6 @@ STEREO_CONFIGS = ("auto", "same_side", "transmission")
 # Detector level numbers (``DetectionResult.level``): 0 is the level nearest the camera.
 NEAR_LEVEL = 0
 FAR_LEVEL = 1
-
-# ---------------------------------------------------------------------------
-# The click record of one stepped view
-# ---------------------------------------------------------------------------
-
-
-def stepped_click_record(
-    fiducials: Mapping[str, Sequence[float]], clicked_level: str
-) -> Dict[str, Any]:
-    """The dot detector's click record from a camera's stored datum clicks.
-
-    The stored clicks name the origin dot, a dot along the drawing's +x (increasing
-    first index) and one along its +y (increasing second index, which runs down the
-    drawing seen from the front), as the detector reads them; and the face the origin
-    dot is on (``clicked_level``, 'peak' or 'trough'). The detector also needs the face
-    of the board the camera sees. Seen from the front, +x then +y turn clockwise on
-    the y-down screen (positive ``_click_chirality``); seen from the back the drawing
-    is mirrored and they turn counter-clockwise. Raises ``ValueError`` on
-    near-collinear clicks.
-
-    Interim convention: the stored +Y click is read as the drawing's +y, down the
-    board, which is world -Y. The clicks are not yet read in the world frame (origin,
-    +X, +Y with +Y up the front face and +Z = X x Y toward the camera), and a +Y click
-    up the board is not refused: it labels the view mirrored.
-    """
-    side = FRONT_SIDE if _click_chirality(fiducials) > 0.0 else BACK_SIDE
-    return {
-        "origin": [float(v) for v in fiducials["origin"]],
-        "x_axis": [float(v) for v in fiducials["x_axis"]],
-        "y_axis": [float(v) for v in fiducials["y_axis"]],
-        "y_axis_along": "+j",
-        "clicked_level": str(clicked_level),
-        "side": side,
-    }
-
-
-# Minimum sine of the angle between the two clicked axis vectors for the
-# handedness sign to be trustworthy. Below this the clicks are near-collinear
-# and the chirality is ambiguous, so we refuse to auto-classify.
-_CHIRALITY_MIN_SIN = 0.05
-
-
-def _click_chirality(fiducials: Mapping[str, Sequence[float]]) -> float:
-    """Signed handedness of one camera's (origin, +X, +Y) fiducial clicks.
-
-    The 2D cross product of the two clicked axis vectors in image-down pixels:
-
-        chi = (x_axis - origin) x (y_axis - origin)
-
-    Its SIGN is invariant to camera roll and tilt (rotation preserves the cross
-    product; foreshortening only shrinks it) as long as the camera stays on one
-    side of the board plane. Crossing to the opposite face — a mirror — flips the
-    sign, which is how ``stepped_click_record`` tells the face the camera sees.
-    Returns +1.0 or -1.0; raises if the clicks are near-collinear (sign
-    untrustworthy).
-    """
-    o = np.asarray(fiducials["origin"], dtype=np.float64).reshape(2)
-    vx = np.asarray(fiducials["x_axis"], dtype=np.float64).reshape(2) - o
-    vy = np.asarray(fiducials["y_axis"], dtype=np.float64).reshape(2) - o
-    nx, ny = np.linalg.norm(vx), np.linalg.norm(vy)
-    if nx < 1e-9 or ny < 1e-9:
-        raise ValueError(
-            "click chirality undefined: +X or +Y click coincides with origin"
-        )
-    cross = float(vx[0] * vy[1] - vx[1] * vy[0])
-    if abs(cross) < _CHIRALITY_MIN_SIN * nx * ny:
-        raise ValueError(
-            "click chirality ambiguous: +X and +Y clicks are near-collinear "
-            f"(sin angle {abs(cross) / (nx * ny):.3f} < {_CHIRALITY_MIN_SIN}); "
-            "click +Y along the other grid line"
-        )
-    return 1.0 if cross > 0.0 else -1.0
-
 
 # ---------------------------------------------------------------------------
 # Two-stage pinhole fit — ported verbatim

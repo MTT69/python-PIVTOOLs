@@ -1785,14 +1785,6 @@ def snap_fiducial():
     )
 
 
-CLICK_VIEW_CLEARED = "cleared"
-
-
-def _click_view_payload(status: str, reason: str, record, n_dots: int) -> dict:
-    """One clicked view as ``/calibration/clicks/save`` answers it."""
-    return {"status": status, "reason": reason, "record": record, "n_dots": n_dots}
-
-
 def _click_requests(raw: Any, cameras: List[int], frame_total: int, stepped: bool):
     """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
     naming the first malformed camera, frame or field."""
@@ -1876,7 +1868,7 @@ def clicks_save():
             out = views.setdefault(str(camera), {})
             if req is None:
                 stored.setdefault(camera, {})[frame] = None
-                out[str(frame)] = _click_view_payload(CLICK_VIEW_CLEARED, "", None, 0)
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
                 continue
             try:
                 img = _load_one(
@@ -1888,7 +1880,7 @@ def clicks_save():
                     normalize_uint8=False,
                 )
             except (FileNotFoundError, ValueError, IndexError) as exc:
-                out[str(frame)] = _click_view_payload(
+                out[str(frame)] = CR.view_payload(
                     REFUSED, f"the image could not be read: {exc}", None, 0
                 )
                 continue
@@ -1896,11 +1888,11 @@ def clicks_save():
                 det = CR.detect_clicked(img, params.board, req)
                 record = CR.clicked_record(req, det)
             except CR.ClicksRefused as exc:
-                out[str(frame)] = _click_view_payload(REFUSED, str(exc), None, 0)
+                out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
             stored.setdefault(camera, {})[frame] = record
             labelled.setdefault(camera, {})[frame] = det
-            out[str(frame)] = _click_view_payload(det.status, det.reason, record, det.n)
+            out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
     def _mutate(prev) -> dict:
         clicks = {c: dict(v) for c, v in (prev.clicks if prev else {}).items()}

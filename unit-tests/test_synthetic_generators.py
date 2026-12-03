@@ -19,6 +19,7 @@ from scipy.spatial import cKDTree
 from pivtools_cli import generate_synthetic_dotboard as gdot
 from pivtools_cli import generate_synthetic_stepped as gstep
 from pivtools_cli.synthetic_calibration_common import adaptive_dot_radii, render_dots
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -27,7 +28,6 @@ from pivtools_gui.calibration.detection.dot_board import (
     detector_board,
 )
 from pivtools_gui.calibration.detection.dots import detect_dots
-from pivtools_gui.calibration.stepped_calibrate import stepped_click_record
 
 MATCH_TOL_PX = 1.0  # detected centre must lie this close to the true centre
 CLEAN_RECOVERY = 0.99
@@ -231,23 +231,28 @@ def _stepped_detect(img, gt, pose: int, cam: int):
     pitch = float(gt["spacing_mm"])
     usable = [
         (c, r)
-        for r in range(rows - 1)
+        for r in range(1, rows)
         for c in range(cols - 1)
-        if vis[r * cols + c] and vis[r * cols + c + 1] and vis[(r + 1) * cols + c]
+        if vis[r * cols + c] and vis[r * cols + c + 1] and vis[(r - 1) * cols + c]
     ]
     assert usable, (
-        f"cam{cam} pose {pose}: no visible peak dot with visible +x and +y neighbours"
+        f"cam{cam} pose {pose}: no visible peak dot with visible +column and -row neighbours"
     )
     c, r = min(
         usable, key=lambda cr: (cr[0] - cols // 2) ** 2 + (cr[1] - rows // 2) ** 2
     )
     k = r * cols + c
-    fiducials = {"origin": px[k], "x_axis": px[k + 1], "y_axis": px[k + cols]}
-    clicks = stepped_click_record(fiducials, "peak")
-    if clicks["side"] == "back":
-        clicks = stepped_click_record(fiducials, "trough")
+    request = {
+        "origin": {"px": list(px[k])},
+        "x_axis": {"px": list(px[k + 1])},
+        "y_axis": {"px": list(px[k - cols])},
+        "origin_mm": None,
+    }
+    request["origin"]["level"] = 0 if CR.click_side(request) == "front" else 1
+    drawing = _stepped_drawing(gt)
+    clicks = CR.detector_clicks(request, drawing)
     clicks["origin_mm"] = [c * pitch, r * pitch]
-    detector = DotBoardDetector(DotBoardParams(_stepped_drawing(gt)))
+    detector = DotBoardDetector(DotBoardParams(drawing))
     return detector.detect(img, clicks), clicks["side"]
 
 

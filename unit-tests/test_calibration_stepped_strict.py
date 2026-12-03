@@ -209,7 +209,7 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
             "camera_pair": "1,2",
             "source_path_idx": 0,
             "detection_stamp": stamp,
-            "cameras": {"1": _clicks(scene, 1)},
+            "clicks": {"1": {"1": _clicks(scene, 1)}},
         },
     )
     body = r.get_json()
@@ -229,7 +229,7 @@ def test_inputs_save_without_detection_says_so(client, scene):
             "camera_pair": "1,2",
             "source_path_idx": 0,
             "detection_stamp": "0" * 32,
-            "cameras": {"1": _clicks(scene, 1)},
+            "clicks": {"1": {"1": _clicks(scene, 1)}},
         },
     )
     body = r.get_json()
@@ -244,7 +244,7 @@ def test_inputs_save_rejects_a_non_dict_camera_block(client, scene):
             "camera_pair": "1,2",
             "source_path_idx": 0,
             "detection_stamp": done["detection_stamp"],
-            "cameras": {"1": ["not", "a", "dict"]},
+            "clicks": {"1": ["not", "a", "dict"]},
         },
     )
     assert r.status_code == 400
@@ -261,7 +261,7 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.post(
         "/calibration/stepped/inputs/save",
-        json={"camera_pair": "1,2", "source_path_idx": 3, "cameras": {}},
+        json={"camera_pair": "1,2", "source_path_idx": 3, "clicks": {}},
     )
     body = r.get_json()
     assert body["saved"] is False and "source" in body["error"]

@@ -61,6 +61,15 @@ MIRRORED_CLICKS = (
 )
 
 
+# The status a click-save route answers for a view whose record it cleared.
+VIEW_CLEARED = "cleared"
+
+
+def view_payload(status: str, reason: str, record: Optional[dict], n_dots: int) -> dict:
+    """One clicked view as the click-save routes answer it."""
+    return {"status": status, "reason": reason, "record": record, "n_dots": n_dots}
+
+
 class ClicksRefused(ValueError):
     """The clicks cannot label the view; the message says which click and why."""
 
