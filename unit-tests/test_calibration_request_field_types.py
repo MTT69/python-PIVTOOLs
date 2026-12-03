@@ -441,3 +441,65 @@ def test_a_pose_request_naming_no_frame_is_refused_by_name(backend, value, error
     answer = r.get_json()
     assert r.status_code == 400, answer
     assert answer["error"] == error.format(field="frame_idx", value=value), answer
+
+
+def _refusal(call) -> str:
+    """The sentence ``call`` refuses with."""
+    with pytest.raises(ValueError) as info:
+        call()
+    return str(info.value)
+
+
+_PLANAR_FIGURE = {
+    "method": "planar",
+    "camera": 1,
+    "source_path_idx": 0,
+    "name": "a.png",
+}
+_SELF_CAL_FIGURE = {
+    "method": "stereo",
+    "camera_pair": "1,2",
+    "source_path_idx": 0,
+    "name": "a.png",
+}
+# Each figure route, the query naming a model, and the rest of its refusal's answer.
+_FIGURE_ROUTES = [
+    ("/calibration/figures", _PLANAR_FIGURE, {"exists": False, "figures": []}),
+    ("/calibration/figure", _PLANAR_FIGURE, {}),
+    ("/calibration/self_cal/figure", _SELF_CAL_FIGURE, {}),
+]
+# Each fault: what it changes in the query, and the sentence it is refused with.
+_FIGURE_FAULTS = {
+    "not a method": (
+        {"method": "nonsense"},
+        lambda: _refusal(lambda: V.c2runio.parse_active_method("nonsense")),
+    ),
+    "board named": ({"board": "x"}, lambda: V.REQUEST_BOARD_REFUSED.format(board="x")),
+    "no board chosen": (None, lambda: cs.NO_BOARD_MESSAGE),
+    "source index": (
+        {"source_path_idx": "abc"},
+        lambda: V.WHOLE_NUMBER_REFUSED.format(
+            field="source_path_idx", minimum=0, value="abc"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", list(_FIGURE_FAULTS))
+@pytest.mark.parametrize(
+    "path, query, rest", _FIGURE_ROUTES, ids=[r[0] for r in _FIGURE_ROUTES]
+)
+def test_a_figure_request_naming_no_model_is_refused_by_name(
+    backend, tmp_path, path, query, rest, fault
+):
+    """A figure request whose method, board or source names no model is refused by name,
+    never answered as a model with no figures or as a source not configured."""
+    change, expected = _FIGURE_FAULTS[fault]
+    if change is None:
+        cs.save_settings(tmp_path, {"board": None})
+        change = {}
+    r = backend.get("/backend" + path, query_string={**query, **change})
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == expected(), answer
+    assert {k: answer[k] for k in rest} == rest

@@ -44,6 +44,7 @@ from flask import Blueprint, Response, jsonify, request
 from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CalibrationSourceError, get_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.config_schema.calibration_sidecar import (
     INTERPOLATORS,
     PLANAR_MODEL_TYPES,
@@ -1383,9 +1384,16 @@ def _scale_factor_summary(
 def _figures_dir(get: Callable[[str], Any]) -> Path:
     """Resolve the figures dir for a model from request locators (joint, mono or stereo).
 
+    Every refusal names what is wrong with the request or its source, so a figure route
+    answers it by name (400), never as a model with no figures.
+
     Raises:
         CameraRefused: A mono request names no camera number, or a stereo one no pair.
-        ValueError: The method, the board or the source is not set.
+        RequestFieldRefused: The source index or the method is malformed.
+        StereoFlagRefused: A ``stereo`` flag is malformed or disagrees with the method.
+        CalibrationSourceError: The source is not set or out of range.
+        CalibrationSettingsError: The source's settings choose no board.
+        ValueError: The method is not a method, or the request names a board.
     """
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
@@ -3084,10 +3092,10 @@ def list_figures():
     """List the proof figures written beside a model."""
     try:
         fig_dir = _figures_dir(request.args.get)
-    except (StereoFlagRefused, CameraRefused) as exc:
+    except ConfigRefused:
+        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except ValueError as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
-    except ValueError:
-        return jsonify({"exists": False, "figures": []}), 200
     figs = _list_figures(fig_dir)
     return jsonify({"exists": bool(figs), "dir": str(fig_dir), "figures": figs})
 
@@ -3100,10 +3108,10 @@ def get_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
-    except (StereoFlagRefused, CameraRefused) as exc:
+    except ConfigRefused:
+        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
-    except ValueError:
-        return jsonify({"error": "source not configured"}), 404
     path = (fig_dir / name).resolve()
     if path.parent != fig_dir or not path.is_file():
         return jsonify({"error": "figure not found"}), 404
@@ -5014,8 +5022,10 @@ def self_cal_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         _, _, _, _, _, figdir = _stereo_locators(request.args.get)
-    except ValueError:
-        return jsonify({"error": "source not configured"}), 404
+    except ConfigRefused:
+        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except ValueError as exc:  # the source, board or camera pair names no model
+        return jsonify({"error": str(exc)}), 400
     figdir_r = Path(figdir).resolve()
     path = (figdir_r / name).resolve()
     if path.parent != figdir_r or not path.is_file():
