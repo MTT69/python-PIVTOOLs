@@ -3685,6 +3685,13 @@ def _apply_units(requested, full_cfg, source, board, stereo, stored):
     )
 
 
+# A set_datum base_path_idx past the config's base paths.
+BASE_PATH_IDX_OUT_OF_RANGE = (
+    "base_path_idx {index} names no base path: config.yaml lists {count} "
+    "(paths.base_paths, indexed from 0)"
+)
+
+
 @calibration_bp.route("/calibration/set_datum", methods=["POST"])
 def calibration_set_datum():
     """Set a new datum (origin) and/or apply offsets to ALL runs in a type's coordinates.
@@ -3703,7 +3710,10 @@ def calibration_set_datum():
     required, see ``utils.location_from_body``. A field of the wrong type (an index, run
     or camera that is not a whole number, a datum or offset that is not a finite number,
     a base path that is not text, a flag that is not true or false) is refused by name
-    (400) before any file is read.
+    (400) before any file is read, and so is a ``base_path_idx`` the config does not
+    list. An unfinished PIV run is refused in the reader's words (400, by the app), a
+    missing coordinates file 404 naming it. Anything else is a fault the app answers
+    500 "Type: message".
     """
     data = request.get_json() or {}
     full_cfg = get_config()
@@ -3717,18 +3727,13 @@ def calibration_set_datum():
     y_offset = _request_number(data.get, "y_offset", 0.0)
     if not base_path:
         base_idx = _whole_number(data.get("base_path_idx", 0), "base_path_idx", 0)
-        try:
-            base_path = full_cfg.base_paths[base_idx]
-        except IndexError:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": f"base_path_idx {base_idx} out of range",
-                    }
-                ),
-                400,
+        if base_idx >= len(full_cfg.base_paths):
+            raise RequestFieldRefused(
+                BASE_PATH_IDX_OUT_OF_RANGE.format(
+                    index=base_idx, count=len(full_cfg.base_paths)
+                )
             )
+        base_path = full_cfg.base_paths[base_idx]
 
     try:
         location = location_from_body(data)
@@ -3737,81 +3742,76 @@ def calibration_set_datum():
     camera = location["cam"]
     type_name = location["type_name"]
 
-    try:
-        paths = get_data_paths(
-            base_dir=Path(base_path),
-            num_frame_pairs=full_cfg.num_frame_pairs,
-            **location,
+    paths = get_data_paths(
+        base_dir=Path(base_path),
+        num_frame_pairs=full_cfg.num_frame_pairs,
+        **location,
+    )
+    # An unfinished PIV run's coordinates are not rewritten: UnfinishedRunError (or a
+    # damaged manifest, ManifestError), answered 400 by the app in the reader's words.
+    require_finished_run(paths["data_dir"])
+    coords_path = Path(paths["data_dir"]) / "coordinates.mat"
+    if not coords_path.exists():
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": f"Coordinates file not found: {coords_path}",
+                }
+            ),
+            404,
         )
-        # An unfinished PIV run's coordinates are not rewritten (a ValueError, 400).
-        require_finished_run(paths["data_dir"])
-        coords_path = Path(paths["data_dir"]) / "coordinates.mat"
-        if not coords_path.exists():
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": f"Coordinates file not found: {coords_path}",
-                    }
-                ),
-                404,
-            )
 
-        mat = scipy.io.loadmat(
-            str(coords_path), struct_as_record=False, squeeze_me=True
+    # Past the refusals above, any failure (an unreadable or malformed coordinates
+    # file, a write the disk refuses) is a fault the app answers 500 "Type: message".
+    mat = scipy.io.loadmat(str(coords_path), struct_as_record=False, squeeze_me=True)
+    if "coordinates" not in mat:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": f"Variable 'coordinates' not found in {coords_path}",
+                }
+            ),
+            400,
         )
-        if "coordinates" not in mat:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": f"Variable 'coordinates' not found in {coords_path}",
-                    }
-                ),
-                400,
-            )
-        coordinates = mat["coordinates"]
-        num_runs = get_num_coordinate_runs(coordinates)
-        is_multi = isinstance(coordinates, np.ndarray) and coordinates.dtype == object
-        has_z = hasattr(coordinates[0] if is_multi else coordinates, "z")
+    coordinates = mat["coordinates"]
+    num_runs = get_num_coordinate_runs(coordinates)
+    is_multi = isinstance(coordinates, np.ndarray) and coordinates.dtype == object
+    has_z = hasattr(coordinates[0] if is_multi else coordinates, "z")
 
-        fields = [("x", object), ("y", object)] + ([("z", object)] if has_z else [])
-        coords_struct = np.empty((num_runs,), dtype=fields)
-        for i in range(num_runs):
-            cx, cy = extract_coordinates(coordinates, i + 1)
-            if x0 is not None and y0 is not None:
-                cx = cx - x0
-                cy = cy - y0
-            coords_struct["x"][i] = cx + x_offset
-            coords_struct["y"][i] = cy + y_offset
-            if has_z:
-                el = coordinates[i] if is_multi else coordinates
-                coords_struct["z"][i] = np.asarray(el.z)
+    fields = [("x", object), ("y", object)] + ([("z", object)] if has_z else [])
+    coords_struct = np.empty((num_runs,), dtype=fields)
+    for i in range(num_runs):
+        cx, cy = extract_coordinates(coordinates, i + 1)
+        if x0 is not None and y0 is not None:
+            cx = cx - x0
+            cy = cy - y0
+        coords_struct["x"][i] = cx + x_offset
+        coords_struct["y"][i] = cy + y_offset
+        if has_z:
+            el = coordinates[i] if is_multi else coordinates
+            coords_struct["z"][i] = np.asarray(el.z)
 
-        scipy.io.savemat(
-            str(coords_path), {"coordinates": coords_struct}, do_compression=True
-        )
-        logger.info(
-            f"[set_datum] {type_name} Cam{camera} (from run {run}): datum=({x0}, {y0}) "
-            f"offset=({x_offset}, {y_offset}) -> {num_runs} runs in {coords_path}"
-        )
-        return jsonify(
-            {
-                "success": True,
-                "type_name": type_name,
-                "num_runs_updated": num_runs,
-                "coords_path": str(coords_path),
-                "x0": x0,
-                "y0": y0,
-                "x_offset": x_offset,
-                "y_offset": y_offset,
-            }
-        )
-    except ValueError as e:
-        return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("[set_datum] failed")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+    scipy.io.savemat(
+        str(coords_path), {"coordinates": coords_struct}, do_compression=True
+    )
+    logger.info(
+        f"[set_datum] {type_name} Cam{camera} (from run {run}): datum=({x0}, {y0}) "
+        f"offset=({x_offset}, {y_offset}) -> {num_runs} runs in {coords_path}"
+    )
+    return jsonify(
+        {
+            "success": True,
+            "type_name": type_name,
+            "num_runs_updated": num_runs,
+            "coords_path": str(coords_path),
+            "x0": x0,
+            "y0": y0,
+            "x_offset": x_offset,
+            "y_offset": y_offset,
+        }
+    )
 
 
 def _dirs_overlap(a: Path, b: Path) -> bool:
