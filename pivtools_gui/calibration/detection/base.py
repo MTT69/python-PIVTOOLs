@@ -43,8 +43,11 @@ class DetectionResult:
         matching rescue of a missed dot, or model infill of a droplet-biased dot).
         Synthetic points still enter the fit unchanged — the mask exists so figures
         and diagnostics can show them honestly.
-    diagnostics : free-form detector diagnostics. Debug metadata only — never a solve
-        input; stripped before storage and before reaching the frontend.
+    diagnostics : free-form detector diagnostics. Debug metadata, never a solve input;
+        stripped before storage and before reaching the frontend. One entry is read: a
+        dot board's ``anchored_by`` names what labelled the dots, and a stereo pair
+        refuses a view labelled by its clicks alone
+        (``click_records.check_stereo_labelling``).
     status : one of :data:`STATUSES`. A detector with no needs-clicks outcome (ChArUco)
         passes only ``success``, and the status follows from it. The result is frozen,
         so the status and ``success`` agree for its whole life; build a changed result

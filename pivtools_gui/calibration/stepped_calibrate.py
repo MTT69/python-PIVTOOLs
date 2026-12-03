@@ -42,6 +42,7 @@ from .camera_model import (
     fit_pose,
     per_view_rms,
 )
+from .click_records import check_stereo_labelling
 from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
 from .detection.dots import OK
@@ -682,7 +683,9 @@ def calibrate_stepped_stereo(
     Raises
     ------
     ValueError : an unknown ``stereo_config``, a stated one the detections contradict,
-        or any ``calibrate_stepped_mono`` refusal.
+        a datum view the two cameras label differently or both by clicks alone
+        (``click_records.check_stereo_labelling``, before any solve), or any
+        ``calibrate_stepped_mono`` refusal.
     """
     if stereo_config not in STEREO_CONFIGS:
         raise ValueError(
@@ -700,6 +703,13 @@ def calibrate_stepped_stereo(
                 f"cam{cam}: the datum view (pose {datum_index}) cannot anchor the board "
                 f"frame: {reason}"
             )
+    # The cameras are tied together at the datum view alone (camera 2's datum pose is
+    # solved in camera 1's frame from its labels); every other pose fits one camera only.
+    check_stereo_labelling(
+        [("the datum view", detections1[datum_index], detections2[datum_index])],
+        cam1,
+        cam2,
+    )
     z_toward_cam1 = _z_toward_camera(detections1[datum_index], cam1)
     cam2_sees_cam1_face = _z_toward_camera(detections2[datum_index], cam2) == (
         z_toward_cam1

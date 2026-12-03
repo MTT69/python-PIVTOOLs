@@ -20,7 +20,9 @@ A view the board's fiducials cannot label is labelled from its clicks on the dra
 lattices with no extent: the origin dot is index (0, 0) of its level's lattice and every
 other dot is counted from it, so no dot is lost off the edge of a drawing the clicks do not
 place. The world position of the origin dot is the record's ``origin_mm``, applied by the
-frame, never by the labels.
+frame, never by the labels. Such labels count from that view's own clicked origin, so a
+stereo pair, which matches the two cameras' dots by their labels, refuses a view one camera
+labels this way (:func:`check_stereo_labelling`).
 
 A click request, as the GUI sends it per (camera, view)::
 
@@ -43,13 +45,14 @@ import numpy as np
 
 from . import world_frame as WF
 from .detection.base import DetectionResult
+from .detection.charuco import CharucoBoardDetector
 from .detection.dot_board import (
     BACK_SIDE,
     FRONT_SIDE,
     DotBoardDetector,
     DotBoardParams,
 )
-from .detection.dots import NEEDS_CLICKS, OK, REFUSED
+from .detection.dots import ANCHORED_BY_CLICKS, NEEDS_CLICKS, OK, REFUSED
 from .detection.dots.fiducials import is_number
 
 CLICK_ROLES = ("origin", "x_axis", "y_axis")
@@ -84,6 +87,22 @@ TYPED_ORIGIN_BESIDE_CLICKS = (
     "camera 1's datum view has saved clicks, which carry the world X, Y of their origin "
     "(their origin_mm); a typed origin_mm is for a datum without clicks: clear the datum's "
     "clicks or the typed origin_mm"
+)
+
+# A stereo pair matches the two cameras' dots by their labels. A view labelled by its
+# clicks alone is numbered from its own clicked origin, which nothing yet ties to the
+# drawing or to the other camera's clicked origin.
+ANCHORED_BY = "anchored_by"
+STEREO_LABELLING_REFUSED = (
+    "a stereo pair matches the two cameras dot for dot by their labels, and {problems}"
+)
+MIXED_LABELLING = (
+    "at {where}, camera {fiducial} is labelled by its fiducials and camera {clicked} by "
+    "clicks, so the two cameras number the same dot differently"
+)
+CLICKED_PAIR_UNPROVEN = (
+    "at {where}, cameras {first} and {second} are both labelled by clicks, and nothing "
+    "shows their clicked origins are the same dot"
 )
 
 # The status a click-save route answers for a view whose record it cleared.
@@ -464,3 +483,74 @@ def relabel_refusal(
                 f"the {ROLE_NAMES[role]} click now lands on a different dot; re-click"
             )
     return None
+
+
+def labelled_by_clicks(detection: DetectionResult) -> bool:
+    """True when a detected view's labels come from its clicks alone, so they count from
+    its clicked origin; False when they are the board's own (fiducials, clicks that agree
+    with them, or ChArUco corner ids).
+
+    A dot-board detection names what labelled it (``diagnostics["anchored_by"]``); one
+    that does not raises ``ValueError``.
+    """
+    if detection.board_type == CharucoBoardDetector.board_type:
+        return False
+    anchored_by = detection.diagnostics.get(ANCHORED_BY)
+    if not isinstance(anchored_by, str):
+        raise ValueError(
+            "a dot-board view's detection does not say what labelled its dots "
+            f"(its {ANCHORED_BY!r}); detect the view again"
+        )
+    return anchored_by == ANCHORED_BY_CLICKS
+
+
+def _places(names: Sequence[str]) -> str:
+    """``a``, ``a and b``, ``a, b and c``."""
+    return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
+
+
+def check_stereo_labelling(
+    pairs: Sequence[Tuple[str, DetectionResult, DetectionResult]],
+    camera1: int,
+    camera2: int,
+) -> None:
+    """Refuse a stereo pair the two cameras label differently at a view the solve pairs.
+
+    ``pairs`` holds ``(where, camera 1's view, camera 2's view)`` for each view the stereo
+    solve matches across the cameras, ``where`` naming it ("view 3"). The solve matches
+    the dots by their labels, so both views must carry the board's own labels: a view
+    labelled by its clicks alone counts from its clicked origin, and nothing ties that
+    origin to the drawing or to the other camera's clicks. Raises ``ValueError``
+    (:data:`STEREO_LABELLING_REFUSED`) naming every such view: one camera labelled by
+    fiducials and the other by clicks (:data:`MIXED_LABELLING`), or both by clicks
+    (:data:`CLICKED_PAIR_UNPROVEN`).
+    """
+    groups: dict = {}
+    for where, view1, view2 in pairs:
+        clicked1, clicked2 = labelled_by_clicks(view1), labelled_by_clicks(view2)
+        if clicked1 and clicked2:
+            key: tuple = ("both",)
+        elif clicked1 or clicked2:
+            key = ("mixed", camera2 if clicked1 else camera1)
+        else:
+            continue
+        groups.setdefault(key, []).append(where)
+    if not groups:
+        return
+    problems = []
+    for key, names in groups.items():
+        if key[0] == "both":
+            problems.append(
+                CLICKED_PAIR_UNPROVEN.format(
+                    where=_places(names), first=camera1, second=camera2
+                )
+            )
+        else:
+            fiducial = key[1]
+            clicked = camera2 if fiducial == camera1 else camera1
+            problems.append(
+                MIXED_LABELLING.format(
+                    where=_places(names), fiducial=fiducial, clicked=clicked
+                )
+            )
+    raise ValueError(STEREO_LABELLING_REFUSED.format(problems="; ".join(problems)))

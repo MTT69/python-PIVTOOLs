@@ -62,6 +62,8 @@ OK = "ok"
 REFUSED = "refused"
 NEEDS_CLICKS = "needs_clicks"
 CLICK_REQUEST = "click the origin, a dot along +x and a dot along +y"
+# info["anchored_by"] of a view labelled by its clicks alone: labels relative to the clicked origin.
+ANCHORED_BY_CLICKS = "clicks"
 EDGE_SIGMAS = 3.0  # a blurred edge is complete within 3 sigma (Phi(3) = 0.9987); sizes the ring-test window
 OUTLIER_Z = 3.5  # modified z-score cut (Iglewicz and Hoaglin 1993)
 # A lattice is the board when its outline fits succeed on a majority of its sites (and at least one 3 x 3 patch).
@@ -498,7 +500,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
                 "labels",
                 info,
             )
-        info["anchored_by"] = "clicks" + (
+        info["anchored_by"] = ANCHORED_BY_CLICKS + (
             f" (agrees with {fid[2].replace('_', ' ')})" if fid is not None else ""
         )
         info["side"] = ck["side"]

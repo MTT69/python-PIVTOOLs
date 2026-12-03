@@ -11,12 +11,14 @@ origin / +X / +Y clicks set the world frame, +Y up the board, so a dot's global 
 its world (X, Y) in pitches: (col, ORIGIN_ROW - row) with the origin clicked on the bottom
 row.
 
-Covers: the datum 3-click frame, within-camera 1-click anchors resolved by the same-camera
+Covers: a camera labelled from another origin tied in by its links, the datum 3-click frame, within-camera 1-click anchors resolved by the same-camera
 orientation prior, cross-camera links via >=2 overlap correspondences, the consistency
 guard (inconsistent clicks raise, not mislabel), and ChArUco's corner ids.
 """
 
 from __future__ import annotations
+
+import dataclasses
 
 import cv2
 import numpy as np
@@ -207,6 +209,29 @@ def test_cross_camera_dots_agree():
     g2 = resolved[(2, 0)][list(map(tuple, truth[(2, 0)])).index(want)]
     np.testing.assert_array_equal(g1, g2)
     np.testing.assert_array_equal(g1, want)
+
+
+# A view labelled from its own clicked origin carries the drawing's labels shifted by whole
+# pitches; this is one such shift, off the drawing's origin in both axes.
+CLICKED_ORIGIN_SHIFT = (3, -2)
+
+
+def test_a_camera_labelled_from_its_own_origin_is_tied_in_by_its_links_not_its_labels():
+    """The joint solve does not pair cameras by their labels: every view other than the
+    datum is placed by its clicked links to views already placed, so camera 2 labelled
+    from another origin than camera 1 still gives each shared dot camera 1's index."""
+    detections, truth, pixel_of = _make_dataset(3)
+    detections[2] = [
+        dataclasses.replace(
+            det, grid_indices=det.grid_indices + np.asarray(CLICKED_ORIGIN_SHIFT)
+        )
+        for det in detections[2]
+    ]
+
+    resolved = resolve_global_grid(detections, _spec(pixel_of), PARAMS).index
+
+    for v in range(_N_VIEWS):
+        np.testing.assert_array_equal(resolved[(2, v)], truth[(2, v)])
 
 
 def test_inconsistent_correspondences_raise():

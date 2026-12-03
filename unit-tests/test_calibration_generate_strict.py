@@ -19,6 +19,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   an error.
 - A frame input saved while the model was solving refuses the generate: the model would
   carry a frame the sidecar no longer holds.
+- A stereo generate whose cameras label a view differently (one by fiducials, one by
+  clicks), or both by clicks, is refused before any solve, from fresh or stored
+  detections.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
@@ -26,6 +29,7 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
 from __future__ import annotations
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
+import dataclasses
 import time
 
 import numpy as np
@@ -320,6 +324,87 @@ def test_stereo_regenerates_from_the_saved_clicks_and_detections(env):
 
     assert again["success"] is True, again
     assert again["detections_cached"] is True
+
+
+def _clicked(det):
+    """``det`` as its clicks alone would have labelled it."""
+    return dataclasses.replace(det, diagnostics={CR.ANCHORED_BY: CR.ANCHORED_BY_CLICKS})
+
+
+def _label_by_clicks(monkeypatch, *views) -> None:
+    """Detect each ``(camera, frame)`` in ``views`` as a view its clicks alone label."""
+    detect = V._detect_parallel
+
+    def _detect(board, p, imgs, spacing_mm=None, on_done=None):
+        dets = detect(board, p, imgs, spacing_mm, on_done)
+        return [
+            _clicked(det) if (int(img[0, 1]), int(img[0, 0])) in views else det
+            for img, det in zip(imgs, dets, strict=True)
+        ]
+
+    monkeypatch.setattr(V, "_detect_parallel", _detect)
+
+
+@pytest.mark.parametrize(
+    "clicked, problem",
+    [
+        (
+            [(2, 2)],
+            CR.MIXED_LABELLING.format(where="view 2", fiducial=1, clicked=2),
+        ),
+        (
+            [(1, 2), (2, 2), (1, 3)],
+            "; ".join(
+                [
+                    CR.CLICKED_PAIR_UNPROVEN.format(where="view 2", first=1, second=2),
+                    CR.MIXED_LABELLING.format(where="view 3", fiducial=2, clicked=1),
+                ]
+            ),
+        ),
+    ],
+    ids=["one-camera-clicked", "both-clicked-and-mixed"],
+)
+def test_a_stereo_generate_refuses_views_the_cameras_label_differently_before_any_solve(
+    env, monkeypatch, clicked, problem
+):
+    client, _base, _params = env
+    _save_frame(client, stereo=True)
+    _label_by_clicks(monkeypatch, *clicked)
+    seen = _spy_mono(monkeypatch)
+
+    body = _gen(client, stereo=True, camera_pair=[1, 2]).get_json()
+
+    assert body == {
+        "success": False,
+        "error": CR.STEREO_LABELLING_REFUSED.format(problems=problem),
+    }
+    assert seen == []
+
+
+def test_a_stereo_regenerate_refuses_stored_detections_the_cameras_label_differently(
+    env, monkeypatch
+):
+    """The stored detections keep what labelled them, so a regenerate from them is
+    refused the same way."""
+    client, base, _params = env
+    _save_frame(client, stereo=True)
+    assert _gen(client, stereo=True, camera_pair=[1, 2]).get_json()["success"]
+    side = INP.load_inputs(_stereo_dir(base))
+    side.detections[2][1] = _clicked(side.detections[2][1])
+    INP.save_inputs(
+        _stereo_dir(base),
+        path_type="stereo",
+        board_type="dotboard",
+        detections=side.detections,
+    )
+    seen = _spy_mono(monkeypatch)
+
+    body = _gen(client, stereo=True, camera_pair=[1, 2]).get_json()
+
+    assert body["error"] == CR.STEREO_LABELLING_REFUSED.format(
+        problems=CR.MIXED_LABELLING.format(where="view 2", fiducial=1, clicked=2)
+    )
+    assert seen == []
 
 
 # ---------------------------------------------------------------------------

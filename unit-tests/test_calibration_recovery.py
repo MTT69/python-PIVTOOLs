@@ -313,6 +313,8 @@ def _clipped_dotboard_pair(n_views: int = 6):
                     spacing_mm=_DOT_SPACING_MM,
                     lattice=lattice,
                     level=level,
+                    # both cameras carry the drawing's labels, as fiducials give them
+                    diagnostics={"anchored_by": "rings"},
                 )
             )
         if v == 0:
@@ -363,17 +365,24 @@ def test_stereo_dotboard_clipped_cam2_is_placed_by_its_labels():
     np.testing.assert_allclose(np.asarray(rec.T_stereo).reshape(3), T_gt_mm, atol=1.0)
 
 
-def test_stereo_correspondence_refuses_unequal_view_counts():
+def test_stereo_refuses_unequal_view_counts():
     """Views pair by index; a shorter camera-2 list must raise, not truncate (zip)."""
-    from pivtools_gui.calibration.stereo_model import _stereo_correspondence
-
-    det1, det2, _, _, gi_full, datum_px = _clipped_dotboard_pair(n_views=4)
-    params = custom_dot_params(_DOT_SPACING_MM)
-    wf = WF.resolve_frame(
-        det1[0], params, WF.label_clicks(det1[0], _picks(gi_full, datum_px[1]))
+    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=4)
+    imgs = [np.zeros((H, W), np.uint8)] * len(det1)
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)), "dotboard"
     )
-    with pytest.raises(ValueError, match="4 views and camera 2 has 3"):
-        _stereo_correspondence(det1, det2[:3], wf, params)
+    with pytest.raises(ValueError, match="camera 1 has 4 views and camera 2 has 3"):
+        sc.run_stereo(
+            imgs,
+            imgs[:3],
+            1,
+            2,
+            clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+            spacing_mm=_DOT_SPACING_MM,
+            det1=det1,
+            det2=det2[:3],
+        )
 
 
 # ---------------------------------------------------------------------------
