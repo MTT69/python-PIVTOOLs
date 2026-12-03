@@ -22,7 +22,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/generate_model  -> run the full calibration (mono/stereo), save + figures
 - GET  /calibration/model           -> summary of a saved model
 - GET  /calibration/figures|figure  -> list / serve the proof figures for a model
-- POST /calibration/global/compute  -> planar N-camera datum-chain shifts
+- POST /calibration/global/save     -> planar N-camera datum-chain shifts, saved
 - POST /calibration/set_datum       -> shift a type's coordinates.mat (viewer datum/offset)
 - POST /calibration/apply (+ /apply/status/<id>) -> apply the model to PIV output (job)
 """
@@ -3118,7 +3118,7 @@ class _GlobalChainError(Exception):
 
 
 def _global_chain(data):
-    """Shared setup for /global/compute and /global/save.
+    """The datum chain of a /global/save request.
 
     Returns ``(dirs, records, shifts, datum_physical)`` — the per-camera model dirs +
     loaded records, the computed per-camera (shift_x, shift_y) mm, and the datum
@@ -3194,24 +3194,12 @@ def _shifts_payload(shifts, datum_physical, **extra):
     }
 
 
-@calibration_bp.route("/calibration/global/compute", methods=["POST"])
-def global_compute():
-    """Per-camera world shifts from a datum + overlap pairs — preview only, persists nothing."""
-    try:
-        _dirs, _records, shifts, datum_physical = _global_chain(
-            request.get_json() or {}
-        )
-    except _GlobalChainError as exc:
-        return jsonify({"error": str(exc)}), 200
-    return jsonify(_shifts_payload(shifts, datum_physical))
-
-
 @calibration_bp.route("/calibration/global/save", methods=["POST"])
 def global_save():
     """Compute the datum-chain shifts and BAKE them into each camera's model.
 
-    Same body as ``/global/compute``, but persistent: each reachable camera's
-    ``world_offset_mm`` is written into its model record so the apply step reads it
+    The per-camera world shifts from the datum and the overlap pairs: each reachable
+    camera's ``world_offset_mm`` is written into its model record so the apply step reads it
     and emits coordinates in the shared rig frame. Regenerating a camera's model
     clears its offset (fresh world frame), so re-save the global frame after any
     recalibration. Cameras not reached by the chain are left untouched.
