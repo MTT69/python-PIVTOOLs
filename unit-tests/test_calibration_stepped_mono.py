@@ -316,8 +316,31 @@ def test_the_record_round_trips(tmp_path):
     np.testing.assert_allclose(
         reloaded.camera_model.R, record.camera_model.R, atol=1e-9
     )
-    assert float(reloaded.board_meta["step_height_mm"]) == S.board()["step_mm"]
     assert float(reloaded.board_meta["world_z_toward_camera"]) == 1.0
+
+
+def test_the_record_stamps_the_board_geometry_every_board_reader_reads(tmp_path):
+    """The geometry block carries the drawing under the keys every board and the
+    settings seed read: the pitch as dot_spacing_mm, the step, the second level's
+    offset, the dot diameter and the plate thickness."""
+    board = S.board()
+    reloaded = load_mono(save_mono(_calibrate(_front()), tmp_path / "model"))
+    geometry = {
+        k: (v if isinstance(v, str) else float(v))
+        for k, v in reloaded.board_meta["geometry"].items()
+    }
+    front = board["sides"]["front"]["levels"]
+    assert geometry == {
+        "board_type": "stepped",
+        "model_type": "pinhole",
+        "dot_spacing_mm": board["pitch_mm"],
+        "step_height_mm": board["step_mm"],
+        "level_offset_mm": front[1]["offset_mm"][0] - front[0]["offset_mm"][0],
+        "dot_diameter_mm": board["mark"]["diameter_mm"],
+        "board_thickness_mm": board["plate"]["thickness_mm"],
+    }
+    # The record-wide pitch the model summaries read.
+    assert float(reloaded.board_meta["spacing_mm"]) == board["pitch_mm"]
 
 
 def _figure(v, record, path) -> None:

@@ -45,7 +45,7 @@ from .camera_model import (
 from .detection.base import DetectionResult
 from .detection.dot_board import BACK_SIDE, FRONT_SIDE, DotBoardParams
 from .detection.dots import OK
-from .record import MonoRecord, StereoRecord, WorldFrame
+from .record import MonoRecord, StereoRecord, WorldFrame, geometry_meta
 from .stereo_model import camera_z_sign, compose_stereo
 from .world_frame import apply_frame, frame_axes_world, resolve_frame
 
@@ -321,16 +321,15 @@ def _z_toward_camera(det: DetectionResult, camera: int) -> bool:
 
 
 def _board_meta(board: Mapping[str, Any], model_type: str) -> Dict[str, Any]:
-    """The board geometry a stepped record carries (pitch, step, plate thickness)."""
-    meta: Dict[str, Any] = {
+    """The board a stepped record carries: the record-wide pitch the model summaries
+    read (``spacing_mm``) and the geometry block every board stamps
+    (:func:`record.geometry_meta`)."""
+    return {
         "spacing_mm": float(board["pitch_mm"]),
-        "step_height_mm": float(board["step_mm"]),
+        "geometry": geometry_meta(
+            "stepped", DotBoardParams(dict(board)), model_type=model_type
+        ),
     }
-    thickness = (board.get("plate") or {}).get("thickness_mm")
-    if thickness is not None:
-        meta["board_thickness_mm"] = float(thickness)
-    meta["geometry"] = {"board_type": "stepped", "model_type": str(model_type), **meta}
-    return meta
 
 
 def _write_poly3d_figure(
