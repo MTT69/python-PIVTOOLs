@@ -712,6 +712,7 @@ def test_stereo_summary_angle_is_the_optical_axis_angle(route, tmp_path):
     m2 = _cam(_rot_z(ROLL) @ _rot_y(-YAW))
     R = m2.R @ m1.R.T
     record = REC.StereoRecord(
+        world_frame=REC.WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type="dotboard",

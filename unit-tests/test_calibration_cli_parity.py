@@ -933,22 +933,41 @@ def _clicks_file(tmp_path: Path, name: str, origin, origin_mm=None) -> str:
     return str(path)
 
 
-def _stub_stereo_solve(monkeypatch, seen: list):
-    """Real detections and a real inputs.mat; only the solve and record save are stubbed."""
+# The stub detection: a dot every STUB_DOT_PX pixels, so every pick in these tests lands on
+# a dot (the click files' origins and their 40 px +X / +Y offsets are multiples of it).
+STUB_DOT_PX = 10.0
+
+
+def _stub_dots():
+    """A flat dot board seen square-on: columns right, rows down the image, 5 mm pitch."""
+    from fixtures.frames import drawing_points, front_labels
+
     from pivtools_gui.calibration.detection.base import DetectionResult
 
+    cols, rows = np.meshgrid(np.arange(41), np.arange(31))
+    grid = np.column_stack([cols.ravel(), rows.ravel()])
+    lattice, level = front_labels(len(grid))
+    return DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=grid * STUB_DOT_PX + np.array([0.0, 50.0]),
+        board_local_points=drawing_points(grid, 5.0),
+        grid_indices=grid,
+        spacing_mm=5.0,
+        lattice=lattice,
+        level=level,
+    )
+
+
+def _stub_stereo_solve(monkeypatch, seen: list):
+    """Real detections and a real inputs.mat; only the solve and record save are stubbed."""
     monkeypatch.setattr(
         cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 2
     )
 
     class _Det:
         def detect(self, _img):
-            return DetectionResult(
-                success=False,
-                board_type="dotboard",
-                image_points=np.zeros((0, 2)),
-                board_local_points=np.zeros((0, 3)),
-            )
+            return _stub_dots()
 
     monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
     model = SimpleNamespace(image_size=(8, 8), rms=0.1)
@@ -992,20 +1011,23 @@ def test_cli_stereo_sidecar_round_trips_through_gui(tmp_path, monkeypatch):
     cam1 = V._inputs_world_frame(mdir, camera=1)
     assert cam1["origin"] == [100.0, 200.0]
 
+    # The solve gets camera 1's picks as the labelled click record, carrying origin_mm;
+    # camera 2's picks are stored only.
     kw = seen[0]
-    np.testing.assert_allclose(kw["clicks"]["origin"], [100, 200])
-    np.testing.assert_allclose(kw["clicks2"]["origin"], [300, 210])
-    assert kw["origin_mm"] == (15.0, -5.0)
+    assert kw["clicks"]["origin"]["px"] == [100.0, 200.0]
+    assert kw["clicks"]["origin"]["index"] == [10, 15]
+    assert kw["clicks"]["origin_mm"] == [15.0, -5.0]
+    assert kw["origin_mm"] is None
+    assert "clicks2" not in kw
 
-    # A re-run with no click files reads both cameras' picks back from the sidecar.
+    # A re-run with no click files reads the picks back from the sidecar.
     cli.detect_stereo_command(_detect_args())
     kw2 = seen[1]
-    np.testing.assert_allclose(kw2["clicks"]["origin"], [100, 200])
-    np.testing.assert_allclose(kw2["clicks2"]["origin"], [300, 210])
-    assert kw2["origin_mm"] == (15.0, -5.0)
+    assert kw2["clicks"] == kw["clicks"]
+    assert kw2["origin_mm"] is None
 
 
-def test_cli_dotboard_stereo_requires_cam2_picks(tmp_path, monkeypatch):
+def test_cli_dotboard_stereo_needs_only_camera_1_picks(tmp_path, monkeypatch):
     src = _dotboard_stereo_source(tmp_path)
     monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
     seen: list = []
@@ -1013,8 +1035,26 @@ def test_cli_dotboard_stereo_requires_cam2_picks(tmp_path, monkeypatch):
     args = _detect_args(
         world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (0.0, 0.0)),
     )
-    with pytest.raises(SystemExit, match="--world-frame-cam2"):
-        cli.detect_stereo_command(args)
+    cli.detect_stereo_command(args)
+    assert len(seen) == 1
+    assert seen[0]["clicks"]["y_axis"]["index"] == [10, 11]
+
+
+def test_cli_refuses_a_grid_index_world_frame_in_settings(tmp_path, monkeypatch):
+    """A settings grid-index frame would be ignored by the solve, so the run stops on it."""
+    src = _dotboard_stereo_source(tmp_path)
+    settings = cs.load_settings(src)
+    settings["fit"]["world_frame_grid"] = {
+        "origin": [0, 0],
+        "x_axis": [1, 0],
+        "y_axis": [0, 1],
+    }
+    cs.save_settings(src, settings)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    seen: list = []
+    _stub_stereo_solve(monkeypatch, seen)
+    with pytest.raises(SystemExit, match="fit.world_frame_grid"):
+        cli.detect_stereo_command(_detect_args())
     assert seen == []
 
 

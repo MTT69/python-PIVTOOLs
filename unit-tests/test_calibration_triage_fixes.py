@@ -55,7 +55,7 @@ def test_load_mono_missing_tag_raises(tmp_path):
         "contract_version": 1,
         "board_type": "dotboard",
         "camera": 1,
-        "world_frame": rec._world_frame_to_dict(rec.WorldFrame()),
+        "world_frame": rec._world_frame_to_dict(rec.WorldFrame(mode="image")),
         "per_view_rms": np.zeros((1, 1)),
         "board_meta": {"_empty": 0},
         "camera_model": rec._camera_to_dict(_pinhole()),

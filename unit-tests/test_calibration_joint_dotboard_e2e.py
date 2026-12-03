@@ -18,6 +18,8 @@ import numpy as np
 import pytest
 from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     _N_VIEWS,
+    ORIGIN_ROW,
+    PARAMS,
     SPACING,
     _make_dataset,
     _spec,
@@ -36,13 +38,11 @@ from pivtools_gui.calibration.record import (
 
 # The synthetic projects around principal point (640, 512) with a 1280x1024-ish sensor.
 _IMAGE_SIZE = (1280, 1024)
-# Relative tolerance on comparing two solve-stage RMS values. OpenCV >= 4.14 solves with
-# a parallel Jacobian, so identical calls differ in the last digits. Measured on 4.14.0
-# over 200 runs at each of 1, 4 and 20 threads: the final RMS sits at 2.36e-4 to
-# 2.41e-4 px, and the alternation RMS exceeds it by at most 1.1e-6 px (single-threaded
-# it is 1.9e-6 px below, every run). 1e-2 of the final RMS (about 2.4e-6 px) clears
-# that jitter by a factor of two and still fails a stage that is 1% out of order.
-_RMS_COMPARE_REL_TOL = 1e-2
+# Both solve stages reach a convergence floor on this noise-free board, not a noise level:
+# measured 1e-6 to 4e-4 px over seeds 0-2, with the alternation above or below the final
+# bundle depending on the seed. Their order carries no information here, so each stage is
+# held under this ceiling instead (a mislabelled dot reprojects pixels off).
+_NOISE_FREE_FLOOR_PX = 1e-3
 
 
 def _image_size_by_cam(detections) -> dict:
@@ -55,11 +55,9 @@ def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
     Noise-free synthetic projected with a pinhole (no distortion), so the joint solve must
     reproject to sub-pixel and every camera must agree on the one shared board by construction.
 
-    Runs on one OpenCV thread. On this noise-free board the final RMS sits on a convergence
-    floor (about 2.4e-4 px), not on noise, and the parallel bundle sometimes undercuts it:
-    10 of 200 runs at 4 threads and 10 of 200 at 20 threads ended at 1.6e-5 px, below the
-    alternation stage, which breaks the stage-order check under any tolerance. Single-
-    threaded that happened in 0 of 200 runs (OpenCV 4.14.0).
+    Runs on one OpenCV thread so the convergence floor each stage lands on is repeatable
+    (OpenCV >= 4.14 solves with a parallel Jacobian, so threaded calls differ in the last
+    digits).
     """
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
@@ -78,6 +76,7 @@ def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
         spec=spec,
         cameras=cams,
         n_views=_N_VIEWS,
+        board_params=PARAMS,
     )
 
     assert res.board_type == "dotboard"
@@ -96,7 +95,8 @@ def test_dotboard_joint_pinhole_end_to_end(tmp_path, single_opencv_thread):
 
     # Stage rms and the board mode actually run travel with the driver result.
     assert res.info["effective_board_release"] == "full3d"
-    assert res.info["rms_after_alternation"] <= res.rms_px * (1 + _RMS_COMPARE_REL_TOL)
+    assert res.info["rms_after_alternation"] < _NOISE_FREE_FLOOR_PX
+    assert res.rms_px < _NOISE_FREE_FLOOR_PX
     assert res.info["n_released"] <= res.n_board_dots
     assert res.pose_diversity is not None and res.pose_diversity.degenerate is False
     assert res.excluded_views == []  # every view detected and anchored
@@ -135,6 +135,7 @@ def test_dotboard_joint_polynomial_end_to_end(tmp_path):
         spec=spec,
         cameras=cams,
         n_views=_N_VIEWS,
+        board_params=PARAMS,
     )
 
     assert res.model_type == "polynomial"
@@ -147,8 +148,41 @@ def test_dotboard_joint_polynomial_end_to_end(tmp_path):
     for p in res.paths:
         mono = load_mono(p)
         assert isinstance(mono.camera_model, PolynomialModel)
-        assert mono.world_frame.mode == "global_grid"
+        assert mono.world_frame.mode == "clicks"
         assert mono.camera_model.rms_x_mm < 1.0 and mono.camera_model.rms_y_mm < 1.0
+
+
+def test_dotboard_joint_puts_the_clicked_origin_at_origin_mm(tmp_path):
+    """The datum's clicked origin dot maps to the typed ``origin_mm``, its +X neighbour one
+    pitch further along X, and the record's frame carries the value."""
+    detections, _truth, pixel_of = _make_dataset(0)
+    origin_mm = (10.0, -5.0)
+    res = run_joint_from_spec(
+        detections,
+        _image_size_by_cam(detections),
+        source=tmp_path,
+        board="dotboard",
+        model_type="polynomial",
+        spacing_mm=SPACING,
+        dt=1.0,
+        datum_camera=1,
+        datum_view=0,
+        spec=_spec(pixel_of),
+        cameras=sorted(detections),
+        n_views=_N_VIEWS,
+        board_params=PARAMS,
+        origin_mm=origin_mm,
+    )
+    mono = load_mono(next(p for p in res.paths if "Cam1" in str(p)))
+    np.testing.assert_allclose(mono.world_frame.origin_mm, origin_mm)
+    for dot, want in (
+        ((0, ORIGIN_ROW), origin_mm),
+        ((1, ORIGIN_ROW), (origin_mm[0] + SPACING, origin_mm[1])),
+        ((0, ORIGIN_ROW - 1), (origin_mm[0], origin_mm[1] + SPACING)),
+    ):
+        px = np.asarray(pixel_of[(1, 0)][dot], dtype=np.float64).reshape(1, 2)
+        got = mono.camera_model.back_project_to_plane(px)[0, :2]
+        np.testing.assert_allclose(got, want, atol=1e-2)
 
 
 def test_dotboard_joint_shared_frame_invariant(tmp_path):
@@ -173,6 +207,7 @@ def test_dotboard_joint_shared_frame_invariant(tmp_path):
         spec=spec,
         cameras=cams,
         n_views=_N_VIEWS,
+        board_params=PARAMS,
     )
 
     jr = load_joint(res.paths[0])
@@ -240,6 +275,7 @@ def test_dotboard_joint_reports_excluded_view(tmp_path, detected):
         spec=spec,
         cameras=cams,
         n_views=_N_VIEWS,
+        board_params=PARAMS,
     )
 
     assert res.excluded_views == [(_DROP_CAM, _DROP_VIEW + 1)]
@@ -275,6 +311,7 @@ def test_dotboard_joint_polynomial_excluded_view_is_per_camera(tmp_path):
         spec=spec,
         cameras=cams,
         n_views=_N_VIEWS,
+        board_params=PARAMS,
     )
 
     assert res.excluded_views == [(_DROP_CAM, _DROP_VIEW + 1)]
@@ -303,6 +340,7 @@ def test_a_camera_with_no_usable_view_is_refused_naming_each_views_reason(tmp_pa
             spec=_spec(pixel_of),
             cameras=sorted(detections),
             n_views=_N_VIEWS,
+            board_params=PARAMS,
         )
     msg = str(info.value)
     assert "camera 2" in msg

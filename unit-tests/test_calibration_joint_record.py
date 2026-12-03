@@ -36,7 +36,7 @@ def _joint_record():
         board_type="dotboard",
         models={1: _cam(1200, 640, 512, 700), 2: _cam(1250, 600, 500, 720)},
         board=board,
-        world_frame=REC.WorldFrame(mode="global_grid", origin_mm=np.array([5.0, -3.0])),
+        world_frame=REC.WorldFrame(mode="clicks", origin_mm=np.array([5.0, -3.0])),
         spacing_mm=15.0,
         board_release="full3d",
         per_camera_rms={1: 0.18, 2: 0.21},
@@ -116,7 +116,7 @@ def test_load_camera_model_prefers_joint(tmp_path):
 
     cam, wf = REC.load_camera_model(mono_dir, 1)
     np.testing.assert_allclose(cam.K, _cam(1200, 640, 512, 700).K)
-    assert wf.mode == "global_grid"
+    assert wf.mode == "clicks"
 
 
 def test_load_camera_model_falls_back_to_mono(tmp_path):
@@ -161,7 +161,7 @@ def test_mono_record_for_camera_pinhole_joint_never_shadows_polynomial(tmp_path)
             camera=1,
             board_type="dotboard",
             camera_model=_poly(),
-            world_frame=REC.WorldFrame(mode="global_grid"),
+            world_frame=REC.WorldFrame(mode="clicks"),
         ),
         mono_dir,
     )

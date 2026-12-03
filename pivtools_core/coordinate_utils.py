@@ -90,3 +90,26 @@ def get_num_coordinate_runs(coords: np.ndarray) -> int:
     if isinstance(coords, np.ndarray) and coords.dtype == object:
         return coords.size
     return 1
+
+
+def image_order_meshgrid(
+    xs: np.ndarray, ys: np.ndarray
+) -> Tuple[np.ndarray, np.ndarray]:
+    """World (X, Y) meshgrids laid out like camera 1's image: row 0 at the top.
+
+    Every calibrated vector grid built on a regular world lattice (stereo
+    reconstruction, multi-camera merge) uses this layout: x ascending along the
+    columns, y descending down the rows, so row 0 holds y_max. +Y is image-up in the
+    default world frame, so the array reads like camera 1's view and the results viewer
+    plots it without flipping.
+
+    Args:
+        xs: 1-D world x positions, any order.
+        ys: 1-D world y positions, any order.
+
+    Returns:
+        ``(X, Y)``, each of shape ``(len(ys), len(xs))``.
+    """
+    x = np.sort(np.asarray(xs, dtype=np.float64).ravel())
+    y = np.sort(np.asarray(ys, dtype=np.float64).ravel())[::-1]
+    return np.meshgrid(x, y, indexing="xy")

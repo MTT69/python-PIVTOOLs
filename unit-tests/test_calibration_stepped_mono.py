@@ -15,6 +15,7 @@ import dataclasses
 import numpy as np
 import pytest
 import stepped_scenes as S
+from fixtures.frames import screen_axis_clicks
 
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
 from pivtools_gui.calibration.detection.dot_board import (
@@ -27,6 +28,7 @@ from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
     stepped_click_record,
 )
+from pivtools_gui.calibration.world_frame import FrameError, apply_frame
 
 # The renders carry 1 % noise and a 1 px blur, so the detector's centres sit within a few hundredths of a pixel of
 # the truth: a correct fit reprojects well inside this.
@@ -65,6 +67,18 @@ def _check_intrinsics(cam: CameraModel, truth, focal_tol: float) -> None:
     assert abs(cam.K[1, 1] / K_true[1, 1] - 1.0) < focal_tol, (cam.K, K_true)
     assert abs(cam.K[0, 2] - K_true[0, 2]) < PRINCIPAL_PX_TOL, (cam.K, K_true)
     assert abs(cam.K[1, 2] - K_true[1, 2]) < PRINCIPAL_PX_TOL, (cam.K, K_true)
+
+
+def _check_pose_in_frame(cam: CameraModel, truth, frame) -> None:
+    """The fitted pose is the true board pose carried into the world ``frame``."""
+    ang = S.rotation_angle_deg(cam.R, truth.R @ frame.rotation.T)
+    assert ang < ROTATION_TOL_DEG, f"datum rotation off by {ang:.4f} deg"
+    centre_board = -truth.R.T @ np.ravel(truth.t)
+    want = apply_frame(frame, centre_board[None, :])[0]
+    got = (-cam.R.T @ cam.t).ravel()
+    err = np.linalg.norm(got - want) / np.linalg.norm(centre_board)
+    assert err < TRANSLATION_REL_TOL, (got, want)
+    assert got[2] > 0, "camera 1 must sit on the world frame's +Z side"
 
 
 def _check_pose(cam: CameraModel, truth) -> None:
@@ -114,16 +128,21 @@ def test_one_view_pinhole_recovers_the_camera_and_the_board_frame():
     _check_pose(cam, v[0].truth)
 
 
-def test_a_back_view_puts_the_board_z_away_from_the_camera():
+def test_a_back_view_needs_clicks_for_its_world_frame():
+    """Seen from the back, the drawing's +Z points away from the camera: the frame is clicked."""
     views = S.views("back", S.BACK_TILTS, seed0=30)
     for v in views:
         assert v.detection.status == "ok", v.detection.reason
-    record = _calibrate(views)
+    with pytest.raises(FrameError) as err:
+        _calibrate(views)
+    assert err.value.status == NEEDS_CLICKS
+    record = _calibrate(views, frame_clicks=screen_axis_clicks(views[0].detection))
     cam = record.camera_model
     assert cam.rms < FIT_RMS_PX, cam.rms
+    assert record.world_frame.mode == "clicks"
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
-    _check_pose(cam, views[0].truth)
-    assert record.board_meta["world_z_toward_camera"] == -1.0
+    _check_pose_in_frame(cam, views[0].truth, record.world_frame)
+    assert record.board_meta["world_z_toward_camera"] == 1.0
 
 
 def _clicked(v, board):
@@ -159,7 +178,10 @@ def _clicked(v, board):
     "side,tilts,seed0", [("front", S.FRONT_TILTS, 10), ("back", S.BACK_TILTS, 30)]
 )
 def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, seed0):
-    """A board without readable fiducials is labelled from three clicks; the face is read from their handedness."""
+    """A board without readable fiducials is labelled from three clicks; the face is read from their handedness.
+
+    Its world frame is clicked on the datum view as a user sees it (+X right, +Y up).
+    """
     views = S.views(side, tilts, seed0)
     board = S.board()
     for s_ in board["sides"].values():
@@ -181,11 +203,11 @@ def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, s
         detections=[d for d, _ in clicked],
         board=board,
         image_size=S.SIZE,
-        datum_clicks=clicked[0][1],
+        frame_clicks=screen_axis_clicks(clicked[0][0]),
     )
     assert record.world_frame.mode == "clicks"
     _check_intrinsics(record.camera_model, views[0].truth, FOCAL_REL_TOL)
-    _check_pose(record.camera_model, views[0].truth)
+    _check_pose_in_frame(record.camera_model, views[0].truth, record.world_frame)
 
 
 def _anchored_points(v, image_points):

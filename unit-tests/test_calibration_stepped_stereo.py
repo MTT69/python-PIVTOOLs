@@ -35,6 +35,9 @@ MIN_LINE_ANGLE_DEG = 10.0
 # largest relative difference of T_stereo or K was 4e-10. The tolerance sits 25 times above that. Rotations are compared
 # element by element: the angle from arccos of the trace cannot resolve below sqrt(2 eps) rad, about 1.2e-6 deg.
 PARALLEL_SOLVE_REL_TOL = 1e-8
+# Two solves whose world frames differ by a translation fit the same views, so they project a board point to the
+# same pixel up to the solver's stopping tolerance; a missed shift moves it by tens of pixels.
+PROJECT_TOL_PX = 1e-3
 
 
 def _views(cam2_side: str):
@@ -130,6 +133,20 @@ def test_a_stated_config_that_agrees_gives_the_same_rig_as_auto():
     np.testing.assert_allclose(
         stated.R_stereo, auto.R_stereo, atol=PARALLEL_SOLVE_REL_TOL
     )
+
+
+def test_a_typed_origin_mm_shifts_both_cameras_together():
+    """``origin_mm`` moves the one world frame: a board point projects in each camera of
+    the shifted rig where the same point less the shift projects in the unshifted rig."""
+    shift = np.array([12.0, -7.0, 0.0])
+    base = _solve("front")
+    moved = _solve("front", origin_mm=shift[:2])
+    np.testing.assert_allclose(moved.world_frame.origin_mm, shift[:2])
+    wp = _views("front")[0][0].detection.board_local_points
+    for m_base, m_moved in ((base.model1, moved.model1), (base.model2, moved.model2)):
+        np.testing.assert_allclose(
+            m_moved.project(wp + shift), m_base.project(wp), atol=PROJECT_TOL_PX
+        )
 
 
 def test_the_record_round_trips(tmp_path):

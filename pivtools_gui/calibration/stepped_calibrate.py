@@ -7,15 +7,16 @@ saw fx 3956 vs 68321 from a single-pose non-planar init). This module preserves 
 canonical **two-stage fit** verbatim (no silent algorithm change): a multi-image
 Zhang init on one coplanar level extracted from every pose, then a 3D refine on both
 levels with ``CALIB_USE_INTRINSIC_GUESS``. The datum pose is then re-solved with
-``fit_pose(planar=False)`` (SQPNP) in the board frame, so the model carries one
+``fit_pose(planar=False)`` (SQPNP) in the world frame, so the model carries one
 ``(R, t, K, dist)`` covering both surfaces (invariant 4).
 
 Every pose's object points are the detector's ``board_local_points``: the board
-drawing's own frame (for a LaVision preset, DaVis's world frame), fixed by the
-board's fiducials or by the user's three clicks. Every labelled dot of every view is
-in that one frame, so no view is stitched to another and no level is labelled by
-hand: the detector's ``level`` (0 near the camera, 1 far) and the drawing's plane
-heights place each dot. ``fit_pinhole`` enforces fx == fy (DaVis convention, square
+drawing's own frame (for a LaVision preset, DaVis's board frame). Every labelled dot
+of every view is in that one frame, so no view is stitched to another and no level is
+labelled by hand: the detector's ``level`` (0 near the camera, 1 far) and the
+drawing's plane heights place each dot. The world frame comes from camera 1's datum
+view (``world_frame.resolve_frame``: the user's frame clicks, else the drawing's own
+frame), and the datum pose is solved on the datum's points in it. ``fit_pinhole`` enforces fx == fy (DaVis convention, square
 pixels). Output is the unified ``CameraModel`` + ``WorldFrame`` + ``MonoRecord``.
 
 Stereo reuses the same mono machinery per camera and composes the two board-frame
@@ -46,6 +47,7 @@ from .detection.dot_board import BACK_SIDE, FRONT_SIDE, DotBoardParams
 from .detection.dots import OK
 from .record import MonoRecord, StereoRecord, WorldFrame, geometry_meta
 from .stereo_model import camera_z_sign, compose_stereo
+from .world_frame import apply_frame, frame_axes_world, resolve_frame
 
 STEREO_CONFIGS = ("auto", "same_side", "transmission")
 """``calibrate_stepped_stereo``'s configurations: read from the detections, or stated."""
@@ -53,6 +55,9 @@ STEREO_CONFIGS = ("auto", "same_side", "transmission")
 # Detector level numbers (``DetectionResult.level``): 0 is the level nearest the camera.
 NEAR_LEVEL = 0
 FAR_LEVEL = 1
+# The world frame's +Z points toward camera 1 by construction (``world_frame``), so the
+# W-sign convention a stepped record carries is always +1.
+WORLD_Z_TOWARD_CAMERA_1 = 1.0
 
 # ---------------------------------------------------------------------------
 # The click record of one stepped view
@@ -315,34 +320,6 @@ def _z_toward_camera(det: DetectionResult, camera: int) -> bool:
     return bool(near[0] > far[0])
 
 
-def _world_frame(datum_clicks: Optional[Mapping[str, Any]]) -> WorldFrame:
-    """Provenance of the board frame the fit is expressed in.
-
-    The board frame maps drawing index (i, j) to x along +i and y along -j (the
-    drawing's j runs down the board, the frame's y up), hence ``row_sign = -1``. Mode
-    ``clicks`` records the clicks that anchored the datum's labels; ``fiducials`` a
-    datum anchored by the board's own fiducials.
-    """
-    if datum_clicks is None:
-        return WorldFrame(
-            mode="fiducials",
-            swap_axes=False,
-            col_sign=1,
-            row_sign=-1,
-            origin_mm=np.array([0.0, 0.0]),
-        )
-    return WorldFrame(
-        mode="clicks",
-        origin_px=np.asarray(datum_clicks["origin"], dtype=np.float64).reshape(2),
-        x_axis_px=np.asarray(datum_clicks["x_axis"], dtype=np.float64).reshape(2),
-        y_axis_px=np.asarray(datum_clicks["y_axis"], dtype=np.float64).reshape(2),
-        swap_axes=False,
-        col_sign=1,
-        row_sign=-1,
-        origin_mm=np.array([0.0, 0.0]),
-    )
-
-
 def _board_meta(board: Mapping[str, Any], model_type: str) -> Dict[str, Any]:
     """The board a stepped record carries: the record-wide pitch the model summaries
     read (``spacing_mm``) and the geometry block every board stamps
@@ -420,18 +397,17 @@ def _calibrate_stepped_mono_poly3d(
     figure_dir: Optional[Path],
     figure_prefix: str,
     n_images: int,
-    z_sign: float,
     world_frame: WorldFrame,
 ) -> MonoRecord:
     """Fit a single-view 3D polynomial (world->image) on the datum view's two planes.
 
     The two physical levels of ONE view give the Z leverage, so no extra poses are
-    needed (matches DaVis ``poly1`` = 1 image/camera). ``z_sign`` (+1 / -1) is whether
-    the board frame's +Z points toward camera 1, carried as ``world_z_toward_camera``
+    needed (matches DaVis ``poly1`` = 1 image/camera). ``datum_obj`` is in the world
+    frame, whose +Z points toward camera 1, carried as ``world_z_toward_camera`` = +1
     for the stereo W sign.
     """
     model = fit_polynomial3d(
-        datum_obj, datum_img, image_size, world_z_toward_camera=float(z_sign)
+        datum_obj, datum_img, image_size, world_z_toward_camera=WORLD_Z_TOWARD_CAMERA_1
     )
     logger.info(
         f"stepped poly3d cam{camera}: rms={model.rms_px:.3f}px, "
@@ -444,7 +420,7 @@ def _calibrate_stepped_mono_poly3d(
             # Image count, not the single datum view the poly fit uses: the GUI compares
             # this with the configured number of images ("settings changed" banner).
             "n_views": int(n_images),
-            "world_z_toward_camera": float(z_sign),
+            "world_z_toward_camera": WORLD_Z_TOWARD_CAMERA_1,
         }
     )
     if figure_dir is not None:
@@ -479,11 +455,12 @@ def calibrate_stepped_mono(
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     model_type: str = "pinhole",
     fix_k2: bool = False,
-    datum_clicks: Optional[Mapping[str, Any]] = None,
+    frame_clicks: Optional[Mapping[str, Any]] = None,
+    origin_mm: Optional[Sequence[float]] = None,
+    frame: Optional[WorldFrame] = None,
     images: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
     figure_prefix: str = "",
-    z_toward_cam1: Optional[bool] = None,
 ) -> MonoRecord:
     """Calibrate one camera from stepped-board poses (pinhole) or one datum view (poly).
 
@@ -503,8 +480,11 @@ def calibrate_stepped_mono(
     datum_index : index of the datum pose in ``detections``; its pose is the model's
         ``(R, t)``.
     distortion_model : distortion model for the resulting ``CameraModel``.
-    datum_clicks : the click record that anchored the datum's labels, ``None`` when the
-        board's fiducials did (recorded as the world frame's provenance).
+    frame_clicks : the world-frame click record on this camera's datum view
+        (``world_frame.resolve_frame``), or None for the drawing's own frame.
+    origin_mm : the world (X, Y) mm of the origin when there are no frame clicks.
+    frame : a world frame already resolved on camera 1 (a stereo run's second camera);
+        given, ``frame_clicks`` and ``origin_mm`` must be None.
     images : optional per-pose image list (position-aligned to ``detections``), used
         ONLY to draw the proof figures. Ignored unless ``figure_dir`` is set.
     figure_dir : optional directory; when set, the stepped proof figures (detection
@@ -512,21 +492,19 @@ def calibrate_stepped_mono(
         there. Figure failures are non-fatal.
     figure_prefix : filename prefix for the figures (``"cam1_"`` / ``"cam2_"`` in a
         stereo run; empty for mono — the empty-prefix run also gets the 3D boards plot).
-    z_toward_cam1 : whether the board frame's +Z points toward camera 1. Mono reads it
-        from its own datum (``None``); a stereo run passes camera 1's value to BOTH
-        cameras so the two records carry one ``world_z_toward_camera`` convention for
-        the W sign.
 
     Returns
     -------
     MonoRecord with a ``CameraModel`` (one (R,t,K,dist) covering both surfaces) in the
-    board frame. ``board_meta`` reports ``world_z_toward_camera`` (+1 / -1), and for
-    the pinhole fit the reprojection gate (``n_gated_points``, ``gate_limit_px``).
+    world frame. ``board_meta`` reports ``world_z_toward_camera`` (+1: the world +Z
+    points toward camera 1), and for the pinhole fit the reprojection gate
+    (``n_gated_points``, ``gate_limit_px``).
 
     Raises
     ------
     ValueError : no detections, a datum index out of range, a datum view that is not
         ``ok`` or shows one level, or an unknown ``model_type``.
+    world_frame.FrameError : the datum view needs frame clicks, or they are refused.
     """
     n_poses = len(detections)
     if n_poses == 0:
@@ -544,15 +522,20 @@ def calibrate_stepped_mono(
             f"frame: {_why_unusable(datum)}"
         )
     z_toward_own = _z_toward_camera(datum, camera)
-    if z_toward_cam1 is None:
-        z_toward_cam1 = z_toward_own
-    z_sign = 1.0 if z_toward_cam1 else -1.0
+    if frame is None:
+        wf = resolve_frame(datum, DotBoardParams(board), frame_clicks, origin_mm)
+    elif frame_clicks is not None or origin_mm is not None:
+        raise ValueError(
+            "calibrate_stepped_mono: frame is camera 1's resolved world frame; "
+            "frame_clicks and origin_mm belong to camera 1's own run"
+        )
+    else:
+        wf = frame
     logger.info(
-        f"cam{camera}: board +Z points {'toward' if z_toward_own else 'away from'} "
-        f"this camera; world +Z points {'toward' if z_toward_cam1 else 'away from'} "
-        "camera 1"
+        f"cam{camera}: the board's front face is "
+        f"{'toward' if z_toward_own else 'away from'} this camera; world frame "
+        f"'{wf.mode}', +Z toward camera 1"
     )
-    wf = _world_frame(datum_clicks)
 
     datum_obj = np.asarray(datum.board_local_points, dtype=np.float32)
     datum_img = np.asarray(datum.image_points, dtype=np.float32)
@@ -562,7 +545,7 @@ def calibrate_stepped_mono(
         # Single datum view, two planes -> 3D cubic forward map. No multi-pose fit,
         # no pinhole intrinsics/pose: the polynomial absorbs the board frame directly.
         return _calibrate_stepped_mono_poly3d(
-            datum_obj=datum_obj,
+            datum_obj=apply_frame(wf, datum_obj),
             datum_img=datum_img,
             board=board,
             camera=camera,
@@ -572,7 +555,6 @@ def calibrate_stepped_mono(
             figure_dir=figure_dir,
             figure_prefix=figure_prefix,
             n_images=len(detections),
-            z_sign=z_sign,
             world_frame=wf,
         )
 
@@ -654,7 +636,7 @@ def calibrate_stepped_mono(
     datum_obj, datum_img = pose_obj_views[0], pose_img_views[0]
 
     # ---- Datum pose in the world frame (SQPNP, both levels non-coplanar) ----
-    R, t = fit_pose(datum_obj, datum_img, K, dist, planar=False)
+    R, t = fit_pose(apply_frame(wf, datum_obj), datum_img, K, dist, planar=False)
     cam = CameraModel(
         K=K,
         dist=dist,
@@ -674,7 +656,7 @@ def calibrate_stepped_mono(
             # compares this with the configured number of images. Usable poses are in
             # per_view_rms.
             "n_views": int(len(detections)),
-            "world_z_toward_camera": float(z_sign),
+            "world_z_toward_camera": WORLD_Z_TOWARD_CAMERA_1,
             "n_gated_points": int(n_gated),
             "gate_limit_px": float(gate_limit),
         }
@@ -684,6 +666,7 @@ def calibrate_stepped_mono(
     if figure_dir is not None:
         from . import figures as c2figs
 
+        pitch = float(board["pitch_mm"])
         try:
             c2figs.write_stepped_figures(
                 figure_dir,
@@ -698,10 +681,13 @@ def calibrate_stepped_mono(
                 rms=float(rms),
                 cam=cam,
                 wf=wf,
-                spacing=float(board["pitch_mm"]),
+                spacing=pitch,
                 datum_index=datum_index,
                 datum_detection=datum,
                 prefix=figure_prefix,
+                frame_arrows_px=(
+                    None if frame is None else cam.project(frame_axes_world(wf, pitch))
+                ),
             )
         except Exception:  # figures never abort the fit
             logger.warning("stepped mono figure writing failed (non-fatal)")
@@ -751,8 +737,8 @@ def calibrate_stepped_stereo(
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     model_type: str = "pinhole",
     fix_k2: bool = False,
-    datum_clicks1: Optional[Mapping[str, Any]] = None,
-    datum_clicks2: Optional[Mapping[str, Any]] = None,
+    frame_clicks: Optional[Mapping[str, Any]] = None,
+    origin_mm: Optional[Sequence[float]] = None,
     images1: Optional[Sequence[np.ndarray]] = None,
     images2: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
@@ -767,9 +753,10 @@ def calibrate_stepped_stereo(
 
     ``stereo_config`` is 'auto' (read from the detections: the two cameras see the same
     face when the board's +Z points toward both or away from both), or 'same_side' /
-    'transmission', which must agree with the detections. ``datum_clicks{1,2}`` are the
-    click records that anchored each datum (provenance), ``images{1,2}`` + ``figure_dir``
-    are figures-only.
+    'transmission', which must agree with the detections. ``frame_clicks`` /
+    ``origin_mm`` set the world frame on camera 1's datum view
+    (``world_frame.resolve_frame``); camera 2's datum pose is solved in that same frame.
+    ``images{1,2}`` + ``figure_dir`` are figures-only.
 
     Returns a ``StereoRecord`` whose ``world_frame`` is camera 1's.
 
@@ -825,11 +812,11 @@ def calibrate_stepped_stereo(
         distortion_model=distortion_model,
         model_type=model_type,
         fix_k2=fix_k2,
-        datum_clicks=datum_clicks1,
+        frame_clicks=frame_clicks,
+        origin_mm=origin_mm,
         images=images1,
         figure_dir=figure_dir,
         figure_prefix=cam1_prefix,
-        z_toward_cam1=z_toward_cam1,
     )
     rec2 = calibrate_stepped_mono(
         detections=detections2,
@@ -840,11 +827,10 @@ def calibrate_stepped_stereo(
         distortion_model=distortion_model,
         model_type=model_type,
         fix_k2=fix_k2,
-        datum_clicks=datum_clicks2,
+        frame=rec1.world_frame,
         images=images2,
         figure_dir=figure_dir,
         figure_prefix=cam2_prefix,
-        z_toward_cam1=z_toward_cam1,
     )
 
     model1, model2 = rec1.camera_model, rec2.camera_model
@@ -863,7 +849,7 @@ def calibrate_stepped_stereo(
             {
                 "stereo_config": str(resolved_config),
                 "model_type": "polynomial3d",
-                "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
+                "world_z_toward_camera": WORLD_Z_TOWARD_CAMERA_1,
                 "z_sign_toward_cameras": camera_z_sign(model1, model2),
                 "stereo_method": "polynomial",
                 "n_stereo_views": int(
@@ -911,7 +897,7 @@ def calibrate_stepped_stereo(
             "stereo_config": str(resolved_config),
             "baseline_mm": baseline_mm,
             "relative_angle_deg": relative_angle_deg,
-            "world_z_toward_camera": 1.0 if z_toward_cam1 else -1.0,
+            "world_z_toward_camera": WORLD_Z_TOWARD_CAMERA_1,
             "n_gated_points1": int(rec1.board_meta["n_gated_points"]),
             "n_gated_points2": int(rec2.board_meta["n_gated_points"]),
             "gate_limit_px1": float(rec1.board_meta["gate_limit_px"]),
@@ -938,8 +924,8 @@ def calibrate_stepped_stereo(
                 T_stereo=T_stereo,
                 img1=images1[datum_index],
                 img2=images2[datum_index],
-                datum_board_world=np.asarray(
-                    detections1[datum_index].board_local_points, dtype=np.float64
+                datum_board_world=apply_frame(
+                    rec1.world_frame, detections1[datum_index].board_local_points
                 ),
                 spacing=float(board["pitch_mm"]),
                 cam1_num=int(cam1),

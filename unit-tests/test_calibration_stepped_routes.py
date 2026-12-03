@@ -520,11 +520,12 @@ def test_a_datum_that_needs_clicks_is_labelled_by_them(client, scene):
     assert done["datum_anchor"] == {"1": "clicks"}
     assert done["num_views_used"] == len(FRAMES)
     assert done["rms"] < FIT_RMS_PX
-    # Clicked at A(0, 0), the datum is in the fiducials' board frame: the pose matches.
+    # The clicks label the datum's dots with the drawing's indices, so the preset's
+    # drawing frame applies and the pose matches the board frame.
     from pivtools_gui.calibration import record as REC
 
     record = REC.load_mono(done["model_path"])
-    assert record.world_frame.mode == "clicks"
+    assert record.world_frame.mode == "fiducials"
     truth = scene["views"][1][0].truth
     assert S.rotation_angle_deg(record.camera_model.R, truth.R) < 0.05
 

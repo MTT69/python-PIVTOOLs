@@ -197,7 +197,6 @@ def _cli_args(source, **overrides):
         origin_mm=None,
         x_dir="right",
         y_dir="up",
-        swap=False,
         no_figures=False,
         no_image=False,
     )
@@ -228,7 +227,37 @@ def test_cli_default_still_loads_frame(tmp_path, monkeypatch):
     )
 
     assert loader.calls == 1
-    assert rec.load_mono(path, "scale_factor").camera_model.col_sign == 1
+    assert rec.load_mono(path, "scale_factor").camera_model.x_dir == "right"
+
+
+def test_cli_refuses_a_mirrored_direction_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", _never_read_image)
+    with pytest.raises(ValueError, match="mirrored"):
+        c2.scale_factor_command(_cli_args(tmp_path, no_image=True, y_dir="down"))
+    assert not rec.mono_model_dir_for_source(tmp_path, 1, "scale_factor").exists()
+
+
+def test_generate_route_refuses_a_mirrored_direction_pair(env):
+    client, base = env
+    data = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_GENERATE_BODY, "use_image": False, "x_dir": "up", "y_dir": "right"},
+    ).get_json()
+    assert data["success"] is False
+    assert "mirrored" in data["error"]
+    assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()
+
+
+def test_generate_route_reports_the_direction_pair(env):
+    client, _ = env
+    data = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_GENERATE_BODY, "use_image": False, "x_dir": "down", "y_dir": "right"},
+    ).get_json()
+    assert data["success"] is True, data.get("error")
+    assert (data["x_dir"], data["y_dir"]) == ("down", "right")
+    assert "swap_axes" not in data and "col_sign" not in data
 
 
 # ---- dt must be finite and > 0 (velocity ~ 1/dt) -------------------------------------
