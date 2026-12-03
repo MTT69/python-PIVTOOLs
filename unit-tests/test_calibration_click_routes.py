@@ -934,3 +934,71 @@ def test_a_click_save_answers_the_views_a_generate_would_fit(env, renders):
         client, {"1": {"2": None}}, detection_stamp=saved["detection_stamp"]
     ).get_json()
     assert cleared["by_camera"] == {"1": {"n_fit_views": 0}}, cleared
+
+
+# ---------------------------------------------------------------------------
+# A mono request names its camera: none is refused, never read as camera 1
+# ---------------------------------------------------------------------------
+
+_MONO_BODY = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+# Each mono route without a camera: its method, its answer's status, and the rest of its
+# answer beside the error (the shape each route answers its other refusals with).
+_CAMERA_ROUTES = [
+    ("POST", "/calibration/validate", 400, {"valid": False}),
+    ("POST", "/calibration/detect_datum", 400, {"success": False}),
+    ("POST", "/calibration/snap_fiducial", 400, {}),
+    ("POST", "/calibration/clicks/save", 400, {"success": False}),
+    ("POST", "/calibration/restore_detections", 200, {"exists": False}),
+    ("GET", "/calibration/datum_image", 400, {}),
+    ("GET", "/calibration/frame_image", 400, {}),
+    ("GET", "/calibration/frame", 400, {}),
+    ("GET", "/calibration/figures", 400, {"exists": False, "figures": []}),
+    ("GET", "/calibration/figure", 400, {}),
+    ("GET", "/calibration/model", 200, {"exists": False}),
+]
+
+
+@pytest.mark.parametrize("camera", [None, "", "cam1", 0])
+@pytest.mark.parametrize(
+    "verb, route, status, rest", _CAMERA_ROUTES, ids=[r[1] for r in _CAMERA_ROUTES]
+)
+def test_a_mono_request_without_a_camera_number_is_refused_by_name(
+    env, verb, route, status, rest, camera
+):
+    """The tab sends the camera it shows; a planar request naming none, or naming what is
+    not a camera number, is refused by name, never read as the rig's camera or camera 1."""
+    client, _ = env
+    body = {**_MONO_BODY, "clicks": {}, "click_x": 1.0, "click_y": 1.0, "name": "a.png"}
+    if camera is not None:
+        body["camera"] = camera
+    error = (
+        V.CAMERA_REQUIRED
+        if camera in (None, "")
+        else V.CAMERA_NOT_A_CAMERA.format(
+            camera=str(camera) if verb == "GET" else camera
+        )
+    )
+    if verb == "POST":
+        r = client.post(route, json=body)
+    else:
+        r = client.get(route, query_string=body)
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == error
+    assert {k: answer[k] for k in rest} == rest
+
+
+@pytest.mark.parametrize("route", ["/calibration/figures", "/calibration/figure"])
+def test_a_stereo_figure_request_naming_no_camera_pair_is_refused_by_name(env, route):
+    """A pair that is not two cameras is refused, never answered as a model with no
+    figures (or a figure not found)."""
+    client, _ = env
+    query = {
+        "source_path_idx": 0,
+        "method": "stereo",
+        "camera_pair": "1,2,3",
+        "name": "a.png",
+    }
+    r = client.get(route, query_string=query)
+    assert r.status_code == 400
+    assert r.get_json()["error"] == V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"])

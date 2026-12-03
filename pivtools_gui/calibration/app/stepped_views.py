@@ -198,18 +198,21 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     request acts on it (:func:`_request_stereo`), else the mono camera.
 
     The stereo pair comes from the request or a real sidecar only
-    (``views._require_camera_pair``); the mono camera may fall back to the template's
-    camera 1 (the documented single-camera case).
+    (``views._require_camera_pair``); the mono camera is the request's ``camera``
+    (``views._require_camera``), never a default: every tab names the camera it shows.
+
+    Raises:
+        ValueError: The request names no camera (pair), or one that is not a camera.
     """
-    from .views import _require_camera_pair  # local: views imports this module first
+    # local: views imports this module first
+    from .views import _require_camera, _require_camera_pair
 
     cams = data.get("cameras")
     if cams:
         return [int(c) for c in cams]
     if stereo:
         return list(_require_camera_pair(data.get))
-    rig = _settings(data).get("rig") or {}
-    return [int(data.get("camera") or rig.get("camera") or 1)]
+    return [_require_camera(data.get)]
 
 
 def _request_cameras(data: Any) -> List[int]:
@@ -1420,8 +1423,13 @@ def _pose_det(entry: dict, camera: int, frame_idx: int):
 )
 def sequence_pose_detection():
     """Return one pose's JSON-safe detection: its status and reason, and its labelled dots."""
+    from .views import CameraRefused, _require_camera  # local: views imports this
+
     sequence_id = request.args.get("sequence_id")
-    camera = int(request.args.get("camera", 1))
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     frame_idx = int(request.args.get("frame_idx", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400
@@ -1450,9 +1458,14 @@ def snap_fiducial():
     pose's status and reason, and the detector snaps it when generate re-detects the
     datum with the clicks. A ``refused`` datum cannot be clicked: 400 with its reason.
     """
+    from .views import CameraRefused, _require_camera  # local: views imports this
+
     data = request.get_json() or {}
     sequence_id = data.get("sequence_id")
-    camera = int(data.get("camera", 1))
+    try:
+        camera = _require_camera(data.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     cx, cy = float(data.get("click_x", 0)), float(data.get("click_y", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400

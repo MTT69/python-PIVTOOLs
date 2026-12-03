@@ -147,7 +147,6 @@ from pivtools_gui.config_gate import (
 )
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
-    camera_number,
     get_display_contrast_stats,
     location_from_body,
     numpy_to_base64,
@@ -953,39 +952,49 @@ CAMERA_REQUIRED = "camera is required: the request names no camera"
 CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
 
 
+class CameraRefused(ValueError):
+    """The cameras a request names are missing or are not cameras: a caller error the
+    route answers by name, apart from the source and settings errors it answers its own
+    way."""
+
+
 def _require_camera(get: Callable[[str], Any]) -> int:
     """The camera a mono request names (``camera``: a whole number from 1, or its text).
 
     Raises:
-        ValueError: The request names none (:data:`CAMERA_REQUIRED`), or what it names is
-            not a camera number (:data:`CAMERA_NOT_A_CAMERA`).
+        CameraRefused: The request names none (:data:`CAMERA_REQUIRED`), or what it names
+            is not a camera number (:data:`CAMERA_NOT_A_CAMERA`).
     """
     raw = get("camera")
     if raw is None or raw == "":
-        raise ValueError(CAMERA_REQUIRED)
+        raise CameraRefused(CAMERA_REQUIRED)
     if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw))
     try:
         camera = int(raw)
     except ValueError:
-        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw)) from None
+        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw)) from None
     if camera < 1:
-        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw))
     return camera
 
 
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
     """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings rig's.
 
-    Raises ``ValueError`` when neither names one (``CAMERA_PAIR_REQUIRED``): a literal
+    Raises ``CameraRefused`` when neither names one (``CAMERA_PAIR_REQUIRED``): a literal
     default pair would silently detect, solve or restore cameras the user never chose.
     Only a real sidecar counts (:func:`_sidecar_rig`), never the defaults template's
-    ``[1, 2]``. A pair that is not two cameras is refused (:func:`_camera_pair_list`).
+    ``[1, 2]``. A pair that is not two cameras is refused the same way
+    (:func:`_camera_pair_list`).
     """
     pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
     if not pair:
-        raise ValueError(CAMERA_PAIR_REQUIRED)
-    cam1, cam2 = _camera_pair_list(pair)
+        raise CameraRefused(CAMERA_PAIR_REQUIRED)
+    try:
+        cam1, cam2 = _camera_pair_list(pair)
+    except ValueError as exc:
+        raise CameraRefused(str(exc)) from exc
     return cam1, cam2
 
 
@@ -1249,7 +1258,12 @@ def _scale_factor_summary(
 
 
 def _figures_dir(get: Callable[[str], Any]) -> Path:
-    """Resolve the figures dir for a model from request locators (mono or stereo)."""
+    """Resolve the figures dir for a model from request locators (joint, mono or stereo).
+
+    Raises:
+        CameraRefused: A mono request names no camera number, or a stereo one no pair.
+        ValueError: The method, the board or the source is not set.
+    """
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
     if str(get("joint")) in ("1", "true", "True"):
@@ -1260,7 +1274,7 @@ def _figures_dir(get: Callable[[str], Any]) -> Path:
             rec.stereo_model_dir_for_source(source, cam1, cam2, board).parent
             / "figures"
         )
-    camera = int(get("camera") or _rig(get).get("camera") or 1)
+    camera = _require_camera(get)
     return rec.mono_model_dir_for_source(source, camera, board).parent / "figures"
 
 
@@ -1304,7 +1318,10 @@ def validate():
     fault, answered by the app's 500.
     """
     data = request.get_json() or {}
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    try:
+        camera = _require_camera(data.get)
+    except CameraRefused as exc:
+        return jsonify(_no_diagnosis(str(exc))), 400
     source_idx = _source_idx(data.get)
     try:
         result = validate_calibration_images(
@@ -1350,7 +1367,10 @@ def detect_datum():
     a detection a later detect could not repeat.
     """
     data = request.get_json() or {}
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    try:
+        camera = _require_camera(data.get)
+    except CameraRefused as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     with _datum_lock:
         _datum_cache.pop(camera, None)
     try:
@@ -1407,9 +1427,10 @@ def detect_datum():
 @calibration_bp.route("/calibration/datum_image", methods=["GET"])
 def datum_image():
     """Return the datum-view image (PNG) for a camera, for the click overlay."""
-    camera = int(
-        request.args.get("camera") or _rig(request.args.get).get("camera") or 1
-    )
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(request.args.get)
     unset = _source_refusal(source_idx)
     if unset is not None:
@@ -1431,9 +1452,10 @@ def datum_image():
 @calibration_bp.route("/calibration/frame_image", methods=["GET"])
 def frame_image():
     """Serve any calibration frame (1-based image index) as a PNG."""
-    camera = int(
-        request.args.get("camera") or _rig(request.args.get).get("camera") or 1
-    )
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(request.args.get)
     unset = _source_refusal(source_idx)
     if unset is not None:
@@ -1462,7 +1484,10 @@ def frame_json():
     ``stats.vmin_pct``/``vmax_pct`` drive the auto-contrast window.
     """
     _cfg()
-    camera = camera_number(request.args.get("camera", default=1, type=int))
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     idx = request.args.get("idx", default=1, type=int)
     source_idx = _source_idx(request.args.get)
     unset = _source_refusal(source_idx)
@@ -1777,7 +1802,11 @@ def restore_detections():
             logger.warning("calibration restore_detections: %s", exc)
             return jsonify({"exists": False, "error": str(exc)}), 200
     else:
-        cameras = [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+        try:
+            cameras = [_require_camera(data.get)]
+        except CameraRefused as exc:
+            logger.warning("calibration restore_detections: %s", exc)
+            return jsonify({"exists": False, "error": str(exc)}), 200
     try:
         frame_total, frame_total_source = (
             _pair_frame_total(data.get, cameras, source_idx)
@@ -1908,7 +1937,10 @@ def snap_fiducial():
     if missing:
         return jsonify({"error": f"{' and '.join(missing)} required"}), 400
     cx, cy = float(data["click_x"]), float(data["click_y"])
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    try:
+        camera = _require_camera(data.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     key = (
         camera,
         int(_source_idx(data.get)),
@@ -2040,7 +2072,7 @@ def clicks_save():
         cameras = (
             list(_require_camera_pair(data.get))
             if stereo
-            else [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+            else [_require_camera(data.get)]
         )
         frame_total = (
             _pair_frame_total(data.get, cameras, source_idx)
@@ -2882,7 +2914,10 @@ def load_model():
                 }
             )
         return jsonify(common)
-    camera = int(request.args.get("camera", 1))
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"exists": False, "error": str(exc)}), 200
     mdir = rec.mono_model_dir_for_source(source, camera, board)
     try:
         mpath = rec.resolve_mono_path(mdir, _model_type_arg(request.args.get, board))
@@ -2963,7 +2998,7 @@ def list_figures():
     """List the proof figures written beside a model."""
     try:
         fig_dir = _figures_dir(request.args.get)
-    except StereoFlagRefused as exc:
+    except (StereoFlagRefused, CameraRefused) as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
     except ValueError:
         return jsonify({"exists": False, "figures": []}), 200
@@ -2979,7 +3014,7 @@ def get_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
-    except StereoFlagRefused as exc:
+    except (StereoFlagRefused, CameraRefused) as exc:
         return jsonify({"error": str(exc)}), 400
     except ValueError:
         return jsonify({"error": "source not configured"}), 404

@@ -1832,3 +1832,66 @@ def test_a_stepped_stereo_flag_that_disagrees_with_the_method_is_refused(client,
     assert r.get_json()["error"] == V.STEREO_FLAG_DISAGREES.format(
         flag=True, method="planar"
     )
+
+
+# ---------------------------------------------------------------------------
+# A mono request names its camera: none is refused, never read as camera 1
+# ---------------------------------------------------------------------------
+
+# Each stepped route acting on one camera, without one: its verb and the rest of its
+# answer beside the error (the shape each answers its other refusals with).
+_STEPPED_CAMERA_ROUTES = [
+    ("POST", "/calibration/stepped/detect_sequence", {}),
+    ("POST", "/calibration/stepped/generate_model", {}),
+    ("POST", "/calibration/stepped/inputs/save", {"saved": False}),
+    ("GET", "/calibration/stepped/inputs", {}),
+    ("GET", "/calibration/stepped/restore_sequence", {}),
+    ("GET", "/calibration/stepped/sequence_pose_detection", {}),
+    ("POST", "/calibration/stepped/snap_fiducial", {}),
+]
+
+
+@pytest.mark.parametrize("camera", [None, "", "cam1", 0])
+@pytest.mark.parametrize(
+    "verb, route, rest",
+    _STEPPED_CAMERA_ROUTES,
+    ids=[r[1].rsplit("/", 1)[1] for r in _STEPPED_CAMERA_ROUTES],
+)
+def test_a_stepped_mono_request_without_a_camera_number_is_refused_by_name(
+    client, verb, route, rest, camera
+):
+    """The tab sends the camera it shows; a planar request naming none, or naming what is
+    not a camera number, is refused by name, never read as the rig's camera or camera 1."""
+    sid, _ = _detect(client, [1])
+    body = {
+        "method": "planar",
+        "source_path_idx": 0,
+        "sequence_id": sid,
+        "frame_idx": 1,
+        "click_x": 1.0,
+        "click_y": 1.0,
+        "clicks": {},
+        "num_frames": len(FRAMES),
+        "start_frame_idx": 1,
+        "datum_frame_idx": 1,
+        "dt": 1.0,
+    }
+    if route.endswith("generate_model"):
+        del body["clicks"]  # a generate takes no clicks of its own
+    if camera is not None:
+        body["camera"] = camera
+    error = (
+        V.CAMERA_REQUIRED
+        if camera in (None, "")
+        else V.CAMERA_NOT_A_CAMERA.format(
+            camera=str(camera) if verb == "GET" else camera
+        )
+    )
+    if verb == "POST":
+        r = client.post(route, json=body)
+    else:
+        r = client.get(route, query_string=body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error
+    assert {k: answer[k] for k in rest} == rest
