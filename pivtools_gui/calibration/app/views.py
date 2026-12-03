@@ -18,7 +18,6 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/detect_datum    -> detect the datum view, cache it, return dot pixels
 - GET  /calibration/datum_image     -> datum-view PNG for the click overlay
 - GET  /calibration/frame_image     -> any frame as PNG (frame navigation)
-- POST /calibration/detect_frame    -> detect an arbitrary frame + report frame count
 - POST /calibration/detect_views    -> detect every view, write through to inputs.mat
 - POST /calibration/restore_detections -> stored detections from inputs.mat, detecting nothing
 - POST /calibration/snap_fiducial   -> snap a click to the nearest detected dot
@@ -1293,72 +1292,6 @@ def frame_json():
     )
 
 
-@calibration_bp.route("/calibration/detect_frame", methods=["POST"])
-def detect_frame():
-    """Detect one arbitrary frame (browsing/overlay) and report the frame count.
-
-    Does NOT replace the datum cache used by ``snap_fiducial`` — world-frame fiducials
-    are picked on the datum frame; this route is for inspection. Stored clicks are read
-    as in ``detect_datum``, with its ``clicks_ignored``.
-    """
-    data = request.get_json() or {}
-    try:
-        cfg, board, params, detector = _resolve_board(data.get)
-    except ValueError as exc:
-        # See detect_datum: incomplete board geometry is routine, not a fault.
-        logger.warning("calibration detect_frame: %s", exc)
-        return jsonify({"success": False, "error": str(exc)}), 200
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
-    source_idx = _source_idx(data.get)
-    frame = int(data.get("frame", 1))
-    try:
-        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
-    except ValueError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
-    frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
-    try:
-        img = _load_one(
-            camera,
-            frame,
-            source_idx,
-            data.get("image_format"),
-            data.get("image_type"),
-            normalize_uint8=False,
-        )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
-        return (
-            jsonify(
-                {
-                    "success": False,
-                    "error": str(exc),
-                    "frame_count": frame_count,
-                    "frame_count_error": frame_count_error,
-                }
-            ),
-            200,
-        )
-    (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
-    )
-    h, w = np.asarray(img).shape[:2]
-    out = {
-        "success": det.success,
-        "camera": camera,
-        "board": board,
-        "frame": int(frame),
-        "frame_count": frame_count,
-        "frame_count_error": frame_count_error,
-        "width": int(w),
-        "height": int(h),
-        **_view_payload(det),
-        "clicks_ignored": ignored,
-    }
-    # A view that needs clicks is not an error: its reason says what to click.
-    if det.status == REFUSED:
-        out["error"], out["diagnostics"] = _board_not_detected(detector, img, det)
-    return jsonify(out), 200
-
-
 @calibration_bp.route("/calibration/detect_views", methods=["POST"])
 def detect_views():
     """Detect every calibration view for one camera (mono) or a camera pair (stereo) and
@@ -1378,9 +1311,8 @@ def detect_views():
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
-    overwrite a complete one -- and ``persisted`` is false with the reason. ``detect_frame``
-    (single-frame browsing) stays overlay-only for the same reason. Like ``detect_frame``
-    this does NOT touch the datum cache used by ``snap_fiducial``.
+    overwrite a complete one -- and ``persisted`` is false with the reason. This does NOT
+    touch the datum cache used by ``snap_fiducial``.
     """
     data = request.get_json() or {}
     try:

@@ -342,8 +342,8 @@ def _generate(client):
     return client.post("/calibration/generate_model", json=body).get_json()
 
 
-def test_an_outdated_sidecar_does_not_block_the_datum_or_frame_detect(env, renders):
-    """Without stored clicks they detect, say why the clicks were not used, and leave the
+def test_an_outdated_sidecar_does_not_block_the_datum_detect(env, renders):
+    """Without stored clicks it detects, says why the clicks were not used, and leaves the
     file for a detection of every view to replace."""
     client, mdir = env
     _save(client, {"1": {"1": _world_clicks(renders[0])}})
@@ -351,10 +351,6 @@ def test_an_outdated_sidecar_does_not_block_the_datum_or_frame_detect(env, rende
     datum = _detect_datum(client)
     assert datum["status"] == "needs_clicks", datum
     assert datum["clicks_ignored"] == _clicks_not_used(mdir)
-    body = {"source_path_idx": 0, "camera": 1, "frame": 2, "image_format": FMT}
-    frame = client.post("/calibration/detect_frame", json=body).get_json()
-    assert frame["status"] == "needs_clicks", frame
-    assert frame["clicks_ignored"] == _clicks_not_used(mdir)
     assert INP.inputs_path(mdir).read_bytes() == old
 
 
