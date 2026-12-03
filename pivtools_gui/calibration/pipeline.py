@@ -83,6 +83,16 @@ def view_outcomes(view_diagnostics: Dict[str, Any]) -> List[Tuple[str, str]]:
     return [(status, reason) for status, reason in outcomes]
 
 
+def fit_views(
+    detections: Sequence[DetectionResult],
+) -> List[Tuple[int, DetectionResult]]:
+    """The views a flat-board fit uses, each with its index: every view whose board was
+    labelled (status ok, stored clicks already applied). A refused view, or one still
+    waiting for clicks, is left out. The few-view k2 rule (``fix_k2_applies``) counts
+    these, and the detection routes answer their count as ``n_fit_views``."""
+    return [(i, d) for i, d in enumerate(detections) if d.success]
+
+
 def not_detected(what: str, det: DetectionResult) -> str:
     """Why a view the solve needs cannot be used: ``<what> was not detected (<status>: <reason>)``."""
     return f"{what} was not detected ({det.status}: {det.reason})"
@@ -196,7 +206,7 @@ class Calibrator:
             )
 
         # Pinhole: bundled intrinsics across all successful views, then datum pose.
-        used = [(i, d) for i, d in enumerate(detections) if d.success]
+        used = fit_views(detections)
         if len(used) < 3:
             raise RuntimeError(
                 f"need >=3 successful views for intrinsics, got {len(used)}"

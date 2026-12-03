@@ -168,6 +168,7 @@ def test_restore_reports_a_refused_view_with_its_reason_and_no_points(env, monke
     assert [frames[f]["status"] for f in ("1", "2", "3")] == ["ok", "refused", "ok"]
     assert frames["2"]["reason"] == NO_BOARD and frames["2"]["image_points"] == []
     assert restored["by_camera"]["1"]["n_detected"] == N_VIEWS - 1
+    assert restored["by_camera"]["1"]["n_fit_views"] == N_VIEWS - 1
     assert restored["n_views"] == N_VIEWS
 
 
@@ -322,6 +323,8 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
     ).get_json()
 
     assert generated.get("detections_cached") is True, generated
+    # The count the tab shows before generate is the count the generate fitted.
+    assert generated["num_images_used"] == restored["by_camera"]["1"]["n_fit_views"]
 
 
 # ---------------------------------------------------------------------------

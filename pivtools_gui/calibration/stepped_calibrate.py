@@ -222,6 +222,13 @@ def _usable(det: Optional[DetectionResult]) -> bool:
     return det is not None and det.status == OK
 
 
+def n_fit_poses(detections: Sequence[Optional[DetectionResult]]) -> int:
+    """How many of a camera's poses a stepped pinhole fit uses: every pose labelled ok,
+    the datum included (``calibrate_stepped_mono``). The few-view k2 rule
+    (``fix_k2_applies``) counts these. A polynomial3d fit uses the datum view alone."""
+    return sum(1 for det in detections if _usable(det))
+
+
 def _why_unusable(det: Optional[DetectionResult]) -> str:
     """One phrase naming why a pose's detection cannot enter the fit."""
     if det is None:

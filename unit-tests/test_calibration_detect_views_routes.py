@@ -233,6 +233,8 @@ def test_detect_views_failed_view_is_stored_as_failed(env, monkeypatch):
 
     assert data["persisted"] is True
     assert data["by_camera"]["1"]["n_detected"] == N_VIEWS - 1
+    # The refused view is not fitted: the few-view k2 rule counts the other two.
+    assert data["by_camera"]["1"]["n_fit_views"] == N_VIEWS - 1
     frames = data["by_camera"]["1"]["frames"]
     assert sorted(frames) == ["1", "2", "3"]
     assert (frames["2"]["status"], frames["2"]["reason"]) == ("refused", NO_BOARD)

@@ -113,7 +113,11 @@ from pivtools_gui.calibration.joint_driver import (
     run_joint_from_spec,
     view_outcome_text,
 )
-from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
+from pivtools_gui.calibration.pipeline import (
+    Calibrator,
+    build_scale_factor_record,
+    fit_views,
+)
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
     gate_settings,
@@ -1380,7 +1384,9 @@ def detect_views():
     dropped by the solve, not an error). Each view that needs clicks and has a click
     record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
     whose stored click now lands on another dot is refused, naming the click. The stored
-    clicks themselves are left untouched. A sidecar made by an older PIVTOOLs or damaged
+    clicks themselves are left untouched. Each camera's ``n_fit_views`` is how many views a
+    generate from these detections fits (``pipeline.fit_views``), the count the few-view
+    k2 rule reads. A sidecar made by an older PIVTOOLs or damaged
     is detected past without its clicks (``clicks_ignored`` says why, else None) and
     replaced by the new detections.
 
@@ -1474,6 +1480,9 @@ def detect_views():
         by_camera[str(camera)] = {
             "frames": frames,
             "n_detected": sum(1 for det in dets if det.success),
+            # The views a generate from these detections fits (stored clicks
+            # applied): what the few-view k2 rule counts.
+            "n_fit_views": len(fit_views(dets)),
             "width": width,
             "height": height,
         }
@@ -1662,6 +1671,9 @@ def restore_detections():
         by_camera[str(camera)] = {
             "frames": frames,
             "n_detected": sum(1 for det in dets if det.success),
+            # The views a generate from these detections fits (stored clicks
+            # applied): what the few-view k2 rule counts.
+            "n_fit_views": len(fit_views(dets)),
             "width": int(width),
             "height": int(height),
         }
