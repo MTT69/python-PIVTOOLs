@@ -9,8 +9,8 @@ DaVis's ``MarkPositionTable.xml`` is a comparison, never truth. It is a second, 
 detector, and on Bailey its marks sit a steady sub-pixel offset from every estimator we
 have measured. So each DaVis test checks three things, and only the first is exact.
 
-* Labels. Every dot the detector labels and DaVis also marks must name the same physical
-  mark. The relation between the two labelings is voted per lattice: detections within a
+* Labels (``davis_compare.compare_with_davis``, shared with the acceptance tests). Every
+  dot the detector labels and DaVis also marks must name the same physical mark. The relation between the two labelings is voted per lattice: detections within a
   quarter pitch of a DaVis mark vote for one of the 8 axis symmetries, one integer shift
   and one DaVis level. A nearby pair that disagrees with the voted relation is a label
   conflict, and a label pair farther apart than a quarter pitch is a far match. Both must
@@ -32,17 +32,22 @@ face), Type 11 (one view of the back face, world positions only), Bailey (QR7, t
 
 from __future__ import annotations
 
-import itertools
-import xml.etree.ElementTree as ET
-from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Tuple
 
 import numpy as np
 import pytest
+from davis_compare import (
+    DAVIS_MATCH_PITCH,
+    DavisMarks,
+    compare_with_davis,
+    davis_clicks,
+    davis_marks,
+    davis_world,
+    read_im7_native,
+    spacing_px,
+)
 from scipy.spatial import cKDTree
 
-from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
 from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
@@ -62,21 +67,6 @@ from pivtools_gui.calibration.world_frame import (
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
-IM7_FORMAT = "B%05d.im7"
-IM7_TYPE = "lavision_im7"
-
-# A detection and a DaVis mark are the same dot within a quarter of the lattice pitch.
-# The nearest other site is at least 0.7 pitch away (the other lattice of a stepped
-# board, at half a pitch along both axes), so a quarter pitch never pairs neighbours.
-DAVIS_MATCH_PITCH = 0.25
-# Fewer nearest-neighbour pairs than this cannot vote a label relation for a lattice.
-MIN_PAIRS_FOR_RELATION = 8
-# The 8 integer axis symmetries (swap, then flip either axis) a label relation can take.
-SYMMETRIES = tuple(
-    np.diag([sx, sy]) @ (np.array([[0, 1], [1, 0]]) if swap else np.eye(2, dtype=int))
-    for swap, sx, sy in itertools.product((False, True), (1, -1), (1, -1))
-)
-
 # The one centre gate. After removing a view's own shift and isotropic scale to DaVis,
 # the median distance must stay below 0.5 px. Measured 2026-12-02 on all 16 views:
 # Andre 0.10-0.17, Bailey 0.19-0.28, Merle 0.03-0.07 px. So 0.5 px is well above the
@@ -85,161 +75,6 @@ SYMMETRIES = tuple(
 # ours by a steady shift plus a -0.06 to -0.07 % scale on every view, both cameras. With
 # the mean offset alone removed, Bailey leaves 0.98-1.29 px.
 MAX_RESIDUAL_MEDIAN_PX = 0.5
-# The percentile reported for the centre distance.
-REPORT_PERCENTILE = 95
-
-
-@dataclass(frozen=True)
-class DavisMarks:
-    """One camera's marks in one DaVis view."""
-
-    index: np.ndarray  # (N, 3) int, DaVis Index x, y, z
-    px: np.ndarray  # (N, 2) RawPos x (column), y (row)
-
-
-@dataclass(frozen=True)
-class DavisComparison:
-    """The detector's labelled dots against one DaVis view."""
-
-    n_davis: int
-    n_detected: int
-    relation: Dict[str, dict]  # per detector lattice: symmetry, shift, DaVis z, votes
-    unvoted_lattices: Tuple[str, ...]  # lattices with too few pairs to vote a relation
-    n_conflicts: int  # nearby pairs whose labels disagree with the voted relation
-    n_far: int  # label pairs farther apart than a quarter pitch
-    ours_px: np.ndarray  # (m, 2) detector centre of each label-matched dot
-    davis_px: np.ndarray  # (m, 2) DaVis centre of the same dot
-
-    @property
-    def shared_fraction(self) -> float:
-        return len(self.ours_px) / self.n_davis
-
-    def centre_stats(self) -> dict:
-        """Distance from the detector's centres to DaVis's (detector minus DaVis), px.
-
-        ``residual_median_px`` is the median distance left after removing a least-squares
-        shift and one isotropic scale about the marks' centroid,
-        ``ours - davis = t + k (davis - centroid)``. ``scale_pct`` is 100 k.
-        """
-        diff = self.ours_px - self.davis_px
-        mean = diff.mean(axis=0)
-        dist = np.linalg.norm(diff, axis=1)
-        rel = self.davis_px - self.davis_px.mean(axis=0)
-        design = np.zeros((2 * len(rel), 3))
-        design[0::2, 0] = 1.0
-        design[1::2, 1] = 1.0
-        design[:, 2] = rel.ravel()
-        coef, *_ = np.linalg.lstsq(design, diff.ravel(), rcond=None)
-        residual = (diff.ravel() - design @ coef).reshape(-1, 2)
-        return {
-            "median_px": float(np.median(dist)),
-            "mean_dx_px": float(mean[0]),
-            "mean_dy_px": float(mean[1]),
-            f"p{REPORT_PERCENTILE}_px": float(np.percentile(dist, REPORT_PERCENTILE)),
-            "scale_pct": float(100.0 * coef[2]),
-            "residual_median_px": float(np.median(np.linalg.norm(residual, axis=1))),
-        }
-
-    def summary(self) -> dict:
-        return {
-            "n_davis": self.n_davis,
-            "n_detected": self.n_detected,
-            "n_shared": len(self.ours_px),
-            "shared_fraction": round(self.shared_fraction, 4),
-            "n_conflicts": self.n_conflicts,
-            "n_far": self.n_far,
-            "unvoted_lattices": self.unvoted_lattices,
-            **{k: round(v, 4) for k, v in self.centre_stats().items()},
-        }
-
-
-def _davis_marks(table: Path, camera: int, view: int) -> DavisMarks:
-    """DaVis Index and RawPos of every mark in one camera's ``view`` (1-based).
-
-    A DaVis table lists one ``<Camera>`` element per camera, named by ``CameraNumber``,
-    each holding that camera's ``<View>`` elements in order.
-    """
-    for cam in ET.parse(table).getroot().findall("Camera"):
-        if int(cam.get("CameraNumber")) != camera:
-            continue
-        marks = cam.findall("View")[view - 1].findall("Mark")
-        index = [[int(m.find("Index").get(k)) for k in "xyz"] for m in marks]
-        px = [[float(m.find("RawPos").get(k)) for k in "xy"] for m in marks]
-        return DavisMarks(
-            np.array(index, dtype=int).reshape(-1, 3),
-            np.array(px, dtype=np.float64).reshape(-1, 2),
-        )
-    raise ValueError(f"{table} has no camera {camera}")
-
-
-def _spacing_px(points: np.ndarray) -> float:
-    """Median nearest-neighbour distance of ``points``: the local pitch in pixels."""
-    return float(np.median(cKDTree(points).query(points, k=2)[0][:, 1]))
-
-
-def compare_with_davis(result: DetectionResult, davis: DavisMarks) -> DavisComparison:
-    """Match the detector's dots to DaVis's marks by label, never by nearest pixel.
-
-    Per detector lattice, the detections within ``DAVIS_MATCH_PITCH`` of a DaVis mark vote
-    for one symmetry M, one shift s and one DaVis level z, with DaVis index
-    (x, y) = M @ (i, j) + s. The relation with the most votes is applied to every labelled
-    dot of that lattice; a dot whose mapped index DaVis also marks is a shared dot. The
-    nearby pairs that voted otherwise are label conflicts.
-    """
-    pts = np.asarray(result.image_points, dtype=np.float64).reshape(-1, 2)
-    index = np.asarray(result.grid_indices, dtype=int).reshape(-1, 2)
-    lattice = np.asarray(result.lattice).astype(str)
-    tree = cKDTree(davis.px)
-    relation: Dict[str, dict] = {}
-    unvoted = []
-    n_conflicts = 0
-    for name in sorted(set(lattice.tolist())):
-        sel = np.flatnonzero(lattice == name)
-        dist, j = tree.query(pts[sel])
-        near = dist <= DAVIS_MATCH_PITCH * _spacing_px(pts[sel])
-        if near.sum() < MIN_PAIRS_FOR_RELATION:
-            unvoted.append(name)
-            continue
-        ours_ij, theirs = index[sel[near]], davis.index[j[near]]
-        best = None
-        for M in SYMMETRIES:
-            cand = np.column_stack([theirs[:, :2] - ours_ij @ M.T, theirs[:, 2]])
-            keys, counts = np.unique(cand, axis=0, return_counts=True)
-            k = int(np.argmax(counts))
-            if best is None or counts[k] > best[2]:
-                best = (M, keys[k], int(counts[k]))
-        M, key, votes = best
-        relation[name] = {
-            "M": M.tolist(),
-            "shift": key[:2].tolist(),
-            "z": int(key[2]),
-            "votes": votes,
-            "n_pairs": int(near.sum()),
-        }
-        n_conflicts += int(near.sum()) - votes
-    davis_key = {tuple(k): i for i, k in enumerate(davis.index.tolist())}
-    ours_i, davis_i = [], []
-    for i in range(len(pts)):
-        r = relation.get(lattice[i])
-        if r is None:
-            continue
-        xy = np.array(r["M"]) @ index[i] + np.array(r["shift"])
-        k = davis_key.get((int(xy[0]), int(xy[1]), r["z"]))
-        if k is not None:
-            ours_i.append(i)
-            davis_i.append(k)
-    ours_px, davis_px = pts[ours_i], davis.px[davis_i]
-    gap = np.linalg.norm(ours_px - davis_px, axis=1)
-    return DavisComparison(
-        n_davis=len(davis.px),
-        n_detected=len(pts),
-        relation=relation,
-        unvoted_lattices=tuple(unvoted),
-        n_conflicts=n_conflicts,
-        n_far=int((gap > DAVIS_MATCH_PITCH * _spacing_px(pts)).sum()),
-        ours_px=ours_px,
-        davis_px=davis_px,
-    )
 
 
 def _check_against_davis(
@@ -256,43 +91,6 @@ def _check_against_davis(
     assert summary["residual_median_px"] < MAX_RESIDUAL_MEDIAN_PX, summary
 
 
-def _read_im7_native(folder: Path, camera: int, frame: int, num_cameras: int):
-    """One ``.im7`` frame at native bit depth (``normalize_uint8=False``).
-
-    The calibration routes hand the detector the sensor values; an 8-bit normalised
-    frame is a different input from the one production detects on. Each DaVis camera
-    folder holds single-camera files, so the reader gets the subfolder flag and the
-    rig's camera count.
-    """
-    return read_calibration_frame_at(
-        folder,
-        camera,
-        frame,
-        IM7_FORMAT,
-        IM7_TYPE,
-        num_cameras=num_cameras,
-        use_camera_subfolders=True,
-        use_cache=False,
-        normalize_uint8=False,
-    )
-
-
-def _davis_world(table: Path, camera: int, view: int) -> np.ndarray:
-    """DaVis ``RawPos`` (x, y) px and ``WorldPos`` (x, y, z) mm of every mark in one camera's
-    ``view`` (1-based), shape (N, 5)."""
-    for cam in ET.parse(table).getroot().findall("Camera"):
-        if int(cam.get("CameraNumber")) != camera:
-            continue
-        marks = cam.findall("View")[view - 1].findall("Mark")
-        rows = [
-            [float(m.find("RawPos").get(k)) for k in "xy"]
-            + [float(m.find("WorldPos").get(k)) for k in "xyz"]
-            for m in marks
-        ]
-        return np.array(rows, dtype=np.float64).reshape(-1, 5)
-    raise ValueError(f"{table} has no camera {camera}")
-
-
 # A board-frame point equals DaVis's WorldPos up to float rounding of the drawing's mm.
 WORLD_POS_TOL_MM = 1e-9
 
@@ -301,7 +99,7 @@ def _check_world_positions(result: DetectionResult, world: np.ndarray) -> int:
     """Assert every dot DaVis also marks (within a quarter pitch) has DaVis's world position
     as its board-frame point; return how many were compared."""
     dist, idx = cKDTree(result.image_points).query(world[:, :2])
-    near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+    near = dist <= DAVIS_MATCH_PITCH * spacing_px(result.image_points)
     np.testing.assert_allclose(
         result.board_local_points[idx[near]],
         world[near, 2:],
@@ -344,7 +142,7 @@ ANDRE_MIN_SHARED = {
 def test_andre_stepped_labels_match_davis(real_calibration_data, project, camera):
     folder = real_calibration_data / "andre" / project / "Properties/Calibration"
     folder = folder / f"camera{camera}"
-    image = _read_im7_native(folder, camera, 1, ANDRE_NUM_CAMERAS)
+    image = read_im7_native(folder, camera, 1, ANDRE_NUM_CAMERAS)
 
     result = _detect(ANDRE_PRESET, image)
 
@@ -352,12 +150,12 @@ def test_andre_stepped_labels_match_davis(real_calibration_data, project, camera
     _check_against_davis(
         f"andre {project[-6:]} cam{camera}",
         result,
-        _davis_marks(folder / "MarkPositionTable.xml", camera, 1),
+        davis_marks(folder / "MarkPositionTable.xml", camera, 1),
         ANDRE_MIN_SHARED[(project, camera)],
     )
     # every dot DaVis also marks sits at DaVis's world position, on either face
     table = folder / "MarkPositionTable.xml"
-    assert _check_world_positions(result, _davis_world(table, camera, 1)) > 0
+    assert _check_world_positions(result, davis_world(table, camera, 1)) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -378,14 +176,14 @@ def test_type11_back_view_board_frame_is_davis_world_frame(real_calibration_data
     """Only the frame is checked here; real Type 11 views are not part of the acceptance
     set, so no shared-fraction floor is set."""
     folder = real_calibration_data / TYPE11_FOLDER
-    image = _read_im7_native(folder, 1, 1, TYPE11_NUM_CAMERAS)
+    image = read_im7_native(folder, 1, 1, TYPE11_NUM_CAMERAS)
 
     result = _detect(TYPE11_PRESET, image)
 
     assert result.success, f"{result.status}: {result.reason}"
     assert result.diagnostics["side"] == "back"
     table = folder / "MarkPositionTable.xml"
-    assert _check_world_positions(result, _davis_world(table, 1, 1)) > 0
+    assert _check_world_positions(result, davis_world(table, 1, 1)) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -418,7 +216,7 @@ def test_bailey_dotboard_labels_match_davis(real_calibration_data, camera, view)
     folder = (
         real_calibration_data / "bailey_calibration" / "Calibration" / f"camera{camera}"
     )
-    image = _read_im7_native(folder, camera, view, BAILEY_NUM_CAMERAS)
+    image = read_im7_native(folder, camera, view, BAILEY_NUM_CAMERAS)
 
     result = _detect(QR7_PRESET, image)
 
@@ -426,7 +224,7 @@ def test_bailey_dotboard_labels_match_davis(real_calibration_data, camera, view)
     _check_against_davis(
         f"bailey cam{camera} view{view}",
         result,
-        _davis_marks(folder / "MarkPositionTable.xml", camera, view),
+        davis_marks(folder / "MarkPositionTable.xml", camera, view),
         BAILEY_MIN_SHARED[(camera, view)],
     )
 
@@ -454,7 +252,7 @@ MERLE_CAM2_MIN_SHARED = {
 @pytest.mark.parametrize("view", MERLE_CAM2_VIEWS)
 def test_merle_camera2_labels_match_davis(real_calibration_data, view):
     folder = real_calibration_data / MERLE_CAM2_FOLDER
-    image = _read_im7_native(folder, 2, view, MERLE_NUM_CAMERAS)
+    image = read_im7_native(folder, 2, view, MERLE_NUM_CAMERAS)
 
     result = _detect(QR7_PRESET, image)
 
@@ -462,7 +260,7 @@ def test_merle_camera2_labels_match_davis(real_calibration_data, view):
     _check_against_davis(
         f"merle cam2 view{view}",
         result,
-        _davis_marks(folder / "MarkPositionTable.xml", 2, view),
+        davis_marks(folder / "MarkPositionTable.xml", 2, view),
         MERLE_CAM2_MIN_SHARED[view],
     )
 
@@ -502,7 +300,7 @@ def _davis_origin_clicks(
     The clicks are DaVis's own ``RawPos`` of those marks; the world X, Y of the origin is
     DaVis's, so ``origin_mm`` is (0, 0).
     """
-    spacing = _spacing_px(result.image_points)
+    spacing = spacing_px(result.image_points)
     dist, _ = cKDTree(result.image_points).query(world[:, :2])
     marks = world[dist <= DAVIS_MATCH_PITCH * spacing]
 
@@ -528,12 +326,12 @@ def test_clicks_at_the_davis_origin_reproduce_davis_world(real_calibration_data,
         return real_calibration_data / folder / f"camera{camera}"
 
     def detect(camera: int, view: int) -> DetectionResult:
-        image = _read_im7_native(camera_folder(camera), camera, view, num_cameras)
+        image = read_im7_native(camera_folder(camera), camera, view, num_cameras)
         return DotBoardDetector(params).detect(image)
 
     def davis(camera: int, view: int) -> np.ndarray:
         table = camera_folder(camera) / "MarkPositionTable.xml"
-        return _davis_world(table, camera, view)
+        return davis_world(table, camera, view)
 
     datum = detect(cam0, view0)
     clicks = label_clicks(
@@ -547,7 +345,7 @@ def test_clicks_at_the_davis_origin_reproduce_davis_world(real_calibration_data,
         assert result.success, f"cam{camera} view{view}: {result.reason}"
         world = davis(camera, view)
         dist, idx = cKDTree(result.image_points).query(world[:, :2])
-        near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+        near = dist <= DAVIS_MATCH_PITCH * spacing_px(result.image_points)
         assert near.sum() > 0, f"cam{camera} view{view}: no dot matches a DaVis mark"
         np.testing.assert_allclose(
             world_points(frame, result, params)[idx[near]],
@@ -611,24 +409,6 @@ QR7_CLICKED_VIEWS = (
 )
 
 
-def _davis_clicks(world: np.ndarray, pitch: float) -> dict:
-    """World-frame clicks on DaVis's marks: the mark nearest DaVis's world origin with a
-    marked neighbour one pitch along +X and one along +Y (up the board), and its world
-    position as ``origin_mm``."""
-    at = {
-        (int(round(w[2] / pitch)), int(round(w[3] / pitch))): n
-        for n, w in enumerate(world)
-    }
-    usable = [k for k in at if (k[0] + 1, k[1]) in at and (k[0], k[1] + 1) in at]
-    o = min(usable, key=lambda k: k[0] ** 2 + k[1] ** 2)
-    return {
-        "origin": {"px": world[at[o], :2].tolist()},
-        "x_axis": {"px": world[at[(o[0] + 1, o[1])], :2].tolist()},
-        "y_axis": {"px": world[at[(o[0], o[1] + 1)], :2].tolist()},
-        "origin_mm": world[at[o], 2:4].tolist(),
-    }
-
-
 @pytest.mark.parametrize(
     "folder,num_cameras,camera,view",
     QR7_CLICKED_VIEWS,
@@ -644,11 +424,11 @@ def test_qr7_view_clicked_in_the_world_frame_puts_every_mark_at_davis_world(
     board), every dot DaVis also marks lands at DaVis's world X, Y from the clicked origin's
     ``origin_mm``, and none is dropped off the drawing."""
     path = real_calibration_data / folder / f"camera{camera}"
-    image = _read_im7_native(path, camera, view, num_cameras)
+    image = read_im7_native(path, camera, view, num_cameras)
     board = boards.load_preset(QR7_PRESET)
     assert _detect(QR7_PRESET, image).status == "needs_clicks"
-    world = _davis_world(path / "MarkPositionTable.xml", camera, view)
-    request = CR.check_click_request(_davis_clicks(world, board["pitch_mm"]), False)
+    world = davis_world(path / "MarkPositionTable.xml", camera, view)
+    request = CR.check_click_request(davis_clicks(world, board["pitch_mm"]), False)
 
     result = CR.detect_clicked(image, board, request)
 
@@ -662,7 +442,7 @@ def test_qr7_view_clicked_in_the_world_frame_puts_every_mark_at_davis_world(
     )[0]
     xy = result.board_local_points[:, :2] - origin[:2] + request["origin_mm"]
     dist, idx = cKDTree(result.image_points).query(world[:, :2])
-    near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+    near = dist <= DAVIS_MATCH_PITCH * spacing_px(result.image_points)
     print(
         f"\n[{folder.split('/')[0]} cam{camera} view{view}] returned "
         f"{len(result.image_points)}, DaVis {len(world)}, compared {int(near.sum())}"
