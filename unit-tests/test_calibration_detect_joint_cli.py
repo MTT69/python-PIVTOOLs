@@ -82,6 +82,7 @@ def test_spec_from_cfg_handles_origin_literal_and_no_ref_pixel():
             "origin": [0.0, 0.0],
             "x_axis": [1.0, 0.0],
             "y_axis": [0.0, 1.0],
+            "origin_mm": None,
         },
         "anchors": [
             {
@@ -94,7 +95,7 @@ def test_spec_from_cfg_handles_origin_literal_and_no_ref_pixel():
         ],
     }
     spec = cli._global_grid_spec_from_cfg(gg)
-    # origin_mm defaults to [0, 0] when omitted.
+    # A null origin_mm is the world origin on the origin dot.
     np.testing.assert_allclose(spec.datum_clicks["origin_mm"], [0.0, 0.0])
     corr = spec.anchors[0].correspondences[0]
     assert corr.same_as == "origin"
@@ -108,6 +109,21 @@ def test_spec_from_cfg_raises_on_missing_datum_click():
         "datum_clicks": {"origin": None, "x_axis": [1.0, 0.0], "y_axis": [0.0, 1.0]},
     }
     with pytest.raises(SystemExit, match="datum_clicks.origin"):
+        cli._global_grid_spec_from_cfg(gg)
+
+
+def test_spec_from_cfg_refuses_datum_clicks_without_origin_mm():
+    """An absent origin_mm is not read as (0, 0)."""
+    gg = {
+        "datum_camera": 1,
+        "datum_view": 0,
+        "datum_clicks": {
+            "origin": [0.0, 0.0],
+            "x_axis": [1.0, 0.0],
+            "y_axis": [0.0, 1.0],
+        },
+    }
+    with pytest.raises(SystemExit, match="datum_clicks.origin_mm is missing"):
         cli._global_grid_spec_from_cfg(gg)
 
 

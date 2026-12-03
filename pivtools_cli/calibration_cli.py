@@ -95,6 +95,7 @@ from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsRecord,
+    joint_datum_origin_mm,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -968,11 +969,17 @@ def _global_grid_spec_from_cfg(gg: dict) -> GlobalGridSpec:
                 f"detect-joint: calibration.global_grid.datum_clicks.{key} is unset — set the "
                 f"origin/+X/+Y pixels on the datum view first"
             )
+    try:
+        origin_mm = joint_datum_origin_mm(dc)
+    except ValueError as exc:
+        raise SystemExit(f"detect-joint: calibration.global_grid: {exc}") from exc
     datum_clicks = {
         "origin": np.asarray(dc["origin"], dtype=float),
         "x_axis": np.asarray(dc["x_axis"], dtype=float),
         "y_axis": np.asarray(dc["y_axis"], dtype=float),
-        "origin_mm": np.asarray(dc.get("origin_mm", [0.0, 0.0]), dtype=float),
+        "origin_mm": np.asarray(
+            [0.0, 0.0] if origin_mm is None else origin_mm, dtype=float
+        ),
     }
     anchors = []
     for i, a in enumerate(gg.get("anchors", []) or []):
