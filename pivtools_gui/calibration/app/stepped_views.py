@@ -877,7 +877,7 @@ def detect_sequence():
             ).n
         except _config_faults():
             raise  # the config's or the settings' to fix, answered by the app
-        except (FileNotFoundError, ValueError) as exc:
+        except (OSError, ValueError) as exc:
             return (
                 jsonify(
                     {

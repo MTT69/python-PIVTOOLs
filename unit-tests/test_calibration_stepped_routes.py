@@ -1835,16 +1835,23 @@ def test_a_coding_fault_counting_the_frames_answers_500_with_its_type(
     assert r.get_json()["error"] == "RuntimeError: counter broke"
 
 
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        FileNotFoundError("no camera path: /x/Cam1"),
+        OSError("the device /x is not ready"),
+        ValueError("no images matching 'calib*.tif' in /x/Cam1"),
+    ],
+    ids=["no camera path", "disk not read", "no images"],
+)
 def test_frames_the_counter_cannot_count_are_refused_naming_the_camera(
-    client, monkeypatch
+    client, monkeypatch, refusal
 ):
-    r = _post_detect_counting(
-        client, monkeypatch, FileNotFoundError("no camera path: /x/Cam1")
-    )
+    r = _post_detect_counting(client, monkeypatch, refusal)
 
     assert r.status_code == 400
     assert r.get_json() == {
-        "error": "could not count camera 1's calibration frames: no camera path: /x/Cam1"
+        "error": f"could not count camera 1's calibration frames: {refusal}"
     }
 
 

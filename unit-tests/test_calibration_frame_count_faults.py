@@ -1,8 +1,8 @@
 """What the calibration routes answer when the view counter fails.
 
-``get_calibration_frame_count`` refuses with ``FileNotFoundError`` (no camera path) or
-``ValueError`` (no images match, a container that will not give its count). Those are
-the images' to fix, and every route keeps its own answer for them: the frame viewer
+``get_calibration_frame_count`` refuses with ``FileNotFoundError`` (no camera path),
+another ``OSError`` (a disk that will not list the folder) or ``ValueError`` (no images
+match, a container that will not give its count). Those are the images' to fix, and every route keeps its own answer for them: the frame viewer
 serves the frame and reports why the range is unknown, a route that needs the count
 refuses and says to set ``n_views``.
 
@@ -205,14 +205,18 @@ def test_mono_generate_does_not_stand_the_cache_in_for_a_fault(app, fault, statu
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
+COUNTER_REFUSALS = pytest.mark.parametrize(
     "refusal",
     [
         FileNotFoundError("calibration image path for camera 1 does not exist: /x"),
+        OSError("the device /x is not ready"),
         ValueError("no images matching 'cal_%03d.tif' in /x/Cam1"),
     ],
-    ids=["no camera path", "no images"],
+    ids=["no camera path", "disk not read", "no images"],
 )
+
+
+@COUNTER_REFUSALS
 def test_frame_reports_counter_refusal_and_serves_the_frame(app, refusal):
     client, _, counter = app
     counter.fault = refusal
@@ -226,12 +230,11 @@ def test_frame_reports_counter_refusal_and_serves_the_frame(app, refusal):
     assert data["image"] and data["current_idx"] == 2
 
 
+@COUNTER_REFUSALS
 @pytest.mark.parametrize("name", list(COUNTING_ROUTES))
-def test_counter_refusal_keeps_the_routes_set_n_views_refusal(app, name):
+def test_counter_refusal_keeps_the_routes_set_n_views_refusal(app, name, refusal):
     client, _, counter = app
-    counter.fault = FileNotFoundError(
-        "calibration image path for camera 1 does not exist: /x"
-    )
+    counter.fault = refusal
     route, (status, key) = COUNTING_ROUTES[name]
 
     resp = _send(client, route)

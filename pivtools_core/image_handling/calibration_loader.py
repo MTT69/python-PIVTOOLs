@@ -790,9 +790,15 @@ def get_calibration_frame_count(
     ------
     FileNotFoundError
         The camera path (directory, or the ``.set`` file itself) does not exist.
+    OSError
+        The disk would not list the camera folder.
     ValueError
         No images match the format, the ``.cine`` file is missing, a container
         reader fails (chained), or a container reports zero frames.
+
+    A fault of the config or the source's settings file (an unlisted source, a
+    settings value unset, a file the schema refuses) is raised as its own type,
+    before any image is looked at.
     """
     # Image sourcing comes from the source's settings sidecar.
     source, image = _resolve_image_settings(config, source_path_idx)

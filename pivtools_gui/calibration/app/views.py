@@ -910,7 +910,7 @@ def _frame_total(
 
     Raises ``RequestFieldRefused`` (a ``ValueError``) for a request value that is not a
     whole number from 1, and ``ValueError`` naming the camera and source when the
-    auto-count refuses (``FileNotFoundError`` or ``ValueError``): a zero or guessed view
+    auto-count refuses (``OSError`` or ``ValueError``): a zero or guessed view
     count would silently detect, persist or solve the wrong set. A fault of the config or
     the source's settings (``APP_ANSWERED_CONFIG_ERRORS``) is raised as it is, for the app
     to answer; so is anything else the counter raises, a fault answered 500.
@@ -925,7 +925,7 @@ def _frame_total(
         count = get_calibration_frame_count(int(camera), get_config(), int(source_idx))
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not a view count to set
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         raise ValueError(
             f"could not auto-detect the number of calibration views for camera "
             f"{camera}, source {source_idx}: {exc} -- set n_views explicitly"
@@ -963,7 +963,7 @@ def _frame_count_or_error(
 
     For the browsing routes only: they still serve a frame that loads when the count
     cannot be read, and report the reason instead of a fake ``0`` so the GUI can show
-    why the frame range is unknown. Only the counter's refusals (``FileNotFoundError``,
+    why the frame range is unknown. Only the counter's refusals (``OSError``,
     ``ValueError``) are that reason. A fault of the config or the source's settings
     (``APP_ANSWERED_CONFIG_ERRORS``) is raised for the app to answer, and anything else
     is a fault answered 500, never shown as an unknown frame range.
@@ -972,7 +972,7 @@ def _frame_count_or_error(
         return get_calibration_frame_count(camera, get_config(), source_idx).n, None
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the frame range
-    except (FileNotFoundError, ValueError) as exc:
+    except (OSError, ValueError) as exc:
         logger.warning(
             "calibration frame count failed for camera %s, source %s: %s",
             camera,
