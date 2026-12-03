@@ -18,6 +18,7 @@ import numpy as np
 import pytest
 from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     _N_VIEWS,
+    ORIGIN_ROW,
     PARAMS,
     SPACING,
     _make_dataset,
@@ -149,6 +150,39 @@ def test_dotboard_joint_polynomial_end_to_end(tmp_path):
         assert isinstance(mono.camera_model, PolynomialModel)
         assert mono.world_frame.mode == "clicks"
         assert mono.camera_model.rms_x_mm < 1.0 and mono.camera_model.rms_y_mm < 1.0
+
+
+def test_dotboard_joint_puts_the_clicked_origin_at_origin_mm(tmp_path):
+    """The datum's clicked origin dot maps to the typed ``origin_mm``, its +X neighbour one
+    pitch further along X, and the record's frame carries the value."""
+    detections, _truth, pixel_of = _make_dataset(0)
+    origin_mm = (10.0, -5.0)
+    res = run_joint_from_spec(
+        detections,
+        _image_size_by_cam(detections),
+        source=tmp_path,
+        board="dotboard",
+        model_type="polynomial",
+        spacing_mm=SPACING,
+        dt=1.0,
+        datum_camera=1,
+        datum_view=0,
+        spec=_spec(pixel_of),
+        cameras=sorted(detections),
+        n_views=_N_VIEWS,
+        board_params=PARAMS,
+        origin_mm=origin_mm,
+    )
+    mono = load_mono(next(p for p in res.paths if "Cam1" in str(p)))
+    np.testing.assert_allclose(mono.world_frame.origin_mm, origin_mm)
+    for dot, want in (
+        ((0, ORIGIN_ROW), origin_mm),
+        ((1, ORIGIN_ROW), (origin_mm[0] + SPACING, origin_mm[1])),
+        ((0, ORIGIN_ROW - 1), (origin_mm[0], origin_mm[1] + SPACING)),
+    ):
+        px = np.asarray(pixel_of[(1, 0)][dot], dtype=np.float64).reshape(1, 2)
+        got = mono.camera_model.back_project_to_plane(px)[0, :2]
+        np.testing.assert_allclose(got, want, atol=1e-2)
 
 
 def test_dotboard_joint_shared_frame_invariant(tmp_path):
