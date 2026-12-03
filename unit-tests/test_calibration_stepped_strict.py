@@ -258,6 +258,7 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": stamp,
             "clicks": {"1": {"1": _clicks(scene, 1)}},
@@ -280,6 +281,7 @@ def test_inputs_save_without_detection_says_so(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": "0" * 32,
             "clicks": {"1": {"1": _clicks(scene, 1)}},
@@ -295,6 +297,7 @@ def test_inputs_save_rejects_a_non_dict_camera_block(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": done["detection_stamp"],
             "clicks": {"1": ["not", "a", "dict"]},
@@ -314,7 +317,12 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.post(
         "/calibration/stepped/inputs/save",
-        json={"camera_pair": "1,2", "source_path_idx": 3, "clicks": {}},
+        json={
+            "camera_pair": "1,2",
+            "method": "stereo",
+            "source_path_idx": 3,
+            "clicks": {},
+        },
     )
     body = r.get_json()
     assert body["saved"] is False and "source" in body["error"]
@@ -323,7 +331,7 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
 def test_restore_sequence_first_use_is_a_plain_absent(client):
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 200 and r.get_json() == {"exists": False}
 
@@ -340,7 +348,7 @@ def test_restore_sequence_reports_a_missing_descriptor(client, scene, tmp_path):
 
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 410
     assert "sequence descriptor" in r.get_json()["error"]
@@ -366,7 +374,7 @@ def test_restore_sequence_refuses_detections_not_covering_a_camera(
 
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 410
     assert "camera 2" in r.get_json()["error"]
@@ -382,7 +390,7 @@ def test_restore_sequence_unconfigured_source_is_an_error(client, monkeypatch):
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 3},
+        query_string={"camera_pair": "1,2", "source_path_idx": 3, "method": "stereo"},
     )
     assert r.status_code == 400 and "not configured" in r.get_json()["error"]
 
@@ -517,6 +525,7 @@ def test_inputs_save_refuses_a_removed_input_by_name(client, key):
         json={
             "source_path_idx": 0,
             "camera": 1,
+            "method": "planar",
             "detection_stamp": done["detection_stamp"],
             "cameras": {"1": {key: {"2": "peak"}}},
         },

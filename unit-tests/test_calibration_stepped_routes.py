@@ -267,11 +267,13 @@ def _clickable(view, up: int) -> tuple:
 
 
 def _inputs_save(client, stamp, clicks, **where):
-    """POST inputs/save with ``clicks`` = {camera: {frame: request}}."""
+    """POST inputs/save with ``clicks`` = {camera: {frame: request}}: on the stereo method
+    for a ``camera_pair``, else on the planar method for camera 1."""
     body = {"source_path_idx": 0, "detection_stamp": stamp, **where}
     body["clicks"] = {
         str(c): {str(f): r for f, r in v.items()} for c, v in clicks.items()
     }
+    body["method"] = "stereo" if "camera_pair" in where else "planar"
     if "camera_pair" not in where and "camera" not in where:
         body["camera"] = 1
     return client.post("/calibration/stepped/inputs/save", json=body)
@@ -608,6 +610,7 @@ def test_a_typed_origin_mm_places_a_fiducial_labelled_datums_drawing_frame(clien
         json={
             "source_path_idx": 0,
             "camera": 1,
+            "method": "planar",
             "detection_stamp": detected["detection_stamp"],
             "origin_mm": [7.0, -2.0],
         },
@@ -693,6 +696,7 @@ def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
         json={
             "source_path_idx": 0,
             "camera": 1,
+            "method": "planar",
             "detection_stamp": stamp,
             "origin_mm": [7.0, -2.0],
         },
@@ -978,7 +982,7 @@ def test_restore_sequence_rehydrates_from_sidecar(client, scene):
 
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     body = r.get_json()
     assert r.status_code == 200 and body["exists"], body
@@ -1009,7 +1013,7 @@ def test_generate_after_reload_from_sidecar(client):
     sv._sequence_cache.clear()
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["exists"], body
 
@@ -1030,7 +1034,7 @@ def test_the_fitted_pose_count_is_answered_before_generate(client):
     sv._sequence_cache.clear()
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["n_fit_views"] == done["n_fit_views"]
 
@@ -1053,7 +1057,7 @@ def test_a_click_save_answers_the_poses_a_generate_would_fit(client, scene):
     sv._sequence_cache.clear()
     restored = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert restored["n_fit_views"] == saved["n_fit_views"], restored
     cleared = _inputs_save(
@@ -1083,7 +1087,11 @@ def test_after_a_click_save_the_restored_count_is_what_the_generate_fits(
     saved = _inputs_save(client, done["detection_stamp"], clicks, **where).get_json()
     assert saved["saved"], saved
     sv._sequence_cache.clear()
-    query = {"camera_pair": "1,2"} if stereo else {"camera": 1}
+    query = (
+        {"camera_pair": "1,2", "method": "stereo"}
+        if stereo
+        else {"camera": 1, "method": "planar"}
+    )
     restored = client.get(
         "/calibration/stepped/restore_sequence",
         query_string={**query, "source_path_idx": 0},
@@ -1209,7 +1217,7 @@ def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):
 
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["exists"] is False
     assert "first-frame numbering" in body["stale_reason"]
@@ -1265,7 +1273,7 @@ def test_restore_sequence_stale_after_a_board_change(client, tmp_path):
 
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["exists"] is False
     assert "different board" in body["stale_reason"]
@@ -1275,7 +1283,7 @@ def test_restore_sequence_absent_returns_exists_false(client):
     """No sidecar for this source -> the normal first-use state, not an error."""
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 200 and r.get_json() == {"exists": False}
 
@@ -1310,7 +1318,7 @@ def test_inputs_save_persists_clicks_without_generate(client, scene):
     sv._sequence_cache.clear()
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["exists"]
     assert body["clicks"] == {c: {"1": saved[c]["1"]["record"]} for c in ("1", "2")}
@@ -1329,6 +1337,7 @@ def test_inputs_save_refuses_a_stereo_config(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "stereo_config": "auto",
             "detection_stamp": done["detection_stamp"],
@@ -1345,6 +1354,7 @@ def test_inputs_save_refuses_clicks_in_the_old_shape_by_name(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera": 1,
+            "method": "planar",
             "source_path_idx": 0,
             "detection_stamp": done["detection_stamp"],
             "cameras": {"1": {"fiducials": {}, "clicked_level": "peak"}},
@@ -1373,7 +1383,7 @@ def test_detect_completion_and_restore_return_the_sidecar_stamp(client, tmp_path
     sv._sequence_cache.clear()
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert body["exists"] and body["detection_stamp"] == stamp
 
@@ -1531,7 +1541,7 @@ def test_an_outdated_sidecar_is_refused_by_generate_and_replaced_by_detect(
     assert refused.get_json()["error"] == sentence
     restored = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     ).get_json()
     assert restored == {"exists": False, "stale_reason": sentence}
 
@@ -1722,6 +1732,74 @@ def test_a_stepped_generate_on_the_stereo_method_fits_the_pair(client):
 
     assert done["status"] == "completed", done
     assert done["stereo"] is True
+
+
+def test_restore_on_the_stereo_method_restores_the_settings_pair(client):
+    """The method decides the camera set: a stereo restore without a camera_pair is the
+    source settings' pair, not camera 1 alone."""
+    _detect(client, [1, 2])
+    sv._sequence_cache.clear()
+
+    body = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"source_path_idx": 0, "method": "stereo"},
+    ).get_json()
+
+    assert body["exists"] and body["cameras"] == [1, 2], body
+
+
+def test_the_saved_inputs_on_the_stereo_method_are_the_settings_pairs(client):
+    _detect(client, [1, 2])
+
+    body = client.get(
+        "/calibration/stepped/inputs",
+        query_string={"source_path_idx": 0, "method": "stereo"},
+    ).get_json()
+
+    assert body["exists"] and body["sequence"]["cameras"] == [1, 2], body
+
+
+def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, scene):
+    client.unlabelled.add((2, 1))
+    _sid, done = _detect(client, [1, 2])
+    view = scene["views"][2][1]
+
+    body = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "method": "stereo",
+            "detection_stamp": done["detection_stamp"],
+            "clicks": {"2": {"2": _clicks(scene, 2, pose=1, at=_clickable(view, -1))}},
+        },
+    ).get_json()
+
+    assert body["saved"] and body["n_fit_views"] == {"1": 3, "2": 3}, body
+
+
+@pytest.mark.parametrize(
+    "method, route",
+    [
+        ("GET", "/calibration/stepped/restore_sequence"),
+        ("GET", "/calibration/stepped/inputs"),
+        ("POST", "/calibration/stepped/inputs/save"),
+    ],
+)
+def test_a_saved_sequence_route_refuses_a_stereo_flag_the_method_contradicts(
+    client, method, route
+):
+    params = {"source_path_idx": 0, "method": "planar", "stereo": "true", "camera": 1}
+    r = (
+        client.get(route, query_string=params)
+        if method == "GET"
+        else client.post(route, json={**params, "stereo": True})
+    )
+
+    assert r.status_code == 400
+    flag = "true" if method == "GET" else True
+    assert r.get_json()["error"] == V.STEREO_FLAG_DISAGREES.format(
+        flag=flag, method="planar"
+    )
 
 
 @pytest.mark.parametrize(

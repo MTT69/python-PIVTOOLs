@@ -212,6 +212,20 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     return [int(data.get("camera") or rig.get("camera") or 1)]
 
 
+def _request_cameras(data: Any) -> List[int]:
+    """The camera set a stepped request acts on, decided by its method
+    (:func:`_request_stereo`) and resolved by :func:`_resolve_cameras`: the stereo pair
+    for the stereo method, else the mono camera.
+
+    Raises:
+        StereoFlagRefused: A ``stereo`` flag disagrees with the method or is malformed.
+        ValueError: The method is missing or not a method, or the stereo method names
+            no camera pair (``camera_pair`` or the source settings' rig) or one that is
+            not two cameras.
+    """
+    return _resolve_cameras(data, _request_stereo(data))
+
+
 # A request may not choose what the source's settings.yaml decides for a stepped fit.
 REQUEST_MODEL_TYPE_REFUSED = (
     "the request names a model_type, and a stepped fit's model is read from the "
@@ -819,7 +833,7 @@ def detect_sequence():
     """
     data = request.get_json() or {}
     try:
-        cameras = _resolve_cameras(data, _request_stereo(data))
+        cameras = _request_cameras(data)
         params = board_params(_settings(data), "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
@@ -1064,17 +1078,20 @@ def stepped_inputs():
     its descriptor + saved clicks. Lets the GUI hydrate the operator's clicks and offer
     a regenerate without re-detecting. Returns ``{"exists": False}`` when none.
 
-    Query: ``source_path_idx``, and ``camera_pair`` (stereo) or ``camera`` (mono).
+    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
+    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
     """
-    pair = request.args.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in pair.split(",")]
-    else:
-        cameras = [int(request.args.get("camera", 1))]
     try:
         source = get_config().get_calibration_source(_source_idx(request.args))
     except ValueError:
         return jsonify({"exists": False})
+    try:
+        cameras = _request_cameras(request.args)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     side = try_load_inputs(_sidecar_model_dir(source, cameras))
     if side is None or not side.detections:
         return jsonify({"exists": False})
@@ -1143,7 +1160,9 @@ def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
 def stepped_inputs_save():
     """Label poses that need clicks from the user's world-frame clicks, and store them.
 
-    Body: ``source_path_idx``, ``camera_pair`` (stereo) or ``camera`` (mono),
+    Body: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), ``camera_pair`` for the stereo
+    method (else the settings rig's) or ``camera`` (:func:`_request_cameras`),
     ``detection_stamp``, and ``clicks`` = ``{"<camera>": {"<frame>": request}}``, each
     request ``{origin: {px, level}, x_axis: {px}, y_axis: {px}, origin_mm}``
     (``click_records``: +Y up the board's front face; ``level`` 0 for the level nearer
@@ -1172,11 +1191,6 @@ def stepped_inputs_save():
     a removed input or clicks in the replaced per-camera shape are refused by name.
     """
     data = request.get_json() or {}
-    pair = data.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in (pair.split(",") if isinstance(pair, str) else pair)]
-    else:
-        cameras = [int(data.get("camera", 1))]
     if "stereo_config" in data:
         return jsonify({"saved": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
     removed = removed_input_refusal(data)
@@ -1184,6 +1198,12 @@ def stepped_inputs_save():
         return jsonify({"saved": False, "error": removed}), 400
     if _carries_old_clicks(data):
         return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
+    try:
+        cameras = _request_cameras(data)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"saved": False, "error": str(exc)}), 400
     try:
         source = get_config().get_calibration_source(_source_idx(data))
     except ValueError as exc:
@@ -1330,17 +1350,21 @@ def restore_sequence():
     cache is per-session) and
     returns the same ``poses`` / ``datum_detection`` / ``n_fit_views`` (per camera, the
     poses a generate fits) shape as ``detect_sequence`` plus the saved per-camera clicks.
-    Image-free: detections come straight from the sidecar.
+    Image-free: detections, click records and the fitted-pose count come straight from
+    the sidecar.
 
-    Query: ``source_path_idx``, and ``camera_pair`` (stereo) or ``camera`` (mono).
+    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
+    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
     Returns ``{"exists": False}`` when there is no usable sidecar (the normal first-use
     state).
     """
-    pair = request.args.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in pair.split(",")]
-    else:
-        cameras = [int(request.args.get("camera", 1))]
+    try:
+        cameras = _request_cameras(request.args)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
         # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
