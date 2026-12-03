@@ -514,3 +514,25 @@ def test_generate_stereo_count_mismatch_fails(env, monkeypatch):
 
     assert data["success"] is False
     assert f"camera 2 has {N_VIEWS - 1}" in data["error"]
+
+
+@pytest.mark.parametrize(
+    "route", ["/calibration/detect_views", "/calibration/generate_model"]
+)
+def test_a_mono_request_without_a_camera_is_refused_by_name(env, route):
+    """The tab sends the camera it shows; a planar request naming none is refused, never
+    detected or solved as camera 1."""
+    client, base, _params = env
+    r = client.post(
+        route,
+        json={
+            "method": "planar",
+            "source_path_idx": 0,
+            "image_format": FMT,
+            "frame_total": N_VIEWS,
+            "dt": 1.0,
+        },
+    )
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": V.CAMERA_REQUIRED}
+    assert not rec.mono_model_dir_for_source(base, 1, "dotboard").exists()

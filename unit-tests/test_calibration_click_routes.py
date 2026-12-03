@@ -111,7 +111,12 @@ def _save(client, clicks, **extra):
 
 
 def _detect_views(client):
-    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+    }
     return client.post("/calibration/detect_views", json=body).get_json()
 
 
@@ -712,7 +717,12 @@ def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fau
         raise IndexError("list index out of range")
 
     monkeypatch.setattr(V, "_load_one", _bug)
-    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+    }
     assert client.post("/calibration/detect_views", json=body).status_code == 500
 
 
@@ -822,7 +832,12 @@ def test_a_planar_method_detects_one_camera_without_the_flag(env):
 
 
 def _restore(client):
-    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+    }
     return client.post("/calibration/restore_detections", json=body).get_json()
 
 

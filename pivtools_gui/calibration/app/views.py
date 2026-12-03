@@ -910,6 +910,31 @@ CAMERA_PAIR_REQUIRED = (
     "sidecar for this source names rig.camera_pair"
 )
 CAMERA_PAIR_NOT_TWO = "camera_pair must name two cameras, got {pair!r}"
+# A mono request that detects, solves or saves names its camera: the tab sends the one it
+# shows, and a default would act on a camera the user never chose.
+CAMERA_REQUIRED = "camera is required: the request names no camera"
+CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
+
+
+def _require_camera(get: Callable[[str], Any]) -> int:
+    """The camera a mono request names (``camera``: a whole number from 1, or its text).
+
+    Raises:
+        ValueError: The request names none (:data:`CAMERA_REQUIRED`), or what it names is
+            not a camera number (:data:`CAMERA_NOT_A_CAMERA`).
+    """
+    raw = get("camera")
+    if raw is None or raw == "":
+        raise ValueError(CAMERA_REQUIRED)
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+    try:
+        camera = int(raw)
+    except ValueError:
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw)) from None
+    if camera < 1:
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+    return camera
 
 
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
@@ -1497,13 +1522,14 @@ def detect_views():
         stereo = _request_stereo(data.get)
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
-    if stereo:
-        try:
-            cameras = list(_require_camera_pair(data.get))
-        except ValueError as exc:
-            return jsonify({"success": False, "error": str(exc)}), 400
-    else:
-        cameras = [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+    try:
+        cameras = (
+            list(_require_camera_pair(data.get))
+            if stereo
+            else [_require_camera(data.get)]
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     try:
         frame_total, frame_total_source = (
             _pair_frame_total(data.get, cameras, source_idx)
@@ -2323,8 +2349,8 @@ def _generate_mono_camera(
 def generate_model():
     """Run the full calibration (mono or stereo), save it + proof figures into the source.
 
-    Mono: one ``camera`` (else the rig camera); the GUI solves several cameras with one
-    request each.
+    Mono: the request's ``camera``, refused when it names none (``CAMERA_REQUIRED``);
+    the GUI solves several cameras with one request each.
 
     Stereo: camera 1's saved datum clicks (else the typed origin_mm) set the world
     frame; camera 2's features are placed in it by their board labels.
@@ -2365,9 +2391,11 @@ def generate_model():
     except StereoFlagRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     model_type = None
+    camera = None
     if not stereo:  # stereo is pinhole only; model_type selects the mono fit
         try:
             model_type = _mono_model_type(data)
+            camera = _require_camera(data.get)
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
@@ -2540,7 +2568,6 @@ def generate_model():
                 }
             )
 
-        camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
         return jsonify(
             _generate_mono_camera(
                 data,
@@ -2578,7 +2605,10 @@ def scale_factor_generate():
     """
     data = request.get_json() or {}
     source_idx = _source_idx(data.get)
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    try:
+        camera = _require_camera(data.get)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
     try:
         if "swap_axes" in data:

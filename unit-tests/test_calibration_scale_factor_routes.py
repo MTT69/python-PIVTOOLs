@@ -479,3 +479,16 @@ def test_apply_route_rejects_zero_dt_before_job_starts(env, monkeypatch):
     ).get_json()
     assert data["success"] is False
     assert "dt" in data["error"]
+
+
+def test_generate_route_refuses_a_request_without_a_camera(env):
+    """The tab sends the camera it shows; a request naming none is refused by name,
+    never solved and saved as camera 1."""
+    client, base = env
+    body = {k: v for k, v in _GENERATE_BODY.items() if k != "camera"}
+    r = client.post(
+        "/calibration/scale_factor/generate", json={**body, "use_image": False}
+    )
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": V.CAMERA_REQUIRED}
+    assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()
