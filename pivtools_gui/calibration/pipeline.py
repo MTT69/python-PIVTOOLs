@@ -206,11 +206,10 @@ class Calibrator:
             )
 
         # Pinhole: bundled intrinsics across all successful views, then datum pose.
+        # Any number from one (the datum view is always among them): fewer views
+        # constrain the model less, which is the user's call, and below FEW_VIEW_LIMIT
+        # the stored fit.fix_k2 pins k2.
         used = fit_views(detections)
-        if len(used) < 3:
-            raise RuntimeError(
-                f"need >=3 successful views for intrinsics, got {len(used)}"
-            )
 
         objs = [d.board_local_points for _, d in used]
         imgs = [d.image_points for _, d in used]

@@ -38,6 +38,7 @@ from pivtools_cli.generate_synthetic_stereo import (
     make_poses,
     make_stereo_transform,
 )
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration import world_frame as WF
@@ -399,6 +400,56 @@ def test_stereo_few_view_rule_counts_each_cameras_fitted_views():
     )
     assert rec.model2.dist.ravel()[1] == 0.0
     assert rec.model1.dist.ravel()[1] != 0.0
+
+
+@pytest.mark.parametrize("n_views", [1, 2, 3])
+def test_a_mono_pinhole_fits_from_one_view_or_more(n_views):
+    """A pinhole fit takes any number of views from one (fewer is the user's call); below
+    the few-view limit the stored fit.fix_k2 pins k2."""
+    det1, _, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    cal = Calibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)),
+        "dotboard",
+        few_view_fix_k2=True,
+    )
+    rec = cal.run_mono(
+        [np.zeros((H, W), np.uint8)] * n_views,
+        camera=1,
+        clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+        spacing_mm=_DOT_SPACING_MM,
+        detections=det1[:n_views],
+    )
+    assert len(rec.per_view_rms) == n_views
+    assert np.isfinite(rec.camera_model.rms)
+    pinned = bool(rec.camera_model.dist.ravel()[1] == 0.0)
+    assert pinned is (n_views < cs.FEW_VIEW_LIMIT)
+
+
+@pytest.mark.parametrize("n_views", [1, 2, 3])
+def test_a_stereo_pinhole_fits_both_cameras_from_one_view_or_more(n_views):
+    """Camera 1 takes the same few-view fits as camera 2: the two are symmetric."""
+    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    imgs = [np.zeros((H, W), np.uint8)] * n_views
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)),
+        "dotboard",
+        few_view_fix_k2=True,
+    )
+    rec = sc.run_stereo(
+        imgs,
+        imgs,
+        1,
+        2,
+        clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+        spacing_mm=_DOT_SPACING_MM,
+        det1=det1[:n_views],
+        det2=det2[:n_views],
+    )
+    assert (len(rec.per_view_rms1), len(rec.per_view_rms2)) == (n_views, n_views)
+    for model in (rec.model1, rec.model2):
+        assert np.isfinite(model.rms)
+        pinned = bool(model.dist.ravel()[1] == 0.0)
+        assert pinned is (n_views < cs.FEW_VIEW_LIMIT)
 
 
 def test_stereo_refuses_unequal_view_counts():
