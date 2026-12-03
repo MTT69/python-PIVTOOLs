@@ -444,7 +444,7 @@ def fit_polynomial(
     world = np.asarray(world_xy, dtype=np.float64).reshape(len(img), -1)[:, :2]
     n = img.shape[0]
     if n < 10:
-        raise RuntimeError(
+        raise ValueError(
             f"polynomial fit needs >=10 points (10 coeffs per axis), got {n}"
         )
     w, h = int(image_size[0]), int(image_size[1])
@@ -547,12 +547,12 @@ def fit_polynomial3d(
         )
     n = len(wp)
     if n < 20:
-        raise RuntimeError(
+        raise ValueError(
             f"3D polynomial fit needs >=20 points (20 coeffs per axis), got {n}"
         )
     zs = np.unique(np.round(wp[:, 2], 6))
     if zs.size < 2:
-        raise RuntimeError(
+        raise ValueError(
             f"3D polynomial fit needs >=2 distinct Z planes, got {zs.size}. The stepped "
             f"datum view must include both the peak and trough levels."
         )

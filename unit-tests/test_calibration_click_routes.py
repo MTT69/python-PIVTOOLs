@@ -258,8 +258,9 @@ def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
     assert (s["lattice"], s["level"]) == ("A", 0)
 
 
-class _SolveSeen(Exception):
-    """Raised by the stub mono solve once it has recorded the detections handed to it."""
+class _SolveSeen(ValueError):
+    """Raised by the stub mono solve once it has recorded the detections handed to it:
+    a refusal, which the generate answers with its sentence."""
 
 
 def _spy_solve(monkeypatch) -> list:

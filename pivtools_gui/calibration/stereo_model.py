@@ -286,7 +286,7 @@ class StereoCalibrator:
         )
         for cam, dets in ((cam1, det1), (cam2, det2)):
             if not dets[datum_index].success:
-                raise RuntimeError(
+                raise ValueError(
                     not_detected(
                         f"camera {cam}'s datum view (view {datum_index + 1})",
                         dets[datum_index],

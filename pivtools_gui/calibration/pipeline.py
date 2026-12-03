@@ -144,7 +144,7 @@ class Calibrator:
             self.detect_views(images) if detections is None else list(detections)
         )
         if not detections[datum_index].success:
-            raise RuntimeError(
+            raise ValueError(
                 not_detected(
                     f"the datum view (view {datum_index + 1})", detections[datum_index]
                 )

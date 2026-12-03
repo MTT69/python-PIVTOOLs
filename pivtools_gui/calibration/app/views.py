@@ -45,7 +45,7 @@ from flask import Blueprint, Response, jsonify, request
 
 from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
-from pivtools_core.config import get_config
+from pivtools_core.config import CalibrationSourceError, get_config
 from pivtools_core.config_schema.calibration_sidecar import (
     INTERPOLATORS,
     PLANAR_MODEL_TYPES,
@@ -110,6 +110,7 @@ from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsReadError,
+    NewerInputsError,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -322,6 +323,21 @@ REQUEST_SWAP_AXES_REFUSED = (
     "y_dir only: send one of the right-handed pairs "
     + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
 )
+PX_PER_MM_REQUIRED = "px_per_mm is required: send the image scale in pixels per mm"
+
+# Errors the app's JSON handlers answer (``pivtools_gui.errors``): an unset calibration
+# source, a settings file not ready for an image read, a settings file the schema refuses.
+# A generate route re-raises them so they keep that answer, never its refusal envelope.
+APP_ANSWERED_SETTINGS_ERRORS = (
+    CalibrationSourceError,
+    cs.CalibrationSettingsError,
+    cs.CalibrationSettingsRefused,
+)
+# What a generate refuses with its own sentence (``{success: false, error}``, 200): the
+# board, the views, the clicks or the solve, and an inputs.mat made by another PIVTOOLs
+# (ValueError); a damaged inputs.mat (InputsCorrupt); an image, sidecar or model file the
+# disk would not give up (OSError). Anything else is a fault, answered 500 by the app.
+GENERATE_REFUSALS = (ValueError, InputsCorrupt, OSError)
 
 
 def _cfg() -> dict:
@@ -1439,7 +1455,9 @@ def detect_views():
     generate from these detections fits (``pipeline.fit_views``), the count the few-view
     k2 rule reads. A sidecar made by an older PIVTOOLs or damaged
     is detected past without its clicks (``clicks_ignored`` says why, else None) and
-    replaced by the new detections.
+    replaced by the new detections. One made by a newer PIVTOOLs, or that the disk will
+    not give up, is not this detection's to replace: its sentence is answered with
+    ``success: false`` and nothing is detected.
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
@@ -1487,7 +1505,13 @@ def detect_views():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
-    records, ignored = _detection_clicks(model_dir)
+    try:
+        records, ignored = _detection_clicks(model_dir)
+    except (NewerInputsError, InputsReadError) as exc:
+        # Not the detection's to replace (a newer PIVTOOLs' file, or one the disk would
+        # not give up): its sentence, as a click save answers it.
+        logger.warning("calibration detect_views: %s", exc)
+        return jsonify({"success": False, "error": str(exc)}), 200
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
@@ -2074,7 +2098,7 @@ def _persist_generate_inputs(
 
     def _mutate(prev) -> dict:
         if _frame_inputs(prev, camera, datum_frame) != used:
-            raise RuntimeError(
+            raise ValueError(
                 f"the world-frame clicks in {model_dir / 'inputs.mat'} changed while this "
                 "model was being solved (saved from another tab or the CLI) -- nothing was "
                 "saved; re-run Generate"
@@ -2521,10 +2545,10 @@ def generate_model():
                 image_type=image_type,
             )
         )
-    except (
-        Exception
-    ) as exc:  # surface failures to the GUI (full traceback to the server log)
-        logger.exception("generate_model failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except GENERATE_REFUSALS as exc:
+        logger.warning("calibration generate_model refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
 
@@ -2544,8 +2568,10 @@ def scale_factor_generate():
     try:
         if "swap_axes" in data:
             raise ValueError(REQUEST_SWAP_AXES_REFUSED)
+        if data.get("px_per_mm") is None:
+            raise ValueError(PX_PER_MM_REQUIRED)
         px_per_mm = float(data["px_per_mm"])
-        origin_px = data["origin_px"]
+        origin_px = data.get("origin_px")
         if origin_px is None or len(origin_px) != 2:
             raise ValueError("origin_px must be [x, y] pixels — click the origin first")
         # The tab sends the pair it shows (methods.scale_factor in the settings
@@ -2627,8 +2653,10 @@ def scale_factor_generate():
             _list_figures(fig_dir) if (make_figs and image is not None) else []
         )
         return jsonify(resp)
-    except Exception as exc:
-        logger.exception("scale_factor_generate failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except GENERATE_REFUSALS as exc:
+        logger.warning("calibration scale_factor_generate refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
 
