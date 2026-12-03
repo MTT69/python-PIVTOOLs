@@ -79,6 +79,7 @@ from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
     calibrate_stepped_stereo,
+    n_fit_poses,
 )
 from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
@@ -368,6 +369,12 @@ def _summarize_sequence(entry: dict):
             detections[camera][datum_pos], size
         )
     return poses, datum_detection
+
+
+def _n_fit_views(entry: dict) -> Dict[str, int]:
+    """Per camera, the poses a generate from this sequence fits (``n_fit_poses``): the
+    entry's detections already carry the saved clicks."""
+    return {str(c): n_fit_poses(entry["detections"][c]) for c in entry["cameras"]}
 
 
 def _load_one(
@@ -952,6 +959,7 @@ def detect_sequence():
                 datum_frame_idx=datum_frame_idx,
                 poses=poses,
                 datum_detection=datum_detection,
+                n_fit_views=_n_fit_views(cache_entry),
                 image_size={str(c): list(image_size.get(c, (0, 0))) for c in cameras},
                 per_frame_status=per_frame_status,
                 detection_stamp=detection_stamp,
@@ -1293,8 +1301,9 @@ def restore_sequence():
     cache, so the GUI re-shows the detection overlay, each pose's status and the datum
     clicks on auto-load without re-detecting. Registers a fresh ``sequence_id`` (the
     cache is per-session) and
-    returns the same ``poses`` / ``datum_detection`` shape as ``detect_sequence`` plus the
-    saved per-camera clicks. Image-free: detections come straight from the sidecar.
+    returns the same ``poses`` / ``datum_detection`` / ``n_fit_views`` (per camera, the
+    poses a generate fits) shape as ``detect_sequence`` plus the saved per-camera clicks.
+    Image-free: detections come straight from the sidecar.
 
     Query: ``source_path_idx``, and ``camera_pair`` (stereo) or ``camera`` (mono).
     Returns ``{"exists": False}`` when there is no usable sidecar (the normal first-use
@@ -1331,6 +1340,7 @@ def restore_sequence():
             "datum_frame_idx": int(entry["datum_frame_idx"]),
             "poses": poses,
             "datum_detection": datum_detection,
+            "n_fit_views": _n_fit_views(entry),
             "clicks": _clicks_payload(side),
             # Echoed by inputs/save to prove the clicks belong to this detection set;
             # null for a sidecar written before stamping (inputs/save then refuses).

@@ -300,6 +300,11 @@ _DEFAULTS: Dict[str, Any] = {
             # and generate skips the proof figure. A form knob, never read by
             # generate/apply (the request carries ``use_image`` explicitly).
             "use_images": True,
+            # The image directions of world +X and +Y: one of the right-handed
+            # pairs (calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS). The default frame
+            # reads like the image: +X right, +Y up.
+            "x_dir": "right",
+            "y_dir": "up",
         },
     },
 }

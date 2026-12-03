@@ -1318,10 +1318,6 @@ class VectorMerger:
                 }
             )
 
-        # Create output directory
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        logger.debug(f"Output directory: {self.output_dir}")
-
         # Limit workers
         max_workers = get_max_workers(num_files_to_process)
 
@@ -1364,6 +1360,22 @@ class VectorMerger:
                 "success": False,
                 "error": f"Need at least 2 cameras with data, only found {len(camera_paths)}",
             }
+
+        # Camera 1 (the lowest-numbered camera) decides the merged grid's layout
+        # (merge_n_camera_fields). A frame its grid cannot lay out is refused here,
+        # before any output is written: inside a worker it would only count as failed
+        # frames.
+        first = camera_paths[min(camera_paths)]
+        try:
+            for cx, cy in zip(first["coords_x"], first["coords_y"], strict=True):
+                if np.ndim(cx) == 1:
+                    cx, cy = np.meshgrid(cx, cy)
+                image_axis_directions(cx, cy)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        logger.debug(f"Output directory: {self.output_dir}")
 
         # Prepare arguments for all frames (or single file for ensemble)
         frame_indices = (

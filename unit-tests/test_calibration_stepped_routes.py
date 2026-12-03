@@ -994,6 +994,29 @@ def test_generate_after_reload_from_sidecar(client):
     assert again["num_pairs_used"] == len(FRAMES)
 
 
+def test_the_fitted_pose_count_is_answered_before_generate(client):
+    """Detect and restore answer, per camera, the poses a generate fits (the ok poses,
+    datum included): the count the few-view k2 rule reads. The generate then fits
+    exactly that many."""
+    client.unlabelled.add((2, 1))
+    sid, done = _detect(client, [1, 2])
+    assert done["n_fit_views"] == {"1": len(FRAMES), "2": len(FRAMES) - 1}
+
+    sv._sequence_cache.clear()
+    body = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+    ).get_json()
+    assert body["n_fit_views"] == done["n_fit_views"]
+
+    fitted = _generated(client, body["sequence_id"], True, no_figures=True)
+    assert fitted["status"] == "completed", fitted
+    assert {
+        "1": len(fitted["per_view_rms1"]),
+        "2": len(fitted["per_view_rms2"]),
+    } == body["n_fit_views"]
+
+
 def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):
     """Detections read with 1-based numbering came from different files than a 0-based
     read would: after the flip the saved sequence is reported stale, never restored."""

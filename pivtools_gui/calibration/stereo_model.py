@@ -57,7 +57,7 @@ from .camera_model import (
 )
 from .click_records import check_stereo_labelling
 from .detection.base import BoardDetector, DetectionResult
-from .pipeline import Calibrator, not_detected, view_diagnostics_summary
+from .pipeline import Calibrator, fit_views, not_detected, view_diagnostics_summary
 from .record import StereoRecord, WorldFrame
 from .world_frame import BoardParams, frame_axes_world, world_points
 
@@ -332,7 +332,7 @@ class StereoCalibrator:
         # Camera 2: independent intrinsics. Its datum pose is NOT solved here — for a flat
         # same-side pair the cross-camera pose comes from cv2.stereoCalibrate over all
         # shared views, then cam2's world pose is composed onto cam1's anchor.
-        used2 = [(i, d) for i, d in enumerate(det2) if d.success]
+        used2 = fit_views(det2)
         objs2 = [d.board_local_points for _, d in used2]
         imgs2 = [d.image_points for _, d in used2]
         h, w = np.asarray(images2[datum_index]).shape[:2]

@@ -12,10 +12,15 @@ image-down.
 
 from __future__ import annotations
 
+import re
+import types
+
 import numpy as np
 import pytest
+from fixtures.vector_sets import GridSpec, write_stereo_vector_sets
 
 from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
+from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.apply import calibrate_coordinates
 from pivtools_gui.calibration.camera_model import CameraModel
 from pivtools_gui.calibration.stereo_model import regular_world_grid
@@ -155,3 +160,100 @@ def test_merger_grid_matches_stereo_layout(facing):
     np.testing.assert_allclose(X[0, :], gX[0, :], atol=1e-6 * scale)
     np.testing.assert_allclose(ux[0, 0], _field(gX[0, 0], gY[0, 0]), atol=1e-6)
     np.testing.assert_allclose(ux[-1, -1], _field(gX[-1, -1], gY[-1, -1]), atol=1e-6)
+
+
+# ---------------------------------------------------------------------------
+# A frame turned a quarter turn in camera 1's image is refused by name
+# ---------------------------------------------------------------------------
+
+# +X image-down, +Y image-right, +Z toward the camera: a proper rotation whose x runs
+# along camera 1's vertical, so no row and column order reads like the image.
+QUARTER = np.array([[0.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 0.0, -1.0]])
+X_VERTICAL = (
+    r"world \+X runs along camera 1's vertical; click the frame with \+X along the "
+    r"image's horizontal"
+)
+STEPS = (
+    r"x [-+0-9.e]+ along columns, [-+0-9.e]+ down rows; "
+    r"y [-+0-9.e]+ along columns, [-+0-9.e]+ down rows"
+)
+
+
+def test_a_quarter_turned_frame_is_refused_naming_the_axis_and_both_steps():
+    m1, _ = _stereo_pair(QUARTER)
+    world = calibrate_coordinates(m1, _piv_coords())
+    with pytest.raises(ValueError, match=X_VERTICAL) as info:
+        image_axis_directions(world[..., 0], world[..., 1])
+    assert re.search(STEPS, str(info.value)), str(info.value)
+
+
+def test_an_exact_quarter_turn_is_refused_as_one_not_as_a_grid_without_direction():
+    """x changes only down the rows: its step along the columns is exactly zero, and the
+    refusal names the turn, not a missing direction."""
+    rows, cols = np.mgrid[0:3, 0:4].astype(float)
+    with pytest.raises(ValueError, match=X_VERTICAL):
+        image_axis_directions(rows, cols)
+
+
+def test_y_running_closer_to_the_horizontal_is_refused_naming_y():
+    rows, cols = np.mgrid[0:3, 0:4].astype(float)
+    with pytest.raises(ValueError, match=r"world \+Y runs along camera 1's horizontal"):
+        image_axis_directions(cols, 2.0 * cols + 0.1 * rows)
+
+
+def test_a_quarter_turned_stereo_run_writes_nothing(tmp_path):
+    m1, m2 = _stereo_pair(QUARTER)
+    cam1, cam2 = tmp_path / "cam1", tmp_path / "cam2"
+    write_stereo_vector_sets(
+        cam1,
+        cam2,
+        n_frames=2,
+        grid=GridSpec(origin_px=(300.0, 200.0), extent_px=(1000.0, 800.0)),
+    )
+    out = tmp_path / "out"
+    with pytest.raises(ValueError, match=X_VERTICAL):
+        runio.reconstruct_stereo_run(
+            types.SimpleNamespace(model1=m1, model2=m2),
+            cam1,
+            cam2,
+            out,
+            dt=1.0,
+            vector_glob="*.mat",
+        )
+    assert not out.exists()
+
+
+def test_a_quarter_turned_merge_writes_nothing(tmp_path, monkeypatch):
+    """The merger reads camera 1's grid before any frame is merged or written."""
+    import pivtools_gui.vector_merging.vector_merger as VM
+
+    m1, _ = _stereo_pair(QUARTER)
+    world = calibrate_coordinates(m1, _piv_coords())
+    merger = object.__new__(VM.VectorMerger)
+    merger.base_dir = tmp_path
+    merger.cameras = [1, 2]
+    merger.type_name = "instantaneous"
+    merger.endpoint = ""
+    merger.num_frame_pairs = 2
+    merger.vector_format = "%05d.mat"
+    merger.output_dir = tmp_path / "merged"
+    for cam in (1, 2):
+        (tmp_path / f"cam{cam}").mkdir()
+    monkeypatch.setattr(merger, "find_valid_runs", lambda: ([1], 1))
+    monkeypatch.setattr(
+        VM, "get_data_paths", lambda **kw: {"data_dir": tmp_path / f"cam{kw['cam']}"}
+    )
+    monkeypatch.setattr(
+        VM,
+        "load_coords_from_directory",
+        lambda d, runs: ([world[..., 0]], [world[..., 1]]),
+    )
+
+    def _no_pool(*args, **kwargs):
+        raise AssertionError("no frame may be merged once camera 1's grid is refused")
+
+    monkeypatch.setattr(VM, "ProcessPoolExecutor", _no_pool)
+    result = merger.merge_all_frames()
+    assert result["success"] is False
+    assert re.search(X_VERTICAL, result["error"]), result["error"]
+    assert not merger.output_dir.exists()

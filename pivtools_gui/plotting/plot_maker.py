@@ -119,6 +119,16 @@ def make_scalar_settings(
     )
 
 
+def _in_data_order(lim, first: float, last: float) -> tuple[float, float]:
+    """A user window ``lim`` (either order) set to run from ``first`` to ``last``'s side.
+
+    The window chooses what is shown, never which way an axis runs: the data's own order
+    decides that, so a window cannot mirror the field.
+    """
+    lo, hi = sorted(float(v) for v in lim)
+    return (hi, lo) if first > last else (lo, hi)
+
+
 # Function to plot a scalar field with masking and customizable settings
 def plot_scalar_field(variable, mask, settings):  # efe
     # Extract plot settings
@@ -237,10 +247,11 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Matplotlib's contourf doesn't update ax.dataLim, so autoscaling fails
     # and matplotlib falls back to default limits. This is essential for
     # stereo data where coordinates are in world space (mm).
-    ax.set_xlim(np.nanmin(X), np.nanmax(X))
-    # Orient the y-axis to the data's own row order: array row 0 at the TOP, last row at the
-    # bottom. The stored coordinates decide the labels (uncalibrated y-down -> 0 at top;
-    # calibrated y-up -> 0 at bottom). No detection, no per-source branch — just plot as given.
+    # Lay the field out like the array, which is camera 1's image order: column 0 at the
+    # LEFT, row 0 at the TOP. Each axis runs the way the stored coordinates run along it
+    # (a +Y image-down frame has +X image-left, so x falls left to right), so the plot
+    # keeps the frame's handedness. No detection, no per-source branch.
+    ax.set_xlim(float(X[0, 0]), float(X[0, -1]))
     ax.set_ylim(float(Y[-1, 0]), float(Y[0, 0]))
 
     sm = ScalarMappable(norm=norm, cmap=cmap)
@@ -278,10 +289,10 @@ def plot_scalar_field(variable, mask, settings):  # efe
     ax.set_xlabel(xl + (f" ({xu})" if xu else ""))
     ax.set_ylabel(yl + (f" ({yu})" if yu else ""))
 
-    # Apply axis limits if explicitly set by user
+    # A user window, in the data's order (column 0 left, row 0 on top).
     if settings.xlim is not None:
-        ax.set_xlim(settings.xlim)
+        ax.set_xlim(_in_data_order(settings.xlim, X[0, 0], X[0, -1]))
     if settings.ylim is not None:
-        ax.set_ylim(settings.ylim)
+        ax.set_ylim(_in_data_order(settings.ylim, Y[-1, 0], Y[0, 0]))
 
     return fig, ax, im

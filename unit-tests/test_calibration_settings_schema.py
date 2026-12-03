@@ -25,6 +25,7 @@ import yaml
 
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config_schema import ConfigRefused
+from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
 
 
 def _source(tmp_path: Path) -> Path:
@@ -1378,3 +1379,51 @@ def test_the_fit_knobs_are_read_from_the_fit_block():
         "few_view_fix_k2": True,
         "use_release_object": True,
     }
+
+
+# ---------------------------------------------------------------------------
+# The scale-factor axis pair: templated, and one of the four right-handed pairs
+# ---------------------------------------------------------------------------
+
+
+def test_the_scale_factor_axes_are_templated_as_right_and_up():
+    block = cs.default_settings()["methods"]["scale_factor"]
+    assert (block["x_dir"], block["y_dir"]) == ("right", "up")
+
+
+@pytest.mark.parametrize("pair", SCALE_FACTOR_AXIS_PAIRS)
+def test_every_right_handed_scale_factor_pair_is_accepted(tmp_path, pair):
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["scale_factor"].update(x_dir=pair[0], y_dir=pair[1])
+    _write(src, doc)
+    loaded = cs.load_settings(src)
+    assert (
+        loaded["methods"]["scale_factor"]["x_dir"],
+        loaded["methods"]["scale_factor"]["y_dir"],
+    ) == pair
+
+
+@pytest.mark.parametrize(
+    "x_dir, y_dir, path",
+    [
+        ("left", "up", "methods.scale_factor"),  # mirrored
+        ("right", "left", "methods.scale_factor"),  # one image axis
+        ("across", "up", "methods.scale_factor.x_dir"),  # not a direction
+    ],
+)
+def test_a_scale_factor_pair_that_is_not_right_handed_is_refused(
+    tmp_path, x_dir, y_dir, path
+):
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["scale_factor"].update(x_dir=x_dir, y_dir=y_dir)
+    _write(src, doc)
+    assert path in _paths(_refusal(src))
+
+
+def test_the_scale_factor_model_knows_every_direction_the_schema_allows():
+    from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_DIRECTIONS
+    from pivtools_gui.calibration.camera_model import IMAGE_DIRECTIONS
+
+    assert tuple(IMAGE_DIRECTIONS) == SCALE_FACTOR_DIRECTIONS

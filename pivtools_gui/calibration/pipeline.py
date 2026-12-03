@@ -83,6 +83,16 @@ def view_outcomes(view_diagnostics: Dict[str, Any]) -> List[Tuple[str, str]]:
     return [(status, reason) for status, reason in outcomes]
 
 
+def fit_views(
+    detections: Sequence[DetectionResult],
+) -> List[Tuple[int, DetectionResult]]:
+    """The views a flat-board fit uses, each with its index: every view whose board was
+    labelled (status ok, stored clicks already applied). A refused view, or one still
+    waiting for clicks, is left out. The few-view k2 rule (``fix_k2_applies``) counts
+    these, and the detection routes answer their count as ``n_fit_views``."""
+    return [(i, d) for i, d in enumerate(detections) if d.success]
+
+
 def not_detected(what: str, det: DetectionResult) -> str:
     """Why a view the solve needs cannot be used: ``<what> was not detected (<status>: <reason>)``."""
     return f"{what} was not detected ({det.status}: {det.reason})"
@@ -196,11 +206,10 @@ class Calibrator:
             )
 
         # Pinhole: bundled intrinsics across all successful views, then datum pose.
-        used = [(i, d) for i, d in enumerate(detections) if d.success]
-        if len(used) < 3:
-            raise RuntimeError(
-                f"need >=3 successful views for intrinsics, got {len(used)}"
-            )
+        # Any number from one (the datum view is always among them): fewer views
+        # constrain the model less, which is the user's call, and below FEW_VIEW_LIMIT
+        # the stored fit.fix_k2 pins k2.
+        used = fit_views(detections)
 
         objs = [d.board_local_points for _, d in used]
         imgs = [d.image_points for _, d in used]
@@ -277,7 +286,7 @@ def build_scale_factor_record(
     """Build a scale-factor mono record directly from UI/CLI params (no detection).
 
     The user picks the origin pixel and the +X / +Y image directions, one of the four
-    right-handed pairs (``camera_model.SCALE_FACTOR_PAIRS``); a mirrored pair raises
+    right-handed pairs (``calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS``); a mirrored pair raises
     ``ValueError``. ``px_per_mm`` and ``dt`` are stamped into ``board_meta`` for
     provenance (``mm_per_pixel = 1/px_per_mm`` is what the model carries; ``dt`` is
     consumed at apply time like every other method). ``frame_idx`` (1-based), when

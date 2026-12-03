@@ -49,6 +49,7 @@ from pivtools_core.config import get_config
 from pivtools_core.config_schema.calibration_sidecar import (
     INTERPOLATORS,
     PLANAR_MODEL_TYPES,
+    SCALE_FACTOR_AXIS_PAIRS,
 )
 from pivtools_core.config_schema.spec import (
     SCALE_FACTOR_CALIBRATION_METHOD,
@@ -79,7 +80,6 @@ from pivtools_gui.calibration.board_setup import (
     spacing_mm,
 )
 from pivtools_gui.calibration.camera_model import (
-    SCALE_FACTOR_PAIRS,
     CameraModel,
     DistortionModel,
     Polynomial3DModel,
@@ -87,7 +87,10 @@ from pivtools_gui.calibration.camera_model import (
     ScaleFactorModel,
 )
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
+from pivtools_gui.calibration.detection.charuco import (
+    GUI_ARUCO_DICTS,
+    CharucoBoardDetector,
+)
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
@@ -116,7 +119,11 @@ from pivtools_gui.calibration.joint_driver import (
     run_joint_from_spec,
     view_outcome_text,
 )
-from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
+from pivtools_gui.calibration.pipeline import (
+    Calibrator,
+    build_scale_factor_record,
+    fit_views,
+)
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
     gate_settings,
@@ -304,7 +311,7 @@ REQUEST_BOARD_PARAMS_REFUSED = (
 REQUEST_SWAP_AXES_REFUSED = (
     "the request carries swap_axes, and a scale-factor frame is set by its x_dir and "
     "y_dir only: send one of the right-handed pairs "
-    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
+    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
 )
 
 
@@ -599,12 +606,22 @@ def get_calibration_defaults():
     one is chosen); ``board_templates`` the custom board blocks by kind, their
     dimensions null for the user to fill; ``presets`` the shipped board presets
     (id, name, kind) each with the ``board`` block that selects it, its geometry
-    copied whole. Gated like every calibration route that is not a job poll.
+    copied whole. The constants the tab's controls need, so the GUI keeps no copy:
+    ``few_view_limit`` (a pinhole fit of fewer views pins k2 when ``fit.fix_k2`` is
+    set, ``cs.FEW_VIEW_LIMIT``), ``aruco_dicts`` (the ChArUco dictionaries the board
+    form offers) and ``scale_factor_axis_pairs`` (the right-handed ``x_dir``/``y_dir``
+    pairs a scale factor accepts). Gated like every calibration route that is not a
+    job poll.
     """
     return jsonify(
         {
             "settings": cs.default_settings(),
             "board_templates": cs.board_templates(),
+            "few_view_limit": cs.FEW_VIEW_LIMIT,
+            "aruco_dicts": list(GUI_ARUCO_DICTS),
+            "scale_factor_axis_pairs": [
+                {"x_dir": x, "y_dir": y} for x, y in SCALE_FACTOR_AXIS_PAIRS
+            ],
             "presets": [
                 {**entry, "board": boards.preset_board(entry["id"])}
                 for entry in boards.list_presets()
@@ -1309,7 +1326,9 @@ def detect_views():
     dropped by the solve, not an error). Each view that needs clicks and has a click
     record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
     whose stored click now lands on another dot is refused, naming the click. The stored
-    clicks themselves are left untouched. A sidecar made by an older PIVTOOLs or damaged
+    clicks themselves are left untouched. Each camera's ``n_fit_views`` is how many views a
+    generate from these detections fits (``pipeline.fit_views``), the count the few-view
+    k2 rule reads. A sidecar made by an older PIVTOOLs or damaged
     is detected past without its clicks (``clicks_ignored`` says why, else None) and
     replaced by the new detections.
 
@@ -1402,6 +1421,9 @@ def detect_views():
         by_camera[str(camera)] = {
             "frames": frames,
             "n_detected": sum(1 for det in dets if det.success),
+            # The views a generate from these detections fits (stored clicks
+            # applied): what the few-view k2 rule counts.
+            "n_fit_views": len(fit_views(dets)),
             "width": width,
             "height": height,
         }
@@ -1590,6 +1612,9 @@ def restore_detections():
         by_camera[str(camera)] = {
             "frames": frames,
             "n_detected": sum(1 for det in dets if det.success),
+            # The views a generate from these detections fits (stored clicks
+            # applied): what the few-view k2 rule counts.
+            "n_fit_views": len(fit_views(dets)),
             "width": int(width),
             "height": int(height),
         }
@@ -2371,8 +2396,16 @@ def scale_factor_generate():
         origin_px = data["origin_px"]
         if origin_px is None or len(origin_px) != 2:
             raise ValueError("origin_px must be [x, y] pixels — click the origin first")
-        x_dir = str(data.get("x_dir", "right"))
-        y_dir = str(data.get("y_dir", "up"))
+        # The tab sends the pair it shows (methods.scale_factor in the settings
+        # template seeds it); the route keeps no default of its own.
+        for key in ("x_dir", "y_dir"):
+            if data.get(key) is None:
+                raise ValueError(
+                    f"{key} is required: send the +X and +Y image directions, one of "
+                    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
+                )
+        x_dir = str(data["x_dir"])
+        y_dir = str(data["y_dir"])
         frame_idx = int(data.get("frame_idx", 1))
         origin_mm_raw = data.get("origin_mm")
         if origin_mm_raw is not None and len(origin_mm_raw) != 2:

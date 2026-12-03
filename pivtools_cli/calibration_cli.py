@@ -55,7 +55,12 @@ import numpy as np
 
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
-from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS, PIV_TYPES
+from pivtools_core.config_schema.calibration_sidecar import (
+    INTERPOLATORS,
+    PIV_TYPES,
+    SCALE_FACTOR_AXIS_PAIRS,
+    SCALE_FACTOR_DIRECTIONS,
+)
 from pivtools_core.config_schema.spec import (
     CALIBRATION_ACTIVE_METHODS,
     STEREO_CALIBRATION_METHOD,
@@ -77,11 +82,7 @@ from pivtools_gui.calibration.board_setup import (
     build_detector,
     spacing_mm,
 )
-from pivtools_gui.calibration.camera_model import (
-    IMAGE_DIRECTIONS,
-    SCALE_FACTOR_PAIRS,
-    DistortionModel,
-)
+from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.global_grid import (
     Anchor,
@@ -1914,18 +1915,19 @@ def register_calibration_subparsers(subparsers):
         metavar=("X", "Y"),
         help="world (X, Y) mm assigned to the origin pixel (default 0 0)",
     )
+    scale_factor_axes = cs.default_settings()["methods"]["scale_factor"]
     p.add_argument(
         "--x-dir",
-        default="right",
-        choices=sorted(IMAGE_DIRECTIONS),
-        help="+X image direction",
+        default=scale_factor_axes["x_dir"],
+        choices=sorted(SCALE_FACTOR_DIRECTIONS),
+        help="+X image direction (default: the settings template's)",
     )
     p.add_argument(
         "--y-dir",
-        default="up",
-        choices=sorted(IMAGE_DIRECTIONS),
+        default=scale_factor_axes["y_dir"],
+        choices=sorted(SCALE_FACTOR_DIRECTIONS),
         help="+Y image direction; with --x-dir one of the right-handed pairs "
-        + ", ".join(f"{x}/{y}" for x, y in SCALE_FACTOR_PAIRS)
+        + ", ".join(f"{x}/{y}" for x, y in SCALE_FACTOR_AXIS_PAIRS)
         + " (the others are mirrored and refused)",
     )
     p.add_argument("--no-figures", action="store_true", help="skip the proof figure")

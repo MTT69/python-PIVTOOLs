@@ -27,6 +27,8 @@ from typing import List, Sequence, Tuple
 import cv2
 import numpy as np
 
+from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
+
 # OpenCV LM termination: match the existing stereo calibration code.
 CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 1000, 1e-5)
 
@@ -304,22 +306,14 @@ class Polynomial3DModel:
         return np.column_stack([x, y, z])
 
 
-# Image-down unit vector of each direction a scale-factor axis can point on the image.
+# Image-down unit vector of each direction a scale-factor axis can point on the image
+# (the directions and their right-handed pairs are the settings schema's).
 IMAGE_DIRECTIONS = {
     "right": (1.0, 0.0),
     "left": (-1.0, 0.0),
     "up": (0.0, -1.0),
     "down": (0.0, 1.0),
 }
-# The (+X, +Y) direction pairs that make a right-handed frame with +Z toward the camera:
-# +Y a quarter turn counter-clockwise from +X on the screen. The other four perpendicular
-# pairs are mirrored and refused.
-SCALE_FACTOR_PAIRS = (
-    ("right", "up"),
-    ("left", "down"),
-    ("up", "left"),
-    ("down", "right"),
-)
 
 
 def scale_factor_axes(x_dir: str, y_dir: str) -> Tuple[np.ndarray, np.ndarray]:
@@ -340,11 +334,11 @@ def scale_factor_axes(x_dir: str, y_dir: str) -> Tuple[np.ndarray, np.ndarray]:
             f"+X {x_dir} and +Y {y_dir} lie along one image axis; +Y must be "
             "perpendicular to +X"
         )
-    if (x_dir, y_dir) not in SCALE_FACTOR_PAIRS:
+    if (x_dir, y_dir) not in SCALE_FACTOR_AXIS_PAIRS:
         raise ValueError(
             f"+X {x_dir} with +Y {y_dir} is a mirrored frame (+X x +Y points away from "
             f"the camera); the right-handed pairs are "
-            + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
+            + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
         )
     return ex, ey
 
@@ -354,7 +348,7 @@ class ScaleFactorModel:
     """A uniform pixel->world scale (the simplest planar map, no board, no fit).
 
     The world point of an image-down pixel is a single scale about a picked origin,
-    along the +X and +Y image directions the user chose (one of ``SCALE_FACTOR_PAIRS``):
+    along the +X and +Y image directions the user chose (one of ``SCALE_FACTOR_AXIS_PAIRS``):
 
         d = px - origin_px,  X = (d . e_x) * mm_per_pixel,  Y = (d . e_y) * mm_per_pixel
 

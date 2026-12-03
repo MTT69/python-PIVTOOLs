@@ -69,6 +69,50 @@ def _nan_safe(v):
 # =============================================================================
 
 
+def cursor_target(
+    cx: np.ndarray,
+    cy: np.ndarray,
+    x_percent: float,
+    y_percent: float,
+    xlim: Optional[Tuple[float, float]],
+    ylim: Optional[Tuple[float, float]],
+) -> Tuple[float, float]:
+    """The data (x, y) under a cursor ``x_percent`` of the axes from the left and
+    ``y_percent`` from the top.
+
+    The plot lays the field out like the array (``plot_maker.plot_scalar_field``): column
+    0 at the left and row 0 at the top, each axis running the way the coordinates run
+    along it. So the left edge is the column-0 end of the visible x range and the top edge
+    the row-0 end of the visible y range. ``xlim``/``ylim`` are the rendered limits in
+    either order (the GUI sends them low-to-high), or None for the full extent.
+    """
+    cx = np.asarray(cx, dtype=float)
+    cy = np.asarray(cy, dtype=float)
+    x_lo, x_hi = (
+        sorted(float(v) for v in xlim)
+        if xlim is not None
+        else (float(np.nanmin(cx)), float(np.nanmax(cx)))
+    )
+    y_lo, y_hi = (
+        sorted(float(v) for v in ylim)
+        if ylim is not None
+        else (float(np.nanmin(cy)), float(np.nanmax(cy)))
+    )
+    left, right = (x_hi, x_lo) if cx[0, 0] > cx[0, -1] else (x_lo, x_hi)
+    top, bottom = (y_hi, y_lo) if cy[0, 0] > cy[-1, 0] else (y_lo, y_hi)
+    return left + x_percent * (right - left), top + y_percent * (bottom - top)
+
+
+def index_cursor_coords(
+    x: np.ndarray, y: np.ndarray, xp: float, yp: float
+) -> Tuple[float, float]:
+    """The (x, y) at fraction ``xp`` from the left and ``yp`` from the top of an index
+    plot: the left edge is column 0's x and the top edge row 0's y, as plotted."""
+    x0, x1 = float(x[0, 0]), float(x[0, -1])
+    y0, y1 = float(y[0, 0]), float(y[-1, 0])
+    return x0 + xp * (x1 - x0), y0 + yp * (y1 - y0)
+
+
 @vector_plot_bp.route("/plot_vector", methods=["GET"])
 def plot_vector():
     """Plot vector data from various sources.
@@ -1346,29 +1390,9 @@ def get_vector_at_position():
         ylim = params.get("ylim")
 
         if physical_coord_used and cx_arr is not None and cy_arr is not None:
-            full_x_min, full_x_max = float(np.nanmin(cx_arr)), float(np.nanmax(cx_arr))
-            full_y_min, full_y_max = float(np.nanmin(cy_arr)), float(np.nanmax(cy_arr))
-
-            # Normalize limits to ensure vis_min < vis_max regardless of axis orientation
-            if xlim is not None:
-                vis_x_min = min(xlim[0], xlim[1])
-                vis_x_max = max(xlim[0], xlim[1])
-            else:
-                vis_x_min, vis_x_max = full_x_min, full_x_max
-
-            if ylim is not None:
-                vis_y_min = min(ylim[0], ylim[1])
-                vis_y_max = max(ylim[0], ylim[1])
-            else:
-                vis_y_min, vis_y_max = full_y_min, full_y_max
-
-            target_x = vis_x_min + x_percent * (vis_x_max - vis_x_min)
-            # Top of the plot is array row 0 (data as given): if y increases down the rows,
-            # the top is the smallest y; otherwise it is the largest.
-            if float(cy_arr[-1, 0]) > float(cy_arr[0, 0]):
-                target_y = vis_y_min + y_percent * (vis_y_max - vis_y_min)
-            else:
-                target_y = vis_y_max - y_percent * (vis_y_max - vis_y_min)
+            target_x, target_y = cursor_target(
+                cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
+            )
 
             dist = np.sqrt((cx_arr - target_x) ** 2 + (cy_arr - target_y) ** 2)
             min_idx = np.unravel_index(np.nanargmin(dist), dist.shape)
@@ -1383,17 +1407,10 @@ def get_vector_at_position():
 
             x_coords = np.asarray(getattr(pr, "x", None))
             y_coords = np.asarray(getattr(pr, "y", None))
-            if x_coords is not None and x_coords.shape == var_arr.shape:
-                x_min, x_max = float(np.nanmin(x_coords)), float(np.nanmax(x_coords))
-                coord_x = x_min + xp * (x_max - x_min)
+            if x_coords.shape == var_arr.shape and y_coords.shape == var_arr.shape:
+                coord_x, coord_y = index_cursor_coords(x_coords, y_coords, xp, yp)
             else:
-                coord_x = float(j)
-            if y_coords is not None and y_coords.shape == var_arr.shape:
-                # top of the plot is array row 0 (data as given)
-                y_top, y_bot = float(y_coords[0, 0]), float(y_coords[-1, 0])
-                coord_y = y_top + yp * (y_bot - y_top)
-            else:
-                coord_y = float(i)
+                coord_x, coord_y = float(j), float(i)
 
         ux_arr = np.asarray(getattr(pr, "ux", None))
         uy_arr = np.asarray(getattr(pr, "uy", None))
@@ -1482,29 +1499,9 @@ def get_stats_value_at_position():
         ylim = params.get("ylim")
 
         if physical_coord_used and cx_arr is not None and cy_arr is not None:
-            full_x_min, full_x_max = float(np.nanmin(cx_arr)), float(np.nanmax(cx_arr))
-            full_y_min, full_y_max = float(np.nanmin(cy_arr)), float(np.nanmax(cy_arr))
-
-            # Normalize limits to ensure vis_min < vis_max regardless of axis orientation
-            if xlim is not None:
-                vis_x_min = min(xlim[0], xlim[1])
-                vis_x_max = max(xlim[0], xlim[1])
-            else:
-                vis_x_min, vis_x_max = full_x_min, full_x_max
-
-            if ylim is not None:
-                vis_y_min = min(ylim[0], ylim[1])
-                vis_y_max = max(ylim[0], ylim[1])
-            else:
-                vis_y_min, vis_y_max = full_y_min, full_y_max
-
-            target_x = vis_x_min + x_percent * (vis_x_max - vis_x_min)
-            # Top of the plot is array row 0 (data as given): if y increases down the rows,
-            # the top is the smallest y; otherwise it is the largest.
-            if float(cy_arr[-1, 0]) > float(cy_arr[0, 0]):
-                target_y = vis_y_min + y_percent * (vis_y_max - vis_y_min)
-            else:
-                target_y = vis_y_max - y_percent * (vis_y_max - vis_y_min)
+            target_x, target_y = cursor_target(
+                cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
+            )
 
             dist = np.sqrt((cx_arr - target_x) ** 2 + (cy_arr - target_y) ** 2)
             min_idx = np.unravel_index(np.nanargmin(dist), dist.shape)
@@ -1519,17 +1516,10 @@ def get_stats_value_at_position():
 
             x_arr = np.asarray(getattr(pr, "x", None))
             y_arr = np.asarray(getattr(pr, "y", None))
-            if x_arr is not None and x_arr.shape == var_arr.shape:
-                x_min, x_max = float(np.nanmin(x_arr)), float(np.nanmax(x_arr))
-                coord_x = x_min + xp * (x_max - x_min)
+            if x_arr.shape == var_arr.shape and y_arr.shape == var_arr.shape:
+                coord_x, coord_y = index_cursor_coords(x_arr, y_arr, xp, yp)
             else:
-                coord_x = float(j)
-            if y_arr is not None and y_arr.shape == var_arr.shape:
-                # top of the plot is array row 0 (data as given)
-                y_top, y_bot = float(y_arr[0, 0]), float(y_arr[-1, 0])
-                coord_y = y_top + yp * (y_bot - y_top)
-            else:
-                coord_y = float(i)
+                coord_x, coord_y = float(j), float(i)
 
         ux_arr = np.asarray(getattr(pr, "ux", None))
         uy_arr = np.asarray(getattr(pr, "uy", None))

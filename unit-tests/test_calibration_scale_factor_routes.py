@@ -61,6 +61,8 @@ _GENERATE_BODY = {
     "camera": 1,
     "px_per_mm": 4.0,
     "origin_px": [30.0, 40.0],
+    "x_dir": "right",
+    "y_dir": "up",
     "dt": 0.5,
 }
 
@@ -246,6 +248,19 @@ def test_generate_route_refuses_a_mirrored_direction_pair(env):
     ).get_json()
     assert data["success"] is False
     assert "mirrored" in data["error"]
+    assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()
+
+
+@pytest.mark.parametrize("key", ["x_dir", "y_dir"])
+def test_generate_route_refuses_a_request_without_an_axis_direction(env, key):
+    """The GUI sends both directions; the route has no default of its own."""
+    client, base = env
+    body = {k: v for k, v in _GENERATE_BODY.items() if k != key}
+    data = client.post(
+        "/calibration/scale_factor/generate", json={**body, "use_image": False}
+    ).get_json()
+    assert data["success"] is False
+    assert key in data["error"]
     assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()
 
 

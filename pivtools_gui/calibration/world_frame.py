@@ -584,7 +584,7 @@ def scale_factor_frame(
 ) -> WorldFrame:
     """The world frame of a scale-factor calibration: +X and +Y along picked image directions.
 
-    Only the four right-handed pairs (``camera_model.SCALE_FACTOR_PAIRS``) are allowed;
+    Only the four right-handed pairs (``calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS``) are allowed;
     any other pair raises ``FrameError`` (refused) naming why. The arrows are the picked
     origin and one pixel along each of +X and +Y.
     """

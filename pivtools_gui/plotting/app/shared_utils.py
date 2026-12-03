@@ -422,13 +422,8 @@ def create_and_return_plot(
         )
 
     # Full plot with decorations
+    # plot_scalar_field applies settings.xlim/ylim itself, in the data's order.
     fig, ax, cf = plot_scalar_field(var_arr, mask_arr, settings)
-
-    # Apply axis limits if set
-    if hasattr(settings, "xlim") and settings.xlim is not None:
-        ax.set_xlim(settings.xlim)
-    if hasattr(settings, "ylim") and settings.ylim is not None:
-        ax.set_ylim(settings.ylim)
 
     # Capture visible axis limits for cursor position mapping
     # Use matplotlib's actual axis limits which reflect user-set xlim/ylim or auto-scaling
