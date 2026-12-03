@@ -94,8 +94,10 @@ def test_generate_no_image_needs_no_existing_model(env, monkeypatch):
     assert m["dt"] == pytest.approx(0.5)
 
 
-def test_load_model_without_stamped_dt_reports_none(env):
-    """A record with no dt in board_meta shows dt None — never a fabricated 1.0."""
+def test_load_model_without_stamped_dt_is_refused_as_older(env):
+    """Every scale factor written now stamps its dt; a record without one was made by an
+    older PIVTOOLs and is refused with the regenerate sentence, never shown with a
+    null or made-up dt."""
     client, base = env
     record = build_scale_factor_record(
         camera=1,
@@ -107,14 +109,13 @@ def test_load_model_without_stamped_dt_reports_none(env):
         frame_idx=1,
     )
     del record.board_meta["dt"]
-    rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
+    path = rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
 
     m = client.get(
         "/calibration/model",
         query_string={"method": "scale_factor", "camera": 1, "source_path_idx": 0},
     ).get_json()
-    assert m["exists"] is True and m["model_type"] == "scale_factor"
-    assert m["dt"] is None
+    assert m == {"exists": False, "error": rec.DT_NOT_RECORDED.format(path=path)}
 
 
 def test_generate_no_image_overwrites_existing_model(env, monkeypatch):
@@ -479,3 +480,16 @@ def test_apply_route_rejects_zero_dt_before_job_starts(env, monkeypatch):
     ).get_json()
     assert data["success"] is False
     assert "dt" in data["error"]
+
+
+def test_generate_route_refuses_a_request_without_a_camera(env):
+    """The tab sends the camera it shows; a request naming none is refused by name,
+    never solved and saved as camera 1."""
+    client, base = env
+    body = {k: v for k, v in _GENERATE_BODY.items() if k != "camera"}
+    r = client.post(
+        "/calibration/scale_factor/generate", json={**body, "use_image": False}
+    )
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": V.CAMERA_REQUIRED}
+    assert not rec.mono_model_dir_for_source(base, 1, "scale_factor").exists()

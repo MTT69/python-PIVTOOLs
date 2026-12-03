@@ -401,6 +401,24 @@ def _refused(board: Mapping[str, Any], reason: str) -> DetectionResult:
     )
 
 
+def check_labelled_record(
+    detection: DetectionResult, record: Mapping[str, Any], board: Mapping[str, Any]
+) -> DetectionResult:
+    """A labelled view with its stored click record checked, from the two alone (no image).
+
+    The record's clicks must still snap to the dots they were saved on: the view is
+    returned as it is when they do, else refused naming the click (or the click off its
+    dot).
+    """
+    px = {role: record[role]["px"] for role in CLICK_ROLES}
+    try:
+        fresh = WF.label_clicks(detection, px, record["origin_mm"])
+    except WF.ClickOffDot as exc:
+        return _refused(board, f"the stored clicks no longer land on dots: {exc}")
+    refusal = relabel_refusal(record, fresh)
+    return detection if refusal is None else _refused(board, refusal)
+
+
 def apply_clicks(
     detections: Sequence[DetectionResult],
     frames: Sequence[int],
@@ -416,7 +434,8 @@ def apply_clicks(
     must be the stored ones: a view whose click now lands on another dot is refused, naming
     the click. A view the fiducials labelled keeps its labels (its record is the world
     frame), and its stored clicks must still snap to the dots they were saved on, or it is
-    refused the same way. Every other view is returned as it is.
+    refused the same way (:func:`check_labelled_record`). Every other view is returned as
+    it is.
     """
     out = list(detections)
     for n, frame in enumerate(frames):
@@ -424,17 +443,7 @@ def apply_clicks(
         if record is None or out[n].status not in (NEEDS_CLICKS, OK):
             continue
         if out[n].status == OK:
-            px = {role: record[role]["px"] for role in CLICK_ROLES}
-            try:
-                fresh = WF.label_clicks(out[n], px, record["origin_mm"])
-            except WF.ClickOffDot as exc:
-                out[n] = _refused(
-                    board, f"the stored clicks no longer land on dots: {exc}"
-                )
-                continue
-            refusal = relabel_refusal(record, fresh)
-            if refusal is not None:
-                out[n] = _refused(board, refusal)
+            out[n] = check_labelled_record(out[n], record, board)
             continue
         request = request_from_record(record, board)
         try:

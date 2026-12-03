@@ -87,7 +87,6 @@ from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
     calibrate_stepped_stereo,
-    n_fit_poses,
 )
 from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
@@ -211,6 +210,20 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
         return list(_require_camera_pair(data.get))
     rig = _settings(data).get("rig") or {}
     return [int(data.get("camera") or rig.get("camera") or 1)]
+
+
+def _request_cameras(data: Any) -> List[int]:
+    """The camera set a stepped request acts on, decided by its method
+    (:func:`_request_stereo`) and resolved by :func:`_resolve_cameras`: the stereo pair
+    for the stereo method, else the mono camera.
+
+    Raises:
+        StereoFlagRefused: A ``stereo`` flag disagrees with the method or is malformed.
+        ValueError: The method is missing or not a method, or the stereo method names
+            no camera pair (``camera_pair`` or the source settings' rig) or one that is
+            not two cameras.
+    """
+    return _resolve_cameras(data, _request_stereo(data))
 
 
 # A request may not choose what the source's settings.yaml decides for a stepped fit.
@@ -380,9 +393,7 @@ def _n_fit_views(
     entry: dict, clicks: Mapping[int, Mapping[int, dict]]
 ) -> Dict[str, int]:
     """Per camera, the poses a generate from this sequence fits, given the saved click
-    records ``clicks`` (camera -> frame -> record): the camera's poses labelled as the
-    generate labels them (:func:`_labelled_poses`), counted as the fit counts them
-    (``n_fit_poses``)."""
+    records ``clicks`` (camera -> frame -> record) (:func:`_n_fit_labelled`)."""
     return {
         str(c): _n_fit_labelled(
             entry,
@@ -390,7 +401,6 @@ def _n_fit_views(
             entry["detections"][c],
             clicks.get(c, {}),
             entry["params"].board,
-            entry["images"][c],
         )
         for c in entry["cameras"]
     }
@@ -402,19 +412,40 @@ def _n_fit_labelled(
     detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
     board: Mapping[str, Any],
-    images: Optional[Sequence[Optional[np.ndarray]]] = None,
 ) -> int:
     """How many of ``detections`` (one camera's poses, in ``seq``'s frame order) a
-    generate fits once its saved click ``records`` label them (:func:`_labelled_poses`).
+    generate fits, given the camera's saved click ``records``: the poses
+    :func:`_fit_selection` selects, read from the sidecar alone (no image)."""
+    frames = [int(f) for f in seq["frame_indices"]]
+    return sum(_fit_selection(detections, frames, records, board))
 
-    A clicked pose whose image cannot be read is not counted: the generate fails on it,
-    naming the image, and a count that failed instead would fail the save or restore
-    answering it."""
-    return n_fit_poses(
-        _labelled_poses(
-            seq, camera, detections, records, board, images, refuse_unreadable=True
-        )
-    )
+
+def _fit_selection(
+    detections: Sequence[DetectionResult],
+    frames: Sequence[int],
+    records: Mapping[int, dict],
+    board: Mapping[str, Any],
+) -> List[bool]:
+    """Per pose (``detections[n]`` is frame ``frames[n]``), whether a generate fits it,
+    from its stored detection and saved click record alone (no image).
+
+    A labelled (ok) pose is fitted, unless its record's clicks no longer land on the dots
+    they were saved on (``click_records.check_labelled_record``). A pose that needs clicks
+    is fitted when it has a saved record: the generate labels it from its clicks
+    (:func:`_labelled_poses`) and fails, naming the pose, when they no longer label it.
+    Any other pose is not fitted. The fitted-pose count (:func:`_n_fit_labelled`) and the
+    fit select through this, so the count is the fit's.
+    """
+    out: List[bool] = []
+    for frame, det in zip(frames, detections, strict=True):
+        record = records.get(int(frame))
+        if det.status == NEEDS_CLICKS:
+            out.append(record is not None)
+        elif det.status == OK and record is not None:
+            out.append(CR.check_labelled_record(det, record, board).status == OK)
+        else:
+            out.append(det.status == OK)
+    return out
 
 
 def _load_one(
@@ -802,7 +833,7 @@ def detect_sequence():
     """
     data = request.get_json() or {}
     try:
-        cameras = _resolve_cameras(data, _request_stereo(data))
+        cameras = _request_cameras(data)
         params = board_params(_settings(data), "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
@@ -1047,17 +1078,20 @@ def stepped_inputs():
     its descriptor + saved clicks. Lets the GUI hydrate the operator's clicks and offer
     a regenerate without re-detecting. Returns ``{"exists": False}`` when none.
 
-    Query: ``source_path_idx``, and ``camera_pair`` (stereo) or ``camera`` (mono).
+    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
+    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
     """
-    pair = request.args.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in pair.split(",")]
-    else:
-        cameras = [int(request.args.get("camera", 1))]
     try:
         source = get_config().get_calibration_source(_source_idx(request.args))
     except ValueError:
         return jsonify({"exists": False})
+    try:
+        cameras = _request_cameras(request.args)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     side = try_load_inputs(_sidecar_model_dir(source, cameras))
     if side is None or not side.detections:
         return jsonify({"exists": False})
@@ -1126,7 +1160,9 @@ def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
 def stepped_inputs_save():
     """Label poses that need clicks from the user's world-frame clicks, and store them.
 
-    Body: ``source_path_idx``, ``camera_pair`` (stereo) or ``camera`` (mono),
+    Body: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), ``camera_pair`` for the stereo
+    method (else the settings rig's) or ``camera`` (:func:`_request_cameras`),
     ``detection_stamp``, and ``clicks`` = ``{"<camera>": {"<frame>": request}}``, each
     request ``{origin: {px, level}, x_axis: {px}, y_axis: {px}, origin_mm}``
     (``click_records``: +Y up the board's front face; ``level`` 0 for the level nearer
@@ -1155,11 +1191,6 @@ def stepped_inputs_save():
     a removed input or clicks in the replaced per-camera shape are refused by name.
     """
     data = request.get_json() or {}
-    pair = data.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in (pair.split(",") if isinstance(pair, str) else pair)]
-    else:
-        cameras = [int(data.get("camera", 1))]
     if "stereo_config" in data:
         return jsonify({"saved": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
     removed = removed_input_refusal(data)
@@ -1167,6 +1198,12 @@ def stepped_inputs_save():
         return jsonify({"saved": False, "error": removed}), 400
     if _carries_old_clicks(data):
         return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
+    try:
+        cameras = _request_cameras(data)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"saved": False, "error": str(exc)}), 400
     try:
         source = get_config().get_calibration_source(_source_idx(data))
     except ValueError as exc:
@@ -1313,17 +1350,21 @@ def restore_sequence():
     cache is per-session) and
     returns the same ``poses`` / ``datum_detection`` / ``n_fit_views`` (per camera, the
     poses a generate fits) shape as ``detect_sequence`` plus the saved per-camera clicks.
-    Image-free: detections come straight from the sidecar.
+    Image-free: detections, click records and the fitted-pose count come straight from
+    the sidecar.
 
-    Query: ``source_path_idx``, and ``camera_pair`` (stereo) or ``camera`` (mono).
+    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
+    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
+    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
     Returns ``{"exists": False}`` when there is no usable sidecar (the normal first-use
     state).
     """
-    pair = request.args.get("camera_pair")
-    if pair:
-        cameras = [int(x) for x in pair.split(",")]
-    else:
-        cameras = [int(request.args.get("camera", 1))]
+    try:
+        cameras = _request_cameras(request.args)
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
         # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
@@ -1500,15 +1541,7 @@ def _fit_detections(
 ) -> List[DetectionResult]:
     """The camera's detections for the fit (:func:`_labelled_poses` of the entry's), with
     its datum view ok."""
-    dets = _labelled_poses(
-        entry,
-        camera,
-        entry["detections"][camera],
-        records,
-        entry["params"].board,
-        entry["images"][camera],
-        refuse_unreadable=False,
-    )
+    dets = _labelled_poses(entry, camera, records)
     datum = dets[entry["frame_indices"].index(entry["datum_frame_idx"])]
     if datum.status != OK:
         raise ValueError(
@@ -1517,50 +1550,62 @@ def _fit_detections(
     return dets
 
 
+# A pose counted for the fit from its saved clicks (:func:`_fit_selection`) that they no
+# longer label when the generate labels it: the generate fails naming it, rather than
+# fitting one pose fewer than the tab counted.
+CLICKED_POSE_NOT_RELABELLED = (
+    "camera {camera}: pose {frame} is counted for the fit from its saved clicks, and "
+    "they no longer label it ({reason}); click it again or clear its clicks"
+)
+
+
 def _labelled_poses(
-    seq: Mapping[str, Any],
-    camera: int,
-    detections: Sequence[DetectionResult],
-    records: Mapping[int, dict],
-    board: Mapping[str, Any],
-    images: Optional[Sequence[Optional[np.ndarray]]] = None,
-    *,
-    refuse_unreadable: bool,
+    entry: Mapping[str, Any], camera: int, records: Mapping[int, dict]
 ) -> List[DetectionResult]:
-    """One camera's poses as a generate fits them: ``detections`` (in ``seq``'s frame
-    order) with each pose that needs clicks labelled from its saved click record
-    (``click_records.apply_clicks``). Both the fit (:func:`_fit_detections`) and the
-    fitted-pose count (:func:`_n_fit_labelled`) select through this.
+    """One camera's poses as a generate fits them: the entry's detections with each pose
+    that needs clicks labelled from its saved click record (``click_records.apply_clicks``).
 
-    ``seq`` is a live sequence or the sidecar's descriptor of it (``frame_indices``,
-    ``source_idx``, ``image_format``, ``image_type``). A pose's image is the camera's
-    cached one (``images``, in frame order) or, where none is held, read from the
-    source. An image that cannot be read raises (``OSError``/``ValueError``), or with
-    ``refuse_unreadable`` refuses its pose, naming why. The detections passed are not
-    changed."""
-    frames = [int(f) for f in seq["frame_indices"]]
-
-    def _read(frame: int) -> np.ndarray:
-        img = None if images is None else images[frames.index(frame)]
-        if img is not None:
-            return img
-        return _load_one(
-            camera,
-            frame,
-            seq["source_idx"],
-            seq.get("image_format"),
-            seq.get("image_type"),
-        )
+    The poses fitted are the ones :func:`_fit_selection` selects. A selected pose its
+    clicks no longer label raises ``ValueError`` (:data:`CLICKED_POSE_NOT_RELABELLED`),
+    so the fit never has fewer poses than the count. A clicked pose's image is the
+    entry's cached one or, where none is held, read from the source; one that cannot be
+    read is such a pose, its reason naming the image. The entry is not changed."""
+    frames = [int(f) for f in entry["frame_indices"]]
+    detections = entry["detections"][camera]
+    images = entry["images"][camera]
+    board = entry["params"].board
 
     def _image(frame: int) -> np.ndarray:
-        if not refuse_unreadable:
-            return _read(frame)
+        img = images[frames.index(frame)]
+        if img is not None:
+            return img
         try:
-            return _read(frame)
+            return _load_one(
+                camera,
+                frame,
+                entry["source_idx"],
+                entry.get("image_format"),
+                entry.get("image_type"),
+            )
+        except (
+            cs.CalibrationSettingsRefused,
+            cs.CalibrationSettingsMissing,
+            cs.CalibrationSettingsError,
+        ):
+            raise  # the source's settings, not an unreadable frame
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 
-    return CR.apply_clicks(detections, frames, records, _image, board)
+    selected = _fit_selection(detections, frames, records, board)
+    labelled = CR.apply_clicks(detections, frames, records, _image, board)
+    for frame, chosen, det in zip(frames, selected, labelled, strict=True):
+        if chosen and det.status != OK:
+            raise ValueError(
+                CLICKED_POSE_NOT_RELABELLED.format(
+                    camera=camera, frame=frame, reason=det.reason
+                )
+            )
+    return labelled
 
 
 @calibration_stepped_bp.route("/calibration/stepped/generate_model", methods=["POST"])

@@ -947,6 +947,31 @@ CAMERA_PAIR_REQUIRED = (
     "sidecar for this source names rig.camera_pair"
 )
 CAMERA_PAIR_NOT_TWO = "camera_pair must name two cameras, got {pair!r}"
+# A mono request that detects, solves or saves names its camera: the tab sends the one it
+# shows, and a default would act on a camera the user never chose.
+CAMERA_REQUIRED = "camera is required: the request names no camera"
+CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
+
+
+def _require_camera(get: Callable[[str], Any]) -> int:
+    """The camera a mono request names (``camera``: a whole number from 1, or its text).
+
+    Raises:
+        ValueError: The request names none (:data:`CAMERA_REQUIRED`), or what it names is
+            not a camera number (:data:`CAMERA_NOT_A_CAMERA`).
+    """
+    raw = get("camera")
+    if raw is None or raw == "":
+        raise ValueError(CAMERA_REQUIRED)
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+    try:
+        camera = int(raw)
+    except ValueError:
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw)) from None
+    if camera < 1:
+        raise ValueError(CAMERA_NOT_A_CAMERA.format(camera=raw))
+    return camera
 
 
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
@@ -1177,16 +1202,28 @@ def _polynomial3d_summary(pm: Polynomial3DModel) -> dict:
     }
 
 
+def _scale_factor_dt(record, path: Path) -> float:
+    """The dt a scale-factor record stamps (``board_meta["dt"]``).
+
+    Raises:
+        ValueError: The record stamps none (``record.DT_NOT_RECORDED``): every scale
+            factor written now stamps it, so such a record predates the stamp.
+    """
+    dt = _meta_float(record.board_meta, "dt")
+    if dt is None:
+        raise ValueError(rec.DT_NOT_RECORDED.format(path=path))
+    return dt
+
+
 def _scale_factor_summary(
     sf: ScaleFactorModel,
-    dt: Optional[float],
+    dt: float,
     frame_idx: Optional[int],
     wf: rec.WorldFrame,
 ) -> dict:
     """Scale-factor params shaped for the GUI results card + restore-on-load.
 
-    ``dt`` is the record's stamped dt, or None when the record carries none (a
-    stale model) — reported as null, never replaced by a made-up default.
+    ``dt`` is the record's stamped dt (:func:`_scale_factor_dt`).
 
     ``frame_idx`` is the 1-based frame the origin was picked on, so the GUI restores the
     origin/axis overlay on that same frame; null when the model was made without a
@@ -1204,7 +1241,7 @@ def _scale_factor_summary(
         "origin_mm": [float(wf.origin_mm[0]), float(wf.origin_mm[1])],
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
-        "dt": float(dt) if dt is not None else None,
+        "dt": float(dt),
         "x_dir": sf.x_dir,
         "y_dir": sf.y_dir,
         "frame_idx": None if frame_idx is None else int(frame_idx),
@@ -1258,7 +1295,14 @@ def _no_diagnosis(error: str) -> Dict[str, Any]:
 
 @calibration_bp.route("/calibration/validate", methods=["POST"])
 def validate():
-    """Validate the calibration image source (all formats): found-count, preview, suggestion."""
+    """Validate the calibration image source (all formats): found-count, preview, suggestion.
+
+    A source with no settings file yet, a source the check refuses by name
+    (``ValueError``) and one the disk will not give up (``OSError``) are answered 200
+    with the reason in an empty diagnosis. A source or settings value the app answers
+    itself (``APP_ANSWERED_SETTINGS_ERRORS``) keeps that answer; anything else is a
+    fault, answered by the app's 500.
+    """
     data = request.get_json() or {}
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
@@ -1279,8 +1323,10 @@ def validate():
         # fault — the message is already actionable, so no traceback.
         logger.warning("calibration validate: %s", exc)
         return jsonify(_no_diagnosis(str(exc))), 200
-    except Exception as exc:
-        logger.exception("calibration validate failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except (ValueError, OSError) as exc:
+        logger.warning("calibration validate refused: %s", exc)
         return jsonify(_no_diagnosis(str(exc))), 200
     return jsonify(result)
 
@@ -1534,13 +1580,14 @@ def detect_views():
         stereo = _request_stereo(data.get)
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
-    if stereo:
-        try:
-            cameras = list(_require_camera_pair(data.get))
-        except ValueError as exc:
-            return jsonify({"success": False, "error": str(exc)}), 400
-    else:
-        cameras = [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+    try:
+        cameras = (
+            list(_require_camera_pair(data.get))
+            if stereo
+            else [_require_camera(data.get)]
+        )
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     try:
         frame_total, frame_total_source = (
             _pair_frame_total(data.get, cameras, source_idx)
@@ -2360,8 +2407,8 @@ def _generate_mono_camera(
 def generate_model():
     """Run the full calibration (mono or stereo), save it + proof figures into the source.
 
-    Mono: one ``camera`` (else the rig camera); the GUI solves several cameras with one
-    request each.
+    Mono: the request's ``camera``, refused when it names none (``CAMERA_REQUIRED``);
+    the GUI solves several cameras with one request each.
 
     Stereo: camera 1's saved datum clicks (else the typed origin_mm) set the world
     frame; camera 2's features are placed in it by their board labels.
@@ -2402,9 +2449,11 @@ def generate_model():
     except StereoFlagRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     model_type = None
+    camera = None
     if not stereo:  # stereo is pinhole only; model_type selects the mono fit
         try:
             model_type = _mono_model_type(data)
+            camera = _require_camera(data.get)
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
@@ -2577,7 +2626,6 @@ def generate_model():
                 }
             )
 
-        camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
         return jsonify(
             _generate_mono_camera(
                 data,
@@ -2615,7 +2663,10 @@ def scale_factor_generate():
     """
     data = request.get_json() or {}
     source_idx = _source_idx(data.get)
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    try:
+        camera = _require_camera(data.get)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
     try:
         if "swap_axes" in data:
@@ -2849,6 +2900,9 @@ def load_model():
             if isinstance(cm, ScaleFactorModel)
             else _geometry_payload(r.board_meta, mpath)
         )
+        scale_factor_dt = (
+            _scale_factor_dt(r, mpath) if isinstance(cm, ScaleFactorModel) else None
+        )
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
@@ -2869,7 +2923,7 @@ def load_model():
         summary.update(
             _scale_factor_summary(
                 cm,
-                _meta_float(r.board_meta, "dt"),
+                scale_factor_dt,
                 frame_idx=None if datum is None else datum[0],
                 wf=r.world_frame,
             )

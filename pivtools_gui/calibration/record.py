@@ -676,6 +676,14 @@ DATUM_VIEW_NOT_RECORDED = (
 )
 
 
+# A scale-factor record stamps the time between frames it was generated with
+# (``pipeline.build_scale_factor_record``); a record without it predates the stamp.
+DT_NOT_RECORDED = (
+    "{path}: the model does not record its dt (the time between the two frames of a "
+    "pair): it was made by an older PIVTOOLs, please regenerate it"
+)
+
+
 # A model fitted to a board stores the board's geometry (``geometry_meta``); a record
 # without it predates the stamp.
 GEOMETRY_NOT_RECORDED = (
