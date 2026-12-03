@@ -476,7 +476,8 @@ def test_apply_route_rejects_zero_dt_before_job_starts(env, monkeypatch):
     monkeypatch.setattr(V.job_manager, "create_job", _no_job)
 
     data = client.post(
-        "/calibration/apply", json={"method": "scale_factor", "dt": 0}
+        "/calibration/apply",
+        json={"source_path_idx": 0, "method": "scale_factor", "dt": 0},
     ).get_json()
     assert data["success"] is False
     assert "dt" in data["error"]

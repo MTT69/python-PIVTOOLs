@@ -383,7 +383,8 @@ def test_the_gui_apply_route_returns_the_refusal(tmp_path, monkeypatch):
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
     resp = app.test_client().post(
-        "/calibration/apply", json={"method": METHOD, "stereo": False}
+        "/calibration/apply",
+        json={"source_path_idx": 0, "method": METHOD, "stereo": False},
     )
     body = resp.get_json()
     assert resp.status_code == 400
@@ -898,7 +899,10 @@ def test_the_warning_reaches_the_gui_apply_response(tmp_path, monkeypatch):
     monkeypatch.setattr(V.c2runio, "calibrate_mono_run", lambda *a, **k: ["B1.mat"])
     monkeypatch.setattr(V.c2runio, "stamp_unit", lambda unit, pointer: None)
     client = _client(V)
-    resp = client.post("/calibration/apply", json={"method": METHOD, "stereo": False})
+    resp = client.post(
+        "/calibration/apply",
+        json={"source_path_idx": 0, "method": METHOD, "stereo": False},
+    )
     body = resp.get_json()
     assert resp.status_code == 200 and body["success"] is True, body
     assert body["warnings"] == [_NOT_COMPARED]
@@ -979,7 +983,8 @@ def test_gui_apply_answers_a_refused_run_with_400(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "_source_path", lambda idx: source)
     before = _jobs("calibration_apply")
     resp = _client(V).post(
-        "/calibration/apply", json={"method": METHOD, "stereo": False}
+        "/calibration/apply",
+        json={"source_path_idx": 0, "method": METHOD, "stereo": False},
     )
     assert resp.status_code == 400
     assert resp.get_json() == {"success": False, "error": refusal}
@@ -1029,7 +1034,12 @@ def _stereo_calibration(tmp_path: Path, notes=None) -> Path:
 
 
 def _self_cal_body() -> dict:
-    return {"method": "stereo", "camera_pair": [1, 2], "base_path_idx": 0}
+    return {
+        "source_path_idx": 0,
+        "method": "stereo",
+        "camera_pair": [1, 2],
+        "base_path_idx": 0,
+    }
 
 
 def test_gui_self_cal_answers_a_refused_run_with_400(tmp_path, monkeypatch):

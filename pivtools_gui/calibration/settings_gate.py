@@ -8,8 +8,10 @@ JSON error handlers, which answer the CONFIG_REFUSED body naming the file.
 
 The source checked is the one the blueprint's routes resolve, by the blueprint's
 own resolver over the request's parameters (the query string over the JSON
-body). A source the resolver cannot name (an index out of range, a config with
-no sources) is left to the route, which reports it in its own words. A file the
+body). A source the resolver cannot name (a request naming none, an index out
+of range, a config with no sources) is left to the route, which reports it in
+its own words; a route that reads no source (a stepped pose fetch or snap, which
+read their cached sequence) names none and so is not gated on any source. A file the
 route reads for another source (a stepped sequence's own source), or one edited
 into a refused one while the route runs, raises at the route's read instead.
 

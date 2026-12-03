@@ -143,7 +143,9 @@ class _Cfg:
 
 def test_model_route_without_method_or_active_reports_error(monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _NoActiveConfig())
-    response = _backend_client().get("/backend/calibration/model?camera=1")
+    response = _backend_client().get(
+        "/backend/calibration/model?source_path_idx=0&camera=1"
+    )
     data = response.get_json()
     assert data["success"] is False
     assert "calibration.active is required" in data["error"]
@@ -155,7 +157,7 @@ def test_a_request_that_names_a_board_is_refused(monkeypatch, tmp_path):
     monkeypatch.setattr(V, "get_config", lambda: _Cfg(tmp_path, "planar"))
     data = (
         _backend_client()
-        .get("/backend/calibration/model?board=dotboard&camera=1")
+        .get("/backend/calibration/model?source_path_idx=0&board=dotboard&camera=1")
         .get_json()
     )
     assert data["success"] is False
@@ -177,7 +179,9 @@ def test_model_route_takes_stereo_from_active_when_request_is_silent(
     monkeypatch.setattr(V, "get_config", lambda: _Cfg(tmp_path, "stereo"))
     monkeypatch.setattr(V.rec, "stereo_model_dir_for_source", _stereo_dir)
     data = (
-        _backend_client().get("/backend/calibration/model?camera_pair=1,2").get_json()
+        _backend_client()
+        .get("/backend/calibration/model?source_path_idx=0&camera_pair=1,2")
+        .get_json()
     )
     assert data["exists"] is False
     assert seen["stereo"] == (1, 2, "charuco")
@@ -194,7 +198,9 @@ def test_a_request_method_wins_over_the_active_one(monkeypatch, tmp_path):
 
     monkeypatch.setattr(V, "get_config", lambda: _Cfg(tmp_path, "planar"))
     monkeypatch.setattr(V.rec, "mono_model_dir_for_source", _mono_dir)
-    _backend_client().get("/backend/calibration/model?method=scale_factor&camera=1")
+    _backend_client().get(
+        "/backend/calibration/model?source_path_idx=0&method=scale_factor&camera=1"
+    )
     assert seen["mono"] == (1, "scale_factor")
 
 
@@ -206,7 +212,9 @@ def test_joint_model_route_empty_source_is_a_plain_400(monkeypatch, tmp_path):
     )
     config = Config(path=str(config_path))
     monkeypatch.setattr(V, "get_config", lambda: config)
-    response = _backend_client().get("/backend/calibration/joint/model?cameras=1,2,3")
+    response = _backend_client().get(
+        "/backend/calibration/joint/model?source_path_idx=0&cameras=1,2,3"
+    )
     assert response.status_code == 400
     data = response.get_json()
     assert data["success"] is False

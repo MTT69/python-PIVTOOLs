@@ -281,6 +281,7 @@ def _inputs_save(client, stamp, clicks, **where):
 
 def _generate(client, sid, stereo, **extra):
     body = {
+        "source_path_idx": 0,
         "sequence_id": sid,
         "method": "stereo" if stereo else "planar",
         "dt": 1.0,
@@ -1734,6 +1735,7 @@ def test_a_stepped_generate_on_the_stereo_method_fits_the_pair(client):
     r = client.post(
         "/calibration/stepped/generate_model",
         json={
+            "source_path_idx": 0,
             "sequence_id": sid,
             "method": "stereo",
             "camera_pair": [1, 2],
@@ -1948,7 +1950,7 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
     client, tmp_path, monkeypatch
 ):
     """``source_idx`` is not a request field: the stepped routes read the source as the
-    flat routes do, from ``source_path_idx``, else the config's source."""
+    flat routes do, from ``source_path_idx`` alone."""
     _detect(client, [1])
     sv._sequence_cache.clear()
     cfg = _OneSourceConfig(tmp_path)
@@ -1957,7 +1959,12 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
 
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"source_idx": 3, "method": "planar", "camera": 1},
+        query_string={
+            "source_idx": 3,
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+        },
     ).get_json()
 
     assert body["exists"] and body["cameras"] == [1], body

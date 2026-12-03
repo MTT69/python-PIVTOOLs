@@ -152,11 +152,11 @@ def _lookup(sequence_id: str):
 
 
 def _source_idx(data: Mapping[str, Any]) -> int:
-    """The request's source index, read as on the flat routes (``views._source_idx``):
-    ``source_path_idx``, else the config's ``calibration.source_idx``.
+    """The request's ``source_path_idx``, read as on the flat routes
+    (``views._source_idx``).
 
     Raises:
-        RequestFieldRefused: ``source_path_idx`` is not a whole number from 0.
+        RequestFieldRefused: The request names none, or not a whole number from 0.
     """
     from .views import _source_idx as source_idx  # local: views imports this module
 

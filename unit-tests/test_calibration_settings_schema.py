@@ -479,13 +479,42 @@ def _assert_refused_file_body(response, path: Path) -> None:
     "url",
     [
         "/backend/calibration/settings?source_path_idx=0",
-        "/backend/calibration/figures?camera=1",
-        "/backend/calibration/stepped/restore_sequence?method=planar&camera=1",
+        "/backend/calibration/figures?source_path_idx=0&camera=1",
+        "/backend/calibration/stepped/restore_sequence?source_path_idx=0&method=planar&camera=1",
     ],
 )
 def test_a_refused_file_answers_every_calibration_route(tmp_path, client_for, url):
     src, path = _refused_source(tmp_path)
     _assert_refused_file_body(client_for(src).get(url), path)
+
+
+@pytest.mark.parametrize(
+    "verb, url, body",
+    [
+        (
+            "GET",
+            "/backend/calibration/stepped/sequence_pose_detection"
+            "?sequence_id=gone&camera=1&frame_idx=1",
+            None,
+        ),
+        (
+            "POST",
+            "/backend/calibration/stepped/snap_fiducial",
+            {"sequence_id": "gone", "camera": 1, "click_x": 1.0, "click_y": 2.0},
+        ),
+    ],
+    ids=["pose", "snap"],
+)
+def test_a_stepped_route_reading_only_its_sequence_is_not_gated_on_an_unnamed_source(
+    tmp_path, client_for, verb, url, body
+):
+    """The pose fetch and the snap read the cached sequence alone and name no source:
+    a refused settings.yaml of some source does not stop them; the sequence answers."""
+    src, _path = _refused_source(tmp_path)
+    client = client_for(src)
+    r = client.get(url) if verb == "GET" else client.post(url, json=body)
+    assert r.status_code == 410, r.get_json()
+    assert "not found" in r.get_json()["error"]
 
 
 class _TwoSourceConfig(_RouteConfig):

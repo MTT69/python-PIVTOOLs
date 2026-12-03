@@ -350,7 +350,9 @@ def frame_client(tmp_path, monkeypatch):
 
 
 def test_frame_json_reports_count_error_and_serves_frame(frame_client):
-    resp = frame_client.get("/calibration/frame?camera=1&idx=2&format=png")
+    resp = frame_client.get(
+        "/calibration/frame?source_path_idx=0&camera=1&idx=2&format=png"
+    )
     data = resp.get_json()
 
     assert resp.status_code == 200
@@ -363,7 +365,9 @@ def test_frame_json_count_ok_has_null_error(frame_client, monkeypatch):
     monkeypatch.setattr(
         V, "get_calibration_frame_count", lambda cam, cfg, src: FrameCount(3, "files")
     )
-    data = frame_client.get("/calibration/frame?camera=1&idx=2&format=png").get_json()
+    data = frame_client.get(
+        "/calibration/frame?source_path_idx=0&camera=1&idx=2&format=png"
+    ).get_json()
 
     assert data["frame_count"] == 3 and data["frame_count_error"] is None
 
@@ -372,7 +376,7 @@ def test_frame_json_index_beyond_count_rejected(frame_client, monkeypatch):
     monkeypatch.setattr(
         V, "get_calibration_frame_count", lambda cam, cfg, src: FrameCount(3, "files")
     )
-    resp = frame_client.get("/calibration/frame?camera=1&idx=4")
+    resp = frame_client.get("/calibration/frame?source_path_idx=0&camera=1&idx=4")
 
     assert resp.status_code == 400
     assert resp.get_json()["frame_count"] == 3

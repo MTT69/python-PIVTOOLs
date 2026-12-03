@@ -478,14 +478,17 @@ def _stored_settings_for(get: Callable[[str], Any]) -> dict:
 
 
 def _source_idx(get: Callable[[str], Any]) -> int:
-    """The request's ``source_path_idx`` (a whole number from 0), else the config's.
+    """The request's ``source_path_idx``: a whole number from 0, which every tab sends
+    for the source it shows. Never the config's ``calibration.source_idx``: a request
+    naming no source would act on whichever source the config last pointed at.
 
     Raises:
-        RequestFieldRefused: The request's is not a whole number from 0.
+        RequestFieldRefused: The request names none (:data:`SOURCE_REQUIRED`), or it is
+            not a whole number from 0.
     """
     v = get("source_path_idx")
-    if v in (None, ""):
-        return int(_cfg().get("source_idx", 0))
+    if v is None or v == "":
+        raise RequestFieldRefused(SOURCE_REQUIRED)
     return _whole_number(v, "source_path_idx", 0)
 
 
@@ -966,6 +969,7 @@ class CameraRefused(RequestFieldRefused):
 
 WHOLE_NUMBER_REFUSED = "{field} must be a whole number from {minimum}, got {value!r}"
 WHOLE_NUMBER_REQUIRED = "{field} is required: a whole number from {minimum}"
+SOURCE_REQUIRED = "source_path_idx is required: the request names no calibration source"
 CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
 TEXT_REFUSED = "{field} must be text, got {value!r}"
 FLAG_REFUSED = "{field} must be true or false, got {value!r}"

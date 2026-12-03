@@ -508,3 +508,54 @@ def test_a_figure_request_naming_no_model_is_refused_by_name(
     assert r.status_code == 400, answer
     assert answer["error"] == expected(), answer
     assert {k: answer[k] for k in rest} == rest
+
+
+_SOURCE_REQUIRED = (
+    "source_path_idx is required: the request names no calibration source"
+)
+# Each route that reads the calibration source, with a request naming everything but it.
+_SOURCE_READERS = [
+    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/model", {"method": "planar", "camera": 1}),
+    ("GET", "/calibration/figures", {"method": "planar", "camera": 1}),
+    ("GET", "/calibration/settings", {}),
+    ("GET", "/calibration/joint/model", {"method": "planar"}),
+    ("GET", "/calibration/joint/inputs", {"method": "planar"}),
+    ("GET", "/calibration/self_cal/result", {"method": "stereo", "camera_pair": "1,2"}),
+    ("POST", "/calibration/validate", {"camera": 1}),
+    ("POST", "/calibration/detect_datum", {"method": "planar", "camera": 1}),
+    ("POST", "/calibration/detect_views", {**_DETECT}),
+    ("POST", "/calibration/restore_detections", {"method": "planar", "camera": 1}),
+    ("POST", "/calibration/snap_fiducial", {"camera": 1, "click_x": 1, "click_y": 1}),
+    ("POST", "/calibration/generate_model", {**_GENERATE}),
+    ("POST", "/calibration/scale_factor/generate", {**_SCALE_FACTOR}),
+    (
+        "POST",
+        "/calibration/global/save",
+        {"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]},
+    ),
+    ("POST", "/calibration/stepped/detect_sequence", {**_SEQUENCE}),
+    ("GET", "/calibration/stepped/restore_sequence", {"method": "planar", "camera": 1}),
+    ("POST", "/calibration/stepped/generate_model", {"method": "planar", "camera": 1}),
+    (
+        "POST",
+        "/calibration/stepped/inputs/save",
+        {"method": "planar", "camera": 1, "origin_mm": [0.0, 0.0]},
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest", _SOURCE_READERS, ids=[f"{v} {p}" for v, p, _ in _SOURCE_READERS]
+)
+def test_a_request_naming_no_source_is_refused_by_name(backend, verb, path, rest):
+    """Every tab names the calibration source it shows: a request naming none is refused
+    by name, never read as the config's source."""
+    request = {k: v for k, v in rest.items() if k != "source_path_idx"}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code in (200, 400), answer
+    assert _SOURCE_REQUIRED in answer["error"], answer
