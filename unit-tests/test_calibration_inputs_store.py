@@ -307,7 +307,8 @@ def test_an_inputs_file_from_an_older_pivtools_is_refused(tmp_path, version):
     with pytest.raises(OutdatedRecordError) as info:
         try_load_inputs(tmp_path)
     assert str(info.value) == (
-        f"{inputs_path(tmp_path)} was made by an older PIVTOOLs, please recalibrate"
+        f"{inputs_path(tmp_path)} was made by an older PIVTOOLs, please recalibrate "
+        "by detecting the views again, which replaces it"
     )
 
 
@@ -353,7 +354,7 @@ def test_corrupt_sidecar_raises_inputs_corrupt(tmp_path, kind):
         try_load_inputs(tmp_path)
     msg = str(info.value)
     assert str(inputs_path(tmp_path)) in msg
-    assert "Delete it, then re-run detection" in msg
+    assert "Detect the views again, which replaces it" in msg
     assert info.value.__cause__ is not None
     assert info.value.path == inputs_path(tmp_path)
 
@@ -379,6 +380,122 @@ def test_update_inputs_never_overwrites_corrupt_sidecar(tmp_path, kind):
         update_inputs(tmp_path, mutate)
     assert called == []
     assert inputs_path(tmp_path).read_bytes() == data
+
+
+# ---------------------------------------------------------------------------
+# A fresh detection replaces an outdated or damaged sidecar; nothing else does
+# ---------------------------------------------------------------------------
+
+
+def _clicked_sidecar(model_dir) -> None:
+    """A sidecar holding detections and one camera's clicks and typed origin."""
+    save_inputs(
+        model_dir,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_labelled_dot_detection()]},
+        coords={"a": 1},
+    )
+
+
+def _outdated_or_corrupt(model_dir, kind: str) -> bytes:
+    """An ``inputs.mat`` this build refuses: schema 1, no schema, or unreadable bytes."""
+    if kind in ("truncated", "garbage"):
+        return _corrupt_sidecar(model_dir, kind)
+    _clicked_sidecar(model_dir)
+    _rewrite_version(model_dir, 1 if kind == "schema-1" else None)
+    return inputs_path(model_dir).read_bytes()
+
+
+_UNREADABLE_KINDS = ["schema-1", "no-version", "truncated", "garbage"]
+
+
+@pytest.mark.parametrize("kind", _UNREADABLE_KINDS)
+def test_a_fresh_detection_replaces_an_outdated_or_damaged_sidecar(tmp_path, kind):
+    """Detections written with ``replace_unreadable`` start a new schema-2 file: nothing
+    of the refused file is carried over (never migrated)."""
+    _outdated_or_corrupt(tmp_path, kind)
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_failed_detection()]},
+        det_key="fresh",
+        replace_unreadable=True,
+    )
+    rec = load_inputs(tmp_path)
+    assert rec.det_key == "fresh"
+    assert rec.coords is None and rec.clicks == {} and rec.origin_mm is None
+    assert [d.status for d in rec.detections[1]] == ["refused"]
+
+
+@pytest.mark.parametrize("kind", _UNREADABLE_KINDS)
+def test_update_inputs_replacing_hands_the_mutator_no_record(tmp_path, kind):
+    _outdated_or_corrupt(tmp_path, kind)
+    seen: list = []
+
+    def mutate(prev):
+        seen.append(prev)
+        return {"path_type": "stepped", "board_type": "stepped", "det_key": "k"}
+
+    written = update_inputs(tmp_path, mutate, replace_unreadable=True)
+    assert seen == [None]
+    assert written.det_key == "k" and load_inputs(tmp_path).det_key == "k"
+
+
+@pytest.mark.parametrize("kind", ["schema-1", "no-version"])
+def test_a_write_without_replace_still_refuses_an_outdated_sidecar(tmp_path, kind):
+    data = _outdated_or_corrupt(tmp_path, kind)
+    with pytest.raises(OutdatedRecordError):
+        save_inputs(tmp_path, path_type="mono", board_type="dotboard", det_key="x")
+    assert inputs_path(tmp_path).read_bytes() == data
+
+
+def test_a_fresh_detection_never_replaces_a_newer_sidecar(tmp_path):
+    """A file of a newer PIVTOOLs is not damage: the advice is to update, and it stays."""
+    _clicked_sidecar(tmp_path)
+    _rewrite_version(tmp_path, INP.SCHEMA_VERSION + 1)
+    data = inputs_path(tmp_path).read_bytes()
+    with pytest.raises(INP.NewerInputsError):
+        save_inputs(
+            tmp_path,
+            path_type="mono",
+            board_type="dotboard",
+            det_key="x",
+            replace_unreadable=True,
+        )
+    assert inputs_path(tmp_path).read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    "kind, why",
+    [
+        ("schema-1", "{path} was made by an older PIVTOOLs"),
+        ("no-version", "{path} was made by an older PIVTOOLs"),
+        ("garbage", "{path} could not be read ("),
+    ],
+)
+def test_a_detection_reads_past_an_outdated_or_damaged_sidecar_and_says_why(
+    tmp_path, kind, why
+):
+    _outdated_or_corrupt(tmp_path, kind)
+    record, ignored = INP.load_inputs_for_detection(tmp_path)
+    assert record is None
+    assert ignored.startswith(why.format(path=inputs_path(tmp_path)))
+
+
+def test_a_detection_reads_a_current_sidecar_and_no_sidecar_as_they_are(tmp_path):
+    assert INP.load_inputs_for_detection(tmp_path) == (None, None)
+    _clicked_sidecar(tmp_path)
+    record, ignored = INP.load_inputs_for_detection(tmp_path)
+    assert ignored is None and record.coords == {"a": 1}
+
+
+def test_a_detection_does_not_read_past_a_newer_sidecar(tmp_path):
+    _clicked_sidecar(tmp_path)
+    _rewrite_version(tmp_path, INP.SCHEMA_VERSION + 1)
+    with pytest.raises(INP.NewerInputsError):
+        INP.load_inputs_for_detection(tmp_path)
 
 
 @pytest.mark.parametrize(

@@ -91,8 +91,10 @@ from pivtools_gui.calibration.global_grid import (
     resolve_global_grid_partial,
 )
 from pivtools_gui.calibration.inputs_store import (
+    STORED_CLICKS_NOT_USED,
     joint_det_key,
     joint_origin_mm,
+    load_inputs_for_detection,
     save_inputs,
     save_joint_inputs,
     save_typed_origin_mm,
@@ -178,10 +180,17 @@ def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Pat
     return rec.mono_model_dir_for_source(source, camera, board)
 
 
-def _stored_clicks(model_dir: Path, camera: int) -> Dict[int, dict]:
-    """The click records stored for ``camera`` in ``model_dir``'s sidecar, by frame."""
-    side = try_load_inputs(model_dir)
-    return dict(side.clicks.get(camera, {})) if side else {}
+def _detection_clicks(
+    model_dir: Path,
+) -> Tuple[Dict[int, Dict[int, dict]], Optional[str]]:
+    """The click records a fresh detection labels its views from: ``{camera: {frame:
+    record}}`` from ``model_dir``'s sidecar, and None; or no records and the sentence
+    saying why the stored ones were not used, when the sidecar was made by an older
+    PIVTOOLs or is damaged (a detection that writes replaces it)."""
+    side, why = load_inputs_for_detection(model_dir)
+    if why is not None:
+        return {}, STORED_CLICKS_NOT_USED.format(why=why)
+    return (dict(side.clicks) if side else {}), None
 
 
 def _board_not_detected(detector: Any, img: np.ndarray, det: Any) -> Tuple[str, dict]:
@@ -1094,10 +1103,17 @@ def detect_datum():
 
     A datum that needs clicks and has a click record stored for its frame
     (``/calibration/clicks/save``; the pair's sidecar with ``stereo`` + ``camera_pair``,
-    else the camera's mono sidecar) is labelled from it. A labelled or needs-clicks datum
-    is cached for ``snap_fiducial``; a refused one is not.
+    else the camera's mono sidecar) is labelled from it. A sidecar made by an older
+    PIVTOOLs or damaged does not block the detection: it runs without stored clicks and
+    ``clicks_ignored`` says why (None otherwise). A labelled or needs-clicks datum is
+    cached for ``snap_fiducial``. Any other outcome (a refused datum, an unreadable image
+    or board, unreadable stored clicks) drops the camera's earlier datum, so no snap uses
+    a detection a later detect could not repeat.
     """
     data = request.get_json() or {}
+    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    with _datum_lock:
+        _datum_cache.pop(camera, None)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
@@ -1105,11 +1121,10 @@ def detect_datum():
         # the message is already actionable, so one WARNING line, no traceback.
         logger.warning("calibration detect_datum: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
     frame = _datum_frame(data.get)
     try:
-        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -1125,7 +1140,7 @@ def detect_datum():
         return jsonify({"success": False, "error": str(exc)}), 400
 
     (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], stored
+        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
     )
     h, w = np.asarray(img).shape[:2]
     out = {
@@ -1136,6 +1151,7 @@ def detect_datum():
         "width": int(w),
         "height": int(h),
         **_view_payload(det),
+        "clicks_ignored": ignored,
     }
     if det.status != REFUSED:
         with _datum_lock:
@@ -1277,7 +1293,8 @@ def detect_frame():
     """Detect one arbitrary frame (browsing/overlay) and report the frame count.
 
     Does NOT replace the datum cache used by ``snap_fiducial`` — world-frame fiducials
-    are picked on the datum frame; this route is for inspection.
+    are picked on the datum frame; this route is for inspection. Stored clicks are read
+    as in ``detect_datum``, with its ``clicks_ignored``.
     """
     data = request.get_json() or {}
     try:
@@ -1290,7 +1307,7 @@ def detect_frame():
     source_idx = _source_idx(data.get)
     frame = int(data.get("frame", 1))
     try:
-        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
@@ -1316,7 +1333,7 @@ def detect_frame():
             200,
         )
     (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], stored
+        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
     )
     h, w = np.asarray(img).shape[:2]
     out = {
@@ -1329,6 +1346,7 @@ def detect_frame():
         "width": int(w),
         "height": int(h),
         **_view_payload(det),
+        "clicks_ignored": ignored,
     }
     # A view that needs clicks is not an error: its reason says what to click.
     if det.status == REFUSED:
@@ -1349,7 +1367,9 @@ def detect_views():
     dropped by the solve, not an error). Each view that needs clicks and has a click
     record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
     whose stored click now lands on another dot is refused, naming the click. The stored
-    clicks themselves are left untouched.
+    clicks themselves are left untouched. A sidecar made by an older PIVTOOLs or damaged
+    is detected past without its clicks (``clicks_ignored`` says why, else None) and
+    replaced by the new detections.
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
@@ -1395,6 +1415,7 @@ def detect_views():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
+    records, ignored = _detection_clicks(model_dir)
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
@@ -1433,7 +1454,7 @@ def detect_views():
             _detect_parallel(board, params, imgs),
             loaded,
             imgs,
-            _stored_clicks(model_dir, camera),
+            records.get(camera, {}),
         )
         for frame, det in zip(loaded, dets, strict=True):
             frames[str(frame)] = _view_payload(det)
@@ -1469,6 +1490,7 @@ def detect_views():
                 image_size_by_cam=image_size_by_cam,
                 det_key=det_key,
                 board_params=rec.geometry_meta(board, params),
+                replace_unreadable=True,
             )
             persisted = True
         except OSError as exc:
@@ -1485,6 +1507,7 @@ def detect_views():
             "by_camera": by_camera,
             "persisted": persisted,
             "persist_skipped": persist_skipped,
+            "clicks_ignored": ignored,
         }
     )
 
@@ -1765,11 +1788,13 @@ def clicks_save():
     view the detector labelled keeps its labels, and its clicks are taken only on camera
     1's datum view, as the world frame (``click_records.view_record``). A stored view goes
     into the model dir's ``inputs.mat`` (the record, each click with the label of its dot,
-    and the view's detection when the sidecar holds that camera's views). Answers each
-    view's ``status``, ``reason``, ``record`` (null unless stored) and ``n_dots``, and the
-    stored ``origin_mm``; a view the clicks cannot label (mirrored clicks, a click off the
-    detected dots, a labelled view that does not set the frame) is answered with its reason
-    and nothing is stored for it. A typed origin_mm beside saved datum clicks is refused
+    and the view's detection when the sidecar holds that camera's views). A cleared view is
+    detected again without clicks, and that detection replaces its stored one, so no
+    generate reuses labels its clicks gave. Answers each view's ``status``, ``reason``,
+    ``record`` (null unless stored) and ``n_dots``, and the stored ``origin_mm``; a view the
+    clicks cannot label (mirrored clicks, a click off the detected dots, a labelled view
+    that does not set the frame), or whose image cannot be read, is answered with its
+    reason and nothing is stored or cleared for it. A typed origin_mm beside saved datum clicks is refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is saved. A malformed body
     is a 400 naming the field.
     """
@@ -1819,14 +1844,12 @@ def clicks_save():
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
-    labelled: Dict[int, Dict[int, DetectionResult]] = {}
+    # Each view's new stored detection: labelled from its clicks, or for a view whose
+    # clicks are cleared, detected again without them.
+    fresh: Dict[int, Dict[int, DetectionResult]] = {}
     for camera, by_frame in requests.items():
         for frame, req in by_frame.items():
             out = views.setdefault(str(camera), {})
-            if req is None:
-                stored.setdefault(camera, {})[frame] = None
-                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
-                continue
             try:
                 img = _load_one(
                     camera,
@@ -1841,6 +1864,11 @@ def clicks_save():
                     REFUSED, f"the image could not be read: {exc}", None, 0
                 )
                 continue
+            if req is None:
+                stored.setdefault(camera, {})[frame] = None
+                fresh.setdefault(camera, {})[frame] = detector.detect(img)
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
             frame_view = camera == cameras[0] and frame == datum_frame
             try:
                 det, record = CR.view_record(
@@ -1854,7 +1882,7 @@ def clicks_save():
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
             stored.setdefault(camera, {})[frame] = record
-            labelled.setdefault(camera, {})[frame] = det
+            fresh.setdefault(camera, {})[frame] = det
             out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
     def _mutate(prev) -> dict:
@@ -1878,9 +1906,9 @@ def clicks_save():
             "origin_mm": origin_mm,
         }
         dets = prev.detections if prev else None
-        if dets and labelled:
+        if dets and fresh:
             fields["detections"] = {
-                c: [labelled.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
+                c: [fresh.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
                 for c, views_c in dets.items()
             }
         return fields
@@ -3459,12 +3487,15 @@ def _joint_int_list(value) -> List[int]:
     return [int(x) for x in value]
 
 
-def _joint_setup(get: Callable[[str], Any]):
+def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
     """Resolve the shared joint inputs from a request.
 
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
-    params, spacing, datum_camera, datum_view, origin_mm). ``origin_mm`` is the stored
-    record's (``inputs_store.joint_origin_mm``). Raises ValueError for the caller to surface.
+    params, spacing, datum_camera, datum_view, origin_mm, clicks_ignored). ``origin_mm`` is
+    the stored record's (``inputs_store.joint_origin_mm``). A sidecar made by an older
+    PIVTOOLs or damaged is refused (ValueError), unless ``fresh_detect`` (a Detect, whose
+    write replaces it): then it is read as absent and ``clicks_ignored`` says why (else
+    None). Raises ValueError for the caller to surface.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
@@ -3477,7 +3508,14 @@ def _joint_setup(get: Callable[[str], Any]):
     # The clicked coords (datum + anchors + camera_extends + cameras) and the typed origin live
     # in the sidecar inputs.mat, not config. A request override of the coords (the live wizard)
     # still wins in _joint_spec; the origin is always the stored one.
-    side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
+    joint_dir = rec.joint_model_dir_for_source(source, board)
+    clicks_ignored: Optional[str] = None
+    if fresh_detect:
+        side, why = load_inputs_for_detection(joint_dir)
+        if why is not None:
+            clicks_ignored = STORED_CLICKS_NOT_USED.format(why=why)
+    else:
+        side = try_load_inputs(joint_dir)
     gg = dict(side.coords) if (side and side.coords) else {}
     origin_mm = joint_origin_mm(side)
     cameras = (
@@ -3531,6 +3569,7 @@ def _joint_setup(get: Callable[[str], Any]):
         datum_camera,
         datum_view,
         origin_mm,
+        clicks_ignored,
     )
 
 
@@ -3558,7 +3597,8 @@ def _joint_detect(
     as an unsuccessful DetectionResult, NOT raised on: a single bad frame must not blank the whole
     overlay or abort the solve. The resolvers skip failed views (reporting them per-view) and the
     solve simply uses the views that detected. The cache makes the live resolve loop and the
-    generate job cheap; pass refresh=True after the images change on disk.
+    generate job cheap; pass refresh=True after the images change on disk. A refresh is the
+    user's Detect, so its write replaces a sidecar made by an older PIVTOOLs or damaged.
 
     ``cached_only=True`` (the GUI's automatic viewer probes) reads the caches and returns
     ``(None, None, None)`` on a miss instead of detecting — only an explicit button push may start
@@ -3676,6 +3716,7 @@ def _joint_detect(
                 image_size_by_cam=image_size_by_cam,
                 det_key=det_key,
                 board_params=rec.geometry_meta(board, params),
+                replace_unreadable=refresh,
             )
         except OSError as exc:
             logger.warning("joint detect: sidecar not written: %s", exc)
@@ -3766,7 +3807,9 @@ def joint_resolve_grid():
     One entry per (camera, view) with its detected dot pixels and, when resolvable, the global
     (gx, gy) index of each dot. A dotboard spec still incomplete (no datum / missing links) is
     NOT an error here — those views return points but no indices plus a reason, so the GUI shows
-    the dots and guides the next click.
+    the dots and guides the next click. With ``refresh`` (the Detect button) every view is
+    detected again and a sidecar made by an older PIVTOOLs or damaged is replaced, its
+    stored inputs unused (``clicks_ignored`` says why, else None).
     """
     data = request.get_json() or {}
     get = data.get
@@ -3786,7 +3829,8 @@ def joint_resolve_grid():
             datum_camera,
             datum_view,
             origin_mm,
-        ) = _joint_setup(get)
+            clicks_ignored,
+        ) = _joint_setup(get, fresh_detect=bool(get("refresh")))
         detections, _, persist_skipped = _joint_detect(
             board,
             params,
@@ -3894,6 +3938,7 @@ def joint_resolve_grid():
             "n_views_total": len(views),
             "errors": errors,
             "persist_skipped": persist_skipped,
+            "clicks_ignored": clicks_ignored,
         }
     )
 
@@ -3971,6 +4016,7 @@ def joint_generate():
             datum_camera,
             datum_view,
             origin_mm,
+            _clicks_ignored,
         ) = _joint_setup(get)
         model_type = get("model_type") or cs.planar_model_type(_settings_for(get))
         if model_type not in PLANAR_MODEL_TYPES:

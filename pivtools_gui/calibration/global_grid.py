@@ -55,6 +55,8 @@ from .record import WorldFrame
 from .world_frame import (
     BoardParams,
     FrameError,
+    FrameInputError,
+    GridIndexError,
     frame_grid_index,
     label_clicks,
     resolve_frame,
@@ -517,9 +519,10 @@ def _datum_frame(
     The datum view must be on the rig's first camera (its lowest-numbered one, camera 1
     when the rig has it), because the world frame's +Z points toward camera 1; and it must
     have been detected, because the frame is read from it. Either refusal, a click that
-    snaps to no dot and a frame the view cannot give are ``global_grid:`` ValueErrors
-    naming the datum view, which the partial resolver reports as the datum view's reason.
-    Any other error is a bug and propagates as it is.
+    snaps to no dot, a frame the view cannot give, a malformed click record or
+    ``origin_mm``, and features that are not whole pitches from the origin are
+    ``global_grid:`` ValueErrors naming the datum view, which the partial resolver reports
+    as the datum view's reason. Any other error is a bug and propagates as it is.
     """
     first_camera = min(detections_by_cam)
     where = f"datum camera {spec.datum_camera} frame {spec.datum_view + 1}"
@@ -553,7 +556,12 @@ def _datum_frame(
         )
     except FrameError as err:
         raise ValueError(f"global_grid: {where}: {err.reason}") from err
-    return datum, frame, frame_grid_index(frame, datum, board_params)
+    except FrameInputError as err:
+        raise ValueError(f"global_grid: {where}: {err}") from err
+    try:
+        return datum, frame, frame_grid_index(frame, datum, board_params)
+    except GridIndexError as err:
+        raise ValueError(f"global_grid: {where}: {err}") from err
 
 
 def _charuco_grid(

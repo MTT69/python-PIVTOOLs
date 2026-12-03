@@ -410,10 +410,10 @@ def _backend_client():
     return app.test_client()
 
 
-def test_corrupt_sidecar_reaches_restore_and_detect_responses(env):
-    """A truncated/garbage ``inputs.mat`` used to read as "no sidecar": restore
-    reported nothing stored, and the next Detect Dots overwrote the user's file.
-    Both routes must now say so and leave the bytes alone."""
+def test_a_corrupt_sidecar_is_refused_by_restore_and_replaced_by_detect(env):
+    """A truncated/garbage ``inputs.mat`` never reads as "no sidecar": restore says it
+    is unreadable and that detecting again replaces it, leaving the bytes alone; Detect
+    Dots, the remedy, replaces it and says its clicks were not used."""
     _client, base, _params = env
     path = INP.inputs_path(rec.mono_model_dir_for_source(base, 1, "dotboard"))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -427,10 +427,16 @@ def test_corrupt_sidecar_reaches_restore_and_detect_responses(env):
         "camera": 1,
     }
 
-    for route in ("restore_detections", "detect_views"):
-        response = client.post(f"/backend/calibration/{route}", json=body)
-        data = response.get_json()
-        assert data["success"] is False, route
-        assert "inputs.mat unreadable" in data["error"], route
-        assert str(path) in data["error"], route
-        assert path.read_bytes() == _CORRUPT_BYTES, route
+    restored = client.post("/backend/calibration/restore_detections", json=body)
+    data = restored.get_json()
+    assert data["success"] is False
+    assert "inputs.mat unreadable" in data["error"] and str(path) in data["error"]
+    assert "Detect the views again, which replaces it" in data["error"]
+    assert path.read_bytes() == _CORRUPT_BYTES
+
+    detected = client.post("/backend/calibration/detect_views", json=body).get_json()
+    assert detected["success"] and detected["persisted"], detected
+    assert detected["clicks_ignored"].startswith(
+        INP.STORED_CLICKS_NOT_USED.format(why=f"{path} could not be read (")
+    )
+    assert len(INP.load_inputs(path.parent).detections[1]) == N_VIEWS

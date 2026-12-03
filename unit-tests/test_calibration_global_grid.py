@@ -501,6 +501,53 @@ def test_a_bug_under_the_datum_frame_is_not_shown_as_a_click_problem(
     assert not str(exc.value).startswith("global_grid:")
 
 
+@pytest.mark.parametrize("clicked", [True, False], ids=["clicked", "no-clicks"])
+def test_a_malformed_origin_mm_is_a_datum_view_reason_for_the_overlay(clicked):
+    """The stored origin is the user's input: a malformed one is the datum view's reason,
+    with or without datum clicks, not an error that aborts the overlay."""
+    detections, truth, pixel_of = _make_dataset(0)
+    spec = _spec(pixel_of)
+    if not clicked:
+        spec.datum_clicks = None
+    resolved, unresolved, frame = resolve_global_grid_partial(
+        detections, spec, PARAMS, origin_mm=[1.0]
+    )
+    assert resolved == {} and frame is None
+    assert unresolved == [
+        (
+            1,
+            0,
+            "global_grid: datum camera 1 frame 1: origin_mm must be two finite numbers "
+            "[X, Y], got [1.0]",
+        )
+    ]
+
+
+def test_a_datum_view_whose_dots_are_not_whole_pitches_is_a_reason_for_the_overlay():
+    """A board whose features are not on one lattice cannot be placed on the joint grid:
+    the datum view's reason, naming it."""
+    detections, truth, pixel_of = _make_dataset(0)
+    datum = detections[1][0]
+    off = np.asarray(datum.board_local_points, dtype=np.float64).copy()
+    off[-1, 0] += SPACING / 2  # one dot half a pitch off its lattice; not a clicked one
+    detections[1][0] = dataclasses.replace(datum, board_local_points=off)
+
+    resolved, unresolved, _ = resolve_global_grid_partial(
+        detections, _spec(pixel_of), PARAMS
+    )
+
+    assert resolved == {}
+    assert unresolved == [
+        (
+            1,
+            0,
+            "global_grid: datum camera 1 frame 1: the board's features are not whole "
+            "pitches from the frame origin; the joint solve needs a flat board with one "
+            "lattice",
+        )
+    ]
+
+
 def test_a_click_off_every_dot_is_a_reason_for_the_overlay():
     """A datum click that snaps to no dot is the user's to fix: a datum-view reason."""
     detections, truth, pixel_of = _make_dataset(0)
