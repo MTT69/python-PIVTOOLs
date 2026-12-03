@@ -661,15 +661,15 @@ def _stereo_model_type(args) -> str:
     return getattr(args, "model_type", None) or cs.STEREO_MODEL_TYPE
 
 
-def _cli_fit_knobs(args, settings: Dict[str, Any], n_views: int) -> Dict[str, Any]:
+def _cli_fit_knobs(args, settings: Dict[str, Any]) -> Dict[str, Any]:
     """Calibrator fit knobs: ``cs.fit_knobs`` on the source's settings, ``--distortion`` on top.
 
     ``cs.fit_knobs`` is the reader the GUI generate routes share, so the CLI and the GUI
-    calibrate a sidecar identically (``fix_k2`` reaches a fit of fewer than
-    ``cs.FEW_VIEW_LIMIT`` views only). Returned as ``Calibrator`` /
+    calibrate a sidecar identically (the fit applies ``few_view_fix_k2`` to the views
+    that enter it, ``cs.fix_k2_applies``). Returned as ``Calibrator`` /
     ``StereoCalibrator`` keyword arguments.
     """
-    knobs = cs.fit_knobs(settings, n_views)
+    knobs = cs.fit_knobs(settings)
     distortion = getattr(args, "distortion", None) or knobs["distortion_model"]
     knobs["distortion_model"] = DistortionModel(distortion)
     return knobs
@@ -711,7 +711,7 @@ def detect_mono_command(args):
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
     model_type = args.model_type or cs.planar_model_type(settings)
-    knobs = _cli_fit_knobs(args, settings, n_views)
+    knobs = _cli_fit_knobs(args, settings)
 
     # Always re-solve, as the GUI's generate route does: a model already on disk may have
     # been solved from other images, geometry or knobs, and nothing here can prove it was
@@ -832,7 +832,7 @@ def detect_stereo_command(args):
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
-    knobs = _cli_fit_knobs(args, settings, n_views)
+    knobs = _cli_fit_knobs(args, settings)
 
     # Always re-solve, as the GUI does (see detect_mono_command).
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)

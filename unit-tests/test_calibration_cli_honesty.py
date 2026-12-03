@@ -105,8 +105,8 @@ def test_stepped_missing_geometry_raises(unset, board_key):
 
 
 def test_a_custom_stepped_board_is_its_drawing():
-    """Two lattices on one front side, B at the level offset (half the pitch when
-    unset), the step and the plate thickness as typed."""
+    """Two lattices on one front side, B at the typed level offset, the step and the
+    plate thickness as typed."""
     board = stepped_board(pitch_mm=15.0, step_mm=3.0, thickness_mm=14.8)
     p = _board_params(_settings(board), "stepped")
     assert p.stepped and p.dot_spacing_mm == 15.0

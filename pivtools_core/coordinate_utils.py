@@ -4,9 +4,13 @@ Coordinate extraction utilities for PIV data.
 Provides centralized coordinate handling used across calibration and plotting modules.
 """
 
+import logging
+import warnings
 from typing import Tuple
 
 import numpy as np
+
+logger = logging.getLogger(__name__)
 
 
 def extract_coordinates(coords: np.ndarray, run: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -92,24 +96,91 @@ def get_num_coordinate_runs(coords: np.ndarray) -> int:
     return 1
 
 
+def image_axis_directions(x: np.ndarray, y: np.ndarray) -> Tuple[bool, bool]:
+    """Which way world +X and +Y run across camera 1's image, read from its own grid.
+
+    ``x`` and ``y`` are world coordinates laid out like camera 1's image (row 0 at the
+    top, column 0 at the left): a mono run's calibrated PIV grid, or any grid already
+    in that layout. The world frame is the user's (clicks, a preset's fiducials or the
+    image-anchored default), so +Y can point image-up or image-down; this reads which.
+    The median step along each axis decides, so a few non-finite points (rays that miss
+    the sheet) do not.
+
+    A world frame turned near a quarter turn in camera 1's image has +X running down
+    the image, so no row and column order reads like camera 1's view; the direction is
+    still the median step's sign, and a warning names the case.
+
+    Args:
+        x: 2-D world x, shape ``(H, W)``, laid out like camera 1's image.
+        y: 2-D world y, the same shape.
+
+    Returns:
+        ``(x_increases_right, y_increases_down)``.
+
+    Raises:
+        ValueError: ``x`` does not change along the columns or ``y`` down the rows, so
+            the grid gives no direction.
+    """
+    x = np.asarray(x, dtype=np.float64)
+    y = np.asarray(y, dtype=np.float64)
+    if x.ndim != 2 or x.shape != y.shape or min(x.shape) < 2:
+        raise ValueError(
+            "camera 1's world grid must be two equal 2-D arrays of at least 2x2 "
+            f"points, got x {x.shape} and y {y.shape}"
+        )
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", RuntimeWarning)  # all-NaN slices -> NaN below
+        dx_cols = float(np.nanmedian(np.diff(x, axis=1)))
+        dx_rows = float(np.nanmedian(np.diff(x, axis=0)))
+        dy_rows = float(np.nanmedian(np.diff(y, axis=0)))
+        dy_cols = float(np.nanmedian(np.diff(y, axis=1)))
+    for name, step in (("x along its columns", dx_cols), ("y down its rows", dy_rows)):
+        if not np.isfinite(step) or step == 0.0:
+            raise ValueError(
+                f"camera 1's calibrated grid gives world {name} no direction "
+                f"(median step {step!r}); the output grid cannot be laid out like "
+                "camera 1's image"
+            )
+    if abs(dx_rows) > abs(dx_cols) or abs(dy_cols) > abs(dy_rows):
+        logger.warning(
+            "world +X runs closer to camera 1's vertical than its horizontal (median x "
+            "step %.4g along columns, %.4g down rows): the calibrated grid keeps x along "
+            "its columns, so it does not read like camera 1's image",
+            dx_cols,
+            dx_rows,
+        )
+    return dx_cols > 0.0, dy_rows > 0.0
+
+
 def image_order_meshgrid(
-    xs: np.ndarray, ys: np.ndarray
+    xs: np.ndarray,
+    ys: np.ndarray,
+    *,
+    x_increases_right: bool,
+    y_increases_down: bool,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """World (X, Y) meshgrids laid out like camera 1's image: row 0 at the top.
 
     Every calibrated vector grid built on a regular world lattice (stereo
-    reconstruction, multi-camera merge) uses this layout: x ascending along the
-    columns, y descending down the rows, so row 0 holds y_max. +Y is image-up in the
-    default world frame, so the array reads like camera 1's view and the results viewer
-    plots it without flipping.
+    reconstruction, multi-camera merge) uses this layout: x along the columns and y
+    down the rows, each ordered the way that axis runs across camera 1's image
+    (:func:`image_axis_directions`). Row 0 is the top of camera 1's view and column 0
+    its left edge, whichever way the world frame's +Y points, so the results viewer
+    plots the array without flipping.
 
     Args:
         xs: 1-D world x positions, any order.
         ys: 1-D world y positions, any order.
+        x_increases_right: World +X runs toward camera 1's image right.
+        y_increases_down: World +Y runs toward camera 1's image bottom.
 
     Returns:
         ``(X, Y)``, each of shape ``(len(ys), len(xs))``.
     """
     x = np.sort(np.asarray(xs, dtype=np.float64).ravel())
-    y = np.sort(np.asarray(ys, dtype=np.float64).ravel())[::-1]
+    y = np.sort(np.asarray(ys, dtype=np.float64).ravel())
+    if not x_increases_right:
+        x = x[::-1]
+    if not y_increases_down:
+        y = y[::-1]
     return np.meshgrid(x, y, indexing="xy")

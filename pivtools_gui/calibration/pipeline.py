@@ -14,6 +14,8 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+from pivtools_core.calibration_settings import fix_k2_applies
+
 from .camera_model import (
     CameraModel,
     DistortionModel,
@@ -96,7 +98,9 @@ class Calibrator:
     distortion_model: DistortionModel = DistortionModel.STANDARD
     fix_aspect_ratio: bool = True
     fix_k3: bool = True
-    fix_k2: bool = False  # pin r⁴ radial term — set for few-view (<3) fits
+    # The stored fit.fix_k2: pins the r⁴ radial term when fewer than FEW_VIEW_LIMIT
+    # views enter the fit (fix_k2_applies), counted after failed views are removed.
+    few_view_fix_k2: bool = False
     use_release_object: bool = False
 
     def detect_views(self, images: Sequence[np.ndarray]) -> List[DetectionResult]:
@@ -208,7 +212,7 @@ class Calibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used)),
             use_release_object=self.use_release_object,
         )
 
