@@ -722,3 +722,82 @@ def test_detect_datum_answers_an_image_the_disk_refuses_and_raises_an_indexing_f
 
     monkeypatch.setattr(V, "_load_one", _bug)
     assert client.post("/calibration/detect_datum", json=body).status_code == 500
+
+
+# ---------------------------------------------------------------------------
+# The method decides whether a request acts on the stereo pair
+# ---------------------------------------------------------------------------
+
+_PAIR_BODY = {
+    "source_path_idx": 0,
+    "image_format": FMT,
+    "camera": 1,
+    "frame_total": N_VIEWS,
+    "camera_pair": [1, 2],
+    "clicks": {},
+}
+_POST_ROUTES = [
+    "/calibration/detect_datum",
+    "/calibration/detect_views",
+    "/calibration/restore_detections",
+    "/calibration/clicks/save",
+    "/calibration/generate_model",
+    "/calibration/apply",
+]
+_GET_ROUTES = ["/calibration/model", "/calibration/figures", "/calibration/figure"]
+
+
+def _disagrees(flag) -> str:
+    return V.STEREO_FLAG_DISAGREES.format(flag=flag, method="planar")
+
+
+@pytest.mark.parametrize("route", _POST_ROUTES)
+@pytest.mark.parametrize("flag", [True, 1, "true"])
+def test_a_body_whose_stereo_flag_disagrees_with_its_method_is_refused(
+    env, route, flag
+):
+    client, _ = env
+    body = {**_PAIR_BODY, "stereo": flag}
+    if route == "/calibration/generate_model":
+        del body["clicks"]  # a generate takes no clicks of its own
+    r = client.post(route, json=body)
+    assert r.get_json()["error"] == _disagrees(flag), r.get_json()
+
+
+@pytest.mark.parametrize("route", _GET_ROUTES)
+def test_a_query_whose_stereo_flag_disagrees_with_its_method_is_refused(env, route):
+    client, _ = env
+    query = {"source_path_idx": 0, "camera_pair": "1,2", "stereo": "1", "name": "a.png"}
+    r = client.get(route, query_string=query)
+    assert r.get_json()["error"] == _disagrees("1"), r.get_json()
+
+
+@pytest.mark.parametrize("flag", ["yes", 2, [True]])
+def test_a_stereo_flag_that_is_not_a_flag_is_refused(env, flag):
+    client, _ = env
+    r = client.post("/calibration/detect_views", json={**_PAIR_BODY, "stereo": flag})
+    assert r.status_code == 400
+    assert r.get_json()["error"] == V.STEREO_FLAG_MALFORMED.format(flag=flag)
+
+
+@pytest.mark.parametrize("flag", [None, True])
+def test_a_stereo_method_detects_the_pair_with_or_without_the_flag(env, flag):
+    client, _ = env
+    body = {**_PAIR_BODY, "method": "stereo"}
+    if flag is not None:
+        body["stereo"] = flag
+    r = client.post("/calibration/detect_views", json=body).get_json()
+    assert sorted(r["by_camera"]) == ["1", "2"], r
+
+
+def test_a_stereo_method_with_a_mono_flag_is_refused(env):
+    client, _ = env
+    body = {**_PAIR_BODY, "method": "stereo", "stereo": False}
+    r = client.post("/calibration/detect_views", json=body).get_json()
+    assert r["error"] == V.STEREO_FLAG_DISAGREES.format(flag=False, method="stereo")
+
+
+def test_a_planar_method_detects_one_camera_without_the_flag(env):
+    client, _ = env
+    r = client.post("/calibration/detect_views", json=_PAIR_BODY).get_json()
+    assert sorted(r["by_camera"]) == ["1"], r

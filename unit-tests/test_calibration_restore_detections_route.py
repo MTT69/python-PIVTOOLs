@@ -48,7 +48,6 @@ def _restore(client, **extra):
     reproduced by construction, not by a parallel encoding that can drift."""
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         **extra,
@@ -69,7 +68,6 @@ def test_restore_with_no_sidecar_reports_absent_not_an_error(env):
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "camera": 1,
@@ -90,7 +88,7 @@ def test_restore_missing_camera_reports_absent(env):
         detections={1: [_detection(t)[0] for t in TILTS]},
         det_key="whatever",
     )
-    data = _restore(client, stereo=True, camera_pair=[1, 2])
+    data = _restore(client, method="stereo", camera_pair=[1, 2])
     assert data == {"exists": False}
 
 
@@ -133,9 +131,9 @@ def test_restore_opens_no_images_and_builds_no_detector(env, monkeypatch):
 
 def test_restore_stereo_returns_both_cameras_in_one_call(env):
     client, _base, _params = env
-    drawn = _post_views(client, stereo=True, camera_pair=[1, 2])
+    drawn = _post_views(client, method="stereo", camera_pair=[1, 2])
 
-    restored = _restore(client, stereo=True, camera_pair=[1, 2])
+    restored = _restore(client, method="stereo", camera_pair=[1, 2])
 
     assert restored["fresh"] is True
     assert sorted(restored["by_camera"]) == ["1", "2"]
@@ -280,7 +278,7 @@ def test_restore_without_board_geometry_reports_absent(env, monkeypatch):
     monkeypatch.setattr(V, "_resolve_board", _no_geometry)
     response = client.post(
         "/calibration/restore_detections",
-        json={"source_path_idx": 0, "board": "dotboard", "camera": 1},
+        json={"source_path_idx": 0, "camera": 1},
     )
     assert response.status_code == 200
     assert response.get_json() == {"exists": False}
@@ -313,7 +311,6 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "camera": 1,
             "image_format": FMT,
             "frame_total": N_VIEWS,
@@ -374,7 +371,7 @@ def test_restore_stereo_count_mismatch_reports_error(env, monkeypatch):
     """A stereo pair whose cameras auto-count differently has no det_key: nothing is
     restored, and the mismatch is returned rather than restoring under cam1's count."""
     client, _base, _params = env
-    drawn = _post_views(client, stereo=True, camera_pair=[1, 2])
+    drawn = _post_views(client, method="stereo", camera_pair=[1, 2])
     assert drawn["persisted"] is True
     monkeypatch.setattr(
         V,
@@ -383,7 +380,7 @@ def test_restore_stereo_count_mismatch_reports_error(env, monkeypatch):
     )
     monkeypatch.setattr(V, "get_calibration_frame_count", _uneven_counts)
 
-    data = _restore(client, stereo=True, camera_pair=[1, 2], frame_total=None)
+    data = _restore(client, method="stereo", camera_pair=[1, 2], frame_total=None)
 
     assert data["exists"] is False
     assert f"camera 2 has {N_VIEWS - 1}" in data["error"]
@@ -421,7 +418,6 @@ def test_a_corrupt_sidecar_is_refused_by_restore_and_replaced_by_detect(env):
     client = _backend_client()
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         "camera": 1,
