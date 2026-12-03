@@ -12,6 +12,8 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from pivtools_core.config_schema.board_preset import LATTICE_A, drawing_problems
+
 from .find import MAD_TO_SIGMA, Candidates, chauvenet_k
 from .geometry import D4, UNION_BASIS, apply_h, homography
 from .lattice import ACCEPT_FRAC
@@ -64,11 +66,6 @@ PLATE_INDEX_TOL = (
 )
 
 
-BOARD_KINDS = ("flat", "stepped")
-# Lattice letters of a drawing: A, and B, the second lattice of a stepped board (offset half a cell from A).
-LATTICE_NAMES = ("A", "B")
-
-
 def is_number(v) -> bool:
     """A finite real number (a bool is not one)."""
     return (
@@ -78,118 +75,30 @@ def is_number(v) -> bool:
     )
 
 
-def _is_count(v) -> bool:
-    return (
-        isinstance(v, (int, np.integer))
-        and not isinstance(v, (bool, np.bool_))
-        and v > 0
-    )
-
-
-def _is_index(v) -> bool:
-    return isinstance(v, (int, np.integer)) and not isinstance(v, (bool, np.bool_))
-
-
-def _is_pair(v, element=is_number) -> bool:
-    return isinstance(v, (list, tuple)) and len(v) == 2 and all(element(x) for x in v)
-
-
-def _check_level(lv, where: str) -> None:
-    """Validate one level of a drawing side (`where` names it in the error); see check_board."""
-    if not isinstance(lv, dict):
-        raise ValueError(f"board {where} in levels must be a mapping, got {lv!r}")
-    if lv.get("lattice") not in LATTICE_NAMES:
-        raise ValueError(
-            f"board {where}.lattice must be one of {list(LATTICE_NAMES)}, got {lv.get('lattice')!r}"
-        )
-    if lv.get("offset_mm") is not None and not _is_pair(lv["offset_mm"]):
-        raise ValueError(
-            f"board {where}.offset_mm must be two numbers, got {lv['offset_mm']!r}"
-        )
-    nx, ny = lv.get("nx"), lv.get("ny")
-    if (nx is None) != (ny is None):
-        raise ValueError(
-            f"board {where}: nx and ny are both sizes or both absent, got nx={nx!r}, ny={ny!r}"
-        )
-    for key, v in (("nx", nx), ("ny", ny)):
-        if v is not None and not _is_count(v):
-            raise ValueError(
-                f"board {where}.{key} must be a positive integer, got {v!r}"
-            )
-    miss = lv.get("missing")
-    if miss is not None and not (
-        isinstance(miss, list) and all(_is_pair(m, _is_index) for m in miss)
-    ):
-        raise ValueError(
-            f"board {where}.missing must be a list of integer index pairs, got {miss!r}"
-        )
-    fids = lv.get("fiducials")
-    if fids is None:
-        return
-    if not isinstance(fids, list):
-        raise ValueError(f"board {where}.fiducials must be a list, got {fids!r}")
-    for n, fd in enumerate(fids):
-        at = f"{where}.fiducials[{n}]"
-        if not isinstance(fd, dict):
-            raise ValueError(f"board {at} in fiducials must be a mapping, got {fd!r}")
-        if fd.get("form") not in FORM_CLASS:
-            raise ValueError(
-                f"board {at}.form must be one of {sorted(FORM_CLASS)}, got {fd.get('form')!r}"
-            )
-        if not _is_pair(fd.get("index")):
-            raise ValueError(
-                f"board {at}.index must be two numbers (a drawing index), got {fd.get('index')!r}"
-            )
-
-
 def check_board(board: dict) -> None:
-    """Validate a board drawing; raise ValueError naming the first malformed key (a caller error).
+    """Validate a board drawing; raise ValueError naming every malformed key (a caller error).
 
-    Required: kind (flat or stepped) and sides, a non-empty mapping of side name to {levels: [level, ...]}. A level
-    needs its lattice (A or B); offset_mm, nx and ny (together), missing and fiducials are optional. A fiducial needs
-    its form (a key of FORM_CLASS) and its drawing index. pitch_mm and mark.diameter_mm are optional (a drawing
-    without them is labelled by clicks alone) and positive when given.
+    The rules are the drawing schema's (:data:`pivtools_core.config_schema.board_preset.DRAWING`), the one source
+    a shipped preset is also checked against. Required: kind (flat or stepped) and sides, a non-empty mapping of side
+    name to {levels: [level, ...]}. A level needs its lattice (A or B); offset_mm, nx and ny (together), missing and
+    fiducials are optional. A fiducial needs its form (a key of FORM_CLASS) and its drawing index. pitch_mm and
+    mark.diameter_mm are optional (a drawing without them is labelled by clicks alone) and positive when given.
+    Keys the detector does not read are ignored.
     """
-    if board.get("kind") not in BOARD_KINDS:
+    problems = drawing_problems(board)
+    if problems:
         raise ValueError(
-            f"board kind must be one of {list(BOARD_KINDS)}, got {board.get('kind')!r}"
+            "board drawing is malformed: " + "; ".join(str(p) for p in problems)
         )
-    pitch = board.get("pitch_mm")
-    if pitch is not None and not (is_number(pitch) and pitch > 0):
-        raise ValueError(
-            f"board pitch_mm must be a positive number or null, got {pitch!r}"
-        )
-    mark = board.get("mark")
-    if mark is not None:
-        if not isinstance(mark, dict):
-            raise ValueError(f"board mark must be a mapping, got {mark!r}")
-        dia = mark.get("diameter_mm")
-        if dia is not None and not (is_number(dia) and dia > 0):
-            raise ValueError(
-                f"board mark.diameter_mm must be a positive number or null, got {dia!r}"
-            )
-    sides = board.get("sides")
-    if not isinstance(sides, dict) or not sides:
-        raise ValueError(
-            f"board sides must be a non-empty mapping of side name to levels, got {sides!r}"
-        )
-    for side, sd in sides.items():
-        levels = sd.get("levels") if isinstance(sd, dict) else None
-        if not isinstance(levels, list) or not levels:
-            raise ValueError(
-                f"board sides.{side}.levels must be a non-empty list of levels, got {levels!r}"
-            )
-        for n, lv in enumerate(levels):
-            _check_level(lv, f"sides.{side}.levels[{n}]")
 
 
 def board_side_levels(board: dict):
     """List of (side, [(lattice, offset_pitch, fiducials, nx, ny, missing), ...]) from the board drawing."""
     out = []
     pitch = board.get("pitch_mm")
-    for side, sd in (board.get("sides") or {}).items():
+    for side, sd in board["sides"].items():
         levels = []
-        for lv in sd.get("levels", []):
+        for lv in sd["levels"]:
             off = lv.get("offset_mm") or [0.0, 0.0]
             off_p = np.array(off, float) / pitch if pitch else np.zeros(2)
             levels.append(
@@ -290,7 +199,7 @@ def anchor_rings(
             continue
         lat0, off0, fids0, *_ = levels[0]
         ring_sites = [
-            np.array(f["index"], float) for f in fids0 if f.get("form") == "opencircle"
+            np.array(f["index"], float) for f in fids0 if f["form"] == "opencircle"
         ]
         if not ring_sites:
             continue
@@ -468,16 +377,13 @@ def drawing_between_site_facts(board: dict) -> dict:
     """Per side {U: (form seen, level)} in doubled board coordinates (A index i -> 2 i, B index i -> 2 i + 1; a half
     index such as 5.5 lands on an odd U, between two sites)."""
     sides = {}
-    for side, sd in (board.get("sides") or {}).items():
+    for side, sd in board["sides"].items():
         spec = {}
-        for li, level in enumerate(sd.get("levels") or []):
-            par = 0 if level.get("lattice", "A") == "A" else 1
+        for li, level in enumerate(sd["levels"]):
+            par = 0 if level["lattice"] == LATTICE_A else 1
             for f in level.get("fiducials") or []:
                 u = tuple(int(round(2 * c + par)) for c in f["index"])
-                spec[u] = (
-                    _form_seen(FORM_CLASS.get(f.get("form"), f.get("form")), li),
-                    li,
-                )
+                spec[u] = (_form_seen(FORM_CLASS[f["form"]], li), li)
         if spec:
             sides[side] = spec
     return sides
@@ -486,9 +392,9 @@ def drawing_between_site_facts(board: dict) -> dict:
 def drawing_has_rings(board: dict) -> bool:
     """Does any level of the drawing carry an open circle?"""
     return any(
-        f.get("form") == "opencircle"
-        for sd in (board.get("sides") or {}).values()
-        for lv in sd.get("levels") or []
+        f["form"] == "opencircle"
+        for sd in board["sides"].values()
+        for lv in sd["levels"]
         for f in lv.get("fiducials") or []
     )
 
