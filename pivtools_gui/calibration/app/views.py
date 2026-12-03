@@ -1246,7 +1246,14 @@ def _no_diagnosis(error: str) -> Dict[str, Any]:
 
 @calibration_bp.route("/calibration/validate", methods=["POST"])
 def validate():
-    """Validate the calibration image source (all formats): found-count, preview, suggestion."""
+    """Validate the calibration image source (all formats): found-count, preview, suggestion.
+
+    A source with no settings file yet, a source the check refuses by name
+    (``ValueError``) and one the disk will not give up (``OSError``) are answered 200
+    with the reason in an empty diagnosis. A source or settings value the app answers
+    itself (``APP_ANSWERED_SETTINGS_ERRORS``) keeps that answer; anything else is a
+    fault, answered by the app's 500.
+    """
     data = request.get_json() or {}
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
@@ -1267,8 +1274,10 @@ def validate():
         # fault — the message is already actionable, so no traceback.
         logger.warning("calibration validate: %s", exc)
         return jsonify(_no_diagnosis(str(exc))), 200
-    except Exception as exc:
-        logger.exception("calibration validate failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except (ValueError, OSError) as exc:
+        logger.warning("calibration validate refused: %s", exc)
         return jsonify(_no_diagnosis(str(exc))), 200
     return jsonify(result)
 
