@@ -39,6 +39,7 @@ from flask import Flask
 from test_calibration_stepped_mono import _needs_clicks
 
 import pivtools_gui.calibration.app.stepped_views as sv
+import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
@@ -135,6 +136,8 @@ def client(scene, tmp_path, monkeypatch):
     """
     cfg = _FakeConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
+    # The request's method (else the config's active one) is read as on the flat routes.
+    monkeypatch.setattr(V, "get_config", lambda: cfg)
     cs.save_settings(
         tmp_path,
         {
@@ -275,7 +278,12 @@ def _inputs_save(client, stamp, clicks, **where):
 
 
 def _generate(client, sid, stereo, **extra):
-    body = {"sequence_id": sid, "stereo": stereo, "dt": 1.0, **extra}
+    body = {
+        "sequence_id": sid,
+        "method": "stereo" if stereo else "planar",
+        "dt": 1.0,
+        **extra,
+    }
     if not stereo and "cameras" not in extra and "camera" not in extra:
         body["camera"] = 1
     return client.post("/calibration/stepped/generate_model", json=body)
@@ -1099,7 +1107,7 @@ def _generate_from_sidecar(client):
         json={
             "camera_pair": [1, 2],
             "source_path_idx": 0,
-            "stereo": True,
+            "method": "stereo",
             "dt": 1.0,
             "no_figures": True,
         },
@@ -1548,3 +1556,70 @@ def test_an_image_format_no_reader_reads_fails_the_detect_once(client):
     )
     assert done["status"] == "failed", done
     assert "No reader registered for file type: .xyz" in done["error"]
+
+
+# ---------------------------------------------------------------------------
+# Stereo is the request's method, as on the flat routes
+# ---------------------------------------------------------------------------
+
+
+def _detect_body(client, body):
+    r = client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": 0,
+            "num_frames": len(FRAMES),
+            "start_frame_idx": 1,
+            "datum_frame_idx": 1,
+            **body,
+        },
+    )
+    assert r.status_code == 200, r.get_json()
+    return _wait(
+        client, f"/calibration/stepped/detect_sequence/status/{r.get_json()['job_id']}"
+    )
+
+
+def test_a_stepped_detect_on_the_stereo_method_detects_the_pair(client):
+    done = _detect_body(client, {"method": "stereo", "camera_pair": [1, 2]})
+
+    assert done["status"] == "completed", done
+    assert set(done["poses"]) == {"1", "2"}
+
+
+def test_a_stepped_generate_on_the_stereo_method_fits_the_pair(client):
+    sid, _ = _detect(client, [1, 2])
+
+    r = client.post(
+        "/calibration/stepped/generate_model",
+        json={
+            "sequence_id": sid,
+            "method": "stereo",
+            "camera_pair": [1, 2],
+            "dt": 1.0,
+            "no_figures": True,
+        },
+    )
+    assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+
+    assert done["status"] == "completed", done
+    assert done["stereo"] is True
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/calibration/stepped/detect_sequence", "/calibration/stepped/generate_model"],
+)
+def test_a_stepped_stereo_flag_that_disagrees_with_the_method_is_refused(client, route):
+    r = client.post(
+        route,
+        json={"source_path_idx": 0, "method": "planar", "stereo": True, "camera": 1},
+    )
+
+    assert r.status_code == 400
+    assert r.get_json()["error"] == V.STEREO_FLAG_DISAGREES.format(
+        flag=True, method="planar"
+    )

@@ -321,3 +321,25 @@ def test_a_joint_polynomial_camera_without_its_board_geometry_is_refused(joint_e
 
     assert m["exists"] is False
     assert rec.GEOMETRY_NOT_RECORDED.format(path=path) in m["error"]
+
+
+# ---------------------------------------------------------------------------
+# The stereo camera pair: one reader, refusing a pair that is not two cameras
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("pair", ["1", "1,2,3"])
+def test_a_stereo_model_request_naming_a_pair_that_is_not_two_cameras_is_refused(
+    joint_env, pair
+):
+    client, _base = joint_env
+
+    r = client.get(
+        "/calibration/model",
+        query_string={"method": "stereo", "camera_pair": pair, "source_path_idx": 0},
+    )
+
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["exists"] is False
+    assert body["error"] == V.CAMERA_PAIR_NOT_TWO.format(pair=pair.split(","))

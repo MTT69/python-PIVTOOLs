@@ -905,24 +905,39 @@ def _png_response(img: np.ndarray):
     return Response(buf.tobytes(), mimetype="image/png")
 
 
+CAMERA_PAIR_REQUIRED = (
+    "camera_pair is required for stereo: none in the request and no settings "
+    "sidecar for this source names rig.camera_pair"
+)
+CAMERA_PAIR_NOT_TWO = "camera_pair must name two cameras, got {pair!r}"
+
+
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
     """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings rig's.
 
-    Raises ``ValueError`` when neither names one: a literal default pair would silently
-    detect, solve or restore cameras the user never chose. Only a real sidecar counts
-    (:func:`_sidecar_rig`), never the defaults template's ``[1, 2]``.
+    Raises ``ValueError`` when neither names one (``CAMERA_PAIR_REQUIRED``): a literal
+    default pair would silently detect, solve or restore cameras the user never chose.
+    Only a real sidecar counts (:func:`_sidecar_rig`), never the defaults template's
+    ``[1, 2]``. A pair that is not two cameras is refused (:func:`_camera_pair_list`).
     """
     pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
     if not pair:
-        raise ValueError(
-            "camera_pair is required for stereo: none in the request and no settings "
-            "sidecar for this source names rig.camera_pair"
-        )
-    if isinstance(pair, str):
-        pair = [int(x) for x in pair.split(",")]
-    if len(pair) != 2:
-        raise ValueError(f"camera_pair must name two cameras, got {pair!r}")
-    return int(pair[0]), int(pair[1])
+        raise ValueError(CAMERA_PAIR_REQUIRED)
+    cam1, cam2 = _camera_pair_list(pair)
+    return cam1, cam2
+
+
+def _camera_pair_list(pair: Any) -> List[int]:
+    """A camera pair as a request or settings file gives it (a list, or "a,b").
+
+    Raises:
+        ValueError: It does not name exactly two cameras (``CAMERA_PAIR_NOT_TWO``), or a
+            camera is not a whole number.
+    """
+    items = pair.split(",") if isinstance(pair, str) else list(pair)
+    if len(items) != 2:
+        raise ValueError(CAMERA_PAIR_NOT_TWO.format(pair=items))
+    return [int(items[0]), int(items[1])]
 
 
 def _require_meta(meta: dict, key: str, what: str):
@@ -2692,7 +2707,7 @@ def load_model():
         return jsonify({"exists": False, "error": str(exc)}), 400
     if stereo:
         try:
-            cam1, cam2 = _required_camera_pair(request.args.get)
+            cam1, cam2 = _require_camera_pair(request.args.get)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         mdir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
@@ -3030,26 +3045,6 @@ _EXPLICIT_KEYS_STEREO = (
     "uncalibrated_dir_cam2",
     "calibrated_dir",
 )
-
-
-def _required_camera_pair(get: Callable[[str], Any]) -> List[int]:
-    """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings
-    sidecar's ``rig.camera_pair``; neither raises — never the template's ``[1, 2]``
-    (:func:`_sidecar_rig`)."""
-    pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
-    if not pair:
-        raise ValueError(
-            "camera_pair is required for stereo: none in the request and no settings "
-            "sidecar for this source names rig.camera_pair"
-        )
-    return _camera_pair_list(pair)
-
-
-def _camera_pair_list(pair: Any) -> List[int]:
-    """A camera pair as a request or settings file gives it (a list, or "a,b")."""
-    if isinstance(pair, str):
-        pair = pair.split(",")
-    return [int(pair[0]), int(pair[1])]
 
 
 def _apply_units(data, full_cfg, source, board, stereo, stored):
@@ -4549,7 +4544,7 @@ def _stereo_locators(get: Callable[[str], Any]):
     """
     source = _source_path(_source_idx(get))
     board = _request_board(get)[0]
-    cam1, cam2 = _required_camera_pair(get)
+    cam1, cam2 = _require_camera_pair(get)
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
     figdir = model_dir.parent / "figures" / "self_cal"
     return source, cam1, cam2, board, model_dir, figdir

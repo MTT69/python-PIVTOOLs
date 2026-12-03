@@ -314,6 +314,7 @@ def _stepped_through_routes(
                 "/calibration/stepped/detect_sequence",
                 json={
                     "source_path_idx": 0,
+                    "method": "planar",
                     "cameras": [s.camera],
                     "num_frames": 1,
                     "start_frame_idx": f,

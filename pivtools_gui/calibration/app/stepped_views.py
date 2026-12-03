@@ -179,40 +179,37 @@ def _settings(data: dict) -> dict:
     return settings if settings is not None else cs.default_settings()
 
 
-def _sidecar_rig(data: dict) -> dict:
-    """The ``rig`` block of the source's settings SIDECAR, ``{}`` when none exists.
+def _request_stereo(data: dict) -> bool:
+    """Whether a stepped request acts on the stereo pair: its ``method`` is the stereo
+    one, exactly as on the flat routes (``views._request_stereo``); a ``stereo`` flag
+    sent beside the method must agree with it.
 
-    Never the defaults template (see :func:`_settings`): the stereo camera pair must be
-    a user choice, so the template's ``[1, 2]`` is not an acceptable fallback for it.
+    Raises:
+        StereoFlagRefused: The ``stereo`` flag is malformed or disagrees with the method.
+        ValueError: The method is missing or not a method, or the request names a
+            board or its geometry.
     """
-    try:
-        source = get_config().get_calibration_source(_source_idx(data))
-    except (ValueError, IndexError):
-        return {}
-    settings = cs.try_load_settings(source)
-    return (settings or {}).get("rig") or {}
+    from .views import _request_stereo as request_stereo  # local: views imports this
+
+    return request_stereo(data.get)
 
 
-def _resolve_cameras(data: dict) -> List[int]:
-    """Resolve the camera list: explicit ``cameras``, else stereo pair, else mono camera.
+def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
+    """Resolve the camera list: explicit ``cameras``, else the stereo pair when the
+    request acts on it (:func:`_request_stereo`), else the mono camera.
 
-    The stereo pair comes from the request or a real sidecar only; the mono camera may
-    fall back to the template's camera 1 (the documented single-camera case).
+    The stereo pair comes from the request or a real sidecar only
+    (``views._require_camera_pair``); the mono camera may fall back to the template's
+    camera 1 (the documented single-camera case).
     """
+    from .views import _require_camera_pair  # local: views imports this module first
+
     cams = data.get("cameras")
     if cams:
         return [int(c) for c in cams]
+    if stereo:
+        return list(_require_camera_pair(data.get))
     rig = _settings(data).get("rig") or {}
-    if bool(data.get("stereo", False)):
-        pair = data.get("camera_pair") or _sidecar_rig(data).get("camera_pair")
-        if not pair:
-            raise ValueError(
-                "camera_pair is required for stereo: none in the request and no settings "
-                "sidecar for this source names rig.camera_pair"
-            )
-        if isinstance(pair, str):
-            pair = [int(x) for x in pair.split(",")]
-        return [int(pair[0]), int(pair[1])]
     return [int(data.get("camera") or rig.get("camera") or 1)]
 
 
@@ -794,17 +791,19 @@ def _images_missing(entry: dict) -> bool:
 def detect_sequence():
     """Detect a stepped-board pose sequence for one or two cameras and cache it.
 
-    Request JSON: ``source_path_idx``, (``cameras`` | ``stereo``+``camera_pair`` |
-    ``camera``), ``num_frames``, ``start_frame_idx``, ``datum_frame_idx``,
-    ``image_format``, ``image_type``. The board is the source settings' ``board``
-    block; a request carrying ``board_params`` is refused.
+    Request JSON: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the
+    config's active method; a ``stereo`` flag beside it must agree), (``cameras`` |
+    ``camera_pair`` for the stereo method | ``camera``), ``num_frames``,
+    ``start_frame_idx``, ``datum_frame_idx``, ``image_format``, ``image_type``. The
+    board is the source settings' ``board`` block; a request carrying ``board_params``
+    is refused.
     Returns ``{job_id, sequence_id}``; poll the job for per-pose summaries, each pose
     with the detector's ``status`` and ``reason``.
     """
     data = request.get_json() or {}
     try:
-        cameras = _resolve_cameras(data)
-        params = board_params(_settings(data), "stepped", data.get("board_params"))
+        cameras = _resolve_cameras(data, _request_stereo(data))
+        params = board_params(_settings(data), "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -1569,7 +1568,9 @@ def generate_model():
     """Run the stepped fit (mono or stereo) from a detected sequence, save + figures.
 
     Request JSON: ``sequence_id`` (optional — omit to regenerate from the saved
-    sidecar), ``stereo`` (bool), ``no_figures`` (bool), ``dt``, and the datum clicks of
+    sidecar), ``method`` (``planar`` or ``stereo``, else the config's active method; a
+    ``stereo`` flag beside it must agree), ``camera`` or, for the stereo method,
+    ``camera_pair``, ``no_figures`` (bool), ``dt``, and the datum clicks of
     each camera whose datum view needs them — ``cameras: {"<cam>": {fiducials,
     clicked_level}}`` (or top-level for mono), else the sidecar's clicks. A camera whose
     datum the fiducials labelled needs no clicks. The model is the sequence's source
@@ -1585,7 +1586,10 @@ def generate_model():
     result, which reports each camera's ``datum_anchor`` (fiducials or clicks).
     """
     data = request.get_json() or {}
-    stereo = bool(data.get("stereo", False))
+    try:
+        stereo = _request_stereo(data)
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     if "model_type" in data:
         if stereo and data["model_type"] == "polynomial3d":
             return jsonify({"error": STEREO_POLYNOMIAL3D_DISABLED}), 400
@@ -1598,7 +1602,7 @@ def generate_model():
     if _carries_old_clicks(data) or "clicks" in data:
         return jsonify({"error": REQUEST_CLICKS_REFUSED}), 400
     try:
-        cameras_req = _resolve_cameras(data)
+        cameras_req = _resolve_cameras(data, stereo)
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
