@@ -100,6 +100,7 @@ from pivtools_gui.calibration.detection.charuco import (
 )
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
+from pivtools_gui.calibration.detection.dots.fiducials import is_number
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
     GlobalGridSpec,
@@ -324,6 +325,42 @@ REQUEST_SWAP_AXES_REFUSED = (
     + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
 )
 PX_PER_MM_REQUIRED = "px_per_mm is required: send the image scale in pixels per mm"
+ORIGIN_PX_REQUIRED = "origin_px must be [x, y] pixels — click the origin first"
+
+
+def _scale_factor_px_per_mm(value: Any) -> float:
+    """A scale-factor request's ``px_per_mm``: one finite number, else ``ValueError``
+    naming the field (the builder refuses one that is not positive)."""
+    if value is None:
+        raise ValueError(PX_PER_MM_REQUIRED)
+    if not is_number(value):
+        raise ValueError(f"px_per_mm must be one number, got {value!r}")
+    return float(value)
+
+
+def _scale_factor_origin_px(value: Any) -> Tuple[float, float]:
+    """A scale-factor request's ``origin_px``: two finite pixel numbers, else
+    ``ValueError`` naming the field."""
+    if value is None:
+        raise ValueError(ORIGIN_PX_REQUIRED)
+    if not (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(is_number(v) for v in value)
+    ):
+        raise ValueError(f"{ORIGIN_PX_REQUIRED}; got {value!r}")
+    return float(value[0]), float(value[1])
+
+
+def _scale_factor_frame_number(value: Any) -> int:
+    """A scale-factor request's ``frame_idx``: a whole frame number from 1, else
+    ``ValueError`` naming the field."""
+    if not (is_number(value) and float(value).is_integer() and value >= 1):
+        raise ValueError(
+            f"frame_idx must be a whole frame number from 1, got {value!r}"
+        )
+    return int(value)
+
 
 # Errors the app's JSON handlers answer (``pivtools_gui.errors``): an unset calibration
 # source, a settings file not ready for an image read, a settings file the schema refuses.
@@ -2583,12 +2620,8 @@ def scale_factor_generate():
     try:
         if "swap_axes" in data:
             raise ValueError(REQUEST_SWAP_AXES_REFUSED)
-        if data.get("px_per_mm") is None:
-            raise ValueError(PX_PER_MM_REQUIRED)
-        px_per_mm = float(data["px_per_mm"])
-        origin_px = data.get("origin_px")
-        if origin_px is None or len(origin_px) != 2:
-            raise ValueError("origin_px must be [x, y] pixels — click the origin first")
+        px_per_mm = _scale_factor_px_per_mm(data.get("px_per_mm"))
+        origin_px = _scale_factor_origin_px(data.get("origin_px"))
         # The tab sends the pair it shows (methods.scale_factor in the settings
         # template seeds it); the route keeps no default of its own.
         for key in ("x_dir", "y_dir"):
@@ -2599,13 +2632,11 @@ def scale_factor_generate():
                 )
         x_dir = str(data["x_dir"])
         y_dir = str(data["y_dir"])
-        frame_idx = int(data.get("frame_idx", 1))
-        origin_mm_raw = data.get("origin_mm")
-        if origin_mm_raw is not None and len(origin_mm_raw) != 2:
-            raise ValueError("origin_mm must be [X, Y] millimetres")
+        frame_idx = _scale_factor_frame_number(data.get("frame_idx", 1))
+        origin_mm_typed = CR.check_origin_mm(data.get("origin_mm"))
         origin_mm = (
-            (float(origin_mm_raw[0]), float(origin_mm_raw[1]))
-            if origin_mm_raw is not None
+            (origin_mm_typed[0], origin_mm_typed[1])
+            if origin_mm_typed is not None
             else (0.0, 0.0)
         )
         source = _source_path(source_idx)

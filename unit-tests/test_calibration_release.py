@@ -114,8 +114,8 @@ def test_release_beats_flat_on_held_out_view():
     )
 
     img = imgs[held]
-    R_f, t_f = fit_pose(nominal, img, K_f, d_f, planar=True)
-    R_r, t_r = fit_pose(released, img, K_r, d_r, planar=False)
+    R_f, t_f = fit_pose(nominal, img, K_f, d_f, planar=True, camera=1)
+    R_r, t_r = fit_pose(released, img, K_r, d_r, planar=False, camera=1)
     rms_f = reprojection_rms(nominal, img, K_f, d_f, cv2.Rodrigues(R_f)[0], t_f)
     rms_r = reprojection_rms(released, img, K_r, d_r, cv2.Rodrigues(R_r)[0], t_r)
     assert rms_r < rms_f, (

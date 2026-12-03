@@ -192,7 +192,12 @@ def test_charuco_y_not_inverted(charuco_planar):
     d0 = det.detect(imgs[0])
     w = WF.world_points(rec.world_frame, d0, CHARUCO)
     R, t = fit_pose(
-        w, d0.image_points, rec.camera_model.K, rec.camera_model.dist, planar=True
+        w,
+        d0.image_points,
+        rec.camera_model.K,
+        rec.camera_model.dist,
+        planar=True,
+        camera=1,
     )
     cam = CameraModel(
         rec.camera_model.K, rec.camera_model.dist, R, t, rec.camera_model.image_size
