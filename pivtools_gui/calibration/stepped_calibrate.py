@@ -42,6 +42,7 @@ from .camera_model import (
     DistortionModel,
     fit_polynomial3d,
     fit_pose,
+    opencv_refusal,
     per_view_rms,
     require_physical_intrinsics,
 )
@@ -119,7 +120,9 @@ def fit_pinhole(
 
     ``camera`` is named if the solve is refused: non-finite or non-positive fx or fy, or
     a non-finite cx, cy or distortion term, raise ``ImpossibleIntrinsicsError``
-    (:func:`~.camera_model.require_physical_intrinsics`).
+    (:func:`~.camera_model.require_physical_intrinsics`); a solve OpenCV rejects raises
+    ``ValueError`` naming the camera and OpenCV's description
+    (:func:`~.camera_model.opencv_refusal`).
 
     Returns (rms, K, dist, rvecs, tvecs).
     """
@@ -145,9 +148,14 @@ def fit_pinhole(
     if fix_k2:
         init_flags |= cv2.CALIB_FIX_K2
 
-    _, K_init, dist_init, _, _ = cv2.calibrateCamera(
-        init_objs, init_imgs, (W, H), None, None, flags=init_flags
-    )
+    try:
+        _, K_init, dist_init, _, _ = cv2.calibrateCamera(
+            init_objs, init_imgs, (W, H), None, None, flags=init_flags
+        )
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"camera {camera} coplanar intrinsics seed (calibrateCamera)"
+        ) from exc
 
     # Step 2: Refine with all views using true 3D coordinates.
     obj_list = [obj.astype(np.float32) for obj in obj_views]
@@ -159,9 +167,14 @@ def fit_pinhole(
     if fix_k2:
         flags |= cv2.CALIB_FIX_K2
 
-    rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-        obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
-    )
+    try:
+        rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+            obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
+        )
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"camera {camera} intrinsics (calibrateCamera)"
+        ) from exc
     require_physical_intrinsics(K, dist, camera=camera)
 
     return rms, K, dist, rvecs, tvecs
@@ -217,9 +230,14 @@ def fit_pinhole_single_view(
     if fix_k2:
         flags |= cv2.CALIB_FIX_K2
 
-    rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-        obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
-    )
+    try:
+        rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+            obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
+        )
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"camera {camera} intrinsics (calibrateCamera)"
+        ) from exc
     require_physical_intrinsics(K, dist, camera=camera)
 
     return rms, K, dist, rvecs, tvecs
@@ -583,7 +601,9 @@ def calibrate_stepped_mono(
     datum_obj, datum_img = pose_obj_views[0], pose_img_views[0]
 
     # ---- Datum pose in the world frame (SQPNP, both levels non-coplanar) ----
-    R, t = fit_pose(apply_frame(wf, datum_obj), datum_img, K, dist, planar=False)
+    R, t = fit_pose(
+        apply_frame(wf, datum_obj), datum_img, K, dist, planar=False, camera=camera
+    )
     cam = CameraModel(
         K=K,
         dist=dist,

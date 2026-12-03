@@ -60,6 +60,7 @@ from scipy.optimize import least_squares
 from .camera_model import (
     CameraModel,
     DistortionModel,
+    ImpossibleIntrinsicsError,
     PolynomialModel,
     fit_intrinsics,
     fit_polynomial,
@@ -602,8 +603,8 @@ def _seed_reproj(
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
         try:
-            R, t = fit_pose(obj, img, K, dist, planar=True)
-        except RuntimeError:
+            R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam)
+        except ValueError:
             return np.inf
         proj, _ = cv2.projectPoints(
             obj, cv2.Rodrigues(R)[0], np.asarray(t).reshape(3), K, dist
@@ -633,8 +634,18 @@ def _bootstrap_camera(
     is better-conditioned on normal lenses (merle) but can mis-estimate a long telephoto focal
     from a flat board. So we compute both candidates and keep whichever reprojects better — the
     data picks the basin, not a lens-specific rule. The release itself happens later.
+
+    A candidate whose solve returns impossible intrinsics (``ImpossibleIntrinsicsError``) is
+    dropped and the choice is made among the others; the returned label names the kept seed
+    and each dropped candidate with its reason.
+
+    Raises:
+        ImpossibleIntrinsicsError: Every candidate returned impossible intrinsics; the
+            message names each candidate and its reason.
+        ValueError: Too few usable views, or no surviving seed reprojects finitely.
     """
     candidates = []  # (label, K, dist)
+    dropped = []  # (label, reason) of each candidate whose intrinsics are impossible
 
     # Candidate A: union, plain calibrateCamera (most dots, best on normal lenses)
     objs, imgs = [], []
@@ -648,19 +659,22 @@ def _bootstrap_camera(
         raise ValueError(
             f"joint: camera {cam} has too few usable views ({len(objs)}) to seed intrinsics"
         )
-    Ka, da, *_ = fit_intrinsics(
-        objs,
-        imgs,
-        image_size,
-        distortion_model,
-        fix_aspect_ratio,
-        fix_k3,
-        use_release_object=False,
-        camera=cam,
-    )
-    candidates.append(
-        ("calibrateCamera(union=%d dots)" % sum(len(o) for o in objs), Ka, da)
-    )
+    label_a = "calibrateCamera(union=%d dots)" % sum(len(o) for o in objs)
+    try:
+        Ka, da, *_ = fit_intrinsics(
+            objs,
+            imgs,
+            image_size,
+            distortion_model,
+            fix_aspect_ratio,
+            fix_k3,
+            use_release_object=False,
+            camera=cam,
+        )
+    except ImpossibleIntrinsicsError as exc:
+        dropped.append((label_a, str(exc)))
+    else:
+        candidates.append((label_a, Ka, da))
 
     # Candidate B: all-view common core released by calibrateCameraRO (clean focal on telephoto)
     per_view_rows = [set(row_of[tuple(g)] for g in global_of[(cam, v)]) for v in views]
@@ -672,17 +686,30 @@ def _bootstrap_camera(
             rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
             idx = {r: i for i, r in enumerate(rows)}
             imgp.append(det_of[(cam, v)].image_points[[idx[r] for r in common]])
-        Kb, db, *_ = fit_intrinsics(
-            [objp] * len(views),
-            imgp,
-            image_size,
-            distortion_model,
-            fix_aspect_ratio,
-            fix_k3,
-            use_release_object=True,
-            camera=cam,
+        label_b = "calibrateCameraRO(common-core=%d)" % len(common)
+        try:
+            Kb, db, *_ = fit_intrinsics(
+                [objp] * len(views),
+                imgp,
+                image_size,
+                distortion_model,
+                fix_aspect_ratio,
+                fix_k3,
+                use_release_object=True,
+                camera=cam,
+            )
+        except ImpossibleIntrinsicsError as exc:
+            dropped.append((label_b, str(exc)))
+        else:
+            candidates.append((label_b, Kb, db))
+
+    dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
+    if not candidates:
+        raise ImpossibleIntrinsicsError(
+            f"joint: camera {cam} has no physical intrinsic seed — {dropped_text}"
         )
-        candidates.append(("calibrateCameraRO(common-core=%d)" % len(common), Kb, db))
+    for lab, why in dropped:
+        log.warning("joint: camera %s intrinsic seed %s dropped: %s", cam, lab, why)
 
     scored = [
         (
@@ -699,7 +726,7 @@ def _bootstrap_camera(
         raise ValueError(
             f"joint: camera {cam} — no intrinsic seed produced a finite reprojection"
         )
-    return K, dist, lab
+    return K, dist, f"{lab}; {dropped_text}" if dropped else lab
 
 
 # ---------------------------------------------------------------------------
@@ -1259,6 +1286,7 @@ def run_joint(
             K_by_cam[k[0]],
             dist_by_cam[k[0]],
             planar=True,
+            camera=k[0],
         )
         pose_by_view[k] = (R, t)
 
@@ -1339,6 +1367,7 @@ def run_joint(
                     K_by_cam[k[0]],
                     dist_by_cam[k[0]],
                     planar=False,
+                    camera=k[0],
                 )
                 pose_by_view[k] = (R, t)
 

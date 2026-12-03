@@ -54,6 +54,7 @@ from .camera_model import (
     DistortionModel,
     Polynomial3DModel,
     fit_intrinsics,
+    opencv_refusal,
 )
 from .click_records import check_stereo_labelling
 from .detection.base import BoardDetector, DetectionResult
@@ -176,6 +177,9 @@ def _stereo_calibrate(
     K2: np.ndarray,
     dist2: np.ndarray,
     image_size: Tuple[int, int],
+    *,
+    cam1: int,
+    cam2: int,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Joint cam1->cam2 ``(R, T)`` over all shared views via ``cv2.stereoCalibrate``.
 
@@ -184,20 +188,27 @@ def _stereo_calibrate(
     reprojection across both cameras over every shared view — the gold-standard estimate,
     far better-conditioned than composing two single-view ``solvePnP`` poses. Returns
     ``(R (3,3), T (3,1), rms_px)``. Convention matches ``compose_stereo``: ``Xc2 = R·Xc1 + T``.
+    ``cam1`` / ``cam2`` are the pair, named if OpenCV refuses the solve (``ValueError``,
+    :func:`~.camera_model.opencv_refusal`).
     """
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
-    rms, _, _, _, _, R, T, _e, _f = cv2.stereoCalibrate(
-        obj,
-        img1,
-        img2,
-        np.asarray(K1, dtype=np.float64),
-        np.asarray(dist1, dtype=np.float64),
-        np.asarray(K2, dtype=np.float64),
-        np.asarray(dist2, dtype=np.float64),
-        (int(image_size[0]), int(image_size[1])),
-        flags=cv2.CALIB_FIX_INTRINSIC,
-        criteria=criteria,
-    )
+    try:
+        rms, _, _, _, _, R, T, _e, _f = cv2.stereoCalibrate(
+            obj,
+            img1,
+            img2,
+            np.asarray(K1, dtype=np.float64),
+            np.asarray(dist1, dtype=np.float64),
+            np.asarray(K2, dtype=np.float64),
+            np.asarray(dist2, dtype=np.float64),
+            (int(image_size[0]), int(image_size[1])),
+            flags=cv2.CALIB_FIX_INTRINSIC,
+            criteria=criteria,
+        )
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"cameras {cam1} and {cam2} relative pose (stereoCalibrate)"
+        ) from exc
     return (
         np.asarray(R, dtype=np.float64),
         np.asarray(T, dtype=np.float64).reshape(3, 1),
@@ -367,7 +378,16 @@ class StereoCalibrator:
                 len(obj_pts),
             )
         R_stereo, T_stereo, stereo_rms = _stereo_calibrate(
-            obj_pts, img1_pts, img2_pts, K1, dist1, K2, dist2, image_size
+            obj_pts,
+            img1_pts,
+            img2_pts,
+            K1,
+            dist1,
+            K2,
+            dist2,
+            image_size,
+            cam1=cam1,
+            cam2=cam2,
         )
 
         # cam2 world pose composed onto cam1's anchor: world->cam2 = (cam1->cam2) o (world->cam1).

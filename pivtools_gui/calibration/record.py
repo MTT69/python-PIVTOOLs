@@ -818,13 +818,13 @@ def _model_from(mat, model_type: str, path: Path) -> MonoModel:
     sites (``load_mono`` / ``load_stereo``); there is no legacy pinhole default.
     """
     if model_type == "scale_factor":
-        return _scale_factor_from(mat["scale_factor_model"], path)
+        return _scale_factor_from(_require(mat, "scale_factor_model", path), path)
     if model_type == "polynomial3d":
-        return _polynomial3d_from(mat["polynomial3d_model"])
+        return _polynomial3d_from(_require(mat, "polynomial3d_model", path))
     if model_type == "polynomial":
-        return _polynomial_from(mat["polynomial_model"])
+        return _polynomial_from(_require(mat, "polynomial_model", path))
     if model_type == "pinhole":
-        return _camera_from(mat["camera_model"])
+        return _camera_from(_require(mat, "camera_model", path))
     raise ValueError(
         f"unknown calibration model_type tag {model_type!r} "
         f"(known: {', '.join(KNOWN_MODEL_TYPES)})"
@@ -888,12 +888,14 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     model: MonoModel = _model_from(mat, tag, path)
     _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     return MonoRecord(
-        camera=int(_scalar(mat["camera"])),
-        board_type=str(_scalar(mat["board_type"])),
+        camera=int(_scalar(_require(mat, "camera", path))),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         camera_model=model,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
         per_view_rms=list(
-            np.asarray(mat["per_view_rms"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         contract_version=contract_version,
@@ -971,11 +973,11 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         )
     model_type = tag
     if model_type == "polynomial3d":
-        model1 = _polynomial3d_from(mat["model1"])
-        model2 = _polynomial3d_from(mat["model2"])
+        model1 = _polynomial3d_from(_require(mat, "model1", path))
+        model2 = _polynomial3d_from(_require(mat, "model2", path))
     elif model_type == "pinhole":
-        model1 = _camera_from(mat["model1"])
-        model2 = _camera_from(mat["model2"])
+        model1 = _camera_from(_require(mat, "model1", path))
+        model2 = _camera_from(_require(mat, "model2", path))
     else:
         raise ValueError(
             f"unknown stereo model_type tag {model_type!r} "
@@ -1003,19 +1005,23 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         R_stereo = R_raw.reshape(3, 3)
         T_stereo = T_raw.reshape(3, 1)
     return StereoRecord(
-        cam1=int(_scalar(mat["cam1"])),
-        cam2=int(_scalar(mat["cam2"])),
-        board_type=str(_scalar(mat["board_type"])),
+        cam1=int(_scalar(_require(mat, "cam1", path))),
+        cam2=int(_scalar(_require(mat, "cam2", path))),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         model1=model1,
         model2=model2,
         R_stereo=R_stereo,
         T_stereo=T_stereo,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
         per_view_rms1=list(
-            np.asarray(mat["per_view_rms1"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms1", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         per_view_rms2=list(
-            np.asarray(mat["per_view_rms2"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms2", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         # Always written; an empty block means no self-calibration was run.
@@ -1102,29 +1108,32 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
             f"requested {model_type!r} joint model but {path} stores {tag!r}"
         )
     _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
-    cams = [int(c) for c in np.asarray(mat["cameras"], dtype=np.int64).reshape(-1)]
-    cm_raw = mat["camera_models"]
+    cams = [
+        int(c)
+        for c in np.asarray(_require(mat, "cameras", path), dtype=np.int64).reshape(-1)
+    ]
+    cm_raw = _require(mat, "camera_models", path)
     cm_list = list(np.atleast_1d(cm_raw))  # struct array -> list of mat_structs
     models, per_cam_rms = {}, {}
     for obj in cm_list:
-        c = int(_scalar(obj.camera))
+        c = int(_scalar(_require_attr(obj, "camera", path, "camera_models")))
         models[c] = _camera_from(obj)
         per_cam_rms[c] = float(
             _scalar(_require_attr(obj, "cam_rms", path, "camera_models"))
         )
-    idx = np.asarray(mat["board_index"], dtype=np.int64).reshape(-1, 2)
-    xyz = np.asarray(mat["board_xyz"], dtype=np.float64).reshape(-1, 3)
+    idx = np.asarray(_require(mat, "board_index", path), dtype=np.int64).reshape(-1, 2)
+    xyz = np.asarray(_require(mat, "board_xyz", path), dtype=np.float64).reshape(-1, 3)
     board = {(int(i[0]), int(i[1])): xyz[n] for n, i in enumerate(idx)}
     return JointRecord(
         cameras=cams,
-        board_type=str(_scalar(mat["board_type"])),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         models=models,
         board=board,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
-        spacing_mm=float(_scalar(mat["spacing_mm"])),
-        board_release=str(_scalar(mat["board_release"])),
+        spacing_mm=float(_scalar(_require(mat, "spacing_mm", path))),
+        board_release=str(_scalar(_require(mat, "board_release", path))),
         per_camera_rms=per_cam_rms,
-        rms_px=float(_scalar(mat["rms_px"])),
+        rms_px=float(_scalar(_require(mat, "rms_px", path))),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
         model_type=tag,

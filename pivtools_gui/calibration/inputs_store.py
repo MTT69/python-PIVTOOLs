@@ -49,9 +49,10 @@ import io
 import json
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, Tuple, cast
 
 import numpy as np
 from scipy.io import loadmat, savemat
@@ -484,11 +485,29 @@ def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
     return out
 
 
+@contextmanager
+def _parsing_field(path: Path, name: str) -> Iterator[None]:
+    """Convert the errors a stored field of the wrong shape raises while it is coerced
+    (``int()`` of a 2-element array, a reshape, a missing struct key) into the
+    ``ValueError`` of a damaged file, naming the file and ``name``.
+
+    Kept around the coercion of one field only, so the same error raised anywhere else
+    is still a fault in the reader, not taken for damage (``try_load_inputs``).
+    """
+    try:
+        yield
+    except (TypeError, KeyError, IndexError) as exc:
+        raise ValueError(
+            f"{path}: field {name!r} does not hold what this build writes: {exc}"
+        ) from exc
+
+
 def _check_version(mat: Dict[str, Any], path: Path) -> None:
     """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
     if "schema_version" not in mat:
         raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
-    version = int(_scalar(mat["schema_version"]))
+    with _parsing_field(path, "schema_version"):
+        version = int(_scalar(mat["schema_version"]))
     if version < SCHEMA_VERSION:
         raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
     if version > SCHEMA_VERSION:
@@ -541,14 +560,16 @@ def load_inputs(model_dir) -> InputsRecord:
 
     # ``detections`` is written exactly when det_count > 0; det_count == 0 -> None.
     detections: Optional[Dict[int, List[DetectionResult]]] = None
-    det_count = int(_scalar(_require(mat, "det_count", path)))
+    with _parsing_field(path, "det_count"):
+        det_count = int(_scalar(_require(mat, "det_count", path)))
     if det_count > 0:
         if "detections" not in mat:
             raise _missing_field(path, "detections")
         grouped: Dict[int, List[Tuple[int, DetectionResult]]] = {}
-        for obj in np.atleast_1d(mat["detections"]):
-            cam, view, d = _detection_from(obj)
-            grouped.setdefault(cam, []).append((view, d))
+        with _parsing_field(path, "detections"):
+            for obj in np.atleast_1d(mat["detections"]):
+                cam, view, d = _detection_from(obj)
+                grouped.setdefault(cam, []).append((view, d))
         detections = {
             cam: [d for _, d in sorted(views, key=lambda t: t[0])]
             for cam, views in grouped.items()
@@ -556,10 +577,11 @@ def load_inputs(model_dir) -> InputsRecord:
 
     # Always written; zero rows (no camera sized yet) reads back as {}.
     image_size: Dict[int, Tuple[int, int]] = {}
-    rows = np.asarray(_require(mat, "image_size_by_cam", path), dtype=np.int64)
-    if rows.size:
-        for r in rows.reshape(-1, 3):
-            image_size[int(r[0])] = (int(r[1]), int(r[2]))
+    with _parsing_field(path, "image_size_by_cam"):
+        rows = np.asarray(_require(mat, "image_size_by_cam", path), dtype=np.int64)
+        if rows.size:
+            for r in rows.reshape(-1, 3):
+                image_size[int(r[0])] = (int(r[1]), int(r[2]))
 
     return InputsRecord(
         path_type=_str_field(_require(mat, "path_type", path), "path_type"),

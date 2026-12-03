@@ -671,6 +671,21 @@ class ImpossibleIntrinsicsError(ValueError):
     """A pinhole solve returned intrinsics no camera can have, so no model is made."""
 
 
+def opencv_refusal(exc: cv2.error, solve: str) -> ValueError:
+    """The refusal for an OpenCV solve that rejected the views it was given.
+
+    ``cv2.error`` is not a ``ValueError``, so unconverted it reaches a generate route as
+    a server fault although the user's views caused it. Raise the result ``from exc``.
+
+    Args:
+        exc: OpenCV's exception. Its ``err`` is OpenCV's own description of the fault;
+            ``str(exc)`` adds the C++ source path and line.
+        solve: The solve and the camera(s) it was for, e.g.
+            ``"camera 2 intrinsics (calibrateCamera)"``.
+    """
+    return ValueError(f"{solve}: OpenCV could not solve it: {exc.err.strip()}")
+
+
 def require_physical_intrinsics(
     K: np.ndarray, dist: np.ndarray, *, camera: int
 ) -> None:
@@ -771,6 +786,9 @@ def fit_intrinsics(
     ImpossibleIntrinsicsError
         the solve returned non-finite or non-positive fx or fy, or a non-finite cx, cy
         or distortion term (:func:`require_physical_intrinsics`).
+    ValueError
+        OpenCV rejected the views, naming the camera and OpenCV's description
+        (:func:`opencv_refusal`).
 
     Returns
     -------
@@ -807,27 +825,37 @@ def fit_intrinsics(
                 "board (e.g. from the global grid), not per-view subsets"
             )
         i_fixed = _release_gauge_index(objp[0])
-        rms, K, dist, rvecs, tvecs, new_obj = cv2.calibrateCameraRO(
-            objp,
-            imgp,
-            image_size,
-            i_fixed,
-            K0,
-            dist0,
-            flags=flags,
-            criteria=CRITERIA,
-        )
+        try:
+            rms, K, dist, rvecs, tvecs, new_obj = cv2.calibrateCameraRO(
+                objp,
+                imgp,
+                image_size,
+                i_fixed,
+                K0,
+                dist0,
+                flags=flags,
+                criteria=CRITERIA,
+            )
+        except cv2.error as exc:
+            raise opencv_refusal(
+                exc, f"camera {camera} intrinsics (calibrateCameraRO)"
+            ) from exc
         released = np.asarray(new_obj, dtype=np.float64).reshape(-1, 3)
     else:
-        rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-            objp,
-            imgp,
-            image_size,
-            K0,
-            dist0,
-            flags=flags,
-            criteria=CRITERIA,
-        )
+        try:
+            rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+                objp,
+                imgp,
+                image_size,
+                K0,
+                dist0,
+                flags=flags,
+                criteria=CRITERIA,
+            )
+        except cv2.error as exc:
+            raise opencv_refusal(
+                exc, f"camera {camera} intrinsics (calibrateCamera)"
+            ) from exc
 
     dist = np.asarray(dist, dtype=np.float64).reshape(-1)
     require_physical_intrinsics(K, dist, camera=camera)
@@ -843,12 +871,18 @@ def fit_pose(
     K: np.ndarray,
     dist: np.ndarray,
     planar: bool = True,
+    *,
+    camera: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Stage-2 pose with intrinsics fixed (world -> camera R, t).
 
     ``planar=True`` uses ``SOLVEPNP_IPPE`` (board points coplanar in their own
     frame); otherwise ``SOLVEPNP_SQPNP`` (general 3D, e.g. stepped). Refined with
-    Levenberg-Marquardt.
+    Levenberg-Marquardt. ``camera`` is the camera posed, named if the solve is refused.
+
+    Raises:
+        ValueError: No solvePnP method found a pose, or OpenCV rejected the points
+            (:func:`opencv_refusal`).
     """
     obj = np.asarray(object_points, dtype=np.float64).reshape(-1, 1, 3)
     img = np.asarray(image_points, dtype=np.float64).reshape(-1, 1, 2)
@@ -865,12 +899,21 @@ def fit_pose(
     except cv2.error:
         ok = False
         rvec = tvec = None
-    if not ok:
-        ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE)
-    if not ok:
-        raise RuntimeError("solvePnP failed for all methods")
-
-    rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, dist, rvec, tvec)
+    try:
+        if not ok:
+            ok, rvec, tvec = cv2.solvePnP(
+                obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
+            )
+        if not ok:
+            raise ValueError(
+                f"camera {camera} pose: solvePnP found no pose of the board in the "
+                f"view ({len(obj)} points) by any method"
+            )
+        rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, dist, rvec, tvec)
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"camera {camera} pose (solvePnP, solvePnPRefineLM)"
+        ) from exc
     R, _ = cv2.Rodrigues(rvec)
     return R, np.asarray(tvec, dtype=np.float64).reshape(3, 1)
 
