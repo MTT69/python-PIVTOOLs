@@ -21,6 +21,7 @@ from flask import Flask
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
+from pivtools_gui.calibration import board_setup
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
@@ -450,7 +451,7 @@ def test_the_cli_detect_labels_each_clicked_view_from_its_stored_record(
             "methods": {"planar": {"model_type": "pinhole"}},
         },
     )
-    board = cli._board_params(cs.load_settings(tmp_path), "dotboard").board
+    board = board_setup.board_params(cs.load_settings(tmp_path), "dotboard").board
 
     def _record(view):
         request = CR.check_click_request(

@@ -46,9 +46,9 @@ from __future__ import annotations
 
 import argparse
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -71,21 +71,18 @@ from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration import self_cal as c2sc
+from pivtools_gui.calibration.board_setup import (
+    DRAWING_BACKENDS,
+    board_params,
+    build_detector,
+    spacing_mm,
+)
 from pivtools_gui.calibration.camera_model import (
     IMAGE_DIRECTIONS,
     SCALE_FACTOR_PAIRS,
     DistortionModel,
 )
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.detection.charuco import (
-    CharucoBoardDetector,
-    CharucoParams,
-)
-from pivtools_gui.calibration.detection.dot_board import (
-    DotBoardDetector,
-    DotBoardParams,
-    detector_board,
-)
 from pivtools_gui.calibration.global_grid import (
     Anchor,
     Correspondence,
@@ -184,7 +181,7 @@ def _settings_cfg(source: Path) -> dict:
     ``image`` + ``rig`` + ``fit`` knobs at top level, method blocks keyed by
     method name — the key shape the command bodies (and
     ``_resolve_datum_index`` / ``_loader_kwargs``) have always consumed. The
-    board is not in it: ``_board_params`` reads the whole settings dict. Built from the source's sidecar (defaults template when
+    board is not in it: ``board_params`` reads the whole settings dict. Built from the source's sidecar (defaults template when
     absent — required keys stay None there and fail loudly downstream); the
     YAML config contributes nothing here.
     """
@@ -305,96 +302,6 @@ def _generate_dt_cli(args, source: Path) -> float:
         raise SystemExit(f"calibration: {exc}") from None
 
 
-# ---------------------------------------------------------------------------
-# Board registry — the single dispatch point for board types.
-#
-# A board is described declaratively (how to build its params, its detector class,
-# how to read its spacing). Detection/generation never branch on the board name;
-# they go through this table. Adding a board later (e.g. ``stepped``) is one entry
-# here plus its detector — no edits to the CLI commands or the Flask views.
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class BoardSpec:
-    # merged geometry dict -> Params dataclass; for a DRAWING_BACKENDS board, the
-    # settings ``board`` block -> Params
-    params_from: Callable[[dict], object]
-    detector_cls: type  # detector constructed from the Params
-    spacing_mm: Callable[[object], float]  # physical feature spacing in mm
-
-
-# Backends whose geometry is the board drawing in the settings ``board`` block, read
-# whole and from nowhere else (no request or record layer over it).
-DRAWING_BACKENDS = ("dotboard", "stepped")
-
-DRAWING_GEOMETRY_FROM_SETTINGS = (
-    "a dot board's geometry comes from the calibration source's settings.yaml (its "
-    "board block) only; this call also passed board geometry from {where}"
-)
-
-
-def _require_geometry(d: dict, key: str, board_key: str):
-    """Pull a required board-geometry value; absent -> actionable error naming the board key.
-
-    Board geometry (dot spacing, square count/size) has no safe default — a wrong value
-    silently rescales every world coordinate, the exact failure that survives review
-    unnoticed. So the CLI refuses to guess. This bites a custom board in the settings
-    sidecar whose ``board`` block leaves a dimension unset. ``key`` is the detector
-    params key, ``board_key`` the settings ``board`` key the user fills in.
-
-    Raises ``ValueError`` (not ``SystemExit``): the board-param builders are shared with
-    the Flask routes (``views._resolve_board`` / ``stepped_views`` call ``_board_params``),
-    where a ``SystemExit`` — a ``BaseException`` — escapes the app's ``except Exception``
-    handling. ``ValueError`` is caught there and still surfaces on the CLI.
-    """
-    if d.get(key) is None:
-        raise ValueError(
-            f"calibration: board.{board_key} is required — set it in the source's "
-            f"calibration/settings.yaml (GUI Calibration tab: pick a board preset or "
-            f"describe the custom board), or pass the matching CLI flag (board "
-            f"geometry has no default)"
-        )
-    return d[key]
-
-
-def _charuco_params_from(d: dict) -> CharucoParams:
-    return CharucoParams(
-        squares_h=int(_require_geometry(d, "squares_h", "squares_h")),
-        squares_v=int(_require_geometry(d, "squares_v", "squares_v")),
-        square_size_m=float(_require_geometry(d, "square_size", "square_size")),
-        marker_ratio=float(d["marker_ratio"]),
-        aruco_dict=str(d["aruco_dict"]),
-        min_corners=int(d["min_corners"]),
-    )
-
-
-def _dot_board_params_from(block: dict) -> DotBoardParams:
-    return DotBoardParams(board=detector_board(block))
-
-
-BOARD_REGISTRY: Dict[str, BoardSpec] = {
-    "charuco": BoardSpec(
-        _charuco_params_from, CharucoBoardDetector, lambda p: p.square_size_mm
-    ),
-    "dotboard": BoardSpec(
-        _dot_board_params_from, DotBoardDetector, lambda p: p.dot_spacing_mm
-    ),
-    "stepped": BoardSpec(
-        _dot_board_params_from, DotBoardDetector, lambda p: p.dot_spacing_mm
-    ),
-}
-
-
-def _board_spec(board: str) -> BoardSpec:
-    spec = BOARD_REGISTRY.get(board)
-    if spec is None:
-        raise ValueError(
-            f"unknown board '{board}' (expected {'|'.join(BOARD_REGISTRY)})"
-        )
-    return spec
-
-
 def _model_rms_str(cm) -> str:
     """One-line RMS summary for the console.
 
@@ -409,101 +316,6 @@ def _model_rms_str(cm) -> str:
         planes = " ".join(f"{v:.3f}" for v in getattr(cm, "plane_rms_px", ()))
         return f"RMS={cm.rms_px:.4f}px (poly3d; per-plane {planes})"
     return f"RMS={cm.rms:.4f}px fx={cm.K[0, 0]:.1f}"
-
-
-def _geometry_to_config(geo: Optional[dict]) -> dict:
-    """Map a sidecar geometry dict (``record.geometry_meta`` shape) to the config-block key
-    shape the ``params_from`` builders consume. Only ``square_size_m`` needs renaming (the
-    config key is ``square_size``, also metres); ``board_type``/``model_type`` are provenance,
-    not builder inputs, so they are dropped."""
-    out = dict(geo or {})
-    if "square_size_m" in out:
-        out["square_size"] = out.pop("square_size_m")
-    # Provenance-only keys, not board-geometry builder inputs — drop so they can never be
-    # mistaken for a current-run value if a params_from builder later grows such a field.
-    for k in ("board_type", "model_type", "datum_frame", "datum_camera"):
-        out.pop(k, None)
-    return out
-
-
-def _board_geometry(settings: Dict[str, Any]) -> Dict[str, Any]:
-    """A ChArUco settings ``board`` block in the key shape its ``params_from`` builder takes:
-    its squares and markers. Dot boards are :data:`DRAWING_BACKENDS` and never come here."""
-    board = settings["board"]
-    return {
-        key: board[key]
-        for key in (
-            "squares_h",
-            "squares_v",
-            "square_size",
-            "marker_ratio",
-            "aruco_dict",
-        )
-    }
-
-
-def _board_params(
-    settings: Dict[str, Any],
-    board: str,
-    overrides: Optional[dict] = None,
-    sidecar: Optional[dict] = None,
-):
-    """Build board params for a calibration run.
-
-    ``settings`` is the source's whole settings dict. ``board`` is the backend the
-    caller resolved; a settings board of another backend is refused, so a detector
-    never reads another board's geometry.
-
-    A dot board (:data:`DRAWING_BACKENDS`) is its drawing, built from the settings
-    ``board`` block alone; ``overrides`` or ``sidecar`` passed for it are refused.
-
-    Other boards, source order ``overrides`` > ``sidecar`` > settings: the ``board``
-    block gives the geometry and ``methods.<board>`` the detector knobs
-    (``min_corners``). ``overrides`` are per-call values (the CLI geometry args) and
-    win; they are NOT persisted, so detection stays a pure function of its inputs.
-    ``sidecar`` is the geometry recovered from an existing model's sidecar
-    (``record.geometry_meta`` shape) so a re-run reads the geometry that produced the
-    model. None values in either layer are skipped.
-
-    Raises:
-        CalibrationSettingsError: The settings have no board.
-        ValueError: The settings board is another backend's, geometry is missing, or
-            a dot board was passed geometry from outside the settings.
-    """
-    backend = cs.board_backend(settings)
-    if backend != board:
-        raise ValueError(
-            f"the calibration board in the source's settings.yaml is a {backend} "
-            f"board, and this run calibrates a {board} board"
-        )
-    if board in DRAWING_BACKENDS:
-        layers = [
-            name
-            for name, layer in (("the request", overrides), ("a record", sidecar))
-            if layer
-        ]
-        if layers:
-            raise ValueError(
-                DRAWING_GEOMETRY_FROM_SETTINGS.format(where=" and ".join(layers))
-            )
-        return _board_spec(board).params_from(settings["board"])
-    merged = _board_geometry(settings)
-    merged.update(settings["methods"].get(board) or {})
-    if sidecar:
-        merged.update(
-            {k: v for k, v in _geometry_to_config(sidecar).items() if v is not None}
-        )
-    if overrides:
-        merged.update({k: v for k, v in overrides.items() if v is not None})
-    return _board_spec(board).params_from(merged)
-
-
-def _build_detector(board: str, params):
-    return _board_spec(board).detector_cls(params)
-
-
-def _spacing_mm(board: str, params) -> float:
-    return _board_spec(board).spacing_mm(params)
 
 
 def _cam_dir(scfg: dict, source: Path, camera: int, num_cameras: int) -> Path:
@@ -724,8 +536,8 @@ def detect_mono_command(args):
 
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
     gen_dt = _generate_dt_cli(args, source)
-    params = _board_params(settings, board, overrides=_geometry_overrides(args))
-    detector = _build_detector(board, params)
+    params = board_params(settings, board, overrides=_geometry_overrides(args))
+    detector = build_detector(board, params)
     images = _load_views(
         _cam_dir(scfg, source, camera, config.camera_count),
         image_format,
@@ -782,7 +594,7 @@ def detect_mono_command(args):
         camera=camera,
         clicks=frame_clicks,
         datum_index=datum_index,
-        spacing_mm=_spacing_mm(board, params),
+        spacing_mm=spacing_mm(board, params),
         figure_dir=fig_dir,
         origin_mm=origin_mm,
         detections=dets,
@@ -843,8 +655,8 @@ def detect_stereo_command(args):
 
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
     gen_dt = _generate_dt_cli(args, source)
-    params = _board_params(settings, board, overrides=_geometry_overrides(args))
-    detector = _build_detector(board, params)
+    params = board_params(settings, board, overrides=_geometry_overrides(args))
+    detector = build_detector(board, params)
     imgs1 = _load_views(
         _cam_dir(scfg, source, cam1, config.camera_count),
         image_format,
@@ -922,7 +734,7 @@ def detect_stereo_command(args):
         clicks=frame_clicks,
         origin_mm=origin_mm,
         datum_index=datum_index,
-        spacing_mm=_spacing_mm(board, params),
+        spacing_mm=spacing_mm(board, params),
         figure_dir=fig_dir,
         det1=det1,
         det2=det2,
@@ -1171,13 +983,13 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # Geometry source order: CLI args > the source's existing sidecar (the GUI wizard wrote it
     # next to the clicks this command already reads) > config. So a config without geometry still
     # solves a previously-set-up joint rig.
-    params = _board_params(
+    params = board_params(
         settings,
         board,
         overrides=_geometry_overrides(args),
         sidecar=(side.board_params if side and board not in DRAWING_BACKENDS else None),
     )
-    spacing = _spacing_mm(board, params)
+    spacing = spacing_mm(board, params)
     # Resolve dt before the expensive detection pass — a missing dt must fail now.
     gen_dt = _generate_dt_cli(args, source)
 
@@ -1186,7 +998,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
     detections: Dict[int, List[DetectionResult]] = {}
     image_size_by_cam: Dict[int, Tuple[int, int]] = {}
     for cam in cameras:
-        detector = _build_detector(board, params)
+        detector = build_detector(board, params)
         images = _load_views(
             _cam_dir(scfg, source, cam, config.camera_count),
             image_format,
@@ -1770,7 +1582,7 @@ def _add_geometry_args(p):
     headless-from-scratch ChArUco run supply geometry without a config block; the GUI passes the
     same values per-request. ``--square-size`` is in metres (ChArUco native unit), matching config.
     A dot board's geometry comes from the settings ``board`` block only, so these are refused
-    for one (``_board_params``).
+    for one (``board_params``).
     """
     p.add_argument("--squares-h", type=int, default=None)
     p.add_argument("--squares-v", type=int, default=None)
@@ -1781,7 +1593,7 @@ def _add_geometry_args(p):
 
 
 def _geometry_overrides(args) -> dict:
-    """Non-None ChArUco geometry args as a config-key-shaped override dict for ``_board_params``."""
+    """Non-None ChArUco geometry args as a config-key-shaped override dict for ``board_params``."""
     m = {
         "squares_h": getattr(args, "squares_h", None),
         "squares_v": getattr(args, "squares_v", None),

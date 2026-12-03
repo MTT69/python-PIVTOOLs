@@ -72,6 +72,11 @@ from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
+from pivtools_gui.calibration.board_setup import (
+    board_params,
+    build_detector,
+    spacing_mm,
+)
 from pivtools_gui.calibration.camera_model import (
     SCALE_FACTOR_PAIRS,
     CameraModel,
@@ -154,7 +159,7 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     max_workers = get_max_workers(len(imgs))
 
     def _one(k):
-        d = c2._build_detector(board, params).detect(imgs[k])
+        d = build_detector(board, params).detect(imgs[k])
         if spacing_mm is not None:
             d = dataclasses.replace(d, spacing_mm=spacing_mm)
         return k, d
@@ -494,8 +499,8 @@ def _resolve_board(get: Callable[[str], Any]):
     """
     cfg = _cfg()
     board = _request_board(get)[0]
-    params = c2._board_params(_settings_for(get), board)
-    detector = c2._build_detector(board, params)
+    params = board_params(_settings_for(get), board)
+    detector = build_detector(board, params)
     return cfg, board, params, detector
 
 
@@ -2216,7 +2221,7 @@ def generate_model():
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     make_figs = not bool(data.get("no_figures", False))
-    spacing = c2._spacing_mm(board, params)
+    spacing = spacing_mm(board, params)
     datum_frame = _datum_frame(data.get)
     datum_index = datum_frame - 1  # position within the loaded views (frames 1..N)
 
@@ -3550,8 +3555,8 @@ def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
         raise ValueError("joint: n_views must be >= 1")
     image_format = get("image_format") or image_settings.get("image_format")
     image_type = get("image_type") or image_settings.get("image_type")
-    params = c2._board_params(settings, board)
-    spacing = c2._spacing_mm(board, params)
+    params = board_params(settings, board)
+    spacing = spacing_mm(board, params)
     return (
         cfg,
         gg,
@@ -3676,7 +3681,7 @@ def _joint_detect(
         if not any(d.success for d in detections[cam]):
             # One diagnosis per blank camera (its first view), not per view.
             _err, diag = _board_not_detected(
-                c2._build_detector(board, params), imgs[0], detections[cam][0]
+                build_detector(board, params), imgs[0], detections[cam][0]
             )
             if "hint" in diag:
                 blank_hints.append(f"cam{cam} view 1: {diag['hint']}")

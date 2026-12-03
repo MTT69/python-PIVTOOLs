@@ -110,7 +110,7 @@ def _stub_loading(monkeypatch):
         def detect(self, _img):
             return SimpleNamespace(success=False)
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
 
 
 # ---------------------------------------------------------------------------
@@ -953,7 +953,7 @@ def _stub_stereo_solve(monkeypatch, seen: list):
         def detect(self, _img):
             return _stub_dots()
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
     model = SimpleNamespace(image_size=(8, 8), rms=0.1)
     record = SimpleNamespace(
         model1=model,

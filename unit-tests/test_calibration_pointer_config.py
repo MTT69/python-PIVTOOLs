@@ -246,7 +246,7 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
         captured["board"], captured["params"] = board, params
         raise _Stop  # geometry resolved — stop before any image I/O
 
-    monkeypatch.setattr(cc, "_build_detector", _capture_build)
+    monkeypatch.setattr(cc, "build_detector", _capture_build)
     monkeypatch.setattr(
         cc, "get_config", lambda: argparse.Namespace(calibration={"active": "planar"})
     )
