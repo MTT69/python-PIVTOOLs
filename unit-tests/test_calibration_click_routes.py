@@ -311,6 +311,42 @@ def test_clearing_a_view_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
     assert set(INP.load_inputs(mdir).clicks[1]) == {1}
 
 
+def test_a_click_save_whose_image_the_disk_refuses_answers_that_view_and_saves_the_rest(
+    env, renders, monkeypatch
+):
+    """An image the disk will not give up (a PermissionError) is that view's refusal."""
+    client, mdir = env
+
+    def _one_locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if frame == 1:
+            raise PermissionError(f"cal_{frame:03d}.tif is locked")
+        return renders[frame - 1].image
+
+    monkeypatch.setattr(V, "_load_one", _one_locked)
+    r = _save(
+        client, {"1": {"1": _world_clicks(renders[0]), "2": _world_clicks(renders[1])}}
+    )
+    assert r.status_code == 200, r.get_json()
+    views = r.get_json()["views"]["1"]
+    assert views["1"]["status"] == "refused"
+    assert views["1"]["reason"] == "the image could not be read: cal_001.tif is locked"
+    assert views["2"]["status"] == "ok"
+    assert set(INP.load_inputs(mdir).clicks[1]) == {2}
+
+
+def test_an_indexing_fault_in_the_image_read_is_not_answered_as_an_unread_image(
+    env, renders, monkeypatch
+):
+    client, _ = env
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    r = _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    assert r.status_code == 500
+
+
 def _outdate(mdir) -> bytes:
     """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1); its bytes."""
     from scipy.io import loadmat, savemat
@@ -593,3 +629,96 @@ def test_the_cli_detect_force_replaces_an_outdated_sidecar(
     side = INP.load_inputs(mdir)
     assert side.origin_mm is None and side.clicks == {} and side.det_key != "old"
     assert sorted(side.detections) == cameras
+
+
+# ---------------------------------------------------------------------------
+# An image read answers an image it cannot read; an indexing fault is not one
+# ---------------------------------------------------------------------------
+
+
+class _OneSourceConfig(_FakeConfig):
+    """One calibration source: any other index is out of range, as the real config says."""
+
+    def get_calibration_source(self, idx):
+        if int(idx) != 0:
+            raise IndexError(
+                f"calibration_sources index {idx} out of range (have 1 sources)"
+            )
+        return self._base
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
+)
+def test_an_image_route_on_a_source_index_out_of_range_names_the_source(
+    env, monkeypatch, tmp_path, route
+):
+    client, _ = env
+    monkeypatch.setattr(V, "get_config", lambda: _OneSourceConfig(tmp_path))
+    r = client.get(route, query_string={"source_path_idx": 3, "camera": 1})
+    assert r.status_code == 404
+    assert r.get_json()["error"] == (
+        "calibration source not configured (calibration_sources index 3 out of range "
+        "(have 1 sources))"
+    )
+
+
+@pytest.mark.parametrize(
+    "route",
+    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
+)
+def test_an_indexing_fault_in_an_image_route_is_not_answered_as_a_missing_image(
+    env, monkeypatch, route
+):
+    client, _ = env
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    r = client.get(route, query_string={"source_path_idx": 0, "camera": 1})
+    assert r.status_code == 500
+
+
+def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fault(
+    env, renders, monkeypatch
+):
+    client, _ = env
+
+    def _one_locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if frame == 2:
+            raise PermissionError("cal_002.tif is locked")
+        return renders[frame - 1].image
+
+    monkeypatch.setattr(V, "_load_one", _one_locked)
+    body = _detect_views(client)
+    assert "cam1 frame 2: cal_002.tif is locked" in body["persist_skipped"]
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    assert client.post("/calibration/detect_views", json=body).status_code == 500
+
+
+def test_detect_datum_answers_an_image_the_disk_refuses_and_raises_an_indexing_fault(
+    env, monkeypatch
+):
+    client, _ = env
+
+    def _locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise PermissionError("cal_001.tif is locked")
+
+    monkeypatch.setattr(V, "_load_one", _locked)
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    r = client.post("/calibration/detect_datum", json=body)
+    assert r.status_code == 400
+    assert r.get_json()["error"] == "cal_001.tif is locked"
+
+    def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise IndexError("list index out of range")
+
+    monkeypatch.setattr(V, "_load_one", _bug)
+    assert client.post("/calibration/detect_datum", json=body).status_code == 500

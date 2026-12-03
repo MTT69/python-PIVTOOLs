@@ -92,6 +92,8 @@ from pivtools_gui.calibration.global_grid import (
 )
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
+    InputsCorrupt,
+    InputsReadError,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -364,6 +366,17 @@ def _source_idx(get: Callable[[str], Any]) -> int:
 def _source_path(source_idx: int) -> Path:
     """Resolved calibration source directory for this index (where the model is saved)."""
     return get_config().get_calibration_source(int(source_idx))
+
+
+def _source_refusal(source_idx: int) -> Optional[str]:
+    """Why ``source_idx`` names no calibration source (unset, blank or out of range), or
+    None. An image route checks it before reading, so its read's failures are the
+    image's alone."""
+    try:
+        _source_path(source_idx)
+    except (ValueError, IndexError) as exc:
+        return f"calibration source not configured ({exc})"
+    return None
 
 
 def _settings_idx(source_idx: int) -> dict:
@@ -1136,7 +1149,7 @@ def detect_datum():
             data.get("image_type"),
             normalize_uint8=False,
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
     (det,) = CR.with_stored_clicks(
@@ -1172,6 +1185,9 @@ def datum_image():
         request.args.get("camera") or _rig(request.args.get).get("camera") or 1
     )
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     frame = _datum_frame(request.args.get)
     try:
         img = _load_one(
@@ -1181,7 +1197,7 @@ def datum_image():
             request.args.get("image_format"),
             request.args.get("image_type"),
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 404
     return _png_response(img)
 
@@ -1193,6 +1209,9 @@ def frame_image():
         request.args.get("camera") or _rig(request.args.get).get("camera") or 1
     )
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     frame = int(request.args.get("frame", 1))
     try:
         img = _load_one(
@@ -1202,7 +1221,7 @@ def frame_image():
             request.args.get("image_format"),
             request.args.get("image_type"),
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return jsonify({"error": str(exc)}), 404
     return _png_response(img)
 
@@ -1220,6 +1239,9 @@ def frame_json():
     camera = camera_number(request.args.get("camera", default=1, type=int))
     idx = request.args.get("idx", default=1, type=int)
     source_idx = _source_idx(request.args.get)
+    unset = _source_refusal(source_idx)
+    if unset is not None:
+        return jsonify({"error": unset}), 404
     output_format = (
         request.args.get("format", default="jpeg", type=str) or "jpeg"
     ).lower()
@@ -1249,7 +1271,7 @@ def frame_json():
             request.args.get("image_type"),
             normalize_uint8=False,
         )
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (OSError, ValueError) as exc:
         return (
             jsonify(
                 {
@@ -1435,7 +1457,7 @@ def detect_views():
                     image_type,
                     normalize_uint8=False,
                 )
-            except (FileNotFoundError, ValueError, IndexError) as exc:
+            except (OSError, ValueError) as exc:
                 unloadable.append(f"cam{camera} frame {frame}: {exc}")
                 continue
             imgs.append(img)
@@ -1859,7 +1881,7 @@ def clicks_save():
                     image_type,
                     normalize_uint8=False,
                 )
-            except (FileNotFoundError, ValueError, IndexError) as exc:
+            except (OSError, ValueError) as exc:
                 out[str(frame)] = CR.view_payload(
                     REFUSED, f"the image could not be read: {exc}", None, 0
                 )
@@ -3493,9 +3515,10 @@ def _joint_setup(get: Callable[[str], Any], *, fresh_detect: bool = False):
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
     params, spacing, datum_camera, datum_view, origin_mm, clicks_ignored). ``origin_mm`` is
     the stored record's (``inputs_store.joint_origin_mm``). A sidecar made by an older
-    PIVTOOLs or damaged is refused (ValueError), unless ``fresh_detect`` (a Detect, whose
-    write replaces it): then it is read as absent and ``clicks_ignored`` says why (else
-    None). Raises ValueError for the caller to surface.
+    PIVTOOLs (``OutdatedRecordError``) or damaged (``InputsCorrupt``) is refused, unless
+    ``fresh_detect`` (a Detect, whose write replaces it): then it is read as absent and
+    ``clicks_ignored`` says why (else None). One the disk would not give up raises
+    ``InputsReadError``. Raises ValueError for any other input for the caller to surface.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
@@ -3847,7 +3870,10 @@ def joint_resolve_grid():
         FileNotFoundError,
         ValueError,
         TypeError,
+        InputsCorrupt,
+        InputsReadError,
     ) as exc:  # FileNotFoundError: a missing view image. TypeError: a malformed payload.
+        # InputsCorrupt / InputsReadError: the joint inputs.mat, damaged or unread.
         return jsonify({"success": False, "error": str(exc)}), 200
 
     if detections is None:
@@ -4050,7 +4076,10 @@ def joint_generate():
         FileNotFoundError,
         ValueError,
         TypeError,
+        InputsCorrupt,
+        InputsReadError,
     ) as exc:  # FileNotFoundError: a missing view image. TypeError: a malformed payload.
+        # InputsCorrupt / InputsReadError: the joint inputs.mat, damaged or unread.
         return jsonify({"success": False, "error": str(exc)}), 200
 
     job_id = job_manager.create_job(

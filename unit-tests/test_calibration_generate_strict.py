@@ -875,6 +875,45 @@ def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
     }
 
 
+def test_joint_resolve_grid_on_a_damaged_sidecar_answers_its_sentence(
+    tmp_path, monkeypatch
+):
+    """Without refresh the sidecar is read, not replaced: a damaged one is named."""
+    from pivtools_gui.calibration import inputs_store as INP
+    from pivtools_gui.calibration import record as rec
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    joint_dir.mkdir(parents=True)
+    INP.inputs_path(joint_dir).write_bytes(b"not a MAT file" * 16)
+    r = client.post("/calibration/joint/resolve_grid", json=body)
+    assert r.status_code == 200
+    out = r.get_json()
+    assert out["success"] is False
+    assert out["error"].startswith(
+        f"inputs.mat unreadable at {INP.inputs_path(joint_dir)}"
+    )
+
+
+def test_joint_resolve_grid_on_a_sidecar_the_disk_will_not_give_up_says_so(
+    tmp_path, monkeypatch
+):
+    from pivtools_gui.calibration import inputs_store as INP
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+
+    def _locked(model_dir):
+        raise INP.InputsReadError("could not read inputs.mat at X: the file is locked")
+
+    monkeypatch.setattr(V, "try_load_inputs", _locked)
+    r = client.post("/calibration/joint/resolve_grid", json=body)
+    assert r.status_code == 200
+    assert r.get_json() == {
+        "success": False,
+        "error": "could not read inputs.mat at X: the file is locked",
+    }
+
+
 def test_joint_resolve_grid_reports_an_undetected_datum_view_as_its_reason(
     tmp_path, monkeypatch
 ):
