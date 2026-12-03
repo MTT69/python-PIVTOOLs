@@ -113,7 +113,7 @@ def _stereo_record(m1, m2) -> REC.StereoRecord:
         model2=m2,
         R_stereo=m2.R @ m1.R.T,
         T_stereo=m2.t - (m2.R @ m1.R.T) @ m1.t,
-        world_frame=REC.WorldFrame(),
+        world_frame=REC.WorldFrame(mode="image"),
         per_view_rms1=[0.1],
         per_view_rms2=[0.1],
         board_meta={"spacing_mm": 14.0},

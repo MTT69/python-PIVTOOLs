@@ -42,7 +42,12 @@ def _pinhole(yaw: float = 0.0) -> CameraModel:
 
 
 def _save_mono(model_dir: Path, board_type: str) -> Path:
-    rec = REC.MonoRecord(camera=1, board_type=board_type, camera_model=_pinhole())
+    rec = REC.MonoRecord(
+        world_frame=REC.WorldFrame(mode="image"),
+        camera=1,
+        board_type=board_type,
+        camera_model=_pinhole(),
+    )
     return REC.save_mono(rec, model_dir)
 
 
@@ -50,6 +55,7 @@ def _save_stereo(model_dir: Path, board_type: str) -> Path:
     m1, m2 = _pinhole(0.2), _pinhole(-0.2)
     R = m2.R @ m1.R.T
     rec = REC.StereoRecord(
+        world_frame=REC.WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type=board_type,
@@ -63,6 +69,7 @@ def _save_stereo(model_dir: Path, board_type: str) -> Path:
 
 def _save_joint(model_dir: Path, board_type: str) -> Path:
     rec = REC.JointRecord(
+        world_frame=REC.WorldFrame(mode="image"),
         cameras=[1, 2],
         board_type=board_type,
         models={1: _pinhole(0.2), 2: _pinhole(-0.2)},

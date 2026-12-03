@@ -17,6 +17,13 @@ from __future__ import annotations
 
 import numpy as np
 from fixtures.calibration_boards import dot_board
+from fixtures.frames import (
+    ParamsOnlyDetector,
+    corner_click_px,
+    custom_dot_params,
+    drawing_points,
+    front_labels,
+)
 
 from pivtools_core.image_handling.path_utils import infer_image_type
 from pivtools_gui.calibration import inputs_store as INP
@@ -28,12 +35,17 @@ from pivtools_gui.calibration.detection.dot_board import (
     detector_board,
 )
 from pivtools_gui.calibration.pipeline import Calibrator
+from pivtools_gui.calibration.world_frame import clicks_from_picks
 
 DOT_COLS, DOT_ROWS, SPACING_MM = 15, 12, 14.0
 
 
 def _detection(tilt_deg: float):
-    """A tilted planar dotboard detection: image pixels + board-local mm + grid indices."""
+    """A tilted planar dotboard detection: image pixels + board-frame mm + grid indices.
+
+    Rows grow down the image; the board-frame points follow the drawing convention
+    (``fixtures.frames.drawing_points``).
+    """
     import cv2
 
     cols, rows = np.meshgrid(np.arange(DOT_COLS), np.arange(DOT_ROWS))
@@ -51,30 +63,23 @@ def _detection(tilt_deg: float):
     rvec = np.array([0.0, theta, 0.0], np.float64)
     tvec = np.array([-cx_mm, -cy_mm, 600.0], np.float64)
     px, _ = cv2.projectPoints(world.reshape(-1, 1, 3), rvec, tvec, k, dist)
+    lattice, level = front_labels(len(grid))
     det = DetectionResult(
         success=True,
         board_type="dotboard",
         image_points=px.reshape(-1, 2),
-        board_local_points=world,
+        board_local_points=drawing_points(grid, SPACING_MM),
         grid_indices=grid,
         spacing_mm=SPACING_MM,
+        lattice=lattice,
+        level=level,
     )
     return det, (w, h)
 
 
 def _clicks_from_detection(det):
-    """A clicks payload (origin/+X/+Y snapped to real dots + an mm offset)."""
-    pts = det.image_points
-    gi = det.grid_indices
-    origin_i = int(np.argmin(gi[:, 0] + gi[:, 1]))  # (0,0) corner
-    x_i = int(np.argmax(gi[:, 0] - gi[:, 1]))  # far +col
-    y_i = int(np.argmax(gi[:, 1] - gi[:, 0]))  # far +row
-    return {
-        "origin": [float(pts[origin_i, 0]), float(pts[origin_i, 1])],
-        "x_axis": [float(pts[x_i, 0]), float(pts[x_i, 1])],
-        "y_axis": [float(pts[y_i, 0]), float(pts[y_i, 1])],
-        "origin_mm": [2.5, 5.0],
-    }
+    """A clicks payload as the GUI stores it: origin/+X/+Y pixels on real dots + an mm offset."""
+    return {**corner_click_px(det), "origin_mm": [2.5, 5.0]}
 
 
 # ---------------------------------------------------------------------------
@@ -141,14 +146,19 @@ def _resolve_pair(model_type, n_views, clicks):
     tilts = [10.0, 14.0, 18.0][:n_views]
     dets = [_detection(t)[0] for t in tilts]
     size = (1600, 1200)
-    calr = Calibrator(detector=None, board_type="dotboard", model_type=model_type)
+    calr = Calibrator(
+        detector=ParamsOnlyDetector(custom_dot_params(SPACING_MM)),
+        board_type="dotboard",
+        model_type=model_type,
+    )
 
     # (1) Solve with images present (images only matter for figures here; we pass detections).
+    frame_clicks, origin_mm = clicks_from_picks(dets[0], clicks)
     rec_img = calr.run_mono(
         [np.zeros((size[1], size[0]), np.uint8)] * n_views,
         camera=1,
-        clicks=clicks,
-        origin_mm=(clicks["origin_mm"] if clicks else None),
+        clicks=frame_clicks,
+        origin_mm=origin_mm,
         datum_index=0,
         spacing_mm=SPACING_MM,
         image_size=size,
@@ -174,11 +184,12 @@ def _resolve_pair(model_type, n_views, clicks):
             coords=clicks,
         )
         side = INP.load_inputs(Path(d))
+        frame_clicks, origin_mm = clicks_from_picks(side.detections[1][0], side.coords)
         rec_side = calr.run_mono(
             [],  # no images
             camera=1,
-            clicks=side.coords,
-            origin_mm=(side.coords["origin_mm"] if side.coords else None),
+            clicks=frame_clicks,
+            origin_mm=origin_mm,
             datum_index=0,
             spacing_mm=SPACING_MM,
             image_size=side.image_size_by_cam[1],
@@ -218,21 +229,19 @@ def test_pinhole_resolve_from_sidecar_matches(single_opencv_thread):
 # ---------------------------------------------------------------------------
 
 
-def test_run_mono_stamps_geometry_when_detector_has_params(tmp_path):
-    """A detector carrying params stamps board geometry into the record's board_meta."""
-
-    class _Det:
-        board_type = "dotboard"
-        params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
-
-        def detect(self, image):  # pragma: no cover - not called (detections passed)
-            raise AssertionError
-
+def test_run_mono_stamps_geometry_from_the_detector_params(tmp_path):
+    """The detector's board params are stamped as geometry into the record's board_meta."""
     det, size = _detection(14.0)
-    calr = Calibrator(detector=_Det(), board_type="dotboard", model_type="polynomial")
+    calr = Calibrator(
+        detector=ParamsOnlyDetector(custom_dot_params(SPACING_MM)),
+        board_type="dotboard",
+        model_type="polynomial",
+    )
+    frame_clicks, _ = clicks_from_picks(det, _clicks_from_detection(det))
     record = calr.run_mono(
         [np.zeros((size[1], size[0]), np.uint8)],
         camera=1,
+        clicks=frame_clicks,
         datum_index=0,
         spacing_mm=SPACING_MM,
         image_size=size,

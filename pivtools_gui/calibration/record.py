@@ -406,9 +406,8 @@ def _scale_factor_to_dict(sf: ScaleFactorModel) -> Dict[str, Any]:
     return {
         "origin_px": np.asarray(sf.origin_px, dtype=np.float64).reshape(1, 2),
         "mm_per_pixel": float(sf.mm_per_pixel),
-        "swap_axes": int(sf.swap_axes),
-        "col_sign": int(sf.col_sign),
-        "row_sign": int(sf.row_sign),
+        "x_dir": str(sf.x_dir),
+        "y_dir": str(sf.y_dir),
     }
 
 
@@ -416,9 +415,8 @@ def _scale_factor_from(obj) -> ScaleFactorModel:
     return ScaleFactorModel(
         origin_px=np.asarray(obj.origin_px, dtype=np.float64).reshape(2),
         mm_per_pixel=float(_scalar(obj.mm_per_pixel)),
-        swap_axes=int(_scalar(obj.swap_axes)),
-        col_sign=int(_scalar(obj.col_sign)),
-        row_sign=int(_scalar(obj.row_sign)),
+        x_dir=str(_scalar(obj.x_dir)),
+        y_dir=str(_scalar(obj.y_dir)),
     )
 
 

@@ -97,16 +97,16 @@ def _load_model(client, **query):
 # ---------------------------------------------------------------------------
 
 
-def test_stereo_dotboard_generate_refuses_without_cam2_picks(env):
+def test_stereo_dotboard_generate_needs_only_camera_1_picks(env):
+    """Camera 1's picks set the world frame; camera 2 is placed in it by its dot labels."""
     client, _base, _params = env
     c1, _c2 = _pair_clicks()
 
     r = _gen(client, stereo=True, camera_pair=[1, 2], clicks=c1)
 
     body = r.get_json()
-    assert r.status_code == 400, body
-    assert body["success"] is False
-    assert "camera 2" in body["error"] and "re-zeroed" in body["error"]
+    assert r.status_code == 200, body
+    assert body["success"] is True, body
 
 
 def test_stereo_dotboard_generate_persists_per_camera_coords(env):

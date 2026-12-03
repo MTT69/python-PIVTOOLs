@@ -32,6 +32,7 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from .camera_model import scale_factor_axes
 from .detection.base import DetectionResult
 from .detection.charuco import CharucoParams
 from .detection.dot_board import (
@@ -171,6 +172,15 @@ def apply_frame(frame: WorldFrame, points_board_mm: np.ndarray) -> np.ndarray:
     world[:, 0] += frame.origin_mm[0]
     world[:, 1] += frame.origin_mm[1]
     return world
+
+
+def frame_axes_world(frame: WorldFrame, pitch: float) -> np.ndarray:
+    """World mm (3, 3) of the frame's origin and one pitch along +X and +Y.
+
+    Projected through a camera's model, these draw the frame's arrows on its views.
+    """
+    ox, oy = float(frame.origin_mm[0]), float(frame.origin_mm[1])
+    return np.array([[ox, oy, 0.0], [ox + pitch, oy, 0.0], [ox, oy + pitch, 0.0]])
 
 
 def world_points(
@@ -530,6 +540,37 @@ def _clicked_frame(
 
 
 # ---------------------------------------------------------------------------
+# Scale factor
+# ---------------------------------------------------------------------------
+
+
+def scale_factor_frame(
+    origin_px: Sequence[float],
+    x_dir: str,
+    y_dir: str,
+    origin_mm: Optional[Sequence[float]] = None,
+) -> WorldFrame:
+    """The world frame of a scale-factor calibration: +X and +Y along picked image directions.
+
+    Only the four right-handed pairs (``camera_model.SCALE_FACTOR_PAIRS``) are allowed;
+    any other pair raises ``FrameError`` (refused) naming why. The arrows are the picked
+    origin and one pixel along each of +X and +Y.
+    """
+    try:
+        ex, ey = scale_factor_axes(x_dir, y_dir)
+    except ValueError as err:
+        raise FrameError(REFUSED, str(err)) from err
+    o = np.asarray(origin_px, dtype=np.float64).reshape(2)
+    return WorldFrame(
+        mode=FRAME_SCALE_FACTOR,
+        origin_mm=_origin_mm(origin_mm),
+        origin_px=o,
+        x_axis_px=o + ex,
+        y_axis_px=o + ey,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Labelling pixel clicks
 # ---------------------------------------------------------------------------
 
@@ -547,22 +588,10 @@ def label_clicks(
     through. Raises ``ValueError`` naming a click that is not within ``SNAP_FRACTION`` of
     the point spacing of any detected point.
     """
-    pts = np.asarray(detection.image_points, dtype=np.float64).reshape(-1, 2)
-    if len(pts) < 2:
-        raise ValueError("clicks need a detection with at least two points to snap to")
-    tree = cKDTree(pts)
-    nn, _ = tree.query(pts, k=2)
-    gate = SNAP_FRACTION * float(np.median(nn[:, 1]))
     out: dict = {}
     for role in CLICK_ROLES:
         xy = np.asarray(clicks_px[role], dtype=np.float64).reshape(2)
-        dist, k = tree.query(xy)
-        if dist > gate:
-            raise ValueError(
-                f"the {_ROLE_NAMES[role]} click is {dist:.1f} px from the nearest detected "
-                f"point (more than {gate:.1f} px); click on a detected point"
-            )
-        k = int(k)
+        k = snap_index(detection, xy, _ROLE_NAMES[role])
         out[role] = {
             "px": [float(xy[0]), float(xy[1])],
             "index": [int(v) for v in detection.grid_indices[k]],
@@ -571,3 +600,47 @@ def label_clicks(
         }
     out["origin_mm"] = None if origin_mm is None else [float(v) for v in origin_mm]
     return out
+
+
+def snap_index(detection: DetectionResult, xy: Sequence[float], what: str) -> int:
+    """Index of the detected point nearest pixel ``xy``, or ValueError naming ``what``.
+
+    The click must lie within ``SNAP_FRACTION`` of the detection's median point spacing.
+    """
+    pts = np.asarray(detection.image_points, dtype=np.float64).reshape(-1, 2)
+    if len(pts) < 2:
+        raise ValueError(f"the {what} click needs a detection with at least two points")
+    tree = cKDTree(pts)
+    nn, _ = tree.query(pts, k=2)
+    gate = SNAP_FRACTION * float(np.median(nn[:, 1]))
+    dist, k = tree.query(np.asarray(xy, dtype=np.float64).reshape(2))
+    if dist > gate:
+        raise ValueError(
+            f"the {what} click is {dist:.1f} px from the nearest detected point (more "
+            f"than {gate:.1f} px); click on a detected point"
+        )
+    return int(k)
+
+
+def clicks_from_picks(
+    detection: DetectionResult, picks: Optional[Mapping[str, Any]]
+) -> Tuple[Optional[dict], Optional[Sequence[float]]]:
+    """``(clicks, origin_mm)`` for :func:`resolve_frame` from stored pixel picks.
+
+    ``picks`` is ``{origin, x_axis, y_axis, origin_mm}`` (pixels, image-down; any part
+    absent) or None. With an origin pick the three picks are snapped and labelled on
+    ``detection`` (:func:`label_clicks`) and carry ``origin_mm``; without one, only
+    ``origin_mm`` (or None) is returned for the frame's own origin. Raises
+    ``FrameError`` when ``detection`` is not ok, ``ValueError`` for a pick off the points.
+    """
+    if not picks:
+        return None, None
+    origin_mm = picks.get("origin_mm")
+    if picks.get("origin") is None:
+        return None, origin_mm
+    if detection.status != OK:
+        raise FrameError(
+            detection.status,
+            f"the datum view was not detected ({detection.status}: {detection.reason})",
+        )
+    return label_clicks(detection, picks, origin_mm), None

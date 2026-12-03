@@ -110,8 +110,13 @@ class DetectionResult:
 
 
 class BoardDetector(Protocol):
-    """Detect a calibration board in one image."""
+    """Detect a calibration board in one image.
+
+    ``params`` is the board the detector looks for (``DotBoardParams`` or
+    ``CharucoParams``); the world frame and the stored geometry are read from it.
+    """
 
     board_type: str
+    params: Any
 
     def detect(self, image: np.ndarray) -> DetectionResult: ...
