@@ -305,6 +305,24 @@ def apply_clicks(
     return out
 
 
+def with_stored_clicks(
+    params: Any,
+    dets: List[DetectionResult],
+    frames: Sequence[int],
+    imgs: Sequence[np.ndarray],
+    records: Mapping[int, dict],
+) -> List[DetectionResult]:
+    """``dets`` with each dot-board view that needs clicks labelled from its stored click
+    record (:func:`apply_clicks`); a ChArUco board's views as they are.
+
+    ``dets[n]`` and ``imgs[n]`` are the view of frame ``frames[n]``.
+    """
+    if not isinstance(params, DotBoardParams) or not records:
+        return dets
+    image_of = dict(zip(frames, imgs, strict=True))
+    return apply_clicks(dets, frames, records, image_of.__getitem__, params.board)
+
+
 def relabel_refusal(
     stored: Mapping[str, Any], fresh: Mapping[str, Any]
 ) -> Optional[str]:

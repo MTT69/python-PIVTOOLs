@@ -216,3 +216,106 @@ def test_generate_detecting_afresh_labels_each_view_from_its_stored_record(
     r = client.post("/calibration/generate_model", json=body).get_json()
     assert r["success"], r
     assert [v["status"] for v in r["views_by_camera"]["1"]] == ["ok", "ok", "ok"]
+
+
+class _CliConfig:
+    """The Config surface the calibration CLI's detect commands read."""
+
+    camera_count = 2
+
+    def __init__(self, source):
+        self._source = source
+        self.calibration = {"calibration_sources": [str(source)], "source_idx": 0}
+
+    def get_calibration_source(self, idx):
+        return self._source
+
+
+class _Solved(Exception):
+    """Raised by the stub solve, carrying the detections the CLI handed it."""
+
+
+class _Mono:
+    def __init__(self, **kwargs):
+        pass
+
+    def run_mono(self, images, **kwargs):
+        raise _Solved([kwargs["detections"]])
+
+
+class _Stereo:
+    def __init__(self, **kwargs):
+        pass
+
+    def run_stereo(self, imgs1, imgs2, **kwargs):
+        raise _Solved([kwargs["det1"], kwargs["det2"]])
+
+
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("stereo", [False, True])
+def test_the_cli_detect_labels_each_clicked_view_from_its_stored_record(
+    tmp_path, monkeypatch, renders, stereo, force
+):
+    """The CLI's mono and stereo detect use the clicks the GUI stored, with or without ``--force``."""
+    from types import SimpleNamespace
+
+    import pivtools_cli.calibration_cli as cli
+
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {
+                "image_format": FMT,
+                "image_type": "standard",
+                "n_views": N_VIEWS,
+            },
+            "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
+            "board": dot_board(pitch_mm=PITCH_MM, dot_diameter_mm=4.0),
+            "methods": {"planar": {"model_type": "pinhole"}},
+        },
+    )
+    board = cli._board_params(cs.load_settings(tmp_path), "dotboard").board
+
+    def _record(view):
+        request = CR.check_click_request(
+            _world_clicks(renders[view - 1]), stepped=False
+        )
+        det = CR.detect_clicked(renders[view - 1].image, board, request)
+        return CR.clicked_record(request, det)
+
+    if stereo:
+        mdir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "dotboard")
+        clicks = {1: {2: _record(2)}, 2: {3: _record(3)}}
+        want = [
+            ["needs_clicks", "ok", "needs_clicks"],
+            ["needs_clicks", "needs_clicks", "ok"],
+        ]
+        # The pair's world-frame picks are read by the old picks reader, not under test.
+        monkeypatch.setattr(cli, "_stereo_picks", lambda *a: ({}, {}, None))
+        monkeypatch.setattr(cli, "StereoCalibrator", _Stereo)
+        command = cli.detect_stereo_command
+    else:
+        mdir = rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+        clicks = {1: {2: _record(2)}}
+        want = [["needs_clicks", "ok", "needs_clicks"]]
+        monkeypatch.setattr(cli, "Calibrator", _Mono)
+        command = cli.detect_mono_command
+    INP.save_inputs(mdir, path_type="mono", board_type="dotboard", clicks=clicks)
+    monkeypatch.setattr(cli, "get_config", lambda: _CliConfig(tmp_path))
+    monkeypatch.setattr(cli, "_load_views", lambda *a, **k: [r.image for r in renders])
+
+    args = SimpleNamespace(
+        source=None,
+        camera=1,
+        camera_pair=None,
+        image_format=None,
+        n_views=None,
+        distortion=None,
+        model_type=None,
+        no_figures=True,
+        force=force,
+        dt=None,
+    )
+    with pytest.raises(_Solved) as solved:
+        command(args)
+    assert [[d.status for d in dets] for dets in solved.value.args[0]] == want

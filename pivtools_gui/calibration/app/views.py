@@ -161,24 +161,6 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     return dets
 
 
-def _with_stored_clicks(
-    params: Any,
-    dets: List[DetectionResult],
-    frames: List[int],
-    imgs: List[np.ndarray],
-    records: Dict[int, dict],
-) -> List[DetectionResult]:
-    """``dets`` with each dot-board view that needs clicks labelled from its stored click
-    record (``click_records.apply_clicks``); a ChArUco board's views as they are.
-
-    ``dets[n]`` and ``imgs[n]`` are the view of frame ``frames[n]``.
-    """
-    if not isinstance(params, DotBoardParams) or not records:
-        return dets
-    image_of = dict(zip(frames, imgs, strict=True))
-    return CR.apply_clicks(dets, frames, records, image_of.__getitem__, params.board)
-
-
 def _stored_clicks(model_dir: Path, camera: int) -> Dict[int, dict]:
     """The click records stored for ``camera`` in ``model_dir``'s sidecar, by frame."""
     side = try_load_inputs(model_dir)
@@ -1515,7 +1497,7 @@ def detect_views():
         # cv2 detector objects are not documented thread-safe). Results come back
         # in image order, so ``loaded`` still lines up with ``dets``. A 40-view
         # Detect Dots was ~30 s sequential on gF_Ramp.
-        dets: list = _with_stored_clicks(
+        dets: list = CR.with_stored_clicks(
             params,
             _detect_parallel(board, params, imgs),
             loaded,
@@ -2079,7 +2061,7 @@ def _generate_mono_camera(
     dets = (
         list(cached)
         if cache_hit
-        else _with_stored_clicks(
+        else CR.with_stored_clicks(
             params,
             _detect_parallel(board, params, imgs),
             list(range(1, frame_total + 1)),
@@ -2276,14 +2258,14 @@ def generate_model():
             else:
                 frames = list(range(1, frame_total + 1))
                 stored = side.clicks if side else {}
-                det1 = _with_stored_clicks(
+                det1 = CR.with_stored_clicks(
                     params,
                     _detect_parallel(board, params, imgs1),
                     frames,
                     imgs1,
                     stored.get(cam1, {}),
                 )
-                det2 = _with_stored_clicks(
+                det2 = CR.with_stored_clicks(
                     params,
                     _detect_parallel(board, params, imgs2),
                     frames,

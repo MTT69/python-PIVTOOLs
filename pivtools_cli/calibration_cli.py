@@ -59,6 +59,7 @@ from pivtools_core.image_handling.path_utils import (
     infer_image_type,
 )
 from pivtools_core.paths import vector_glob_from_format
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio
@@ -108,6 +109,12 @@ def _cfg2(config) -> dict:
 # (1..N). The sidecar's ``image.zero_based_indexing`` maps that index to the file number
 # (``path_utils``), so there is no separate start-index knob to drift from the GUI.
 FIRST_CALIBRATION_FRAME = 1
+
+
+def _view_frames(n_views: int) -> List[int]:
+    """The logical frame numbers of the ``n_views`` views a detect command loads."""
+    return list(range(FIRST_CALIBRATION_FRAME, FIRST_CALIBRATION_FRAME + int(n_views)))
+
 
 _METHOD_HELP = (
     "calibration method, planar | stereo | scale_factor (default: calibration.active, "
@@ -700,10 +707,22 @@ def detect_mono_command(args):
         params,
         zero_based=_zero_based(scfg),
     )
-    side = None if getattr(args, "force", False) else try_load_inputs(model_dir)
+    # The click records the GUI stored label the views that need clicks, --force or not.
+    stored = try_load_inputs(model_dir)
+    side = None if getattr(args, "force", False) else stored
     cached = (side.detections or {}).get(camera) if side else None
     cache_hit = side is not None and side.det_key == det_key and bool(cached)
-    dets = list(cached) if cache_hit else [detector.detect(im) for im in images]
+    dets = (
+        list(cached)
+        if cache_hit
+        else CR.with_stored_clicks(
+            params,
+            [detector.detect(im) for im in images],
+            _view_frames(n_views),
+            images,
+            stored.clicks.get(camera, {}) if stored else {},
+        )
+    )
     clicks_payload = side.coords if side else None
     origin_mm = (
         clicks_payload.get("origin_mm") if isinstance(clicks_payload, dict) else None
@@ -841,7 +860,8 @@ def detect_stereo_command(args):
         params,
         zero_based=_zero_based(scfg),
     )
-    side = None if getattr(args, "force", False) else try_load_inputs(model_dir)
+    stored = try_load_inputs(model_dir)
+    side = None if getattr(args, "force", False) else stored
     cache_hit = (
         side is not None
         and side.det_key == det_key
@@ -852,8 +872,22 @@ def detect_stereo_command(args):
     if cache_hit:
         det1, det2 = side.detections[cam1], side.detections[cam2]
     else:
-        det1 = [detector.detect(im) for im in imgs1]
-        det2 = [detector.detect(im) for im in imgs2]
+        records = stored.clicks if stored else {}
+        frames = _view_frames(n_views)
+        det1 = CR.with_stored_clicks(
+            params,
+            [detector.detect(im) for im in imgs1],
+            frames,
+            imgs1,
+            records.get(cam1, {}),
+        )
+        det2 = CR.with_stored_clicks(
+            params,
+            [detector.detect(im) for im in imgs2],
+            frames,
+            imgs2,
+            records.get(cam2, {}),
+        )
 
     sc = StereoCalibrator(
         detector=detector,
