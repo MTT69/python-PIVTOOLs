@@ -620,27 +620,3 @@ def snap_index(detection: DetectionResult, xy: Sequence[float], what: str) -> in
             f"than {gate:.1f} px); click on a detected point"
         )
     return int(k)
-
-
-def clicks_from_picks(
-    detection: DetectionResult, picks: Optional[Mapping[str, Any]]
-) -> Tuple[Optional[dict], Optional[Sequence[float]]]:
-    """``(clicks, origin_mm)`` for :func:`resolve_frame` from stored pixel picks.
-
-    ``picks`` is ``{origin, x_axis, y_axis, origin_mm}`` (pixels, image-down; any part
-    absent) or None. With an origin pick the three picks are snapped and labelled on
-    ``detection`` (:func:`label_clicks`) and carry ``origin_mm``; without one, only
-    ``origin_mm`` (or None) is returned for the frame's own origin. Raises
-    ``FrameError`` when ``detection`` is not ok, ``ValueError`` for a pick off the points.
-    """
-    if not picks:
-        return None, None
-    origin_mm = picks.get("origin_mm")
-    if picks.get("origin") is None:
-        return None, origin_mm
-    if detection.status != OK:
-        raise FrameError(
-            detection.status,
-            f"the datum view was not detected ({detection.status}: {detection.reason})",
-        )
-    return label_clicks(detection, picks, origin_mm), None

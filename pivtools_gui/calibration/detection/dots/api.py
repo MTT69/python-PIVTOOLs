@@ -462,7 +462,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         if isinstance(sites, str):
             return _needs_clicks(sites, info)
         k_o, k_x, k_y = sites
-        R = click_frame(k_o, k_x, k_y, union)
+        R = click_frame(k_o, k_x, k_y, union, ck["y_sign"])
         if isinstance(R, str):
             return _needs_clicks(R, info)
         info["clicks"] = {"sites": [list(k_o), list(k_x), list(k_y)], "R": R.tolist()}
@@ -480,6 +480,17 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         if isinstance(r, str):
             return _needs_clicks(r, info)
         labels_of, n_off = r
+        # the label of each clicked dot, read before any quality gate drops it (None: off the drawing)
+        info["clicks"]["labels"] = [
+            None
+            if k not in labels_of
+            else {
+                "index": [int(v) for v in labels_of[k][0]],
+                "lattice": str(labels_of[k][1]),
+                "level": int(labels_of[k][2]),
+            }
+            for k in sites
+        ]
         if fid is not None and any(fid[0].get(k) != v for k, v in labels_of.items()):
             n_diff = sum(fid[0].get(k) != v for k, v in labels_of.items())
             return _refuse(

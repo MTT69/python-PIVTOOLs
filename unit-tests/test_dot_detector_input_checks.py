@@ -160,6 +160,7 @@ STEPPED_CLICKS = {
     "origin": (10.0, 10.0),
     "x_axis": (40.0, 10.0),
     "y_axis": (10.0, 40.0),
+    "y_axis_along": "+j",
     "clicked_level": "peak",
     "side": "front",
 }

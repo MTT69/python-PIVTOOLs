@@ -147,7 +147,7 @@ def test_detect_views_and_restore_report_every_view_with_its_status(client):
 def test_generate_model_lists_each_views_status_and_solves_from_the_ok_view(client):
     out = client.post(
         "/calibration/generate_model",
-        json=_body(model_type="polynomial", no_figures=True),
+        json=_body(no_figures=True),
     ).get_json()
     assert out["success"], out
     views = out["views_by_camera"]["1"]
@@ -168,7 +168,7 @@ def test_generate_model_lists_each_views_status_and_solves_from_the_ok_view(clie
 def test_generate_model_refuses_a_datum_view_that_needs_clicks_naming_why(client):
     out = client.post(
         "/calibration/generate_model",
-        json=_body(model_type="polynomial", no_figures=True, datum_frame=2),
+        json=_body(no_figures=True, datum_frame=2),
     ).get_json()
     assert out["success"] is False
     assert "datum view" in out["error"] and "needs_clicks" in out["error"]

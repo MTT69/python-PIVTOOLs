@@ -202,6 +202,7 @@ def test_clicks_label_a_view_the_fiducials_cannot():
         "origin": at[(i, j)].tolist(),
         "x_axis": at[(i + 1, j)].tolist(),
         "y_axis": at[(i, j + 1)].tolist(),
+        "y_axis_along": "+j",
         "origin_mm": [i * 10.0, j * 10.0],
     }
     det = DotBoardDetector(DotBoardParams(board)).detect(r.image, clicks)
@@ -220,6 +221,7 @@ def test_clicks_from_behind_a_board_drawn_on_its_front_only_are_refused_by_name(
             "origin": [10.0, 10.0],
             "x_axis": [20.0, 10.0],
             "y_axis": [10.0, 20.0],
+            "y_axis_along": "+j",
             "clicked_level": "peak",
             "side": "back",
         },
