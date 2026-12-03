@@ -198,18 +198,21 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     request acts on it (:func:`_request_stereo`), else the mono camera.
 
     The stereo pair comes from the request or a real sidecar only
-    (``views._require_camera_pair``); the mono camera may fall back to the template's
-    camera 1 (the documented single-camera case).
+    (``views._require_camera_pair``); the mono camera is the request's ``camera``
+    (``views._require_camera``), never a default: every tab names the camera it shows.
+
+    Raises:
+        ValueError: The request names no camera (pair), or one that is not a camera.
     """
-    from .views import _require_camera_pair  # local: views imports this module first
+    # local: views imports this module first
+    from .views import _require_camera, _require_camera_pair
 
     cams = data.get("cameras")
     if cams:
         return [int(c) for c in cams]
     if stereo:
         return list(_require_camera_pair(data.get))
-    rig = _settings(data).get("rig") or {}
-    return [int(data.get("camera") or rig.get("camera") or 1)]
+    return [_require_camera(data.get)]
 
 
 def _request_cameras(data: Any) -> List[int]:
@@ -1420,8 +1423,13 @@ def _pose_det(entry: dict, camera: int, frame_idx: int):
 )
 def sequence_pose_detection():
     """Return one pose's JSON-safe detection: its status and reason, and its labelled dots."""
+    from .views import CameraRefused, _require_camera  # local: views imports this
+
     sequence_id = request.args.get("sequence_id")
-    camera = int(request.args.get("camera", 1))
+    try:
+        camera = _require_camera(request.args.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     frame_idx = int(request.args.get("frame_idx", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400
@@ -1450,9 +1458,14 @@ def snap_fiducial():
     pose's status and reason, and the detector snaps it when generate re-detects the
     datum with the clicks. A ``refused`` datum cannot be clicked: 400 with its reason.
     """
+    from .views import CameraRefused, _require_camera  # local: views imports this
+
     data = request.get_json() or {}
     sequence_id = data.get("sequence_id")
-    camera = int(data.get("camera", 1))
+    try:
+        camera = _require_camera(data.get)
+    except CameraRefused as exc:
+        return jsonify({"error": str(exc)}), 400
     cx, cy = float(data.get("click_x", 0)), float(data.get("click_y", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400
@@ -1548,6 +1561,19 @@ def _fit_detections(
             f"camera {camera}: the datum view is {datum.status}: {datum.reason}"
         )
     return dets
+
+
+def _datum_anchor(fitted: Sequence[DetectionResult], datum_index: int) -> str:
+    """How the fit's datum view (``fitted[datum_index]``, from :func:`_fit_detections`)
+    was labelled: :data:`ANCHOR_CLICKS` when its clicks alone labelled its dots
+    (``click_records.labelled_by_clicks``), else :data:`ANCHOR_FIDUCIALS`. Read from the
+    detection the fit uses, so a datum a Detect labelled from its saved clicks (stored
+    ``ok``) still reports clicks."""
+    return (
+        ANCHOR_CLICKS
+        if CR.labelled_by_clicks(fitted[datum_index])
+        else ANCHOR_FIDUCIALS
+    )
 
 
 # A pose counted for the fit from its saved clicks (:func:`_fit_selection`) that they no
@@ -1790,12 +1816,6 @@ def generate_model():
                 400,
             )
     frame_clicks = records[use_cams[0]].get(datum_frame)
-    anchors = {
-        str(c): ANCHOR_CLICKS
-        if entry["detections"][c][datum_index].status == NEEDS_CLICKS
-        else ANCHOR_FIDUCIALS
-        for c in use_cams
-    }
 
     # Figures need pixels. Both the sidecar restore AND restore_sequence cache image-free
     # entries (images=[None]*N); only a freshly-detected sequence carries them. Gate the
@@ -1826,6 +1846,10 @@ def generate_model():
                 cam1, cam2 = use_cams[0], use_cams[1]
                 d1 = _fit_detections(entry, cam1, records[cam1])
                 d2 = _fit_detections(entry, cam2, records[cam2])
+                anchors = {
+                    str(cam1): _datum_anchor(d1, datum_index),
+                    str(cam2): _datum_anchor(d2, datum_index),
+                }
                 i1 = entry["images"][cam1]
                 i2 = entry["images"][cam2]
                 if fig_dir is not None:
@@ -1899,8 +1923,10 @@ def generate_model():
                 job_manager.complete_job(job_id, **done)
             else:
                 camera = use_cams[0]
+                fitted = _fit_detections(entry, camera, records[camera])
+                anchors = {str(camera): _datum_anchor(fitted, datum_index)}
                 record = calibrate_stepped_mono(
-                    detections=_fit_detections(entry, camera, records[camera]),
+                    detections=fitted,
                     board=board,
                     image_size=entry["image_size"][camera],
                     camera=camera,

@@ -1,0 +1,196 @@
+"""Every field the detect, generate and scale-factor routes read from a request refuses a
+wrong type by name.
+
+Drives the real Flask handlers (the board resolved from the source's settings, as in the
+app) on renders of a flat dot board; only ``get_config``, the frame count and image
+loading are stubbed. For each field a route reads, each value of the wrong type is sent
+in an otherwise valid request, and the answer must be a refusal (never a 500) whose
+sentence names the field: a JSON body is the GUI's, and a value of the wrong type is a
+caller error, never read as something else (``"false"`` as true, ``2.7`` as 2, ``true``
+as 1).
+"""
+
+from __future__ import annotations
+
+import pytest
+from dot_board_render import render_board
+from fixtures.calibration_boards import dot_board
+from flask import Flask
+
+import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
+from pivtools_core.image_handling.calibration_loader import FrameCount
+from pivtools_gui.calibration.detection.dot_board import detector_board
+
+FMT = "cal_%03d.tif"
+PITCH_MM = 10.0
+SIZE = (1400, 1100)
+EXTENT = {"A": (16, 12)}
+TILTS = ((12.0, -15.0, 4.0), (-14.0, 10.0, -6.0), (6.0, 20.0, 9.0))
+N_VIEWS = len(TILTS)
+
+
+class _FakeConfig:
+    camera_count = 2
+
+    def __init__(self, base):
+        self._base = base
+        self.calibration = {"active": "planar"}
+
+    def get_calibration_source(self, idx):
+        if int(idx) != 0:
+            raise ValueError(f"no calibration source {idx}")
+        return self._base
+
+
+@pytest.fixture(scope="module")
+def renders():
+    board = detector_board(dot_board(pitch_mm=PITCH_MM, dot_diameter_mm=4.0))
+    return [
+        render_board(board, size=SIZE, extent=EXTENT, tilt_deg=t, seed=70 + n)
+        for n, t in enumerate(TILTS)
+    ]
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch, renders):
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": dot_board(pitch_mm=PITCH_MM, dot_diameter_mm=4.0),
+            "methods": {"planar": {"model_type": "pinhole"}},
+            "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
+        },
+    )
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(
+        V,
+        "_load_one",
+        lambda cam, frame, src, fmt=None, typ=None, normalize_uint8=True: (
+            renders[frame - 1].image
+        ),
+    )
+    monkeypatch.setattr(
+        V,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
+    )
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+    return app.test_client()
+
+
+# A valid request for each route: one field at a time is replaced by a wrong value.
+_DETECT = {
+    "method": "planar",
+    "source_path_idx": 0,
+    "camera": 1,
+    "image_format": FMT,
+    "image_type": "standard",
+    "frame_total": N_VIEWS,
+}
+_DETECT_STEREO = {**_DETECT, "method": "stereo", "camera_pair": [1, 2]}
+_GENERATE = {**_DETECT, "dt": 1.0, "datum_frame": 1, "no_figures": True}
+_GENERATE_STEREO = {**_DETECT_STEREO, "dt": 1.0, "datum_frame": 1, "no_figures": True}
+_SCALE_FACTOR = {
+    "source_path_idx": 0,
+    "camera": 1,
+    "px_per_mm": 4.0,
+    "origin_px": [30.0, 40.0],
+    "x_dir": "right",
+    "y_dir": "up",
+    "dt": 0.5,
+    "frame_idx": 1,
+    "use_image": False,
+    "no_figures": True,
+    "image_format": FMT,
+    "image_type": "standard",
+}
+
+# Wrong values by the kind of field.
+_NOT_WHOLE = ["abc", [1], {"n": 1}, True, 2.5]
+_NOT_TEXT = [5, [1], {"s": "x"}, True]
+_NOT_FLAG = ["false", 0, [True], {"b": True}]
+_NOT_NUMBER = ["abc", [1], {"n": 1}, True]
+_NOT_PAIR = [5, [1, "x"], [True, 2], {"a": 1}, [1.5, 2]]
+
+_WHOLE = ("source_path_idx", "frame_total", "datum_frame", "frame_idx")
+_TEXT = ("method", "image_format", "image_type", "x_dir", "y_dir")
+_FLAG = ("no_figures", "force_redetect", "use_image")
+_NUMBER = ("dt", "px_per_mm")
+_KIND = {
+    **dict.fromkeys(_WHOLE, _NOT_WHOLE),
+    **dict.fromkeys(_TEXT, _NOT_TEXT),
+    **dict.fromkeys(_FLAG, _NOT_FLAG),
+    **dict.fromkeys(_NUMBER, _NOT_NUMBER),
+    "camera": [[1], {"c": 1}, True, 2.5, "x"],
+    "camera_pair": _NOT_PAIR,
+    "origin_mm": ["abc", [1], True, [1, "x"]],
+    "origin_px": ["abc", [1], True, [1, "x"]],
+}
+
+# Each route, the valid request, and the fields it reads from the request.
+_ROUTES = {
+    "detect_views": (
+        "/calibration/detect_views",
+        _DETECT,
+        ("method", "source_path_idx", "camera", "image_format", "image_type")
+        + ("frame_total",),
+    ),
+    "detect_views stereo": (
+        "/calibration/detect_views",
+        _DETECT_STEREO,
+        ("camera_pair",),
+    ),
+    "generate_model": (
+        "/calibration/generate_model",
+        _GENERATE,
+        ("method", "source_path_idx", "camera", "image_format", "image_type")
+        + ("frame_total", "datum_frame", "dt", "no_figures", "force_redetect")
+        + ("origin_mm",),
+    ),
+    "generate_model stereo": (
+        "/calibration/generate_model",
+        _GENERATE_STEREO,
+        ("camera_pair", "force_redetect"),
+    ),
+    "scale_factor/generate": (
+        "/calibration/scale_factor/generate",
+        _SCALE_FACTOR,
+        ("source_path_idx", "camera", "px_per_mm", "origin_px", "x_dir", "y_dir")
+        + ("frame_idx", "origin_mm", "dt", "use_image", "no_figures")
+        + ("image_format", "image_type"),
+    ),
+}
+
+_CASES = [
+    pytest.param(path, body, field, value, id=f"{name}-{field}-{value!r}")
+    for name, (path, body, fields) in _ROUTES.items()
+    for field in fields
+    for value in _KIND[field]
+]
+
+
+@pytest.mark.parametrize("path, body, field, value", _CASES)
+def test_a_field_of_the_wrong_type_is_refused_by_name(client, path, body, field, value):
+    r = client.post(path, json={**body, field: value})
+    answer = r.get_json()
+    assert r.status_code in (200, 400), answer
+    assert answer["success"] is False, answer
+    assert field in answer["error"], answer
+
+
+@pytest.mark.parametrize("name", list(_ROUTES))
+def test_the_valid_request_each_case_starts_from_passes_every_field(client, name):
+    """Each wrong value above is the only thing wrong with its request: the valid one is
+    detected or saved, and a generate reaches the solve, which refuses the datum view
+    because the board has no fiducials and the source no clicks."""
+    path, body, _fields = _ROUTES[name]
+    r = client.post(path, json=body)
+    answer = r.get_json()
+    assert r.status_code == 200, answer
+    if path == "/calibration/generate_model":
+        assert "datum view (view 1) was not detected" in answer["error"], answer
+    else:
+        assert answer["success"] is True, answer

@@ -541,16 +541,26 @@ def test_snap_fiducial_requires_the_click(env):
     assert r.status_code == 400 and "click_x" in r.get_json()["error"]
 
 
-def test_snap_fiducial_camera_defaults_to_rig(env):
-    """No camera in the request: the rig camera (1 in the template), as detect_datum does."""
+def test_snap_fiducial_snaps_the_click_on_the_named_camera(env):
     client, _base, _params = env
     datum = _detect_datum(client)
     px = datum["image_points"][0]
 
-    r = _snap(client, click_x=px[0] + 0.4, click_y=px[1] - 0.4)
+    r = _snap(client, camera=1, click_x=px[0] + 0.4, click_y=px[1] - 0.4)
 
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["snapped_x"] == pytest.approx(px[0])
+
+
+def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(env):
+    client, _base, _params = env
+    datum = _detect_datum(client)
+    px = datum["image_points"][0]
+
+    r = _snap(client, click_x=px[0], click_y=px[1])
+
+    assert r.status_code == 400
+    assert r.get_json() == {"error": V.CAMERA_REQUIRED}
 
 
 def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(env):
