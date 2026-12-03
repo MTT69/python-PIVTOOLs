@@ -20,9 +20,10 @@ archive is committed with ``git add -f``.
 Archive keys:``{case}__file__{relative path}`` (uint8 bytes, ``/`` written as
 ``~``), ``{case}__lvpyio`` ((entries, H, W) uint16) and ``{case}__meta`` (JSON).
 
-Usage::
+Usage (``--research-dir`` is the folder holding ``rotation-shape/`` and
+``transformer-order/``)::
 
-    python make_oracle.py
+    python make_oracle.py --research-dir <followup folder>
     python make_oracle.py --research-dir <followup folder> --out <npz>
 """
 
@@ -36,11 +37,6 @@ from pathlib import Path
 
 import numpy as np
 
-DEFAULT_RESEARCH = (
-    Path.home()
-    / "OneDrive - University of Southampton/Documents/pivtools_fullstack/wiki/plans"
-    / "2026-11-14-overnight-research/01-lavision-readers/followup"
-)
 DEFAULT_OUT = Path(__file__).resolve().parent / "lvpyio_oracle.npz"
 
 # Non-square and small: the eight symmetries of a 12 x 20 frame are pairwise
@@ -119,7 +115,7 @@ def archive(store: dict, case: str, set_file: Path, frames, meta: dict) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    ap.add_argument("--research-dir", type=Path, default=DEFAULT_RESEARCH)
+    ap.add_argument("--research-dir", type=Path, required=True)
     ap.add_argument("--out", type=Path, default=DEFAULT_OUT)
     a = ap.parse_args()
 

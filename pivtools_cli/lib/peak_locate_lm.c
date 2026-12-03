@@ -420,8 +420,7 @@ static int lm_gauss4_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
-	 * dust and NaN'd ~4% of good windows (see wiki
-	 * sessions/2026-07-13-code1-lm-convergence-race.md). */
+	 * dust and NaN'd ~4% of good windows. */
 	double residual, new_residual;
 	int iter, ii, jj, idx;
 	const int max_iter = 50;   /* was 20: converged fits exit early, only
@@ -517,8 +516,7 @@ static int lm_gauss5_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
-	 * dust and NaN'd ~4% of good windows (see wiki
-	 * sessions/2026-07-13-code1-lm-convergence-race.md). */
+	 * dust and NaN'd ~4% of good windows. */
 	double residual, new_residual;
 	int iter, ii, jj, idx;
 	const int max_iter = 50;   /* was 20: converged fits exit early, only
@@ -622,8 +620,7 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
-	 * dust and NaN'd ~4% of good windows (see wiki
-	 * sessions/2026-07-13-code1-lm-convergence-race.md). */
+	 * dust and NaN'd ~4% of good windows. */
 	double residual, new_residual;
 	int iter, ii, jj, idx;
 	const int max_iter = 50;   /* was 20: converged fits exit early, only

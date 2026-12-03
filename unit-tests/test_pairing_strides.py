@@ -2,12 +2,11 @@
 
 ``Config.get_frame_pair_indices`` is the one statement of which frames make pair
 n. ``load_images.read_pair`` must read those frames, or the config must refuse
-the combination by name before anything is read. The 14 Nov review (fault 6,
-``01-lavision-readers/REPORT.md`` §2) measured three readers that read other
-frames with no error: ``.cine`` read A and A + 1 whatever ``frame_stride`` said,
-and a pre-paired ``.set`` read entry n whatever ``pair_stride`` and
-``start_index`` said. These cases are the rows of that reproduction
-(``scripts/review_faults/fault6_strides_cine_set.py``).
+the combination by name before anything is read. A review on 14 Nov measured
+three readers that read other frames with no error: ``.cine`` read A and A + 1
+whatever ``frame_stride`` said, and a pre-paired ``.set`` read entry n whatever
+``pair_stride`` and ``start_index`` said. These cases are the rows of that
+review's reproduction.
 
 A ``.set`` is synthetic: entry e (0-based) of stream k holds the value
 100 k + e, so a read pixel names the 1-based entry it came from. No ``.cine``

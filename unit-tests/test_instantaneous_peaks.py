@@ -437,8 +437,7 @@ class TestFitFailureSentinel:
         genuinely converges on this patch: it stalls on a degenerate wide
         blob and honestly measures a sub-tolerance step (the old float32
         arithmetic rejected this case only by accident — its noise floor hid
-        the microscopic descent). Deliberate new contract (Westerweel-style,
-        wiki sessions/2026-07-13-code1-lm-convergence-race.md):
+        the microscopic descent). Deliberate new contract (Westerweel-style):
 
         - gauss4/5: the converged blob has its width pinned exactly ON the
           step clamp (sigma = 4.0) -> the degenerate-width guard rejects it

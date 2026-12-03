@@ -1,13 +1,10 @@
 """Strict .ims index header and StreamSet.xml manifest for the LaVision .set reader.
 
 Every field the reader does not decode must hold the value measured on real DaVis
-recordings, or the recording is refused with the field and value named. The
-measured values and lvpyio's behaviour for each other value are in
-wiki/plans/2026-11-14-overnight-research/01-lavision-readers/followup/
-container-unknowns/REPORT.md (§1 header table, §2 A, B, F, G). Each test below is
-one of that report's §6 acceptance tests 1, 2, 4 and 6, with Morgan's 17 Nov calls
-applied (word 1 must be 0, file number must be 1, foreign FrameReader names
-refused, the Frame{N} name-guessing fallback removed).
+recordings, or the recording is refused with the field and value named. The values
+were measured on DaVis recordings and lvpyio's behaviour checked for each other
+value. The tests cover: word 1 must be 0, the file number must be 1, foreign
+FrameReader names are refused, and no Frame{N} name is guessed.
 """
 
 # ruff: noqa: F811  (the imported clean_set_cache fixture is re-bound as a test argument)

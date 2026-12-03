@@ -2143,8 +2143,8 @@ class Config:
         - 'kx4+ky4': both terms, 9 parameters — orientation-agnostic; no
           cross kx^2*ky^2 term (tested and rejected).
 
-        Only meaningful for ``fit_method: kspace``. Selection evidence:
-        wiki/sessions/2026-07-17-fitter-bakeoff-e-debug.md.
+        Only meaningful for ``fit_method: kspace``. Selected by a ten-fitter
+        comparison on clean and noisy synthetic planes and experimental data.
         """
         return self.data["ensemble_piv"]["kspace_shape"]
 
@@ -2169,9 +2169,6 @@ class Config:
           'window_mean') and both correlation chains (std and single).
         - 'flat': the pre-2026-07-24 model att = 1 - N0/F_ref on a
           byte-identical code path — for reproducing older runs only.
-
-        Derivation + validation:
-        wiki/sessions/2026-07-22-noise-floor-colouring-psim.md.
         """
         return self.data["ensemble_piv"]["kspace_floor"]
 

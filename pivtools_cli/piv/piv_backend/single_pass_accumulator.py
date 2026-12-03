@@ -679,8 +679,8 @@ class SinglePassAccumulator:
         dispatched to the Dask workers: the normalised planes are scattered in
         per-worker slices and fitted remotely (C library, OpenMP inside each
         worker). Large intermediates are freed at their last use — those
-        del/None statements are load-bearing for peak driver memory (see
-        wiki/pipelines/dask-patterns-and-memory.md, "Finalize memory").
+        del/None statements are load-bearing for peak driver memory: the
+        driver otherwise holds every plane of the pass at once.
 
         Parameters
         ----------

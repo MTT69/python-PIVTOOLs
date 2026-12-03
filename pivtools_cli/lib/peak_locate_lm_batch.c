@@ -351,7 +351,7 @@ static void jac_pass_6(const pk_vf *sub, const pk_vf *pred_cur,
  * statistic is a difference of two nearly-equal sums, and tol=1e-6 sits below
  * float32's resolution there — in float the convergence test was decided by
  * last-ulp dust (batch lost the race ~3x more than scalar and NaN'd ~4% of
- * good windows; wiki sessions/2026-07-13-code1-lm-convergence-race.md).
+ * good windows).
  * Comparisons produce 64-bit lane masks; pk_mask_l2i narrows them to the
  * 32-bit masks the float-lane bookkeeping uses. */
 #define LM_STEP_MASKS(new_resid_expr)                                          \
