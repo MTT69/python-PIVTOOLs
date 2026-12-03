@@ -14,6 +14,9 @@ from pathlib import Path
 import cv2
 import pytest
 from flask import Flask
+from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse)
+    _FakeConfig,
+)
 from test_charuco_record_opencv_stamp import (  # noqa: E402  (sibling-test reuse)
     OLD_OPENCV,
     REFUSAL,
@@ -59,6 +62,7 @@ def test_the_seed_reports_nothing_when_every_record_loads(tmp_path):
 
 def test_the_settings_route_ships_the_refusal_with_the_seed(tmp_path, monkeypatch):
     _old_charuco_mono(tmp_path, monkeypatch)
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)

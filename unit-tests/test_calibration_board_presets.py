@@ -244,22 +244,29 @@ def test_the_preset_files_are_package_data():
 # ---------------------------------------------------------------------------
 
 
-def _defaults_client():
+@pytest.fixture
+def defaults_client(tmp_path, monkeypatch):
+    """The calibration blueprint as the app mounts it, its config a stub naming one
+    empty source: the route reads no config.yaml of the machine running the test."""
     from flask import Flask
+    from test_calibration_detect_views_routes import _FakeConfig
 
     import pivtools_gui.calibration.app.views as V
     from pivtools_gui.errors import register_json_error_handlers
 
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     app = Flask(__name__)
     register_json_error_handlers(app)
     app.register_blueprint(V.calibration_bp, url_prefix="/backend")
     return app.test_client()
 
 
-def test_the_defaults_route_answers_the_template_the_boards_and_the_presets():
+def test_the_defaults_route_answers_the_template_the_boards_and_the_presets(
+    defaults_client,
+):
     from pivtools_core import calibration_settings as cs
 
-    response = _defaults_client().get("/backend/calibration/defaults")
+    response = defaults_client.get("/backend/calibration/defaults")
     assert response.status_code == 200
     body = response.get_json()
     assert body["settings"] == cs.default_settings()
@@ -270,18 +277,22 @@ def test_the_defaults_route_answers_the_template_the_boards_and_the_presets():
         assert entry["board"] == boards.preset_board(entry["id"])
 
 
-def test_a_preset_board_from_the_defaults_route_saves_and_round_trips(tmp_path):
+def test_a_preset_board_from_the_defaults_route_saves_and_round_trips(
+    defaults_client, tmp_path
+):
     """The block the GUI is given is the block a save accepts, geometry unchanged."""
     from pivtools_core import calibration_settings as cs
 
-    body = _defaults_client().get("/backend/calibration/defaults").get_json()
+    body = defaults_client.get("/backend/calibration/defaults").get_json()
     for entry in body["presets"]:
         cs.save_settings(tmp_path, {"board": entry["board"]})
         stored = cs.read_stored_settings(tmp_path)
         assert stored["board"]["geometry"] == boards.load_preset(entry["id"])
 
 
-def test_the_defaults_route_answers_the_constants_the_gui_would_otherwise_copy():
+def test_the_defaults_route_answers_the_constants_the_gui_would_otherwise_copy(
+    defaults_client,
+):
     """The few-view limit, the offered ArUco dictionaries and the scale-factor axis pairs.
 
     The GUI reads them here, so the backend is their one home.
@@ -290,7 +301,7 @@ def test_the_defaults_route_answers_the_constants_the_gui_would_otherwise_copy()
     from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
     from pivtools_gui.calibration.detection.charuco import GUI_ARUCO_DICTS
 
-    body = _defaults_client().get("/backend/calibration/defaults").get_json()
+    body = defaults_client.get("/backend/calibration/defaults").get_json()
     assert body["few_view_limit"] == cs.FEW_VIEW_LIMIT
     assert body["aruco_dicts"] == list(GUI_ARUCO_DICTS)
     assert body["scale_factor_axis_pairs"] == [

@@ -74,6 +74,8 @@ def client(tmp_path, monkeypatch, views):
         },
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    # The detection pool's worker count is the machine's config knob: fixed here.
+    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",

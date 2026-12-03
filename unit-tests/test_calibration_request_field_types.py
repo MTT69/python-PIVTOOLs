@@ -64,6 +64,8 @@ def client(tmp_path, monkeypatch, renders):
         },
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    # The detection pool's worker count is the machine's config knob: fixed here.
+    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",
@@ -207,11 +209,15 @@ _UNGUARDED_SOURCE_READS = [
 
 
 @pytest.fixture
-def backend(client):
+def backend(client, tmp_path, monkeypatch):
     """The calibration blueprints under ``/backend`` with the app's JSON error handlers,
-    as production mounts them (``client`` stubs the config and the images)."""
+    as production mounts them (``client`` stubs the config and the images; the stepped
+    module reads its own config reference, stubbed the same)."""
+    from pivtools_gui.calibration.app import stepped_views as S
     from pivtools_gui.calibration.app.stepped_views import calibration_stepped_bp
     from pivtools_gui.errors import register_json_error_handlers
+
+    monkeypatch.setattr(S, "get_config", lambda: _FakeConfig(tmp_path))
 
     app = Flask(__name__)
     register_json_error_handlers(app)
@@ -378,7 +384,6 @@ def stepped_backend(backend, tmp_path, monkeypatch):
     def _reached(*args, **kwargs):
         raise _JobReached
 
-    monkeypatch.setattr(S, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(
         S,
         "get_calibration_frame_count",

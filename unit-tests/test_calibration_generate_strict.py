@@ -46,6 +46,7 @@ from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test 
     TILTS,
     H,
     W,
+    _FakeConfig,
     _frame_image,
     _mono_key,
     _post_views,
@@ -787,6 +788,7 @@ def test_frame_clicks_saved_while_solving_refuse_the_generate(env, monkeypatch):
 
 
 def _joint_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
     monkeypatch.setattr(
         V,
