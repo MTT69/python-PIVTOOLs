@@ -71,6 +71,7 @@ from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import (
+    SCALE_FACTOR_PAIRS,
     CameraModel,
     DistortionModel,
     Polynomial3DModel,
@@ -260,6 +261,12 @@ REQUEST_BOARD_REFUSED = (
 REQUEST_BOARD_PARAMS_REFUSED = (
     "the request carries board_params, and a board's geometry is read from the "
     "calibration source's settings.yaml (its board block) only: save the board there"
+)
+
+REQUEST_SWAP_AXES_REFUSED = (
+    "the request carries swap_axes, and a scale-factor frame is set by its x_dir and "
+    "y_dir only: send one of the right-handed pairs "
+    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
 )
 
 
@@ -2173,6 +2180,8 @@ def scale_factor_generate():
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     make_figs = not bool(data.get("no_figures", False))
     try:
+        if "swap_axes" in data:
+            raise ValueError(REQUEST_SWAP_AXES_REFUSED)
         px_per_mm = float(data["px_per_mm"])
         origin_px = data["origin_px"]
         if origin_px is None or len(origin_px) != 2:

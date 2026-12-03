@@ -411,12 +411,15 @@ def _scale_factor_to_dict(sf: ScaleFactorModel) -> Dict[str, Any]:
     }
 
 
-def _scale_factor_from(obj) -> ScaleFactorModel:
+def _scale_factor_from(obj, path: Path) -> ScaleFactorModel:
+    def req(name):
+        return _require_attr(obj, name, path, "scale_factor_model")
+
     return ScaleFactorModel(
         origin_px=np.asarray(obj.origin_px, dtype=np.float64).reshape(2),
         mm_per_pixel=float(_scalar(obj.mm_per_pixel)),
-        x_dir=str(_scalar(obj.x_dir)),
-        y_dir=str(_scalar(obj.y_dir)),
+        x_dir=str(_scalar(req("x_dir"))),
+        y_dir=str(_scalar(req("y_dir"))),
     )
 
 
@@ -757,7 +760,7 @@ def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Pat
     )
 
 
-def _model_from(mat, model_type: str) -> MonoModel:
+def _model_from(mat, model_type: str, path: Path) -> MonoModel:
     """Reconstruct a model from a loaded ``.mat`` given its ``model_type`` tag.
 
     Unknown tags raise rather than silently loading as pinhole — a corrupted or
@@ -765,7 +768,7 @@ def _model_from(mat, model_type: str) -> MonoModel:
     sites (``load_mono`` / ``load_stereo``); there is no legacy pinhole default.
     """
     if model_type == "scale_factor":
-        return _scale_factor_from(mat["scale_factor_model"])
+        return _scale_factor_from(mat["scale_factor_model"], path)
     if model_type == "polynomial3d":
         return _polynomial3d_from(mat["polynomial3d_model"])
     if model_type == "polynomial":
@@ -822,6 +825,9 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type record"
@@ -829,7 +835,7 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     tag = str(_scalar(mat["model_type"]))
     if model_type is not None and tag != model_type:
         raise ValueError(f"requested {model_type!r} model but {path} stores {tag!r}")
-    model: MonoModel = _model_from(mat, tag)
+    model: MonoModel = _model_from(mat, tag, path)
     _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     return MonoRecord(
         camera=int(_scalar(mat["camera"])),
@@ -840,7 +846,7 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
             np.asarray(mat["per_view_rms"], dtype=np.float64).reshape(-1)
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -901,6 +907,9 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration stereo model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type stereo record"
@@ -961,7 +970,7 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         # Always written; an empty block means no self-calibration was run.
         self_cal=_meta_from(_require(mat, "self_cal", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -1032,6 +1041,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration joint model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(f"{path} has no model_type tag — not a PIVTOOLs joint record")
     tag = str(_scalar(mat["model_type"]))
@@ -1066,7 +1078,7 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
         model_type=tag,
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
