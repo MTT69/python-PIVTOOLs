@@ -32,6 +32,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -148,7 +149,7 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     def _one(k):
         d = c2._build_detector(board, params).detect(imgs[k])
         if spacing_mm is not None:
-            d.spacing_mm = spacing_mm
+            d = dataclasses.replace(d, spacing_mm=spacing_mm)
         return k, d
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:

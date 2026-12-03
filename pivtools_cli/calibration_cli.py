@@ -39,7 +39,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
@@ -1181,9 +1181,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
             raise SystemExit(f"detect-joint: no images loaded for cam{cam}")
         dets: List[DetectionResult] = []
         for img in images:
-            d = detector.detect(img)
-            d.spacing_mm = spacing
-            dets.append(d)
+            dets.append(replace(detector.detect(img), spacing_mm=spacing))
         detections[cam] = dets
         h, w = images[0].shape[:2]
         image_size_by_cam[cam] = (int(w), int(h))
