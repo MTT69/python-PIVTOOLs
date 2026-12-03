@@ -535,7 +535,12 @@ _SOURCE_READERS = [
     (
         "POST",
         "/calibration/global/save",
-        {"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]},
+        {
+            "method": "planar",
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+            "datum_physical": [0.0, 0.0],
+        },
     ),
     ("POST", "/calibration/stepped/detect_sequence", {**_SEQUENCE}),
     ("GET", "/calibration/stepped/restore_sequence", {"method": "planar", "camera": 1}),
@@ -632,6 +637,7 @@ _FIELD_REFUSALS = [
             "source_path_idx": "abc",
             "datum_camera": 1,
             "datum_pixel": [1.0, 2.0],
+            "datum_physical": [0.0, 0.0],
         },
         lambda: V.WHOLE_NUMBER_REFUSED.format(
             field="source_path_idx", minimum=0, value="abc"

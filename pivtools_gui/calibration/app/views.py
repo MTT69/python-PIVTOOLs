@@ -3117,35 +3117,130 @@ class _GlobalChainError(Exception):
     """User-facing failure while resolving the global datum chain."""
 
 
+# The fields of a global frame request. The datum's world point is the user's, so it is
+# required: a default of the origin would place the rig somewhere the user never said.
+POINT_REQUIRED = "{field} is required: {what}"
+DATUM_PIXEL_WHAT = "click a point on the datum camera"
+DATUM_PHYSICAL_WHAT = "the datum's world X, Y (mm)"
+POINT_REFUSED = "{field} must be [x, y], two finite numbers, got {value!r}"
+FINITE_NUMBER_REFUSED = "{field} must be a finite number, got {value!r}"
+OVERLAP_PAIRS_REFUSED = "overlap_pairs must be a list of camera pairs, got {value!r}"
+OVERLAP_PAIR_REFUSED = (
+    "{field} must be a camera pair (camera_a, camera_b, pixel_on_a, pixel_on_b), "
+    "got {value!r}"
+)
+# The light-sheet plane a request leaves out is the board plane (Z = 0, untilted): the
+# plane every planar model is fitted on, a geometric identity, as the apply reads it.
+BOARD_PLANE = 0.0
+
+
+def _request_point(value: Any, field: str) -> Tuple[float, float]:
+    """A request's ``[x, y]`` point ``field``: two finite numbers.
+
+    Raises:
+        RequestFieldRefused: It is not two finite numbers (:data:`POINT_REFUSED`), such
+            as text, a flag or NaN.
+    """
+    if not (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(is_number(v) for v in value)
+    ):
+        raise RequestFieldRefused(POINT_REFUSED.format(field=field, value=value))
+    return float(value[0]), float(value[1])
+
+
+def _required_point(
+    data: Mapping[str, Any], field: str, what: str
+) -> Tuple[float, float]:
+    """A request's ``[x, y]`` point ``field`` that every caller sends.
+
+    Raises:
+        RequestFieldRefused: The request has none (:data:`POINT_REQUIRED`, saying
+            ``what`` it is), or it is not two finite numbers (:func:`_request_point`).
+    """
+    value = data.get(field)
+    if value is None:
+        raise RequestFieldRefused(POINT_REQUIRED.format(field=field, what=what))
+    return _request_point(value, field)
+
+
+def _plane_term(data: Mapping[str, Any], field: str) -> float:
+    """A request's light-sheet plane term (``z_world``, ``tilt_x``, ``tilt_y``): a finite
+    number, :data:`BOARD_PLANE` when the request sends none.
+
+    Raises:
+        RequestFieldRefused: It is not a finite number (:data:`FINITE_NUMBER_REFUSED`).
+    """
+    value = data.get(field)
+    if value is None:
+        return BOARD_PLANE
+    if not is_number(value):
+        raise RequestFieldRefused(
+            FINITE_NUMBER_REFUSED.format(field=field, value=value)
+        )
+    return float(value)
+
+
+def _overlap_pairs(value: Any) -> List[Dict[str, Any]]:
+    """A request's ``overlap_pairs``: each pair's cameras (:func:`_require_camera`) and
+    clicked pixels (:func:`_request_point`, None for a pixel not clicked yet), each named
+    by its place in the list. None is no pairs.
+
+    Raises:
+        RequestFieldRefused: It is not a list (:data:`OVERLAP_PAIRS_REFUSED`), a pair is
+            not a mapping (:data:`OVERLAP_PAIR_REFUSED`), names no camera or what is not a
+            camera (``CameraRefused``), or a pixel is not a point.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise RequestFieldRefused(OVERLAP_PAIRS_REFUSED.format(value=value))
+    pairs = []
+    for i, pair in enumerate(value):
+        field = f"overlap_pairs[{i}]"
+        if not isinstance(pair, Mapping):
+            raise RequestFieldRefused(
+                OVERLAP_PAIR_REFUSED.format(field=field, value=pair)
+            )
+        # Each camera read under its place in the list, so a refusal names the pair.
+        named = {f"{field}.{k}": pair.get(k) for k in ("camera_a", "camera_b")}
+        read = {
+            "camera_a": _require_camera(named.get, f"{field}.camera_a"),
+            "camera_b": _require_camera(named.get, f"{field}.camera_b"),
+        }
+        for pixel in ("pixel_on_a", "pixel_on_b"):
+            raw = pair.get(pixel)
+            read[pixel] = (
+                None if raw is None else _request_point(raw, f"{field}.{pixel}")
+            )
+        pairs.append(read)
+    return pairs
+
+
 def _global_chain(data):
     """The datum chain of a /global/save request.
 
     Returns ``(dirs, records, shifts, datum_physical)`` — the per-camera model dirs +
     loaded records, the computed per-camera (shift_x, shift_y) mm, and the datum
     physical point. Raises ``_GlobalChainError`` (with a user-facing message) on a
-    missing datum, a missing model, or a broken chain, and ``RequestFieldRefused`` on a
-    method, source index or datum camera that is missing or malformed (answered 400 by
-    the app, not by the routes).
+    missing model or a broken chain, and ``RequestFieldRefused`` on a request field
+    that is missing or malformed (answered 400 by the app, not by the route): the
+    method, the source index, the datum camera, pixel and world point, the plane
+    terms and each overlap pair's cameras and pixels.
     """
     method = _request_method(data.get)
     datum_camera = _require_camera(data.get, "datum_camera")
-    datum_pixel = data.get("datum_pixel")
-    datum_physical = data.get("datum_physical", [0.0, 0.0])
-    overlap_pairs = data.get("overlap_pairs") or []
-    z = float(data.get("z_world", 0.0))
-    tx = float(data.get("tilt_x", 0.0))
-    ty = float(data.get("tilt_y", 0.0))
-    if not datum_pixel:
-        raise _GlobalChainError(
-            "datum_pixel not set — click a point on the datum camera"
-        )
+    datum_pixel = _required_point(data, "datum_pixel", DATUM_PIXEL_WHAT)
+    datum_physical = _required_point(data, "datum_physical", DATUM_PHYSICAL_WHAT)
+    z, tx, ty = (_plane_term(data, f) for f in ("z_world", "tilt_x", "tilt_y"))
+    overlap_pairs = _overlap_pairs(data.get("overlap_pairs"))
 
     cams = {datum_camera}
     for p in overlap_pairs:
-        cams.add(int(p["camera_a"]))
-        cams.add(int(p["camera_b"]))
+        cams.update((p["camera_a"], p["camera_b"]))
     # A missing or malformed index is refused in the field's own words
-    # (RequestFieldRefused, answered by both global routes).
+    # (RequestFieldRefused, answered by the app).
     source_idx = _source_idx(data.get)
     try:
         source = _source_path(source_idx)
