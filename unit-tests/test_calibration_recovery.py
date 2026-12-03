@@ -29,6 +29,11 @@ from fixtures.frames import (
     drawing_points,
     front_labels,
 )
+from fixtures.impossible_solves import (
+    NEGATIVE_FX,
+    NON_FINITE_K2,
+    corrupt_pinhole_solves,
+)
 
 from pivtools_cli.generate_synthetic_charuco import generate_charuco_dataset
 from pivtools_cli.generate_synthetic_stereo import (
@@ -45,8 +50,10 @@ from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import (
     CameraModel,
     DistortionModel,
+    ImpossibleIntrinsicsError,
     fit_intrinsics,
     fit_pose,
+    require_physical_intrinsics,
 )
 from pivtools_gui.calibration.detection.charuco import (
     CharucoBoardDetector,
@@ -165,7 +172,7 @@ def test_distortion_recovery_exact():
         p, _ = cv2.projectPoints(board, rvec, tvec, K_true, dist_true)
         objs.append(board)
         imgs.append(p.reshape(-1, 2))
-    K, dist, *_ = fit_intrinsics(objs, imgs, (W, H), DistortionModel.STANDARD)
+    K, dist, *_ = fit_intrinsics(objs, imgs, (W, H), DistortionModel.STANDARD, camera=1)
     assert abs(K[0, 0] - 1000) < 1.0
     assert abs(K[1, 2] - 520) < 1.0
     assert np.allclose(dist[:4], dist_true[:4], atol=1e-3)
@@ -425,8 +432,32 @@ def test_a_mono_pinhole_fits_from_one_view_or_more(n_views):
     assert pinned is (n_views < cs.FEW_VIEW_LIMIT)
 
 
-@pytest.mark.parametrize("n_views", [1, 2, 3])
-def test_a_stereo_pinhole_fits_both_cameras_from_one_view_or_more(n_views):
+def test_a_one_view_stereo_fit_with_an_impossible_principal_point_is_refused():
+    """One flat view leaves the principal point unconstrained. On this rig camera 2's
+    lands at negative x, outside the image, so the pair is refused naming camera 2 and
+    cx rather than saved with a wrong rig."""
+    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    imgs = [np.zeros((H, W), np.uint8)]
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)),
+        "dotboard",
+        few_view_fix_k2=True,
+    )
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 2 .*cx=-"):
+        sc.run_stereo(
+            imgs,
+            imgs,
+            1,
+            2,
+            clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+            spacing_mm=_DOT_SPACING_MM,
+            det1=det1[:1],
+            det2=det2[:1],
+        )
+
+
+@pytest.mark.parametrize("n_views", [2, 3])
+def test_a_stereo_pinhole_fits_both_cameras_from_two_views_or_more(n_views):
     """Camera 1 takes the same few-view fits as camera 2: the two are symmetric."""
     det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
     imgs = [np.zeros((H, W), np.uint8)] * n_views
@@ -450,6 +481,75 @@ def test_a_stereo_pinhole_fits_both_cameras_from_one_view_or_more(n_views):
         assert np.isfinite(model.rms)
         pinned = bool(model.dist.ravel()[1] == 0.0)
         assert pinned is (n_views < cs.FEW_VIEW_LIMIT)
+
+
+_GOOD_K = np.array([[2000.0, 0.0, 800.0], [0.0, 2000.0, 600.0], [0.0, 0.0, 1.0]])
+
+
+@pytest.mark.parametrize(
+    "where, value, name",
+    [
+        ((0, 0), np.nan, "fx"),
+        ((0, 0), -2000.0, "fx"),
+        ((1, 1), 0.0, "fy"),
+        ((0, 2), -1.0, "cx"),
+        ((1, 2), np.inf, "cy"),
+    ],
+)
+def test_an_impossible_camera_matrix_is_refused_by_name(where, value, name):
+    K = _GOOD_K.copy()
+    K[where] = value
+    with pytest.raises(ImpossibleIntrinsicsError, match=f"camera 2 .*{name}="):
+        require_physical_intrinsics(K, np.zeros(5), camera=2)
+
+
+def test_non_finite_distortion_is_refused_by_name():
+    dist = np.array([0.1, np.nan, 0.0, 0.0, 0.0])
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 1 .*distortion"):
+        require_physical_intrinsics(_GOOD_K, dist, camera=1)
+
+
+def test_physical_intrinsics_pass():
+    require_physical_intrinsics(_GOOD_K, np.array([0.1, -0.2, 0.0, 0.0, 0.0]), camera=1)
+
+
+@pytest.mark.parametrize("how", [NEGATIVE_FX, NON_FINITE_K2])
+def test_a_mono_pinhole_solve_with_impossible_output_is_refused(monkeypatch, how):
+    """The fit never hands back a model whose intrinsics no camera can have."""
+    det1, _, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    corrupt_pinhole_solves(monkeypatch, how, only_call=1)
+    cal = Calibrator(ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)), "dotboard")
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 1"):
+        cal.run_mono(
+            [np.zeros((H, W), np.uint8)] * 3,
+            camera=1,
+            clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+            spacing_mm=_DOT_SPACING_MM,
+            detections=det1,
+        )
+
+
+@pytest.mark.parametrize("camera", [1, 2])
+def test_a_stereo_pinhole_solve_with_impossible_output_is_refused(monkeypatch, camera):
+    """Either camera's impossible solve refuses the pair, naming that camera. Camera 1
+    is solved first, camera 2 second."""
+    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    corrupt_pinhole_solves(monkeypatch, NEGATIVE_FX, only_call=camera)
+    imgs = [np.zeros((H, W), np.uint8)] * 3
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)), "dotboard"
+    )
+    with pytest.raises(ImpossibleIntrinsicsError, match=f"camera {camera}"):
+        sc.run_stereo(
+            imgs,
+            imgs,
+            1,
+            2,
+            clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+            spacing_mm=_DOT_SPACING_MM,
+            det1=det1,
+            det2=det2,
+        )
 
 
 def test_stereo_refuses_unequal_view_counts():

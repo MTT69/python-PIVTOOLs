@@ -223,6 +223,7 @@ class Calibrator:
             fix_k3=self.fix_k3,
             fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used)),
             use_release_object=self.use_release_object,
+            camera=camera,
         )
 
         R, t = fit_pose(world_pts, datum.image_points, K, dist, planar=True)

@@ -64,6 +64,7 @@ from .camera_model import (
     fit_intrinsics,
     fit_polynomial,
     fit_pose,
+    require_physical_intrinsics,
 )
 from .detection.base import DetectionResult
 
@@ -655,6 +656,7 @@ def _bootstrap_camera(
         fix_aspect_ratio,
         fix_k3,
         use_release_object=False,
+        camera=cam,
     )
     candidates.append(
         ("calibrateCamera(union=%d dots)" % sum(len(o) for o in objs), Ka, da)
@@ -678,6 +680,7 @@ def _bootstrap_camera(
             fix_aspect_ratio,
             fix_k3,
             use_release_object=True,
+            camera=cam,
         )
         candidates.append(("calibrateCameraRO(common-core=%d)" % len(common), Kb, db))
 
@@ -1423,6 +1426,9 @@ def run_joint(
     board = ba.board_from(x_out)
     for c in cams:
         K_by_cam[c], dist_by_cam[c] = ba._K_dist(x_out, c)
+        # The bundle refines the seeded intrinsics freely (a camera turned half a turn
+        # about its axis with -fx reprojects identically), so its output is checked too.
+        require_physical_intrinsics(K_by_cam[c], dist_by_cam[c], camera=c)
     rig_by_cam = {}
     for c in cams:
         rvec, tvec = ba._rig(x_out, c)
