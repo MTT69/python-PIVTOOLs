@@ -35,6 +35,8 @@ import cv2
 import numpy as np
 from loguru import logger
 
+from pivtools_core.calibration_settings import fix_k2_applies
+
 from .camera_model import (
     CameraModel,
     DistortionModel,
@@ -376,7 +378,7 @@ def calibrate_stepped_mono(
     datum_index: int = 0,
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     model_type: str = "pinhole",
-    fix_k2: bool = False,
+    few_view_fix_k2: bool = False,
     frame_clicks: Optional[Mapping[str, Any]] = None,
     origin_mm: Optional[Sequence[float]] = None,
     frame: Optional[WorldFrame] = None,
@@ -402,6 +404,9 @@ def calibrate_stepped_mono(
     datum_index : index of the datum pose in ``detections``; its pose is the model's
         ``(R, t)``.
     distortion_model : distortion model for the resulting ``CameraModel``.
+    few_view_fix_k2 : the stored ``fit.fix_k2``. The pinhole fit pins k2 when fewer
+        than ``FEW_VIEW_LIMIT`` poses enter it (``fix_k2_applies``), counted after the
+        unusable poses are skipped.
     frame_clicks : the world-frame click record on this camera's datum view
         (``world_frame.resolve_frame``), or None for the drawing's own frame.
     origin_mm : the world (X, Y) mm of the origin when there are no frame clicks.
@@ -506,6 +511,7 @@ def calibrate_stepped_mono(
     # plate). Fewer views constrain distortion less well; >=3 is recommended (see the
     # manual) but a single dense two-level view is usable.
     _fit = fit_pinhole if len(pose_obj_views) >= 3 else fit_pinhole_single_view
+    fix_k2 = fix_k2_applies(few_view_fix_k2, len(pose_obj_views))
     if _fit is fit_pinhole_single_view:
         logger.warning(
             f"stepped pinhole: only {len(pose_obj_views)} usable pose(s) — using a "
@@ -656,7 +662,7 @@ def calibrate_stepped_stereo(
     stereo_config: str = "auto",
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     model_type: str = "pinhole",
-    fix_k2: bool = False,
+    few_view_fix_k2: bool = False,
     frame_clicks: Optional[Mapping[str, Any]] = None,
     origin_mm: Optional[Sequence[float]] = None,
     images1: Optional[Sequence[np.ndarray]] = None,
@@ -740,7 +746,7 @@ def calibrate_stepped_stereo(
         datum_index=datum_index,
         distortion_model=distortion_model,
         model_type=model_type,
-        fix_k2=fix_k2,
+        few_view_fix_k2=few_view_fix_k2,
         frame_clicks=frame_clicks,
         origin_mm=origin_mm,
         images=images1,
@@ -755,7 +761,7 @@ def calibrate_stepped_stereo(
         datum_index=datum_index,
         distortion_model=distortion_model,
         model_type=model_type,
-        fix_k2=fix_k2,
+        few_view_fix_k2=few_view_fix_k2,
         frame=rec1.world_frame,
         images=images2,
         figure_dir=figure_dir,

@@ -265,7 +265,7 @@ _DEFAULTS: Dict[str, Any] = {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
         # Pin the r^4 radial term: one stored choice for mono and stereo, applied
-        # only to fits with fewer than FEW_VIEW_LIMIT views (fit_knobs).
+        # only to fits with fewer than FEW_VIEW_LIMIT views (fix_k2_applies).
         "fix_k2": True,
         "use_release_object": False,
         "self_cal_n_images": 20,
@@ -414,13 +414,14 @@ def planar_model_type(settings: Dict[str, Any]) -> str:
     return stored
 
 
-def fit_knobs(settings: Dict[str, Any], n_views: int) -> Dict[str, Any]:
-    """The pinhole fit knobs for a fit of ``n_views`` views, read from a settings dict.
+def fit_knobs(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The pinhole fit knobs, read from a settings dict.
 
     The single reader shared by the GUI generate routes and the calibration CLI,
     so a sidecar calibrates identically through either. Every knob comes from the
-    ``fit`` block; ``fix_k2`` reaches the fit only below :data:`FEW_VIEW_LIMIT`
-    views.
+    ``fit`` block. ``few_view_fix_k2`` is the stored ``fix_k2``: the fit applies it
+    (:func:`fix_k2_applies`) once it knows how many views enter it, so a refused or
+    skipped view counts as absent.
 
     Returns plain values (``distortion_model`` is the string id); callers wrap
     it in their ``DistortionModel`` and apply a CLI flag on top.
@@ -429,9 +430,18 @@ def fit_knobs(settings: Dict[str, Any], n_views: int) -> Dict[str, Any]:
     return {
         "distortion_model": str(fit["distortion_model"]),
         "fix_aspect_ratio": bool(fit["fix_aspect_ratio"]),
-        "fix_k2": bool(fit["fix_k2"]) and n_views < FEW_VIEW_LIMIT,
+        "few_view_fix_k2": bool(fit["fix_k2"]),
         "use_release_object": bool(fit["use_release_object"]),
     }
+
+
+def fix_k2_applies(few_view_fix_k2: bool, n_fitted_views: int) -> bool:
+    """Whether a pinhole fit pins k2: the stored ``fix_k2``, below :data:`FEW_VIEW_LIMIT`.
+
+    ``n_fitted_views`` counts the views that enter the fit, after refused, failed and
+    skipped views are removed, never the frames the run was given.
+    """
+    return bool(few_view_fix_k2) and int(n_fitted_views) < FEW_VIEW_LIMIT
 
 
 # ---------------------------------------------------------------------------

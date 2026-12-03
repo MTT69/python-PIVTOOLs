@@ -159,11 +159,11 @@ def test_reuse_helpers_removed():
 
 
 def test_fit_knobs_defaults():
-    knobs = cs.fit_knobs(cs.default_settings(), cs.FEW_VIEW_LIMIT)
+    knobs = cs.fit_knobs(cs.default_settings())
     assert knobs == {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
-        "fix_k2": False,
+        "few_view_fix_k2": True,
         "use_release_object": False,
     }
 
@@ -173,10 +173,10 @@ def test_fit_knobs_reads_the_fit_block():
     settings["fit"].update(
         distortion_model="rational", fix_aspect_ratio=False, use_release_object=True
     )
-    assert cs.fit_knobs(settings, 2) == {
+    assert cs.fit_knobs(settings) == {
         "distortion_model": "rational",
         "fix_aspect_ratio": False,
-        "fix_k2": True,
+        "few_view_fix_k2": True,
         "use_release_object": True,
     }
 
@@ -202,8 +202,8 @@ def test_cli_use_release_object_defaults_false(source, monkeypatch, command, cal
     with pytest.raises(_Stop):
         getattr(cli, command)(_detect_args(camera=1))
     assert seen["use_release_object"] is False
-    # The source has two views, below the few-view limit, so the stored fix_k2 applies.
-    assert seen["fix_k2"] is True
+    # The stored fix_k2 goes to the fit uncounted; the fit applies it to its views.
+    assert seen["few_view_fix_k2"] is True
     assert seen["fix_aspect_ratio"] is True
     assert seen["distortion_model"].value == "standard"
 

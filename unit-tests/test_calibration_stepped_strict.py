@@ -8,7 +8,8 @@ frame count and detector replay are mocked there). What is pinned:
   generate solves the camera it was asked for;
 - a reloaded pinhole stereo model keeps ``stereo_config`` (the Geometry row);
 - generate needs the sequence source's settings file (its model type and stereo
-  configuration), and a stereo fit's ``fix_k2`` is that file's;
+  configuration), and a fit's ``fix_k2`` setting is that file's, whatever the frame
+  count (the fit applies it to the poses that enter it);
 - detect counts the frames when ``num_frames`` is absent and refuses more than exist;
 - a read-only detect keeps the previous stamp and the later save says why it failed;
 - ``inputs/save`` always explains ``saved: false`` and rejects a malformed camera block;
@@ -371,7 +372,8 @@ def test_generate_without_a_settings_file_is_refused(client, tmp_path, stereo):
 
 
 # ---------------------------------------------------------------------------
-# The stereo fit's fix_k2: the source file's fit.fix_k2 below the few-view limit
+# The stereo fit's fix_k2 setting: the source file's fit.fix_k2. The fit applies it
+# to the poses that enter it (test_calibration_stepped_mono), so the route never counts.
 # ---------------------------------------------------------------------------
 
 
@@ -380,11 +382,11 @@ class _FitCaptured(Exception):
 
 
 def _stereo_fix_k2(client, scene, monkeypatch, **request) -> bool:
-    """The fix_k2 the stepped stereo generate hands the fit."""
+    """The fix_k2 setting the stepped stereo generate hands the fit."""
     seen = {}
 
     def _capture(*args, **kwargs):
-        seen["fix_k2"] = kwargs["fix_k2"]
+        seen["fix_k2"] = kwargs["few_view_fix_k2"]
         raise _FitCaptured
 
     monkeypatch.setattr(sv, "calibrate_stepped_stereo", _capture)
@@ -399,35 +401,24 @@ def _stereo_fix_k2(client, scene, monkeypatch, **request) -> bool:
 
 
 @pytest.mark.parametrize("stored", [True, False])
-def test_stereo_fix_k2_is_the_files_below_the_few_view_limit(
-    client, scene, monkeypatch, tmp_path, stored
-):
-    """The request's fix_k2 is not read: the file's value reaches a few-view fit."""
-    monkeypatch.setattr(cs, "FEW_VIEW_LIMIT", len(FRAMES) + 1)
+def test_stereo_fix_k2_is_the_files(client, scene, monkeypatch, tmp_path, stored):
+    """The request's fix_k2 is not read, nor the frames counted: the file's value goes."""
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
     cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
     assert _stereo_fix_k2(client, scene, monkeypatch, fix_k2=not stored) is stored
 
 
-def test_stereo_fix_k2_is_off_at_the_few_view_limit(
-    client, scene, monkeypatch, tmp_path
-):
-    """From FEW_VIEW_LIMIT views on, k2 is fitted whatever the file says."""
-    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
-    cs.save_settings(tmp_path, {"fit": {"fix_k2": True}})
-    assert _stereo_fix_k2(client, scene, monkeypatch) is False
-
-
 # ---------------------------------------------------------------------------
-# The mono fit's fix_k2: the same few-view rule as every other pinhole fit
+# The mono fit's fix_k2 setting: the same as every other pinhole fit
 # ---------------------------------------------------------------------------
 
 
 def _mono_fix_k2(client, monkeypatch) -> bool:
-    """The fix_k2 the stepped mono generate hands the fit."""
+    """The fix_k2 setting the stepped mono generate hands the fit."""
     seen = {}
 
     def _capture(*args, **kwargs):
-        seen["fix_k2"] = kwargs["fix_k2"]
+        seen["fix_k2"] = kwargs["few_view_fix_k2"]
         raise _FitCaptured
 
     monkeypatch.setattr(sv, "calibrate_stepped_mono", _capture)
@@ -442,18 +433,10 @@ def _mono_fix_k2(client, monkeypatch) -> bool:
 
 
 @pytest.mark.parametrize("stored", [True, False])
-def test_mono_fix_k2_is_the_files_below_the_few_view_limit(
-    client, monkeypatch, tmp_path, stored
-):
-    monkeypatch.setattr(cs, "FEW_VIEW_LIMIT", len(FRAMES) + 1)
+def test_mono_fix_k2_is_the_files(client, monkeypatch, tmp_path, stored):
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
     cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
     assert _mono_fix_k2(client, monkeypatch) is stored
-
-
-def test_mono_fix_k2_is_off_at_the_few_view_limit(client, monkeypatch, tmp_path):
-    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
-    cs.save_settings(tmp_path, {"fit": {"fix_k2": True}})
-    assert _mono_fix_k2(client, monkeypatch) is False
 
 
 # ---------------------------------------------------------------------------

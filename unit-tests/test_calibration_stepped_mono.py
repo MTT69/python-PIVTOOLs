@@ -118,9 +118,35 @@ def test_multi_view_pinhole_recovers_the_camera_and_the_board_frame(
         _figure(views[0], record, output_dir / "stepped_mono_board_frame.png")
 
 
+def _refused(view):
+    """``view`` with its detection refused, as the detector reports a view it cannot label."""
+    det = dataclasses.replace(
+        view.detection,
+        success=False,
+        status="refused",
+        reason="refused for the test",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+    )
+    return dataclasses.replace(view, detection=det)
+
+
+def test_the_few_view_rule_counts_the_views_that_enter_the_fit():
+    """Three frames, one refused: two views are fitted, so the stored fix_k2 pins k2."""
+    views = _front()[:3]
+    views[2] = _refused(views[2])
+    cam = _calibrate(views, few_view_fix_k2=True).camera_model
+    assert cam.dist.ravel()[1] == 0.0
+
+
+def test_the_few_view_rule_leaves_k2_free_from_three_fitted_views():
+    cam = _calibrate(_front()[:3], few_view_fix_k2=True).camera_model
+    assert cam.dist.ravel()[1] != 0.0
+
+
 def test_one_view_pinhole_recovers_the_camera_and_the_board_frame():
     v = _front()[:1]
-    record = _calibrate(v, fix_k2=True)
+    record = _calibrate(v, few_view_fix_k2=True)
     cam = record.camera_model
     assert cam.rms < FIT_RMS_PX, cam.rms
     assert int(record.board_meta["n_views"]) == 1

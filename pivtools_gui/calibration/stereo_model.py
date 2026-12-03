@@ -44,6 +44,7 @@ from loguru import logger
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
+from pivtools_core.calibration_settings import fix_k2_applies
 from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
 from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
 
@@ -213,7 +214,9 @@ class StereoCalibrator:
     distortion_model: DistortionModel = DistortionModel.STANDARD
     fix_aspect_ratio: bool = True
     fix_k3: bool = True
-    fix_k2: bool = False  # pin r⁴ radial term — set for few-view (<3) fits
+    # The stored fit.fix_k2, applied per camera when fewer than FEW_VIEW_LIMIT of its
+    # views enter its fit (fix_k2_applies).
+    few_view_fix_k2: bool = False
     # Flat same-side dot grids default to the DaVis-style release-object intrinsics fit
     # (Strobl-Hirzinger); ``run_stereo`` downgrades per camera if a board is partial.
     use_release_object: bool = True
@@ -225,7 +228,7 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            few_view_fix_k2=self.few_view_fix_k2,
             use_release_object=(
                 self.use_release_object
                 if use_release_object is None
@@ -341,7 +344,7 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used2)),
             use_release_object=ro2,
         )
 
