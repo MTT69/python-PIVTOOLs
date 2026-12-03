@@ -161,6 +161,7 @@ def _args(source, **overrides):
         model_type=None,
         distortion=None,
         board_release=None,
+        force=False,
     )
     base.update(overrides)
     return SimpleNamespace(**base)
@@ -307,3 +308,44 @@ def test_detect_joint_refuses_a_typed_origin_beside_the_datum_clicks_before_dete
 
     assert str(refused.value) == f"detect-joint: {CR.TYPED_ORIGIN_BESIDE_CLICKS}"
     assert loaded == []
+
+
+def _outdate(model_dir) -> None:
+    """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1)."""
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = 1
+    savemat(str(path), mat, oned_as="row")
+
+
+def test_detect_joint_force_replaces_an_outdated_sidecar(tmp_path, monkeypatch, capsys):
+    """``--force`` is a fresh detection: the old file's stored inputs are not used (the
+    console says why) and the run's write replaces it. Without it the run is refused,
+    naming the flag, before any image is read."""
+    _install(monkeypatch, _FakeConfig())
+    _write_settings(tmp_path)
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    INP.save_joint_inputs(joint_dir, board_type="charuco", origin_mm=TYPED_ORIGIN)
+    _outdate(joint_dir)
+    persist = cli._persist_joint_detections
+    loaded = _stop_at_the_solve(monkeypatch, "charuco")
+    monkeypatch.setattr(cli, "_persist_joint_detections", persist)
+    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(joint_dir))
+
+    with pytest.raises(SystemExit) as refused:
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
+    assert (
+        str(refused.value) == f"detect-joint: {sentence} (--force detects them again)"
+    )
+    assert loaded == []
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2", force=True))
+
+    assert solved.value.args[0] == INP.joint_origin_mm(None)  # none saved: (0, 0)
+    why = f"{INP.inputs_path(joint_dir)} was made by an older PIVTOOLs"
+    assert INP.STORED_CLICKS_NOT_USED.format(why=why) in capsys.readouterr().out
+    side = INP.load_inputs(joint_dir)
+    assert side.origin_mm is None and sorted(side.detections) == [1, 2]

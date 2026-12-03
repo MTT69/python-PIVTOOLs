@@ -325,6 +325,7 @@ def _persist(monkeypatch, exc):
         image_size_by_cam={},
         det_key="k",
         board_params={},
+        replace_unreadable=False,
     )
 
 
@@ -349,6 +350,7 @@ def test_joint_persist_success_returns_none(monkeypatch):
             image_size_by_cam={},
             det_key="k",
             board_params={},
+            replace_unreadable=False,
         )
         is None
     )

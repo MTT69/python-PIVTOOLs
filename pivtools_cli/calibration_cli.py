@@ -1043,8 +1043,12 @@ def _persist_joint_detections(
     image_size_by_cam: Dict[int, Tuple[int, int]],
     det_key: str,
     board_params: Dict[str, Any],
+    replace_unreadable: bool,
 ) -> Optional[str]:
     """Merge the joint detections into ``model_dir``'s ``inputs.mat``; the GUI's persist rule.
+
+    With ``replace_unreadable`` (``--force``) a sidecar made by an older PIVTOOLs or
+    damaged is replaced rather than refused.
 
     An ``OSError`` (read-only source, a dropped share) does not fail the solve: the
     detections are still in memory for this run, so it is reported and the reason
@@ -1063,6 +1067,7 @@ def _persist_joint_detections(
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
             board_params=board_params,
+            replace_unreadable=replace_unreadable,
         )
     except OSError as exc:
         persist_skipped = f"sidecar not written: {exc}"
@@ -1097,7 +1102,11 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # inputs.mat the GUI wizard writes — not config. Same dict shape, so the gg.get(...) reads
     # below and _global_grid_spec_from_cfg are unchanged. ChArUco needs no clicks (corner ids
     # give the grid); a missing dotboard datum is caught by _global_grid_spec_from_cfg.
-    side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
+    # --force reads past a sidecar made by an older PIVTOOLs or damaged and replaces it.
+    force = bool(getattr(args, "force", False))
+    side = _detect_inputs(
+        rec.joint_model_dir_for_source(source, board), force, "detect-joint"
+    )
     gg = dict(side.coords) if (side and side.coords) else {}
     # The world X, Y mm of the origin the GUI stored: the datum clicks' own, else the typed
     # one (the same reader as the GUI routes).
@@ -1231,6 +1240,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
             zero_based=_zero_based(scfg),
         ),
         board_params=rec.geometry_meta(board, params),
+        replace_unreadable=force,
     )
 
     spec = None if board == "charuco" else _global_grid_spec_from_cfg(gg)
@@ -1895,6 +1905,12 @@ def register_calibration_subparsers(subparsers):
         default=None,
         choices=["full3d", "z_only", "none"],
         help="released-board DOF for pinhole (default full3d, matches DaVis)",
+    )
+    p.add_argument(
+        "--force",
+        action="store_true",
+        help="replace an inputs.mat made by an older PIVTOOLs or damaged; its stored "
+        "clicks and origin are unused (every view is always detected)",
     )
     _add_geometry_args(p)
     p.set_defaults(func=detect_joint_command)
