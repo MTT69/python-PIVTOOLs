@@ -37,6 +37,7 @@ from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_gui.calibration import click_save
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.inputs_store import update_inputs
 
@@ -198,12 +199,15 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
     assert done["status"] == "completed", done
     assert done["persisted"] is False
     assert done["detection_stamp"] == stamp
-    assert "detections were not saved (read-only source)" in done["persist_skipped"]
+    assert done["persist_skipped"] == (
+        "detections were not saved: inputs.mat could not be written "
+        "(read-only file system)"
+    )
 
     def _read_only_update(model_dir, mutate):
         raise PermissionError("read-only file system")
 
-    monkeypatch.setattr(sv, "update_inputs", _read_only_update)
+    monkeypatch.setattr(click_save, "update_inputs", _read_only_update)
     r = client.post(
         "/calibration/stepped/inputs/save",
         json={
@@ -215,7 +219,9 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
     )
     body = r.get_json()
     assert body["saved"] is False
-    assert "detections were not saved (read-only source)" in body["error"]
+    assert body["error"] == (
+        "clicks not saved: inputs.mat could not be written (read-only file system)"
+    )
 
 
 # ---------------------------------------------------------------------------

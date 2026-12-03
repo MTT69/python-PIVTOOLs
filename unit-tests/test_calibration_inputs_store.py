@@ -209,6 +209,7 @@ def _labelled_dot_detection() -> DetectionResult:
         lattice=np.array(["A", "B", "A"]),
         level=np.array([0, 1, 0]),
         anchored=True,
+        anchored_by="rings",
     )
 
 
@@ -232,6 +233,7 @@ def test_a_dot_detections_status_reason_and_labels_round_trip(tmp_path):
     save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
     ok, clicks = load_inputs(tmp_path).detections[1]
     assert (ok.status, ok.reason, ok.anchored) == ("ok", "", True)
+    assert (ok.anchored_by, clicks.anchored_by) == ("rings", None)
     assert ok.lattice.tolist() == ["A", "B", "A"]
     assert ok.level.tolist() == [0, 1, 0]
     assert (clicks.success, clicks.status, clicks.anchored) == (
@@ -253,6 +255,7 @@ def test_a_detector_without_labels_reads_back_without_them(tmp_path):
     good, failed = load_inputs(tmp_path).detections[1]
     assert (good.status, failed.status) == ("ok", "refused")
     assert good.lattice is None and good.level is None and good.anchored is None
+    assert good.anchored_by is None
 
 
 @pytest.mark.parametrize("field", ["status", "reason", "labels_json"])
@@ -320,8 +323,9 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
     assert str(info.value).endswith("please update PIVTOOLs")
 
 
-def test_the_inputs_schema_is_version_2():
-    assert INP.SCHEMA_VERSION == 2
+def test_the_inputs_schema_is_version_3():
+    """3: each stored detection's labels name what labelled its dots (anchored_by)."""
+    assert INP.SCHEMA_VERSION == 3
 
 
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.
@@ -738,3 +742,111 @@ def test_the_typed_origin_mm_round_trips_and_a_detections_write_keeps_it(tmp_pat
 def test_a_malformed_typed_origin_mm_is_refused(tmp_path, value):
     with pytest.raises(ValueError, match="origin_mm"):
         save_inputs(tmp_path, path_type="mono", board_type="dotboard", origin_mm=value)
+
+
+# ---------------------------------------------------------------------------
+# A code fault on a readable sidecar is raised, never taken for damage
+# ---------------------------------------------------------------------------
+
+
+def _reader_fault(monkeypatch, error: Exception) -> None:
+    """Make the sidecar reader fail with ``error``, as a bug in it would."""
+
+    def _broken(clicks):
+        raise error
+
+    monkeypatch.setattr(INP, "_checked_clicks", _broken)
+
+
+@pytest.mark.parametrize("error", [KeyError("origin"), TypeError("bad operand")])
+def test_a_reader_fault_on_a_readable_sidecar_is_raised_not_called_damage(
+    tmp_path, monkeypatch, error
+):
+    clicks = {1: {2: _click_record()}}
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard", clicks=clicks)
+    _reader_fault(monkeypatch, error)
+    with pytest.raises(type(error)):
+        try_load_inputs(tmp_path)
+
+
+def test_a_fresh_detection_never_replaces_a_sidecar_the_reader_fails_on(
+    tmp_path, monkeypatch
+):
+    """A bug in the reader must not let a Detect overwrite the user's clicks."""
+    clicks = {1: {2: _click_record()}}
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard", clicks=clicks)
+    before = inputs_path(tmp_path).read_bytes()
+    _reader_fault(monkeypatch, KeyError("origin"))
+    with pytest.raises(KeyError):
+        save_inputs(
+            tmp_path,
+            path_type="mono",
+            board_type="dotboard",
+            detections={1: [_failed_detection()]},
+            replace_unreadable=True,
+        )
+    assert inputs_path(tmp_path).read_bytes() == before
+
+
+def test_a_stored_detection_without_its_camera_is_damage(tmp_path, monkeypatch):
+    write_one = INP._detection_to_dict
+
+    def _no_camera(camera, view, d):
+        out = write_one(camera, view, d)
+        del out["camera"]
+        return out
+
+    monkeypatch.setattr(INP, "_detection_to_dict", _no_camera)
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_labelled_dot_detection()]},
+    )
+    monkeypatch.undo()
+    with pytest.raises(InputsCorrupt, match="a stored detection has no 'camera' field"):
+        try_load_inputs(tmp_path)
+
+
+# ---------------------------------------------------------------------------
+# The joint datum clicks carry their origin_mm: checked on save, required on read
+# ---------------------------------------------------------------------------
+
+
+def _joint_coords(**datum_extra) -> dict:
+    datum = {"origin": [10.0, 40.0], "x_axis": [14.0, 40.0], "y_axis": [10.0, 36.0]}
+    datum.update(datum_extra)
+    return {"cameras": [1, 2], "datum_clicks": datum}
+
+
+@pytest.mark.parametrize(
+    "coords",
+    [_joint_coords(), _joint_coords(origin_mm=[1.0]), _joint_coords(origin_mm="0,0")],
+    ids=["absent", "one-number", "string"],
+)
+def test_joint_datum_clicks_without_a_valid_origin_mm_are_refused_on_save(
+    tmp_path, coords
+):
+    with pytest.raises(ValueError, match="datum_clicks.origin_mm"):
+        INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
+    assert not inputs_path(tmp_path).exists()
+
+
+def test_a_joint_datum_without_origin_mm_is_refused_on_read(tmp_path):
+    """Only a hand-edited file lacks it; it is not read as an origin at (0, 0)."""
+    save_inputs(
+        tmp_path, path_type="joint", board_type="dotboard", coords=_joint_coords()
+    )
+    with pytest.raises(ValueError, match="datum_clicks.origin_mm"):
+        INP.joint_origin_mm(load_inputs(tmp_path))
+
+
+@pytest.mark.parametrize(
+    "origin_mm, expected", [([30.0, -90.0], (30.0, -90.0)), (None, (0.0, 0.0))]
+)
+def test_the_joint_origin_is_the_datum_clicks_origin_mm(tmp_path, origin_mm, expected):
+    """Null names the world origin on the origin dot, as in a click request."""
+    INP.save_joint_inputs(
+        tmp_path, board_type="dotboard", coords=_joint_coords(origin_mm=origin_mm)
+    )
+    assert INP.joint_origin_mm(load_inputs(tmp_path)) == expected

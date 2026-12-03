@@ -27,6 +27,7 @@ from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
 from pivtools_gui.calibration.detection.dots import OK, REFUSED
+from pivtools_gui.calibration.detection.dots import clicks as dot_clicks
 
 # A detected centre is the same mark as a truth centre within this distance; neighbouring marks are tens of pixels
 # apart on these renders.
@@ -391,6 +392,50 @@ def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_moves():
     )
 
 
+def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_is_off_every_dot():
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    record["origin"]["px"] = [-500.0, -500.0]
+    out = CR.apply_clicks(
+        dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+    )
+    assert out[0].status == REFUSED
+    assert out[0].reason.startswith(
+        "the stored clicks no longer land on dots: the origin click is "
+    )
+
+
+def _broken_label_clicks(monkeypatch):
+    """Make the click labeller fail as a bug in it would, with a plain ValueError."""
+
+    def _broken(*args, **kwargs):
+        raise ValueError("operands could not be broadcast together")
+
+    monkeypatch.setattr(CR.WF, "label_clicks", _broken)
+
+
+def test_a_fault_in_the_click_labeller_is_raised_not_read_as_a_moved_click(
+    monkeypatch,
+):
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    _broken_label_clicks(monkeypatch)
+    with pytest.raises(ValueError, match="broadcast"):
+        CR.apply_clicks(
+            dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+        )
+
+
+def test_a_fault_in_the_click_labeller_is_raised_not_answered_as_refused_clicks(
+    monkeypatch,
+):
+    board, dets, request = _labelled_view()
+    _broken_label_clicks(monkeypatch)
+    with pytest.raises(ValueError, match="broadcast") as raised:
+        CR.labelled_record(request, dets[0], board)
+    assert not isinstance(raised.value, CR.ClicksRefused)
+
+
 def test_mirrored_clicks_on_a_view_the_fiducials_label_are_refused():
     board, dets, request = _labelled_view()
     mirrored = {**request, "y_axis": dict(request["y_axis"])}
@@ -421,7 +466,7 @@ def _labelled_by(anchored_by, board_type="dotboard"):
         board_type=board_type,
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
-        diagnostics={} if anchored_by is None else {"anchored_by": anchored_by},
+        anchored_by=anchored_by,
     )
 
 
@@ -509,7 +554,93 @@ def test_stereo_accepts_charuco_views_whose_corner_ids_are_the_boards():
     assert CR.check_stereo_labelling(pairs, 1, 2) is None
 
 
+def test_what_labelled_a_view_is_its_detections_field_not_its_diagnostics():
+    """Diagnostics are debug metadata: a view naming its labeller only there is refused."""
+    in_diagnostics = DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        diagnostics={"anchored_by": FIDUCIALS},
+    )
+    pairs = [("view 1", _labelled_by(FIDUCIALS), in_diagnostics)]
+    with pytest.raises(ValueError, match="does not say what labelled its dots"):
+        CR.check_stereo_labelling(pairs, 1, 2)
+
+
 def test_a_dot_board_view_that_does_not_say_what_labelled_it_is_refused():
     pairs = [("view 1", _labelled_by(FIDUCIALS), _labelled_by(None))]
     with pytest.raises(ValueError, match="does not say what labelled its dots"):
         CR.check_stereo_labelling(pairs, 1, 2)
+
+
+# ---------------------------------------------------------------------------
+# A click's pixels are checked by the dot detector's own rule
+# ---------------------------------------------------------------------------
+
+_PIXEL_VALUES = [
+    [10.0, 20.0],
+    (10, 20),
+    np.array([10.0, 20.0]),
+    [10.0],
+    [10.0, 20.0, 30.0],
+    [10.0, float("nan")],
+    [10.0, float("inf")],
+    [True, 20.0],
+    ["10", 20.0],
+    "10,20",
+    None,
+]
+
+
+def _detector_accepts(px) -> bool:
+    clicks = {
+        "origin": px,
+        "x_axis": [1.0, 2.0],
+        "y_axis": [3.0, 4.0],
+        "y_axis_along": CR.WORLD_Y_ALONG,
+    }
+    try:
+        dot_clicks.check_clicks(clicks, _custom_flat_board())
+    except ValueError:
+        return False
+    return True
+
+
+def _accepts(check, value) -> bool:
+    try:
+        check(value)
+    except ValueError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize("px", _PIXEL_VALUES, ids=[repr(v) for v in _PIXEL_VALUES])
+def test_a_click_request_and_a_stored_record_take_the_pixels_the_detector_takes(px):
+    request = {
+        "origin": {"px": px},
+        "x_axis": {"px": [1.0, 2.0]},
+        "y_axis": {"px": [3.0, 4.0]},
+        "origin_mm": None,
+    }
+    record = {
+        role: {
+            "px": request[role]["px"],
+            "index": [0, 0],
+            "lattice": None,
+            "level": None,
+        }
+        for role in CR.CLICK_ROLES
+    }
+    record["origin_mm"] = None
+    expected = _detector_accepts(px)
+    assert _accepts(lambda v: CR.check_click_request(v, False), request) is expected
+    assert _accepts(CR.check_stored_record, record) is expected
+
+
+def test_the_click_roles_and_level_names_are_the_detectors():
+    assert CR.CLICK_ROLES == dot_clicks.CLICK_KEYS
+    assert {name: n for n, name in enumerate(CR.CLICKED_LEVEL_NAMES)} == (
+        dot_clicks.CLICKED_LEVEL
+    )
+    assert CR.WORLD_Y_ALONG in dot_clicks.Y_AXIS_ALONG

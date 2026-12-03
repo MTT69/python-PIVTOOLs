@@ -55,13 +55,16 @@ from .detection.dot_board import (
     DotBoardParams,
 )
 from .detection.dots import ANCHORED_BY_CLICKS, NEEDS_CLICKS, OK, REFUSED
+from .detection.dots.clicks import CLICK_KEYS, CLICKED_LEVEL, click_xy
 from .detection.dots.fiducials import is_number
 
-CLICK_ROLES = ("origin", "x_axis", "y_axis")
+# The three clicks, named as the dot detector names them.
+CLICK_ROLES = CLICK_KEYS
 ROLE_NAMES = {"origin": "origin", "x_axis": "+X", "y_axis": "+Y"}
 LABEL_FIELDS = ("index", "lattice", "level")
-# The two levels of a stepped board, by the detector's name for the one the origin is on.
-CLICKED_LEVEL_NAMES = ("peak", "trough")
+# The two levels of a stepped board by the detector's name for the one the origin is on,
+# indexed by the level number (0 nearer the camera).
+CLICKED_LEVEL_NAMES = tuple(sorted(CLICKED_LEVEL, key=CLICKED_LEVEL.__getitem__))
 # The detector reads the y click along the drawing's -j: +Y of the board frame runs up the
 # drawing, against its second index.
 WORLD_Y_ALONG = "-j"
@@ -94,7 +97,6 @@ TYPED_ORIGIN_BESIDE_CLICKS = (
 # A stereo pair matches the two cameras' dots by their labels. A view labelled by its
 # clicks alone is numbered from its own clicked origin, which nothing yet ties to the
 # drawing or to the other camera's clicked origin.
-ANCHORED_BY = "anchored_by"
 STEREO_LABELLING_REFUSED = (
     "a stereo pair matches the two cameras dot for dot by their labels, and {problems}"
 )
@@ -121,13 +123,8 @@ class ClicksRefused(ValueError):
 
 
 def _px(value: Any, field: str) -> list:
-    if not (
-        isinstance(value, (list, tuple))
-        and len(value) == 2
-        and all(is_number(v) for v in value)
-    ):
-        raise ValueError(f"clicks {field} must be two finite numbers, got {value!r}")
-    return [float(value[0]), float(value[1])]
+    """A click field as two floats, by the dot detector's own rule (``click_xy``)."""
+    return click_xy(value, field).tolist()
 
 
 def check_origin_mm(value: Any) -> Optional[list]:
@@ -291,7 +288,7 @@ def labelled_record(
     px = {role: request[role]["px"] for role in CLICK_ROLES}
     try:
         record = WF.label_clicks(detection, px, request["origin_mm"])
-    except ValueError as exc:
+    except WF.ClickOffDot as exc:
         raise ClicksRefused(str(exc)) from exc
     level = request["origin"].get("level")
     if level is not None and record["origin"]["level"] != level:
@@ -430,7 +427,7 @@ def apply_clicks(
             px = {role: record[role]["px"] for role in CLICK_ROLES}
             try:
                 fresh = WF.label_clicks(out[n], px, record["origin_mm"])
-            except ValueError as exc:
+            except WF.ClickOffDot as exc:
                 out[n] = _refused(
                     board, f"the stored clicks no longer land on dots: {exc}"
                 )
@@ -492,18 +489,17 @@ def labelled_by_clicks(detection: DetectionResult) -> bool:
     its clicked origin; False when they are the board's own (fiducials, clicks that agree
     with them, or ChArUco corner ids).
 
-    A dot-board detection names what labelled it (``diagnostics["anchored_by"]``); one
+    A dot-board detection names what labelled it (``DetectionResult.anchored_by``); one
     that does not raises ``ValueError``.
     """
     if detection.board_type == CharucoBoardDetector.board_type:
         return False
-    anchored_by = detection.diagnostics.get(ANCHORED_BY)
-    if not isinstance(anchored_by, str):
+    if not isinstance(detection.anchored_by, str):
         raise ValueError(
-            "a dot-board view's detection does not say what labelled its dots "
-            f"(its {ANCHORED_BY!r}); detect the view again"
+            "a dot-board view's detection does not say what labelled its dots (its "
+            "anchored_by); detect the view again"
         )
-    return anchored_by == ANCHORED_BY_CLICKS
+    return detection.anchored_by == ANCHORED_BY_CLICKS
 
 
 def _places(names: Sequence[str]) -> str:

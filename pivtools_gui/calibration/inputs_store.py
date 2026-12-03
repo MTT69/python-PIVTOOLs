@@ -70,9 +70,10 @@ from .record import (
     _scalar,
 )
 
-SCHEMA_VERSION = 2
-"""The ``inputs.mat`` format this build reads and writes (2: each click stored with the
-label of the dot it snapped to). A file of another version is refused on read."""
+SCHEMA_VERSION = 3
+"""The ``inputs.mat`` format this build reads and writes (3: each stored detection's
+labels name what labelled its dots, ``anchored_by``; 2: each click stored with the label
+of the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
 
 # The refusal of an inputs.mat made by an older PIVTOOLs. Its remedy is a fresh detection,
@@ -333,10 +334,14 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
                 "lattice": None if d.lattice is None else d.lattice.tolist(),
                 "level": None if d.level is None else d.level.tolist(),
                 "anchored": d.anchored,
+                "anchored_by": d.anchored_by,
             }
         ),
     }
 
+
+# The keys of a stored detection's ``labels_json``.
+_LABEL_FIELDS = ("lattice", "level", "anchored", "anchored_by")
 
 # Fields of a stored detection that every writer since views carried a status emits.
 _DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
@@ -354,11 +359,18 @@ def _stored_field(obj, name: str) -> Any:
 
 
 def _labels_from(json_str: str) -> Dict[str, Any]:
-    """Inverse of the ``labels_json`` field: lattice and level arrays (or None), anchored."""
+    """Inverse of the ``labels_json`` field: lattice and level arrays (or None),
+    anchored and anchored_by."""
     labels = _loads_field(json_str, "labels_json")
-    if not isinstance(labels, dict) or set(labels) != {"lattice", "level", "anchored"}:
+    if not isinstance(labels, dict) or set(labels) != set(_LABEL_FIELDS):
         raise ValueError(
-            "field 'labels_json' must be an object with lattice, level and anchored"
+            "field 'labels_json' must be an object with lattice, level, anchored and "
+            "anchored_by"
+        )
+    anchored_by = labels["anchored_by"]
+    if anchored_by is not None and not isinstance(anchored_by, str):
+        raise ValueError(
+            f"field 'labels_json' anchored_by must be a string or null, got {anchored_by!r}"
         )
     return {
         "lattice": (
@@ -372,6 +384,7 @@ def _labels_from(json_str: str) -> Dict[str, Any]:
             else np.asarray(labels["level"], dtype=np.int64).reshape(-1)
         ),
         "anchored": labels["anchored"],
+        "anchored_by": anchored_by,
     }
 
 
@@ -423,7 +436,10 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
         reason=reason,
         **_labels_from(labels_json),
     )
-    return int(_scalar(obj.camera)), int(_scalar(obj.view)), d
+    camera, view = (
+        int(_scalar(_stored_field(obj, name))) for name in ("camera", "view")
+    )
+    return camera, view, d
 
 
 # ---------------------------------------------------------------------------
@@ -551,11 +567,14 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
     Absence is the only "no sidecar" case. A file that cannot be read from disk raises
     ``InputsReadError`` (an ``OSError``) with its own message; a file made by an older
     or a newer PIVTOOLs raises ``OutdatedRecordError`` or ``NewerInputsError`` unchanged,
-    so its one sentence reaches the user; a file that reads but does not parse, or lacks an always-written field, raises
-    ``InputsCorrupt``. Writes are atomic
-    (temp-then-replace), so a reader never sees a half-written file and an unparseable one is
-    genuinely damaged. Treating either as absent would let ``save_inputs`` /
-    ``update_inputs`` overwrite the user's detections and clicks with defaults.
+    so its one sentence reaches the user; a file that reads but does not parse, or lacks
+    an always-written field (``load_inputs``' ``ValueError``), raises ``InputsCorrupt``.
+    Writes are atomic (temp-then-replace), so a reader never sees a half-written file and
+    an unparseable one is genuinely damaged. Treating either as absent would let
+    ``save_inputs`` / ``update_inputs`` overwrite the user's detections and clicks with
+    defaults. Any other exception is a fault in the reader, not in the file, and is
+    raised as it is: taken for damage, a fresh detection (``replace_unreadable``) would
+    replace a good file and lose the user's clicks.
     """
     path = inputs_path(model_dir)
     if not path.is_file():
@@ -566,7 +585,7 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
         raise InputsReadError(f"could not read inputs.mat at {path}: {exc}") from exc
     except (OutdatedRecordError, NewerInputsError):
         raise
-    except Exception as exc:
+    except ValueError as exc:
         raise InputsCorrupt(Path(model_dir), path, exc) from exc
 
 
@@ -711,6 +730,24 @@ def _joint_datum_clicks(coords: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     return (coords or {}).get("datum_clicks") or None
 
 
+def joint_datum_origin_mm(datum: Dict[str, Any]) -> Optional[List[float]]:
+    """The world X, Y mm of the origin dot the joint datum clicks name (``check_origin_mm``):
+    two numbers, or None for the world origin on the origin dot.
+
+    The key is required: absent, the origin is unknown, never taken as (0, 0).
+    ``ValueError`` names an absent or malformed one.
+    """
+    if "origin_mm" not in datum:
+        raise ValueError(
+            "the joint datum_clicks.origin_mm is missing (null for the world origin on "
+            "the origin dot)"
+        )
+    try:
+        return check_origin_mm(datum["origin_mm"])
+    except ValueError as exc:
+        raise ValueError(f"the joint datum_clicks.{exc}") from exc
+
+
 def save_joint_inputs(
     model_dir,
     *,
@@ -731,6 +768,10 @@ def save_joint_inputs(
         raise ValueError("the request names neither global_grid nor origin_mm to save")
     if coords is not _UNSET and not isinstance(coords, dict):
         raise ValueError(f"global_grid must be an object, got {coords!r}")
+    if coords is not _UNSET:
+        datum = _joint_datum_clicks(coords)
+        if datum is not None:
+            joint_datum_origin_mm(datum)
     typed = origin_mm if origin_mm is _UNSET else check_origin_mm(origin_mm)
 
     def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
@@ -754,20 +795,21 @@ def save_joint_inputs(
 
 
 def joint_origin_mm(record: Optional[InputsRecord]) -> Tuple[float, float]:
-    """The world X, Y mm of a joint record's origin: its datum clicks' ``origin_mm``, else
-    its typed ``origin_mm``, else (0, 0) (none saved).
+    """The world X, Y mm of a joint record's origin: its datum clicks' ``origin_mm``
+    (:func:`joint_datum_origin_mm`), else its typed ``origin_mm``; (0, 0) when the one
+    that applies is null or none is saved.
 
     ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) when the record holds
-    both, which only a hand-edited file can.
+    both, and ``ValueError`` when the datum clicks lack their ``origin_mm``, which only a
+    hand-edited file can.
     """
     if record is None:
         return (0.0, 0.0)
     datum = _joint_datum_clicks(record.coords)
     typed = stored_origin_mm(False, None, record.origin_mm, datum)
-    if datum is not None:
-        om = datum.get("origin_mm", [0.0, 0.0])
-    else:
-        om = typed if typed is not None else [0.0, 0.0]
+    om = typed if datum is None else joint_datum_origin_mm(datum)
+    if om is None:
+        return (0.0, 0.0)
     return (float(om[0]), float(om[1]))
 
 

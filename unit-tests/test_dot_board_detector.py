@@ -124,6 +124,7 @@ def _same_labels(raw, det) -> None:
     assert det.lattice.tolist() == raw.lattice.tolist()
     assert det.level.tolist() == raw.level.tolist()
     assert det.anchored is raw.anchored
+    assert det.anchored_by == raw.info["anchored_by"]
 
 
 def _reprojection_px(det, render) -> np.ndarray:

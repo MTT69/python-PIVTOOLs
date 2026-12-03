@@ -143,10 +143,10 @@ def test_stereo_n_views_is_frame_total(one_view_fails):
     client, base, _params = one_view_fails
     _save_datum_clicks(base, stereo=True)
 
-    body = _gen(client, stereo=True, camera_pair=[1, 2])
+    body = _gen(client, method="stereo", camera_pair=[1, 2])
 
     assert body["success"] is True, body
     assert body["num_pairs_used"] == FRAME_TOTAL - 1
-    loaded = _load(client, stereo=1, camera_pair="1,2")
+    loaded = _load(client, method="stereo", camera_pair="1,2")
     assert loaded["exists"] is True
     assert loaded["n_views"] == FRAME_TOTAL

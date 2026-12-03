@@ -402,12 +402,12 @@ def test_planner_errors_are_reported_verbatim(route, monkeypatch, exc, expected)
         ({"calibrated_dir": "/o"}, "uncalibrated_dir"),
         ({"uncalibrated_dir": "/u"}, "calibrated_dir"),
         (
-            {"stereo": True, "calibrated_dir": "/o", "uncalibrated_dir_cam1": "/a"},
+            {"method": "stereo", "calibrated_dir": "/o", "uncalibrated_dir_cam1": "/a"},
             "uncalibrated_dir_cam2",
         ),
         (
             {
-                "stereo": True,
+                "method": "stereo",
                 "uncalibrated_dir_cam1": "/a",
                 "uncalibrated_dir_cam2": "/b",
             },
@@ -418,7 +418,12 @@ def test_planner_errors_are_reported_verbatim(route, monkeypatch, exc, expected)
 def test_partial_explicit_override_is_a_400(
     route, monkeypatch, tmp_path, body, missing
 ):
-    cs.save_settings(tmp_path, {})
+    # A stereo apply reads its board from the settings; the scale factor has its own.
+    stereo = body.get("method") == "stereo"
+    cs.save_settings(
+        tmp_path,
+        {"board": dot_board(pitch_mm=10.0, dot_diameter_mm=4.0)} if stereo else {},
+    )
     monkeypatch.setattr(
         V.c2runio,
         "plan_apply_units",
