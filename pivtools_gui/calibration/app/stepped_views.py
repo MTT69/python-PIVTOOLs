@@ -1550,6 +1550,19 @@ def _fit_detections(
     return dets
 
 
+def _datum_anchor(fitted: Sequence[DetectionResult], datum_index: int) -> str:
+    """How the fit's datum view (``fitted[datum_index]``, from :func:`_fit_detections`)
+    was labelled: :data:`ANCHOR_CLICKS` when its clicks alone labelled its dots
+    (``click_records.labelled_by_clicks``), else :data:`ANCHOR_FIDUCIALS`. Read from the
+    detection the fit uses, so a datum a Detect labelled from its saved clicks (stored
+    ``ok``) still reports clicks."""
+    return (
+        ANCHOR_CLICKS
+        if CR.labelled_by_clicks(fitted[datum_index])
+        else ANCHOR_FIDUCIALS
+    )
+
+
 # A pose counted for the fit from its saved clicks (:func:`_fit_selection`) that they no
 # longer label when the generate labels it: the generate fails naming it, rather than
 # fitting one pose fewer than the tab counted.
@@ -1790,12 +1803,6 @@ def generate_model():
                 400,
             )
     frame_clicks = records[use_cams[0]].get(datum_frame)
-    anchors = {
-        str(c): ANCHOR_CLICKS
-        if entry["detections"][c][datum_index].status == NEEDS_CLICKS
-        else ANCHOR_FIDUCIALS
-        for c in use_cams
-    }
 
     # Figures need pixels. Both the sidecar restore AND restore_sequence cache image-free
     # entries (images=[None]*N); only a freshly-detected sequence carries them. Gate the
@@ -1826,6 +1833,10 @@ def generate_model():
                 cam1, cam2 = use_cams[0], use_cams[1]
                 d1 = _fit_detections(entry, cam1, records[cam1])
                 d2 = _fit_detections(entry, cam2, records[cam2])
+                anchors = {
+                    str(cam1): _datum_anchor(d1, datum_index),
+                    str(cam2): _datum_anchor(d2, datum_index),
+                }
                 i1 = entry["images"][cam1]
                 i2 = entry["images"][cam2]
                 if fig_dir is not None:
@@ -1899,8 +1910,10 @@ def generate_model():
                 job_manager.complete_job(job_id, **done)
             else:
                 camera = use_cams[0]
+                fitted = _fit_detections(entry, camera, records[camera])
+                anchors = {str(camera): _datum_anchor(fitted, datum_index)}
                 record = calibrate_stepped_mono(
-                    detections=_fit_detections(entry, camera, records[camera]),
+                    detections=fitted,
                     board=board,
                     image_size=entry["image_size"][camera],
                     camera=camera,

@@ -796,6 +796,22 @@ def test_saved_clicks_label_the_datum_on_a_regenerate(client, scene, tmp_path):
     assert regen["datum_anchor"] == {"1": "clicks"}
 
 
+def test_a_datum_labelled_by_its_clicks_reports_clicks_after_a_re_detect(client, scene):
+    """A Detect after the click save stores the datum labelled from its clicks (ok), and
+    the report names what labelled it, not the stored status."""
+    client.unlabelled.add((1, 0))
+    _sid, first = _detect(client, [1])
+    saved = _inputs_save(client, first["detection_stamp"], {1: {1: _clicks(scene, 1)}})
+    assert saved.get_json()["saved"], saved.get_json()
+    sid, again = _detect(client, [1])
+    assert again["poses"]["1"][0]["status"] == OK
+
+    done = _generated(client, sid, False, no_figures=True)
+
+    assert done["status"] == "completed", done
+    assert done["datum_anchor"] == {"1": "clicks"}
+
+
 @pytest.mark.parametrize(
     "extra",
     [
