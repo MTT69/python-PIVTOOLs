@@ -1961,6 +1961,8 @@ def clicks_save():
         # Stored view n is the view of frame n + 1.
         frames=range(1, frame_total + 1),
         redetected=fresh,
+        # A flat save stores each labelled view's detection: the stored set is the fit's.
+        count_fit=lambda dets, _records: len(fit_views(dets)),
     )
     written = outcome.written
     if written is None:
@@ -1971,6 +1973,7 @@ def clicks_save():
             "views": views,
             "origin_mm": written.origin_mm,
             "detection_stamp": stored_detection_stamp(written),
+            "n_fit_views": outcome.n_fit_views,
         }
     )
 

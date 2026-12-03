@@ -881,6 +881,8 @@ def test_a_click_save_before_any_detection_needs_no_stamp(env, renders):
     client, mdir = env
     r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
     assert r["success"] and r["detection_stamp"] is None, r
+    # No detections are stored: a generate detects, so no fitted-view count is known.
+    assert r["n_fit_views"] == {}
 
 
 def test_a_click_save_over_an_outdated_sidecar_is_refused_as_stale(
@@ -895,3 +897,21 @@ def test_a_click_save_over_an_outdated_sidecar_is_refused_as_stale(
     monkeypatch.setattr(click_save, "try_load_inputs", _outdated)
     r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
     assert (r["success"], r["error"], r["stale"]) == (False, outdated, True)
+
+
+def test_a_click_save_answers_the_views_a_generate_would_fit(env, renders):
+    """The count the few-view k2 rule reads, as detect_views answers it, after a save and
+    after a clear."""
+    client, _mdir = env
+    detected = _detect_views(client)
+    assert detected["by_camera"]["1"]["n_fit_views"] == 0
+    saved = _save(
+        client,
+        {"1": {"2": _world_clicks(renders[1])}},
+        detection_stamp=detected["detection_stamp"],
+    ).get_json()
+    assert saved["n_fit_views"] == {"1": 1}, saved
+    cleared = _save(
+        client, {"1": {"2": None}}, detection_stamp=saved["detection_stamp"]
+    ).get_json()
+    assert cleared["n_fit_views"] == {"1": 0}, cleared

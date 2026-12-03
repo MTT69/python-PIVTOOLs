@@ -1019,6 +1019,20 @@ def test_the_fitted_pose_count_is_answered_before_generate(client):
     } == body["n_fit_views"]
 
 
+def test_a_click_save_answers_the_poses_a_generate_would_fit(client, scene):
+    """The fitted pose count after a save and after a clear, as detect answers it."""
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+    n = len(FRAMES)
+    assert done["n_fit_views"] == {"1": n - 1, "2": n - 1}
+    saved = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+    assert saved["n_fit_views"] == {"1": n, "2": n}, saved
+    cleared = _inputs_save(
+        client, saved["detection_stamp"], {1: {1: None}}, camera_pair="1,2"
+    ).get_json()
+    assert cleared["n_fit_views"] == {"1": n - 1, "2": n}, cleared
+
+
 def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):
     """Detections read with 1-based numbering came from different files than a 0-based
     read would: after the flip the saved sequence is reported stale, never restored."""

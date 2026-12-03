@@ -42,7 +42,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -383,6 +383,22 @@ def _n_fit_views(entry: dict) -> Dict[str, int]:
     """Per camera, the poses a generate from this sequence fits (``n_fit_poses``): the
     entry's detections already carry the saved clicks."""
     return {str(c): n_fit_poses(entry["detections"][c]) for c in entry["cameras"]}
+
+
+def _n_fit_saved_poses(
+    detections: Sequence[DetectionResult],
+    records: Mapping[int, dict],
+    frames: Sequence[int],
+) -> int:
+    """The poses a generate fits from one camera's stored detections and click records
+    (``detections[n]`` is the pose of ``frames[n]``): the ok ones (``n_fit_poses``), and
+    each that needs clicks and has a saved record, which labelled it when it was saved
+    and labels it again in the generate. The sidecar keeps such a pose as detected."""
+    return n_fit_poses(detections) + sum(
+        1
+        for frame, det in zip(frames, detections, strict=True)
+        if det.status == NEEDS_CLICKS and frame in records
+    )
 
 
 def _load_one(
@@ -1218,6 +1234,9 @@ def stepped_inputs_save():
         kind=("stepped", "stepped"),
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
+        count_fit=lambda dets, records: _n_fit_saved_poses(
+            dets, records, [int(f) for f in seq["frame_indices"]]
+        ),
     )
     written = outcome.written
     if written is None:
@@ -1230,6 +1249,7 @@ def stepped_inputs_save():
             "views": views,
             "origin_mm": written.origin_mm,
             "detection_stamp": written.detection_stamp,
+            "n_fit_views": outcome.n_fit_views,
         }
     )
 
