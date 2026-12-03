@@ -279,3 +279,45 @@ def test_a_malformed_source_index_is_refused_not_answered_as_nothing_saved(
         field="source_path_idx", minimum=0, value="abc"
     ), answer
     assert {k: answer[k] for k in answer_rest} == answer_rest
+
+
+_ABSENT = object()
+_SNAP_ROUTES = ("/calibration/snap_fiducial", "/calibration/stepped/snap_fiducial")
+_CLICK_REQUIRED = "{field} is required: the pixel position of the click"
+_CLICK_REFUSED = "{field} must be a pixel position (a finite number), got {value!r}"
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _CLICK_REQUIRED),
+        (None, _CLICK_REQUIRED),
+        ("abc", _CLICK_REFUSED),
+        ("12.5", _CLICK_REFUSED),
+        (True, _CLICK_REFUSED),
+        ([12.5], _CLICK_REFUSED),
+    ],
+    ids=["absent", "null", "text", "numeric text", "true", "list"],
+)
+@pytest.mark.parametrize("field", ["click_x", "click_y"])
+@pytest.mark.parametrize("path", _SNAP_ROUTES)
+def test_a_snap_click_that_is_not_a_pixel_position_is_refused_by_name(
+    backend, path, field, value, error
+):
+    """A snap request carries the click it snaps: none, or one that is not a number, is
+    refused naming the coordinate, never snapped at pixel 0 or read as 1."""
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "sequence_id": "s",
+        "click_x": 12.5,
+        "click_y": 20.5,
+    }
+    if value is _ABSENT:
+        del body[field]
+    else:
+        body[field] = value
+    r = backend.post("/backend" + path, json=body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field=field, value=value), answer

@@ -966,6 +966,8 @@ class CameraRefused(RequestFieldRefused):
 WHOLE_NUMBER_REFUSED = "{field} must be a whole number from {minimum}, got {value!r}"
 TEXT_REFUSED = "{field} must be text, got {value!r}"
 FLAG_REFUSED = "{field} must be true or false, got {value!r}"
+CLICK_REQUIRED = "{field} is required: the pixel position of the click"
+CLICK_REFUSED = "{field} must be a pixel position (a finite number), got {value!r}"
 
 
 def _whole_number(value: Any, field: str, minimum: int) -> int:
@@ -1015,6 +1017,22 @@ def _request_flag(data: Mapping[str, Any], field: str, default: bool) -> bool:
     if not isinstance(value, bool):
         raise RequestFieldRefused(FLAG_REFUSED.format(field=field, value=value))
     return value
+
+
+def _request_click(data: Mapping[str, Any], field: str) -> float:
+    """A JSON request's click coordinate ``field`` (``click_x``, ``click_y``) in pixels.
+
+    Raises:
+        RequestFieldRefused: The body has none (:data:`CLICK_REQUIRED`), or it is not a
+            finite number (:data:`CLICK_REFUSED`), such as text or ``true``: a click is
+            never snapped at pixel 0 or read as 1.
+    """
+    value = data.get(field)
+    if value is None:
+        raise RequestFieldRefused(CLICK_REQUIRED.format(field=field))
+    if not is_number(value):
+        raise RequestFieldRefused(CLICK_REFUSED.format(field=field, value=value))
+    return float(value)
 
 
 def _require_camera(get: Callable[[str], Any], field: str = "camera") -> int:
@@ -1948,7 +1966,8 @@ def snap_fiducial():
 
     A click more than half the dot spacing from every detected dot is refused (400).
 
-    ``click_x``/``click_y`` are required. The camera, source, board and datum frame resolve
+    ``click_x``/``click_y`` are required finite pixel numbers, each refused by name (400)
+    when missing or not a number. The camera, source, board and datum frame resolve
     exactly as in ``detect_datum`` (request, else settings rig / calibration pointer), and
     the cached datum detection must have been made for that same key -- a detection of
     another source, board or datum frame is refused, never snapped against.
@@ -1959,13 +1978,10 @@ def snap_fiducial():
     and the view's status and reason (the view is labelled by ``/calibration/clicks/save``).
     """
     data = request.get_json() or {}
-    missing = [k for k in ("click_x", "click_y") if data.get(k) is None]
-    if missing:
-        return jsonify({"error": f"{' and '.join(missing)} required"}), 400
-    cx, cy = float(data["click_x"]), float(data["click_y"])
     try:
+        cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
-    except CameraRefused as exc:
+    except RequestFieldRefused as exc:
         return jsonify({"error": str(exc)}), 400
     key = (
         camera,

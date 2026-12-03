@@ -1420,16 +1420,18 @@ def snap_fiducial():
     datum has no dots to snap to: the click is echoed with ``snapped`` false and the
     pose's status and reason, and the detector snaps it when generate re-detects the
     datum with the clicks. A ``refused`` datum cannot be clicked: 400 with its reason.
+    ``click_x``/``click_y`` are required finite pixel numbers, each refused by name (400).
     """
-    from .views import CameraRefused, _require_camera  # local: views imports this
+    # local: views imports this module
+    from .views import RequestFieldRefused, _request_click, _require_camera
 
     data = request.get_json() or {}
     sequence_id = data.get("sequence_id")
     try:
+        cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
-    except CameraRefused as exc:
+    except RequestFieldRefused as exc:
         return jsonify({"error": str(exc)}), 400
-    cx, cy = float(data.get("click_x", 0)), float(data.get("click_y", 0))
     if not sequence_id:
         return jsonify({"error": "sequence_id is required"}), 400
     entry, err = _lookup(sequence_id)
