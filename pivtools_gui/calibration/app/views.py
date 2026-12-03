@@ -1784,11 +1784,13 @@ def clicks_save():
     view the detector labelled keeps its labels, and its clicks are taken only on camera
     1's datum view, as the world frame (``click_records.view_record``). A stored view goes
     into the model dir's ``inputs.mat`` (the record, each click with the label of its dot,
-    and the view's detection when the sidecar holds that camera's views). Answers each
-    view's ``status``, ``reason``, ``record`` (null unless stored) and ``n_dots``, and the
-    stored ``origin_mm``; a view the clicks cannot label (mirrored clicks, a click off the
-    detected dots, a labelled view that does not set the frame) is answered with its reason
-    and nothing is stored for it. A typed origin_mm beside saved datum clicks is refused
+    and the view's detection when the sidecar holds that camera's views). A cleared view is
+    detected again without clicks, and that detection replaces its stored one, so no
+    generate reuses labels its clicks gave. Answers each view's ``status``, ``reason``,
+    ``record`` (null unless stored) and ``n_dots``, and the stored ``origin_mm``; a view the
+    clicks cannot label (mirrored clicks, a click off the detected dots, a labelled view
+    that does not set the frame), or whose image cannot be read, is answered with its
+    reason and nothing is stored or cleared for it. A typed origin_mm beside saved datum clicks is refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is saved. A malformed body
     is a 400 naming the field.
     """
@@ -1838,14 +1840,12 @@ def clicks_save():
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
-    labelled: Dict[int, Dict[int, DetectionResult]] = {}
+    # Each view's new stored detection: labelled from its clicks, or for a view whose
+    # clicks are cleared, detected again without them.
+    fresh: Dict[int, Dict[int, DetectionResult]] = {}
     for camera, by_frame in requests.items():
         for frame, req in by_frame.items():
             out = views.setdefault(str(camera), {})
-            if req is None:
-                stored.setdefault(camera, {})[frame] = None
-                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
-                continue
             try:
                 img = _load_one(
                     camera,
@@ -1860,6 +1860,11 @@ def clicks_save():
                     REFUSED, f"the image could not be read: {exc}", None, 0
                 )
                 continue
+            if req is None:
+                stored.setdefault(camera, {})[frame] = None
+                fresh.setdefault(camera, {})[frame] = detector.detect(img)
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
             frame_view = camera == cameras[0] and frame == datum_frame
             try:
                 det, record = CR.view_record(
@@ -1873,7 +1878,7 @@ def clicks_save():
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
             stored.setdefault(camera, {})[frame] = record
-            labelled.setdefault(camera, {})[frame] = det
+            fresh.setdefault(camera, {})[frame] = det
             out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
     def _mutate(prev) -> dict:
@@ -1897,9 +1902,9 @@ def clicks_save():
             "origin_mm": origin_mm,
         }
         dets = prev.detections if prev else None
-        if dets and labelled:
+        if dets and fresh:
             fields["detections"] = {
-                c: [labelled.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
+                c: [fresh.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
                 for c, views_c in dets.items()
             }
         return fields

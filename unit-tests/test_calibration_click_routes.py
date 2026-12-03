@@ -251,6 +251,66 @@ def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
     assert (s["lattice"], s["level"]) == ("A", 0)
 
 
+class _SolveSeen(Exception):
+    """Raised by the stub mono solve once it has recorded the detections handed to it."""
+
+
+def _spy_solve(monkeypatch) -> list:
+    """Record the detections each mono generate hands its solve, then stop it."""
+    seen: list = []
+
+    class _Spy:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_mono(self, images, **kwargs):
+            seen.append([d.status for d in kwargs["detections"]])
+            raise _SolveSeen("stopped after the detections")
+
+    monkeypatch.setattr(V, "Calibrator", _Spy)
+    return seen
+
+
+def test_clearing_a_views_clicks_replaces_its_stored_detection_with_one_without_clicks(
+    env, renders, monkeypatch
+):
+    """After Detect Dots stored each view labelled from its clicks, clearing one view's
+    clicks leaves that view needing clicks again, in the sidecar and in what a generate
+    reusing the stored detections solves from."""
+    client, mdir = env
+    _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
+    _detect_views(client)
+    assert [d.status for d in INP.load_inputs(mdir).detections[1]] == ["ok"] * N_VIEWS
+
+    cleared = _save(client, {"1": {"3": None}})
+    assert cleared.get_json()["views"]["1"]["3"]["status"] == "cleared"
+    stored = INP.load_inputs(mdir)
+    assert [d.status for d in stored.detections[1]] == ["ok", "ok", "needs_clicks"]
+    assert set(stored.clicks[1]) == {1, 2}
+
+    seen = _spy_solve(monkeypatch)
+    out = _generate(client)
+    assert "stopped after the detections" in out["error"], out
+    assert seen == [["ok", "ok", "needs_clicks"]]
+
+
+def test_clearing_a_view_whose_image_cannot_be_read_is_refused_and_keeps_its_clicks(
+    env, renders, monkeypatch
+):
+    client, mdir = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    _detect_views(client)
+
+    def _unreadable(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise FileNotFoundError(f"cal_{frame:03d}.tif")
+
+    monkeypatch.setattr(V, "_load_one", _unreadable)
+    view = _save(client, {"1": {"1": None}}).get_json()["views"]["1"]["1"]
+    assert view["status"] == "refused"
+    assert view["reason"] == "the image could not be read: cal_001.tif"
+    assert set(INP.load_inputs(mdir).clicks[1]) == {1}
+
+
 def _outdate(mdir) -> bytes:
     """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1); its bytes."""
     from scipy.io import loadmat, savemat
