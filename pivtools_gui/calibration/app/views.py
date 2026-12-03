@@ -80,6 +80,13 @@ from pivtools_gui.calibration.camera_model import (
     PolynomialModel,
     ScaleFactorModel,
 )
+from pivtools_gui.calibration.click_save import (
+    ClickSave,
+    load_for_clicks,
+    save_clicks,
+    stamp_refusal,
+    stored_detection_stamp,
+)
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
@@ -1533,34 +1540,43 @@ def detect_views():
 
     persisted = False
     persist_skipped: Optional[str] = None
+    # The stamp of the detection set the user now clicks on: the one written here, or
+    # none when nothing was written (a click save is then refused until a detect writes).
+    detection_stamp: Optional[str] = None
     if unloadable:
         persist_skipped = "incomplete set, not persisted: " + "; ".join(unloadable)
     else:
-        det_key = joint_det_key(
-            board,
-            frame_total,
-            image_format,
-            infer_image_type(image_format),
-            cameras,
-            params,
-            zero_based=_zero_based(source_idx),
-        )
+        fields = {
+            "path_type": "stereo" if stereo else "mono",
+            "board_type": board,
+            "detections": detections,
+            "image_size_by_cam": image_size_by_cam,
+            "det_key": joint_det_key(
+                board,
+                frame_total,
+                image_format,
+                infer_image_type(image_format),
+                cameras,
+                params,
+                zero_based=_zero_based(source_idx),
+            ),
+            "board_params": rec.geometry_meta(board, params),
+        }
+        # The overlay stays valid whatever the sidecar does; the next Generate re-detects.
         try:
-            save_inputs(
-                model_dir,
-                path_type="stereo" if stereo else "mono",
-                board_type=board,
-                detections=detections,
-                image_size_by_cam=image_size_by_cam,
-                det_key=det_key,
-                board_params=rec.geometry_meta(board, params),
-                replace_unreadable=True,
+            written = update_inputs(
+                model_dir, lambda _prev: fields, replace_unreadable=True
             )
             persisted = True
+            detection_stamp = written.detection_stamp
+        except InputsReadError as exc:
+            logger.warning("calibration detect_views: sidecar not read: %s", exc)
+            persist_skipped = f"detections were not saved: {exc}"
         except OSError as exc:
-            # A read-only source: the overlay is still valid, the next Generate re-detects.
             logger.warning("calibration detect_views: sidecar not written: %s", exc)
-            persist_skipped = f"sidecar not written: {exc}"
+            persist_skipped = (
+                f"detections were not saved: inputs.mat could not be written ({exc})"
+            )
     return jsonify(
         {
             "success": True,
@@ -1572,6 +1588,7 @@ def detect_views():
             "persisted": persisted,
             "persist_skipped": persist_skipped,
             "clicks_ignored": ignored,
+            "detection_stamp": detection_stamp,
         }
     )
 
@@ -1733,6 +1750,7 @@ def restore_detections():
                 "n_views": len(side.detections[cameras[0]]),
                 "by_camera": by_camera,
                 "stale_reason": None,
+                "detection_stamp": side.detection_stamp,
             }
         ),
         200,
@@ -1864,6 +1882,13 @@ def clicks_save():
     reason and nothing is stored or cleared for it. A typed origin_mm beside saved datum clicks is refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is saved. A malformed body
     is a 400 naming the field.
+
+    ``detection_stamp`` echoes the stamp of the detections the clicks were made on (as
+    detect_views, restore_detections, generate_model or the last click save answered it;
+    null while none are saved). Clicks made on another detection set, or over a sidecar
+    that cannot be read or written, store nothing and are answered with the reason
+    (``click_save``), ``stale: true`` when a detection is the remedy. A saved answer
+    carries the new ``detection_stamp``.
     """
     data = request.get_json() or {}
     try:
@@ -1908,6 +1933,14 @@ def clicks_save():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
+    # Checked before any view is detected, and again under the sidecar's lock.
+    request_stamp = data.get("detection_stamp")
+    side, unreadable = load_for_clicks(model_dir)
+    if unreadable is not None:
+        return jsonify(_clicks_not_saved(unreadable))
+    changed = stamp_refusal(side, request_stamp)
+    if changed is not None:
+        return jsonify(_clicks_not_saved(ClickSave(None, changed, stale=True)))
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
@@ -1952,43 +1985,36 @@ def clicks_save():
             fresh.setdefault(camera, {})[frame] = det
             out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
-    def _mutate(prev) -> dict:
-        clicks = {c: dict(v) for c, v in (prev.clicks if prev else {}).items()}
-        for camera, by_frame in stored.items():
-            for frame, record in by_frame.items():
-                if record is None:
-                    clicks.get(camera, {}).pop(frame, None)
-                else:
-                    clicks.setdefault(camera, {})[frame] = record
-        origin_mm = CR.stored_origin_mm(
-            typed_given,
-            typed_origin,
-            prev.origin_mm if prev else None,
-            clicks.get(cameras[0], {}).get(datum_frame),
-        )
-        fields: Dict[str, Any] = {
-            "path_type": prev.path_type if prev else ("stereo" if stereo else "mono"),
-            "board_type": prev.board_type if prev else board,
-            "clicks": {c: v for c, v in clicks.items() if v},
-            "origin_mm": origin_mm,
+    outcome = save_clicks(
+        model_dir,
+        request_stamp=request_stamp,
+        records=stored,
+        typed_origin=(typed_given, typed_origin),
+        datum=(cameras[0], datum_frame),
+        kind=("stereo" if stereo else "mono", board),
+        # Stored view n is the view of frame n + 1.
+        frames=range(1, frame_total + 1),
+        redetected=fresh,
+    )
+    written = outcome.written
+    if written is None:
+        return jsonify({**_clicks_not_saved(outcome), "views": views})
+    return jsonify(
+        {
+            "success": True,
+            "views": views,
+            "origin_mm": written.origin_mm,
+            "detection_stamp": stored_detection_stamp(written),
         }
-        dets = prev.detections if prev else None
-        if dets and fresh:
-            fields["detections"] = {
-                c: [fresh.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
-                for c, views_c in dets.items()
-            }
-        return fields
+    )
 
-    try:
-        written = update_inputs(model_dir, _mutate)
-    except CR.ClicksRefused as exc:
-        return jsonify({"success": False, "error": str(exc), "views": views})
-    except OSError as exc:
-        return jsonify(
-            {"success": False, "error": f"clicks not saved: {exc}", "views": views}
-        )
-    return jsonify({"success": True, "views": views, "origin_mm": written.origin_mm})
+
+def _clicks_not_saved(outcome: ClickSave) -> Dict[str, Any]:
+    """The answer of a click save that wrote nothing (``click_save.ClickSave``)."""
+    body: Dict[str, Any] = {"success": False, "error": outcome.error}
+    if outcome.stale:
+        body["stale"] = True
+    return body
 
 
 # ---------------------------------------------------------------------------
@@ -2022,8 +2048,9 @@ def _frame_inputs(side: Any, camera: int, datum_frame: int) -> Tuple[Any, Any]:
 
 def _persist_generate_inputs(
     model_dir: Path, camera: int, datum_frame: int, used: Tuple[Any, Any], fields: dict
-) -> None:
-    """Write a generate's detections into the sidecar under its lock.
+) -> str:
+    """Write a generate's detections into the sidecar under its lock, and return the
+    ``detection_stamp`` of the detection set written.
 
     The world-frame inputs are the click route's and are never written here. When the
     ones saved now differ from those the solve read (``used``, from
@@ -2041,7 +2068,7 @@ def _persist_generate_inputs(
             )
         return dict(fields)
 
-    update_inputs(model_dir, _mutate)
+    return update_inputs(model_dir, _mutate).detection_stamp
 
 
 REQUEST_MODEL_TYPE_REFUSED = (
@@ -2184,7 +2211,7 @@ def _generate_mono_camera(
     if image_format:
         record.board_meta["image_format"] = str(image_format)
     isz = record.camera_model.image_size
-    _persist_generate_inputs(
+    detection_stamp = _persist_generate_inputs(
         model_dir,
         camera,
         datum_frame,
@@ -2212,6 +2239,7 @@ def _generate_mono_camera(
         "frame_total_source": frame_total_source,
         "views_by_camera": {str(camera): _view_statuses(dets)},
         "figures": _list_figures(fig_dir),
+        "detection_stamp": detection_stamp,
     }
     if isinstance(cm, PolynomialModel):
         resp.update(_polynomial_summary(cm))
@@ -2394,7 +2422,7 @@ def generate_model():
             record.board_meta["dt"] = gen_dt
             if image_format:
                 record.board_meta["image_format"] = str(image_format)
-            _persist_generate_inputs(
+            detection_stamp = _persist_generate_inputs(
                 model_dir,
                 cam1,
                 datum_frame,
@@ -2442,6 +2470,7 @@ def generate_model():
                         record.board_meta.get("stereo_rms_px")
                     ),
                     "method": method,
+                    "detection_stamp": detection_stamp,
                     "detections_cached": bool(cache_hit),
                     "frame_total": frame_total,
                     "frame_total_source": frame_total_source,

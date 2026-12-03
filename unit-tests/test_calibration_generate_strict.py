@@ -1294,3 +1294,11 @@ def test_detections_from_detector_version_4_are_stale(env, monkeypatch):
     assert restored["exists"] is True
     assert restored["fresh"] is False
     assert restored["by_camera"] is None
+
+
+def test_a_generate_answers_the_stamp_of_the_detections_it_stored(env):
+    client, base, _params = env
+    assert _save_frame(client).get_json()["success"]
+    body = _gen(client, camera=1).get_json()
+    assert body["success"], body
+    assert body["detection_stamp"] == INP.load_inputs(_mono_dir(base)).detection_stamp

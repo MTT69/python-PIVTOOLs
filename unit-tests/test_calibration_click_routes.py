@@ -22,6 +22,7 @@ import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import click_save
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.dot_board import detector_board
@@ -97,8 +98,14 @@ def _world_clicks(r, origin=(3, 9), x=(8, 9), y=(3, 4)) -> dict:
     }
 
 
-def _save(client, clicks):
-    body = {"source_path_idx": 0, "image_format": FMT, "camera": 1, "clicks": clicks}
+def _save(client, clicks, **extra):
+    body = {
+        "source_path_idx": 0,
+        "image_format": FMT,
+        "camera": 1,
+        "clicks": clicks,
+        **extra,
+    }
     return client.post("/calibration/clicks/save", json=body)
 
 
@@ -279,10 +286,10 @@ def test_clearing_a_views_clicks_replaces_its_stored_detection_with_one_without_
     reusing the stored detections solves from."""
     client, mdir = env
     _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
-    _detect_views(client)
+    stamp = _detect_views(client)["detection_stamp"]
     assert [d.status for d in INP.load_inputs(mdir).detections[1]] == ["ok"] * N_VIEWS
 
-    cleared = _save(client, {"1": {"3": None}})
+    cleared = _save(client, {"1": {"3": None}}, detection_stamp=stamp)
     assert cleared.get_json()["views"]["1"]["3"]["status"] == "cleared"
     stored = INP.load_inputs(mdir)
     assert [d.status for d in stored.detections[1]] == ["ok", "ok", "needs_clicks"]
@@ -299,13 +306,15 @@ def test_clearing_a_view_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
 ):
     client, mdir = env
     _save(client, {"1": {"1": _world_clicks(renders[0])}})
-    _detect_views(client)
+    stamp = _detect_views(client)["detection_stamp"]
 
     def _unreadable(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
         raise FileNotFoundError(f"cal_{frame:03d}.tif")
 
     monkeypatch.setattr(V, "_load_one", _unreadable)
-    view = _save(client, {"1": {"1": None}}).get_json()["views"]["1"]["1"]
+    view = _save(client, {"1": {"1": None}}, detection_stamp=stamp).get_json()["views"][
+        "1"
+    ]["1"]
     assert view["status"] == "refused"
     assert view["reason"] == "the image could not be read: cal_001.tif"
     assert set(INP.load_inputs(mdir).clicks[1]) == {1}
@@ -424,7 +433,11 @@ def test_an_outdated_sidecar_is_replaced_by_detect_and_the_source_calibrates_aga
     side = INP.load_inputs(mdir)
     assert side.clicks == {} and len(side.detections[1]) == N_VIEWS
 
-    _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
+    _save(
+        client,
+        {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}},
+        detection_stamp=detected["detection_stamp"],
+    )
     solved = _generate(client)
     assert solved["success"], solved
     assert [v["status"] for v in solved["views_by_camera"]["1"]] == ["ok"] * N_VIEWS
@@ -801,3 +814,88 @@ def test_a_planar_method_detects_one_camera_without_the_flag(env):
     client, _ = env
     r = client.post("/calibration/detect_views", json=_PAIR_BODY).get_json()
     assert sorted(r["by_camera"]) == ["1"], r
+
+
+# ---------------------------------------------------------------------------
+# Clicks are saved only over the detections they were made on
+# ---------------------------------------------------------------------------
+
+
+def _restore(client):
+    body = {"source_path_idx": 0, "image_format": FMT, "frame_total": N_VIEWS}
+    return client.post("/calibration/restore_detections", json=body).get_json()
+
+
+def test_detect_and_restore_answer_the_stamp_of_the_stored_detections(env):
+    client, mdir = env
+    detected = _detect_views(client)
+    stamp = INP.load_inputs(mdir).detection_stamp
+    assert stamp and detected["detection_stamp"] == stamp
+    assert _restore(client)["detection_stamp"] == stamp
+
+
+def test_a_click_save_that_does_not_echo_the_stamp_is_refused_and_stores_nothing(
+    env, renders
+):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert (r["success"], r["error"], r["stale"]) == (
+        False,
+        click_save.DETECTIONS_CHANGED,
+        True,
+    )
+    side = INP.load_inputs(mdir)
+    assert side.clicks == {} and side.detection_stamp == stamp
+
+
+def test_a_click_save_on_detections_replaced_since_is_refused(env, renders):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    _detect_views(client)
+    r = _save(
+        client, {"1": {"2": _world_clicks(renders[1])}}, detection_stamp=stamp
+    ).get_json()
+    assert (r["success"], r["error"]) == (False, click_save.DETECTIONS_CHANGED)
+    assert INP.load_inputs(mdir).clicks == {}
+
+
+def test_a_click_save_echoing_the_stamp_is_stored_and_answers_the_new_one(env, renders):
+    client, mdir = env
+    stamp = _detect_views(client)["detection_stamp"]
+    first = _save(
+        client, {"1": {"2": _world_clicks(renders[1])}}, detection_stamp=stamp
+    ).get_json()
+    assert first["success"], first
+    side = INP.load_inputs(mdir)
+    assert set(side.clicks[1]) == {2}
+    # The view's labelled detection replaced its stored one: a new detection set.
+    assert first["detection_stamp"] == side.detection_stamp != stamp
+
+    second = _save(
+        client,
+        {"1": {"3": _world_clicks(renders[2])}},
+        detection_stamp=first["detection_stamp"],
+    ).get_json()
+    assert second["success"], second
+    assert set(INP.load_inputs(mdir).clicks[1]) == {2, 3}
+
+
+def test_a_click_save_before_any_detection_needs_no_stamp(env, renders):
+    client, mdir = env
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert r["success"] and r["detection_stamp"] is None, r
+
+
+def test_a_click_save_over_an_outdated_sidecar_is_refused_as_stale(
+    env, renders, monkeypatch
+):
+    client, mdir = env
+    outdated = "inputs.mat was made by an older PIVTOOLs -- detect again"
+
+    def _outdated(model_dir):
+        raise rec.OutdatedRecordError(outdated)
+
+    monkeypatch.setattr(click_save, "try_load_inputs", _outdated)
+    r = _save(client, {"1": {"2": _world_clicks(renders[1])}}).get_json()
+    assert (r["success"], r["error"], r["stale"]) == (False, outdated, True)
