@@ -21,7 +21,16 @@ from __future__ import annotations
 
 import numpy as np
 
-from .fiducials import board_side_levels, is_number, level_info, plate_label
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
+
+from .fiducials import (
+    Label,
+    Site,
+    board_side_levels,
+    is_number,
+    level_info,
+    plate_label,
+)
 from .find import Candidates
 from .geometry import UNION_BASIS
 from .marks import LOG_RADIUS_PER_SIGMA
@@ -54,7 +63,7 @@ def check_clicks(clicks: dict, board: dict) -> dict:
         raise ValueError(
             f"clicks must be a click record dict, got {type(clicks).__name__}"
         )
-    stepped = board["kind"] == "stepped"
+    stepped = board["kind"] == STEPPED_BOARD
     need = CLICK_KEYS + ("y_axis_along",) + (CLICK_KEYS_STEPPED if stepped else ())
     missing = [k for k in need if k not in clicks]
     if missing:
@@ -113,7 +122,9 @@ def _snap_click(c: Candidates, xy: np.ndarray) -> int | None:
     return int(inside[np.argmin(d[inside])]) if len(inside) else None
 
 
-def click_sites(all_marks: dict, c: Candidates, ck: dict):
+def click_sites(
+    all_marks: dict, c: Candidates, ck: dict
+) -> tuple[Site, Site, Site] | str:
     """The grown-grid site of each click: (origin, +x, +y) keys, or a reason naming the click.
 
     A click snaps to the detected candidate whose blob holds it, then to the measured mark whose fitted centre lies
@@ -137,7 +148,9 @@ def click_sites(all_marks: dict, c: Candidates, ck: dict):
     return tuple(out)
 
 
-def click_frame(k_o: tuple, k_x: tuple, k_y: tuple, union: bool, y_sign: int):
+def click_frame(
+    k_o: Site, k_x: Site, k_y: Site, union: bool, y_sign: int
+) -> np.ndarray | str:
     """Signed permutation R taking plate offsets from the origin (grid frame) to drawing +x, +y; or a reason.
 
     The index difference origin to +x gives the axis and sign of +x, origin to the y click those of +y times y_sign
@@ -166,8 +179,8 @@ def click_frame(k_o: tuple, k_x: tuple, k_y: tuple, union: bool, y_sign: int):
 
 
 def click_labels(
-    all_marks: dict, union: bool, ck: dict, board: dict, k_o: tuple, R: np.ndarray
-):
+    all_marks: dict, union: bool, ck: dict, board: dict, k_o: Site, R: np.ndarray
+) -> tuple[dict[Site, Label], int] | str:
     """Board labels of every mark from the clicks: (labels, marks off the drawing) or a reason string.
 
     A mark at plate offset X from the origin (pitch units in the grid frame) sits at drawing position: the clicked

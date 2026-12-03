@@ -41,7 +41,7 @@ from pivtools_gui.calibration.world_frame import (
 CHARUCO = CharucoParams(10, 7, 0.030, 0.5, "DICT_4X4_1000", 6)
 QR7 = "lavision-qr7-560-21.2"
 P309 = "lavision-309-15-3"
-# Image rotations the frame must be stable over: square, the prework's 30 deg, and 44 deg (still nearest the same
+# Image rotations the frame must be stable over: square, 30 deg, and 44 deg (still nearest the same
 # image axis, 1 deg short of the 45 deg tie that ChArUco boards are kept away from).
 IMAGE_ANGLES_DEG = (0.0, 30.0, 44.0)
 # Every quarter turn as well, for the image-anchored default.

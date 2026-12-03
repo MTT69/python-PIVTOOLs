@@ -9,8 +9,8 @@ Background: ``CharucoBoardDetector.detect`` discarded the marker ids and a failu
 returned only ``{"n_corners": 0}``, so the GUI showed a bare "board not detected"
 whether the dictionary, the board size or the image was wrong.
 ``diagnose_failure`` (run on the single-frame failure path only) re-detects the
-markers and names the likely cause; detect_datum / detect_frame put the hint in
-their ``error`` text.
+markers and names the likely cause; detect_datum puts the hint in its ``error``
+text.
 
 Images are rendered per module by the repo's synthetic ChArUco generator
 (``pivtools_cli/generate_synthetic_charuco.py``): one view of the detector's default
@@ -122,8 +122,8 @@ def test_blank_image_found_nothing():
     assert diag["hint"] == "no ArUco markers found (tried 12 dictionaries)"
 
 
-def test_single_frame_routes_carry_hint(monkeypatch, dict5x5_image):
-    """detect_datum and detect_frame both say "board not detected — <hint>"."""
+def test_the_datum_route_carries_the_hint(monkeypatch, dict5x5_image):
+    """detect_datum says "board not detected — <hint>"."""
     detector = CharucoBoardDetector(CharucoParams())
     monkeypatch.setattr(
         V,
@@ -131,19 +131,15 @@ def test_single_frame_routes_carry_hint(monkeypatch, dict5x5_image):
         lambda get: (None, "charuco", CharucoParams(), detector),
     )
     monkeypatch.setattr(V, "_load_one", lambda *a, **k: dict5x5_image)
-    monkeypatch.setattr(V, "_frame_count_or_error", lambda *a, **k: (1, None))
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
     client = app.test_client()
-    body = {"camera": 1, "source_path_idx": 0, "datum_frame": 1, "frame": 1}
+    body = {"camera": 1, "source_path_idx": 0, "datum_frame": 1}
 
-    for route in ("/calibration/detect_datum", "/calibration/detect_frame"):
-        out = client.post(route, json=body).get_json()
-        assert out["success"] is False, route
-        assert out["error"].startswith(
-            "board not detected — no markers with DICT_4X4_1000"
-        ), route
-        assert out["diagnostics"]["hint"] in out["error"], route
+    out = client.post("/calibration/detect_datum", json=body).get_json()
+    assert out["success"] is False
+    assert out["error"].startswith("board not detected — no markers with DICT_4X4_1000")
+    assert out["diagnostics"]["hint"] in out["error"]
 
 
 if __name__ == "__main__":

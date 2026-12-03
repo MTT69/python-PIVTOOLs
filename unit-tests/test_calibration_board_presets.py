@@ -16,6 +16,7 @@ from pathlib import Path
 import pytest
 import yaml
 
+from pivtools_core.config_schema import board_preset
 from pivtools_gui.calibration import boards
 
 REPO = Path(__file__).resolve().parents[1]
@@ -155,6 +156,74 @@ def test_a_malformed_shipped_file_is_refused_at_load(tmp_path, monkeypatch):
     monkeypatch.setattr(boards, "PRESETS_DIR", tmp_path)
     with pytest.raises(boards.BoardPresetError, match="pitch_mm"):
         boards.load_preset("lavision-309-15-3")
+
+
+# ---------------------------------------------------------------------------
+# One rule set: a preset is a valid drawing plus the preset's own rules
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "make",
+    [
+        lambda: _set(_stepped(), "Stepped", "kind"),
+        lambda: _set(_stepped(), "15", "pitch_mm"),
+        lambda: _set(_stepped(), 0.0, "pitch_mm"),
+        lambda: _set(_stepped(), "3", "mark", "diameter_mm"),
+        lambda: _set(_stepped(), "C", *FRONT_A, "lattice"),
+        lambda: _set(_stepped(), [0.0], *FRONT_A, "offset_mm"),
+        lambda: _set(_stepped(), 21.5, *FRONT_A, "nx"),
+        lambda: _set(_stepped(), [[1]], *FRONT_A, "missing"),
+        lambda: _set(_stepped(), "circle", *FRONT_A, "fiducials", 0, "form"),
+        lambda: _set(_stepped(), [1.0, "a"], *FRONT_A, "fiducials", 0, "index"),
+    ],
+    ids=[
+        "kind",
+        "pitch text",
+        "pitch zero",
+        "diameter text",
+        "lattice",
+        "offset",
+        "nx",
+        "missing",
+        "fiducial form",
+        "fiducial index",
+    ],
+)
+def test_a_preset_is_refused_by_the_drawing_rule_itself(make):
+    """A value the detector refuses is refused in a preset by the same rule, word for word."""
+    doc = make()
+    drawing = [str(p) for p in board_preset.drawing_problems(doc)]
+    assert drawing, "the drawing rules accepted a malformed value"
+    preset = [str(p) for p in boards.preset_problems(doc)]
+    assert set(drawing) <= set(preset), (drawing, preset)
+
+
+def test_the_preset_rules_beyond_the_drawing_rules():
+    """The detector labels a drawing with no pitch, sizes or diameter by clicks alone; a preset must state them."""
+    doc = _stepped()
+    doc["pitch_mm"] = None
+    doc["mark"]["diameter_mm"] = None
+    level = doc["sides"]["front"]["levels"][0]
+    level["nx"] = level["ny"] = None
+    del level["fiducials"]
+    doc["plate_colour"] = "black"
+    assert board_preset.drawing_problems(doc) == []
+    refused = {p.path for p in boards.preset_problems(doc)}
+    assert refused == {
+        "pitch_mm",
+        "mark.diameter_mm",
+        "sides.front.levels[0].nx",
+        "sides.front.levels[0].ny",
+        "sides.front.levels[0].fiducials",
+        "plate_colour",
+    }
+
+
+def test_the_detector_reads_exactly_the_fiducial_forms_a_drawing_may_name():
+    from pivtools_gui.calibration.detection.dots.fiducials import FORM_CLASS
+
+    assert set(FORM_CLASS) == set(board_preset.FIDUCIAL_FORMS)
 
 
 def test_the_preset_files_are_package_data():

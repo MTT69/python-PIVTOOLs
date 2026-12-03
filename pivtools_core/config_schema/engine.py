@@ -229,6 +229,9 @@ class Block:
         Keys no longer accepted, each mapped to the hint saying why and what to do.
     unknown_hint : str
         Hint for every unknown key in this block, in place of the nearest name.
+    other_keys : bool
+        Keys besides ``fields`` are allowed and left unchecked, for a reader that
+        ignores them; they stay in the normalised block as written.
     checks : tuple of BlockCheck
         Cross-key rules, run on the normalised block.
     keys : Field or None
@@ -244,6 +247,7 @@ class Block:
     commented_example: bool = False
     removed: Mapping[str, str] = field(default_factory=dict)
     unknown_hint: str = ""
+    other_keys: bool = False
     checks: Tuple[BlockCheck, ...] = ()
     keys: Optional[Field] = None
     values: Optional["Spec"] = None
@@ -507,8 +511,9 @@ class Validator:
             return value
         removed = block.removed if block is not None else {}
         unknown_hint = block.unknown_hint if block is not None else ""
+        other_keys = block is not None and block.other_keys
         for key in value:
-            if key in fields:
+            if key in fields or other_keys:
                 continue
             kp = join_path(path, key)
             if key in removed:
@@ -531,6 +536,10 @@ class Validator:
                 out[key] = self.node(spec, value[key], kp)
             else:
                 self._absent(spec, kp, out, key, value)
+        if other_keys:
+            for key in value:
+                if key not in fields:
+                    out[key] = copy.deepcopy(value[key])
         return out
 
     def _absent(

@@ -15,6 +15,14 @@ from typing import Any, Dict, Mapping, Optional
 
 import numpy as np
 
+from pivtools_core.config_schema.board_preset import (
+    BACK_SIDE,
+    FLAT_BOARD,
+    FRONT_SIDE,
+    LATTICE_A,
+    LATTICE_B,
+    STEPPED_BOARD,
+)
 from pivtools_core.config_schema.calibration_sidecar import (
     CUSTOM_DOT_BOARD_KIND,
     PRESET_BOARD_KIND,
@@ -23,16 +31,6 @@ from pivtools_core.config_schema.calibration_sidecar import (
 from .base import DetectionResult
 from .dots import OK, REFUSED, detect_dots
 
-# The drawing of a custom board: one lattice per level, no size and no fiducials (the
-# user's three clicks fix its indices). The second level of a stepped board is the B
-# lattice, offset by the level offset along both board axes.
-CUSTOM_FIRST_LATTICE = "A"
-CUSTOM_SECOND_LATTICE = "B"
-CUSTOM_SIDE = "front"
-
-# The faces of a board drawing. The board frame's +z points out of the front face.
-FRONT_SIDE = "front"
-BACK_SIDE = "back"
 # Why a view clicked from behind is refused on a drawing with only a front side (a custom
 # board): the back's levels are not drawn, so its dots cannot be labelled.
 NO_BACK_SIDE_REASON = "a custom board has no drawn back side; use a preset, or put both cameras on the front"
@@ -85,9 +83,9 @@ def detector_board(block: Dict[str, Any]) -> Dict[str, Any]:
     pitch = float(_require(block, "pitch_mm"))
     diameter = float(_require(block, "dot_diameter_mm"))
     stepped = bool(block["stepped"])
-    levels = [_custom_level(CUSTOM_FIRST_LATTICE, 0.0)]
+    levels = [_custom_level(LATTICE_A, 0.0)]
     drawing: Dict[str, Any] = {
-        "kind": "stepped" if stepped else "flat",
+        "kind": STEPPED_BOARD if stepped else FLAT_BOARD,
         "pitch_mm": pitch,
         "step_mm": 0.0,
         "mark": {
@@ -95,12 +93,12 @@ def detector_board(block: Dict[str, Any]) -> Dict[str, Any]:
             "diameter_mm": diameter,
             "polarity": None,
         },
-        "sides": {CUSTOM_SIDE: {"levels": levels}},
+        "sides": {FRONT_SIDE: {"levels": levels}},
     }
     if stepped:
         drawing["step_mm"] = float(_require(block, "step_mm"))
         offset = float(_require(block, "level_offset_mm"))
-        levels.append(_custom_level(CUSTOM_SECOND_LATTICE, offset))
+        levels.append(_custom_level(LATTICE_B, offset))
     if block.get("thickness_mm") is not None:
         drawing["plate"] = {"thickness_mm": float(block["thickness_mm"])}
     return drawing
@@ -115,7 +113,7 @@ class DotBoardParams:
     @property
     def stepped(self) -> bool:
         """Whether the board has two levels."""
-        return self.board["kind"] == "stepped"
+        return self.board["kind"] == STEPPED_BOARD
 
     @property
     def dot_spacing_mm(self) -> float:

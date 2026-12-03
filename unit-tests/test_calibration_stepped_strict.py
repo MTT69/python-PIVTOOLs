@@ -336,7 +336,7 @@ def test_restore_sequence_unconfigured_source_is_an_error(client, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 13 (implemented by agent 1a in inputs_store): a read error is not "corrupt"
+# inputs_store: a read error is not "corrupt"
 # ---------------------------------------------------------------------------
 
 

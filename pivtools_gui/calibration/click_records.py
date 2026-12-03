@@ -43,6 +43,8 @@ from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
+
 from . import world_frame as WF
 from .detection.base import DetectionResult
 from .detection.charuco import CharucoBoardDetector
@@ -240,7 +242,7 @@ def detector_clicks(request: Mapping[str, Any], board: Mapping[str, Any]) -> dic
         raise ClicksRefused(MIRRORED_CLICKS)
     out = {role: list(request[role]["px"]) for role in CLICK_ROLES}
     out["y_axis_along"] = WORLD_Y_ALONG
-    if board["kind"] == "stepped":
+    if board["kind"] == STEPPED_BOARD:
         out["clicked_level"] = CLICKED_LEVEL_NAMES[request["origin"]["level"]]
         out["side"] = side
     return out
@@ -384,7 +386,7 @@ def request_from_record(record: Mapping[str, Any], board: Mapping[str, Any]) -> 
     """The click request a stored record was made from: its pixels, the origin's level on a
     stepped board, and its ``origin_mm``."""
     out = {role: {"px": list(record[role]["px"])} for role in CLICK_ROLES}
-    if board["kind"] == "stepped":
+    if board["kind"] == STEPPED_BOARD:
         out["origin"]["level"] = int(record["origin"]["level"])
     out["origin_mm"] = record["origin_mm"]
     return out
@@ -394,7 +396,7 @@ def _refused(board: Mapping[str, Any], reason: str) -> DetectionResult:
     """A view the stored clicks cannot label: refused, no dots, ``reason`` naming the click."""
     return DetectionResult(
         success=False,
-        board_type="stepped" if board["kind"] == "stepped" else "dotboard",
+        board_type="stepped" if board["kind"] == STEPPED_BOARD else "dotboard",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
         status=REFUSED,

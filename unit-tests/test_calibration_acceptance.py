@@ -2,15 +2,18 @@
 
 The acceptance sets are the real DaVis calibration runs of Andre (309-15-3 stepped board,
 3 projects x 2 cameras), Zefanya (309-15-3, 2 cameras), Bailey (QR7, 2 cameras) and Merle
-(QR7, 3 cameras): 35 views. The detector replaced production's dot detection on four
-criteria, each checked by one test file:
+(QR7, 3 cameras): 35 views. The detector is checked against production's dot detection by
+these test files:
 
 1. Zero wrong labels on the 70 sealed synthetic views, against their render truth:
    ``test_dot_detector_sealed_synthetic.py``.
-2. Labels identical to DaVis on every acceptance view: here.
-3. Hold-out error no worse than production's, with and without the cubic term: here,
-   against the production baseline frozen in ``fixtures/calibration_acceptance_baseline.json``.
-4. At most 5 s per 25 MP view on one thread: ``test_dot_detector.py`` (``timing`` marker).
+2. Labels identical to DaVis on every acceptance view, and every view that needs clicks
+   labelled from its stored click record: here.
+3. At most 5 s per 25 MP view on one thread: ``test_dot_detector.py`` (``timing`` marker).
+
+The hold-out error check against the production baseline frozen in
+``fixtures/calibration_acceptance_baseline.json`` is added here with the decision on the
+detector's consistency check.
 
 Every view here goes through the production route path, with only the app config, the
 image reader and the frame count stubbed. The source folder is a temporary one whose

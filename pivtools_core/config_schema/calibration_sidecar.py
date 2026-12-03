@@ -116,8 +116,9 @@ PIV_TYPES = ("instantaneous", "ensemble")
 ARUCO_DICTS = tuple(sorted(name for name in dir(cv2.aruco) if name.startswith("DICT_")))
 
 # OpenCV's CharucoBoard needs at least 2 squares a side (one interior corner) and a
-# marker strictly inside its square (0 < marker/square < 1); checked against
-# opencv-python 4.12, which refuses each value outside these.
+# marker strictly inside its square (0 < marker/square < 1): opencv-python 4.14's
+# CharucoBoard asserts size.width > 1 && size.height > 1 && markerLength > 0 &&
+# squareLength > markerLength.
 CHARUCO_MIN_SQUARES = 2
 
 START_INDEX_HINT = (

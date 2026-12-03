@@ -376,13 +376,3 @@ def test_frame_json_index_beyond_count_rejected(frame_client, monkeypatch):
 
     assert resp.status_code == 400
     assert resp.get_json()["frame_count"] == 3
-
-
-def test_detect_frame_reports_count_error(frame_client):
-    data = frame_client.post(
-        "/calibration/detect_frame", json={"camera": 1, "frame": 1}
-    ).get_json()
-
-    assert data["frame_count"] is None
-    assert "cal_*.tif" in data["frame_count_error"]
-    assert data["error"] == f"board not detected — {NO_BOARD}"
