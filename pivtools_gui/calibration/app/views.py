@@ -81,7 +81,7 @@ from pivtools_gui.calibration.camera_model import (
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
-from pivtools_gui.calibration.detection.dots import REFUSED
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
     first_view_orientation_candidates,
@@ -159,6 +159,17 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
             if on_done is not None:
                 on_done()
     return dets
+
+
+def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Path:
+    """The model dir whose sidecar holds ``camera``'s click records for a one-view detect:
+    the stereo pair's with ``stereo`` + ``camera_pair``, else the camera's mono dir.
+    ValueError when ``stereo`` names no pair."""
+    source = _source_path(_source_idx(get))
+    if bool(get("stereo") or False):
+        cam1, cam2 = _require_camera_pair(get)
+        return rec.stereo_model_dir_for_source(source, cam1, cam2, board)
+    return rec.mono_model_dir_for_source(source, camera, board)
 
 
 def _stored_clicks(model_dir: Path, camera: int) -> Dict[int, dict]:
@@ -1177,7 +1188,13 @@ def validate():
 
 @calibration_bp.route("/calibration/detect_datum", methods=["POST"])
 def detect_datum():
-    """Detect the datum view for a camera; cache it and return dot pixels for clicking."""
+    """Detect the datum view for a camera; cache it and return dot pixels for clicking.
+
+    A datum that needs clicks and has a click record stored for its frame
+    (``/calibration/clicks/save``; the pair's sidecar with ``stereo`` + ``camera_pair``,
+    else the camera's mono sidecar) is labelled from it. A labelled or needs-clicks datum
+    is cached for ``snap_fiducial``; a refused one is not.
+    """
     data = request.get_json() or {}
     try:
         cfg, board, params, detector = _resolve_board(data.get)
@@ -1190,6 +1207,10 @@ def detect_datum():
     source_idx = _source_idx(data.get)
     frame = _datum_frame(data.get)
     try:
+        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    try:
         img = _load_one(
             camera,
             frame,
@@ -1201,7 +1222,9 @@ def detect_datum():
     except (FileNotFoundError, ValueError, IndexError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
-    det = detector.detect(img)
+    (det,) = CR.with_stored_clicks(
+        params, [detector.detect(img)], [int(frame)], [img], stored
+    )
     h, w = np.asarray(img).shape[:2]
     out = {
         "success": det.success,
@@ -1212,7 +1235,7 @@ def detect_datum():
         "height": int(h),
         **_view_payload(det),
     }
-    if det.success:
+    if det.status != REFUSED:
         with _datum_lock:
             _datum_cache[camera] = (
                 (camera, int(source_idx), str(board), int(frame)),
@@ -1364,6 +1387,10 @@ def detect_frame():
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
     frame = int(data.get("frame", 1))
+    try:
+        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
     try:
         img = _load_one(
@@ -1386,7 +1413,9 @@ def detect_frame():
             ),
             200,
         )
-    det = detector.detect(img)
+    (det,) = CR.with_stored_clicks(
+        params, [detector.detect(img)], [int(frame)], [img], stored
+    )
     h, w = np.asarray(img).shape[:2]
     out = {
         "success": det.success,
@@ -1720,12 +1749,17 @@ def restore_detections():
 
 @calibration_bp.route("/calibration/snap_fiducial", methods=["POST"])
 def snap_fiducial():
-    """Snap a click to the nearest detected dot; return its pixel + grid index.
+    """Snap a click to the nearest dot of a camera's datum view.
 
     ``click_x``/``click_y`` are required. The camera, source, board and datum frame resolve
     exactly as in ``detect_datum`` (request, else settings rig / calibration pointer), and
     the cached datum detection must have been made for that same key -- a detection of
     another source, board or datum frame is refused, never snapped against.
+
+    A labelled (``ok``) datum answers the snapped pixel and the dot's label: drawing index
+    (``grid_col``, ``grid_row``), ``lattice`` and ``level`` (null on a ChArUco board). A
+    ``needs_clicks`` datum has no labelled dots: the click is echoed with ``snapped`` false
+    and the view's status and reason (the view is labelled by ``/calibration/clicks/save``).
     """
     data = request.get_json() or {}
     missing = [k for k in ("click_x", "click_y") if data.get(k) is None]
@@ -1754,15 +1788,30 @@ def snap_fiducial():
             400,
         )
     det = cached[1]
+    if det.status == NEEDS_CLICKS:
+        return jsonify(
+            {
+                "snapped": False,
+                "snapped_x": cx,
+                "snapped_y": cy,
+                "status": det.status,
+                "reason": det.reason,
+            }
+        )
     idx = WF._snap(det.image_points, (cx, cy))
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
     return jsonify(
         {
+            "snapped": True,
             "snapped_x": float(px[0]),
             "snapped_y": float(px[1]),
             "grid_col": int(gi[0]),
             "grid_row": int(gi[1]),
+            "lattice": None if det.lattice is None else str(det.lattice[idx]),
+            "level": None if det.level is None else int(det.level[idx]),
+            "status": det.status,
+            "reason": det.reason,
         }
     )
 

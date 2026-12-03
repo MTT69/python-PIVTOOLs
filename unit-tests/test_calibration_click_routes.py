@@ -218,6 +218,42 @@ def test_generate_detecting_afresh_labels_each_view_from_its_stored_record(
     assert [v["status"] for v in r["views_by_camera"]["1"]] == ["ok", "ok", "ok"]
 
 
+def _detect_datum(client):
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    return client.post("/calibration/detect_datum", json=body).get_json()
+
+
+def _snap(client, px):
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1}
+    body.update(click_x=px[0], click_y=px[1])
+    return client.post("/calibration/snap_fiducial", json=body)
+
+
+def test_snap_on_a_datum_that_needs_clicks_echoes_the_click(env):
+    client, _ = env
+    assert _detect_datum(client)["status"] == "needs_clicks"
+    r = _snap(client, (101.5, 202.5))
+    assert r.status_code == 200, r.get_json()
+    s = r.get_json()
+    assert s["snapped"] is False and s["status"] == "needs_clicks" and s["reason"]
+    assert (s["snapped_x"], s["snapped_y"]) == (101.5, 202.5)
+
+
+def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
+    env, renders
+):
+    client, _ = env
+    clicks = _world_clicks(renders[0])
+    _save(client, {"1": {"1": clicks}})
+    datum = _detect_datum(client)
+    assert datum["success"] and datum["status"] == "ok", datum
+    x, y = clicks["x_axis"]["px"]
+    s = _snap(client, (x + 1.5, y - 1.5)).get_json()
+    assert s["snapped"] is True and s["status"] == "ok"
+    assert [s["grid_col"], s["grid_row"]] == [5, 0]
+    assert (s["lattice"], s["level"]) == ("A", 0)
+
+
 class _CliConfig:
     """The Config surface the calibration CLI's detect commands read."""
 
