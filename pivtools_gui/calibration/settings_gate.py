@@ -31,8 +31,9 @@ from flask import Blueprint, current_app, request
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.config_gate import PREFLIGHT_METHOD, answers_without_the_gate
 
-# What a resolver raises for a source the config does not name.
-UNRESOLVED_SOURCE = (TypeError, ValueError, IndexError)
+# What a resolver raises for a source the config does not name: a request index that is
+# not a number, or one the config refuses (CalibrationSourceError, a ValueError).
+UNRESOLVED_SOURCE = (TypeError, ValueError)
 
 _PAST_THE_GATE_ATTRIBUTE = "answers_on_a_refused_settings_file"
 

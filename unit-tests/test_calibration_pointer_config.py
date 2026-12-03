@@ -32,7 +32,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_core.calibration_settings as cs
 from pivtools_cli.calibration_cli import _generate_dt_cli
-from pivtools_core.config import Config
+from pivtools_core.config import (
+    CALIBRATION_SOURCE_OUT_OF_RANGE,
+    CalibrationSourceError,
+    Config,
+)
 from pivtools_core.config_schema import template_document
 from pivtools_gui.calibration.app.views import _generate_dt
 from pivtools_gui.calibration.record import StereoRecord, WorldFrame
@@ -342,3 +346,17 @@ def test_stereo_record_self_cal_defaults_to_zero():
     assert rec.sc_z_offset == 1.5
     assert rec.sc_tilt_x == 0.01
     assert rec.sc_tilt_y == 0.0  # absent key still defaults, not KeyError
+
+
+@pytest.mark.parametrize("idx", [2, 5, -1])
+def test_a_calibration_source_index_past_the_list_is_a_source_error(tmp_path, idx):
+    """An index the list does not hold is the user's configuration to fix, answered as
+    a calibration source error (a negative index never counts from the end)."""
+    yaml_path = _write_yaml(
+        tmp_path,
+        {"calibration_sources": ["/data/a", "/data/b"], "active": "planar"},
+    )
+    cfg = Config(path=str(yaml_path))
+    with pytest.raises(CalibrationSourceError) as exc:
+        cfg.get_calibration_source(idx)
+    assert str(exc.value) == CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=2)

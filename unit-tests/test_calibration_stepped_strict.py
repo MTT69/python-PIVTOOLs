@@ -37,6 +37,7 @@ from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CalibrationSourceError
 from pivtools_gui.calibration import click_save
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.inputs_store import update_inputs
@@ -308,7 +309,7 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
         calibration: dict = {}
 
         def get_calibration_source(self, idx):
-            raise IndexError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
 
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.post(
@@ -376,7 +377,7 @@ def test_restore_sequence_unconfigured_source_is_an_error(client, monkeypatch):
         calibration: dict = {}
 
         def get_calibration_source(self, idx):
-            raise IndexError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
 
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.get(

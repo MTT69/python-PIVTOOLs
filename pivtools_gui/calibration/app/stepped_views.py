@@ -173,7 +173,7 @@ def _settings(data: dict) -> dict:
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
-    except (ValueError, IndexError):
+    except ValueError:
         return cs.default_settings()
     settings = cs.try_load_settings(source)
     return settings if settings is not None else cs.default_settings()
@@ -604,7 +604,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         return (
             None,
             None,
@@ -1056,7 +1056,7 @@ def stepped_inputs():
         cameras = [int(request.args.get("camera", 1))]
     try:
         source = get_config().get_calibration_source(_source_idx(request.args))
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"exists": False})
     side = try_load_inputs(_sidecar_model_dir(source, cameras))
     if side is None or not side.detections:
@@ -1169,7 +1169,7 @@ def stepped_inputs_save():
         return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
     try:
         source = get_config().get_calibration_source(_source_idx(data))
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         return jsonify(
             {"saved": False, "error": f"calibration source not configured ({exc})"}
         )
@@ -1654,7 +1654,7 @@ def generate_model():
 
     try:
         source = get_config().get_calibration_source(int(entry["source_idx"]))
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         return jsonify({"error": f"calibration source not configured ({exc})"}), 400
     # The model, the stereo configuration and the fit knobs come from the sequence's own
     # source file, refused when the file is absent (the settings gate checks the

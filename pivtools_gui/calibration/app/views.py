@@ -455,7 +455,7 @@ def _source_refusal(source_idx: int) -> Optional[str]:
     image's alone."""
     try:
         _source_path(source_idx)
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         return f"calibration source not configured ({exc})"
     return None
 
@@ -471,7 +471,7 @@ def _settings_idx(source_idx: int) -> dict:
     """
     try:
         source = _source_path(source_idx)
-    except (ValueError, IndexError):
+    except ValueError:
         return cs.default_settings()
     settings = cs.try_load_settings(source)
     return settings if settings is not None else cs.default_settings()
@@ -503,7 +503,7 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
     """
     try:
         source = _source_path(_source_idx(get))
-    except (ValueError, IndexError):
+    except ValueError:
         return {}
     settings = cs.try_load_settings(source)
     return (settings or {}).get("rig") or {}
@@ -609,7 +609,7 @@ def get_calibration_settings():
     """
     try:
         source = _source_path(_source_idx(request.args.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     existing = cs.read_stored_settings(source)
     if existing is not None:
@@ -660,7 +660,7 @@ def reset_calibration_settings():
     data = request.get_json(force=True) or {}
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     path = cs.settings_path(source)
     try:
@@ -731,7 +731,7 @@ def save_calibration_settings():
         return jsonify({"error": "settings must be a mapping"}), 400
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     on_disk_error = _source_on_disk_error(source)
     if on_disk_error is not None:
@@ -1237,7 +1237,7 @@ def validate():
     except FileNotFoundError as exc:
         # The only FileNotFoundError reaching here is the missing settings
         # sidecar (validate_images_generic returns read failures in its result
-        # dict, and get_calibration_source raises ValueError/IndexError). That
+        # dict, and get_calibration_source raises CalibrationSourceError). That
         # is the expected first-visit state of every pre-sidecar source, not a
         # fault — the message is already actionable, so no traceback.
         logger.warning("calibration validate: %s", exc)
@@ -1708,7 +1708,7 @@ def restore_detections():
 
     try:
         source = _source_path(source_idx)
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         logger.warning("calibration restore_detections: %s", exc)
         return jsonify({"exists": False}), 200
 
@@ -2697,7 +2697,7 @@ def load_model():
     _request_method(request.args.get)
     try:
         _source_path(_source_idx(request.args.get))
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"exists": False}), 200
     board = _request_board(request.args.get)[0]
     source = _source_path(_source_idx(request.args.get))
@@ -2880,7 +2880,7 @@ def list_figures():
         fig_dir = _figures_dir(request.args.get)
     except StereoFlagRefused as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"exists": False, "figures": []}), 200
     figs = _list_figures(fig_dir)
     return jsonify({"exists": bool(figs), "dir": str(fig_dir), "figures": figs})
@@ -2896,7 +2896,7 @@ def get_figure():
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
     except StereoFlagRefused as exc:
         return jsonify({"error": str(exc)}), 400
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"error": "source not configured"}), 404
     path = (fig_dir / name).resolve()
     if path.parent != fig_dir or not path.is_file():
@@ -2940,7 +2940,7 @@ def _global_chain(data):
         cams.add(int(p["camera_b"]))
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         # An unset, unparsable or out-of-range source index, named as the stepped
         # generate names it: not a missing model.
         raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
@@ -3946,7 +3946,7 @@ def joint_inputs():
     board = _request_board(get)[0]
     try:
         source = _source_path(_source_idx(get))
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"coords": None, "origin_mm": None}), 200
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     return (
@@ -3983,7 +3983,7 @@ def joint_inputs_save():
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields
         )
-    except (ValueError, IndexError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
 
@@ -4619,7 +4619,7 @@ def self_cal_result():
         )
     except FileNotFoundError:
         return jsonify({"exists": False, "has_self_calibration": False}), 200
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         # A refused record (made by an older PIVTOOLs, a stale contract) or a bad
         # source index: say why, never pass it off as "no model". ``success: false``
         # is what the GUI reads to show ``error``.
@@ -4666,7 +4666,7 @@ def self_cal_run():
         )
         # Images load in the record's order: c2sc.run correlates imgs1 against model1.
         cam1, cam2 = rec.record_pair(record, (req1, req2))
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return (
             jsonify(
                 {
@@ -4807,7 +4807,7 @@ def self_cal_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         _, _, _, _, _, figdir = _stereo_locators(request.args.get)
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"error": "source not configured"}), 404
     figdir_r = Path(figdir).resolve()
     path = (figdir_r / name).resolve()

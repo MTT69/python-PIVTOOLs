@@ -23,6 +23,7 @@ from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.config_schema import Issue
 
 ROUTES = ("/calibration/global/compute", "/calibration/global/save")
@@ -118,7 +119,9 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
 @pytest.mark.parametrize(
     "error",
     [
-        IndexError("calibration_sources index 4 out of range (have 1 sources)"),
+        CalibrationSourceError(
+            CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=4, count=1)
+        ),
         ValueError("invalid literal for int() with base 10: 'x'"),
     ],
 )
