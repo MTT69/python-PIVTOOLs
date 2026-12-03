@@ -234,3 +234,17 @@ def test_bad_lz4_entry_is_refused(tmp_path, clean_set_cache, stored):
         read_set_frame(set_file, entry_no=1, frame_idx=0)
     _assert_names_the_entry(str(exc.value), "LZ4")
     assert "does not decompress to the 16 bytes" in str(exc.value)
+
+
+@pytest.mark.parametrize("entry_no", [0, 3], ids=["before-the-first", "past-the-last"])
+def test_an_entry_outside_the_stream_is_refused_as_a_value_error(
+    tmp_path, clean_set_cache, entry_no
+):
+    """An entry number the stream does not hold is the reader's documented
+    ValueError, naming the entry and how many the stream holds, so a caller that
+    turns an unreadable frame into a refused view sees it as one."""
+    set_file = build_set(tmp_path, "raw-16-bit", [[_PAYLOAD, _PAYLOAD]], _W, _H)
+    with pytest.raises(ValueError) as exc:
+        read_set_frame(set_file, entry_no=entry_no, frame_idx=0)
+    assert f"entry_no {entry_no}" in str(exc.value)
+    assert "holds entries 1..2" in str(exc.value)

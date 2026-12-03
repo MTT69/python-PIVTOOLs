@@ -140,9 +140,16 @@ def test_the_record_round_trips(tmp_path):
     np.testing.assert_allclose(reloaded.T_stereo, rec.T_stereo, atol=1e-9)
     np.testing.assert_allclose(reloaded.model2.K, rec.model2.K, rtol=1e-9)
     assert reloaded.board_meta["stereo_config"] == "transmission"
-    assert float(reloaded.board_meta["board_thickness_mm"]) == float(
+    geometry = reloaded.board_meta["geometry"]
+    assert float(geometry["board_thickness_mm"]) == float(
         S.board()["plate"]["thickness_mm"]
     )
+    assert float(geometry["dot_spacing_mm"]) == float(S.board()["pitch_mm"])
+    front = S.board()["sides"]["front"]["levels"]
+    assert float(geometry["level_offset_mm"]) == (
+        front[1]["offset_mm"][0] - front[0]["offset_mm"][0]
+    )
+    assert "spacing_mm" not in geometry
 
 
 def _figure(rec, R_gt, T_gt, path) -> None:

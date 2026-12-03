@@ -939,6 +939,45 @@ def test_a_seed_from_a_stepped_mono_record_saves(tmp_path):
     assert cs.planar_model_type(cs.load_settings(src)) == "polynomial3d"
 
 
+def test_a_custom_stepped_board_is_seeded_back_from_its_newest_record(tmp_path):
+    """A custom stepped board whose second level is not offset by half the pitch comes
+    back whole from the geometry its record stamps: pitch, dot diameter, step, level
+    offset and thickness."""
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardParams,
+        detector_board,
+    )
+    from pivtools_gui.calibration.pipeline import build_scale_factor_record
+    from pivtools_gui.calibration.settings_seed import seed_settings
+
+    block = {
+        "kind": "custom_dot",
+        "pitch_mm": 10.0,
+        "dot_diameter_mm": 2.5,
+        "stepped": True,
+        "step_mm": 2.0,
+        "level_offset_mm": 3.0,  # not pitch / 2
+        "thickness_mm": 12.0,
+    }
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+    )
+    record.board_meta = {
+        "geometry": REC.geometry_meta(
+            "stepped",
+            DotBoardParams(detector_board(block)),
+            model_type="pinhole",
+        )
+    }
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "stepped"))
+    seeded = seed_settings(src)
+    assert seeded["board"] == block
+    cs.save_settings(src, seeded)
+    assert detector_board(cs.load_settings(src)["board"]) == detector_board(block)
+
+
 # ---------------------------------------------------------------------------
 # The schema's name lists are the readers' name lists
 # ---------------------------------------------------------------------------

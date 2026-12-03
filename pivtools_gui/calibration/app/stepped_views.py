@@ -488,13 +488,65 @@ _NO_SAVED_DETECTIONS = (
     "no saved detections for this camera set — run detect_sequence first"
 )
 
+# The status of the _entry_from_sidecar refusal for saved detections the current
+# settings did not make: restore reports it as a stale sequence, generate as a conflict.
+_STALE_STATUS = 409
+_STALE_NUMBERING = (
+    "the saved detections were read with a different first-frame numbering "
+    "(image.zero_based_indexing), so their frame numbers now name other files. "
+    "Detect again."
+)
+_STALE_BOARD = (
+    "the saved detections were made with a different board (or by an older "
+    "PIVTOOLs detector). Detect again."
+)
+
+
+def _stale_reason(
+    saved_key: str,
+    cameras,
+    frame_indices,
+    datum_frame_idx,
+    image_format,
+    image_type,
+    params,
+    *,
+    zero_based: bool,
+) -> Optional[str]:
+    """Why saved detections are not the current settings' detections, or None if they are.
+
+    ``saved_key`` is the sidecar's det_key. The current key is built from the saved
+    sequence (frames, datum, format, type) with the current board drawing and 0/1
+    numbering, so a mismatch is the board, the numbering or the detector version. The
+    numbering is named when flipping it alone reproduces the saved key.
+    """
+
+    def _key(zb: bool) -> str:
+        return _stepped_det_key(
+            cameras,
+            frame_indices,
+            datum_frame_idx,
+            image_format,
+            image_type,
+            params,
+            zero_based=zb,
+        )
+
+    if saved_key == _key(zero_based):
+        return None
+    if saved_key == _key(not zero_based):
+        return _STALE_NUMBERING
+    return _STALE_BOARD
+
 
 def _entry_from_sidecar(data: dict, cameras: List[int]):
     """Rebuild a sequence ``entry`` from a model dir's sidecar (no live sequence).
 
     Returns ``(entry, model_dir, side, None)`` or ``(None, None, None, error)``.
     Images are left ``None`` (the sidecar stores no pixels); call ``_reread_images``
-    when figures are needed.
+    when figures are needed. Saved detections the current board drawing or 0/1 frame
+    numbering did not make (their det_key differs) are refused with
+    :data:`_STALE_STATUS` and the reason, so no route fits or shows them.
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
@@ -553,12 +605,25 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
                 410,
             ),
         )
+    settings = _settings(data)
     try:
-        params = c2._board_params(_settings(data), "stepped")
+        params = c2._board_params(settings, "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return None, None, None, (jsonify({"error": str(exc)}), 400)
+    stale = _stale_reason(
+        side.det_key,
+        cameras,
+        frame_indices,
+        datum_frame_idx,
+        seq.get("image_format"),
+        seq.get("image_type"),
+        params,
+        zero_based=bool(settings["image"]["zero_based_indexing"]),
+    )
+    if stale is not None:
+        return None, None, None, (jsonify({"error": stale}), _STALE_STATUS)
     dets = {int(c): list(v) for c, v in side.detections.items()}
     for c in cameras:
         n_saved = len(dets.get(int(c), []))
@@ -1142,33 +1207,17 @@ def restore_sequence():
         cameras = [int(request.args.get("camera", 1))]
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
-        # Nothing saved yet is the normal first-use state: a plain exists:false. Every
-        # other refusal (source not configured, a damaged sequence descriptor, a datum
-        # outside the saved window) is a real error, returned with its status and message.
-        if err[0].get_json()["error"] == _NO_SAVED_DETECTIONS:
+        # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
+        # detections the current settings did not make are a stale sequence, with its
+        # reason. Every other refusal (source not configured, a damaged sequence
+        # descriptor, a datum outside the saved window) is a real error, returned with
+        # its status and message.
+        message = err[0].get_json()["error"]
+        if message == _NO_SAVED_DETECTIONS:
             return jsonify({"exists": False})
+        if err[1] == _STALE_STATUS:
+            return jsonify({"exists": False, "stale_reason": message})
         return err
-    # The saved det_key carries the 0/1 numbering the frames were read with; under the
-    # current numbering the same frame indices are different files.
-    expected_key = _stepped_det_key(
-        entry["cameras"],
-        entry["frame_indices"],
-        entry["datum_frame_idx"],
-        entry["image_format"],
-        entry["image_type"],
-        entry["params"],
-        zero_based=bool(_settings(request.args)["image"]["zero_based_indexing"]),
-    )
-    if side.det_key != expected_key:
-        return jsonify(
-            {
-                "exists": False,
-                "stale_reason": (
-                    "saved detections were made with different settings (first-frame "
-                    "numbering or board geometry) -- re-run Detect sequence"
-                ),
-            }
-        )
     sequence_id = uuid.uuid4().hex
     with _sequence_lock:
         _sequence_cache[sequence_id] = entry

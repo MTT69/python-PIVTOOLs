@@ -314,7 +314,8 @@ def test_an_image_with_no_board_in_it_is_refused_by_name():
 SINGLE_THREAD_BUDGET_S = 5.0
 SIZE_25MP = (5800, 4350)
 # The budget is judged on the median of three timed runs: one run slowed by other load on a shared machine does not
-# fail the test, a detector that is slow on most runs does.
+# fail the test, a detector that is slow on most runs does. Under two or more xdist workers the load is the suite
+# itself on every run, so the ``timing`` marker skips the test there (see conftest.py).
 TIMED_RUNS = 3
 WARM_UP_CROP = (
     slice(0, 1200),
@@ -337,6 +338,7 @@ def _one_thread():
 
 
 @pytest.mark.slow
+@pytest.mark.timing
 @pytest.mark.parametrize(
     ("name", "bright"),
     [
