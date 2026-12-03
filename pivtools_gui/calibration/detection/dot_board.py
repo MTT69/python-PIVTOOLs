@@ -64,13 +64,18 @@ def detector_board(block: Dict[str, Any]) -> Dict[str, Any]:
 
     A preset block gives its copied preset file, unchanged. A custom dot block gives a
     drawing in the same shape: ``kind`` flat or stepped, ``pitch_mm``, ``step_mm``,
-    ``mark.diameter_mm`` (None when not typed), and one front side whose levels have no
-    size and no fiducials. The second level of a stepped board is offset by
-    ``level_offset_mm`` along both axes, half the pitch when unset.
+    ``mark.diameter_mm``, and one front side whose levels have no size and no
+    fiducials. The second level of a stepped board is offset by ``level_offset_mm``
+    along both axes.
+
+    Every dimension the drawing holds is the user's, never a guess: the dot diameter
+    (the stepped detector reads its ratio to the pitch to tell a steep view's two
+    levels seen as one lattice) and, stepped, the step and the level offset.
 
     Raises:
         ValueError: The block is not a dot board, or a custom board leaves its pitch
-            (or, stepped, its step) unset.
+            or dot diameter (or, stepped, its step or level offset) unset, named by
+            its settings key.
     """
     kind = block["kind"]
     if kind == PRESET_BOARD_KIND:
@@ -78,8 +83,8 @@ def detector_board(block: Dict[str, Any]) -> Dict[str, Any]:
     if kind != CUSTOM_DOT_BOARD_KIND:
         raise ValueError(f"a {kind!r} board is not a dot board")
     pitch = float(_require(block, "pitch_mm"))
+    diameter = float(_require(block, "dot_diameter_mm"))
     stepped = bool(block["stepped"])
-    diameter = block.get("dot_diameter_mm")
     levels = [_custom_level(CUSTOM_FIRST_LATTICE, 0.0)]
     drawing: Dict[str, Any] = {
         "kind": "stepped" if stepped else "flat",
@@ -87,19 +92,15 @@ def detector_board(block: Dict[str, Any]) -> Dict[str, Any]:
         "step_mm": 0.0,
         "mark": {
             "form": "dot",
-            "diameter_mm": None if diameter is None else float(diameter),
+            "diameter_mm": diameter,
             "polarity": None,
         },
         "sides": {CUSTOM_SIDE: {"levels": levels}},
     }
     if stepped:
         drawing["step_mm"] = float(_require(block, "step_mm"))
-        offset = block.get("level_offset_mm")
-        levels.append(
-            _custom_level(
-                CUSTOM_SECOND_LATTICE, pitch / 2.0 if offset is None else float(offset)
-            )
-        )
+        offset = float(_require(block, "level_offset_mm"))
+        levels.append(_custom_level(CUSTOM_SECOND_LATTICE, offset))
     if block.get("thickness_mm") is not None:
         drawing["plate"] = {"thickness_mm": float(block["thickness_mm"])}
     return drawing

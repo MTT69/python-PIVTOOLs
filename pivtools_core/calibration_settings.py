@@ -314,7 +314,7 @@ _BOARD_TEMPLATES: Dict[str, Dict[str, Any]] = {
         "dot_diameter_mm": None,
         "stepped": False,
         "step_mm": None,
-        "level_offset_mm": None,  # None => half the pitch
+        "level_offset_mm": None,  # stepped only, required: no half-pitch guess
         "thickness_mm": None,
     },
     CHARUCO_BOARD_KIND: {
