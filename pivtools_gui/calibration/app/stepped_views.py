@@ -379,25 +379,34 @@ def _summarize_sequence(entry: dict):
     return poses, datum_detection
 
 
-def _n_fit_views(entry: dict) -> Dict[str, int]:
-    """Per camera, the poses a generate from this sequence fits (``n_fit_poses``): the
-    entry's detections already carry the saved clicks."""
-    return {str(c): n_fit_poses(entry["detections"][c]) for c in entry["cameras"]}
+def _n_fit_views(
+    entry: dict, clicks: Mapping[int, Mapping[int, dict]]
+) -> Dict[str, int]:
+    """Per camera, the poses a generate from this sequence fits, given the saved click
+    records ``clicks`` (camera -> frame -> record): :func:`_n_fit_saved_poses`. A
+    detect's entry carries the poses its records labelled; a restored one carries the
+    poses as stored, which a save leaves as detected."""
+    frames = [int(f) for f in entry["frame_indices"]]
+    return {
+        str(c): _n_fit_saved_poses(entry["detections"][c], clicks.get(c, {}), frames)
+        for c in entry["cameras"]
+    }
 
 
 def _n_fit_saved_poses(
-    detections: Sequence[DetectionResult],
+    detections: Sequence[Optional[DetectionResult]],
     records: Mapping[int, dict],
     frames: Sequence[int],
 ) -> int:
     """The poses a generate fits from one camera's stored detections and click records
     (``detections[n]`` is the pose of ``frames[n]``): the ok ones (``n_fit_poses``), and
     each that needs clicks and has a saved record, which labelled it when it was saved
-    and labels it again in the generate. The sidecar keeps such a pose as detected."""
+    and labels it again in the generate. The sidecar keeps such a pose as detected. A
+    pose whose image could not be read (None) fits in neither way."""
     return n_fit_poses(detections) + sum(
         1
         for frame, det in zip(frames, detections, strict=True)
-        if det.status == NEEDS_CLICKS and frame in records
+        if det is not None and det.status == NEEDS_CLICKS and frame in records
     )
 
 
@@ -996,7 +1005,7 @@ def detect_sequence():
                 datum_frame_idx=datum_frame_idx,
                 poses=poses,
                 datum_detection=datum_detection,
-                n_fit_views=_n_fit_views(cache_entry),
+                n_fit_views=_n_fit_views(cache_entry, saved_clicks),
                 image_size={str(c): list(image_size.get(c, (0, 0))) for c in cameras},
                 per_frame_status=per_frame_status,
                 detection_stamp=detection_stamp,
@@ -1332,7 +1341,7 @@ def restore_sequence():
             "datum_frame_idx": int(entry["datum_frame_idx"]),
             "poses": poses,
             "datum_detection": datum_detection,
-            "n_fit_views": _n_fit_views(entry),
+            "n_fit_views": _n_fit_views(entry, side.clicks),
             "clicks": _clicks_payload(side),
             # Echoed by inputs/save to prove the clicks belong to this detection set;
             # null for a sidecar written before stamping (inputs/save then refuses).

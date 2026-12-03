@@ -1027,6 +1027,12 @@ def test_a_click_save_answers_the_poses_a_generate_would_fit(client, scene):
     assert done["n_fit_views"] == {"1": n - 1, "2": n - 1}
     saved = _save_clicks(client, scene, done["detection_stamp"]).get_json()
     assert saved["n_fit_views"] == {"1": n, "2": n}, saved
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+    ).get_json()
+    assert restored["n_fit_views"] == saved["n_fit_views"], restored
     cleared = _inputs_save(
         client, saved["detection_stamp"], {1: {1: None}}, camera_pair="1,2"
     ).get_json()
