@@ -923,6 +923,8 @@ def _world_frame_payload(wf) -> dict:
         "origin": lst(wf.origin_px),
         "x_axis": lst(wf.x_axis_px),
         "y_axis": lst(wf.y_axis_px),
+        # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
+        "arrows_note": str(wf.arrows_note),
         "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
     }
 

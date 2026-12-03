@@ -153,7 +153,9 @@ class WorldFrame:
     image-up) or ``scale_factor``. ``origin_px`` / ``x_axis_px`` / ``y_axis_px`` are, on
     camera 1's datum view, the origin and one point along each of +X and +Y: the clicked
     dots in ``clicks`` mode, otherwise the frame's origin and one pitch along each axis
-    mapped into the image (for drawing the frame's arrows).
+    mapped into the image (for drawing the frame's arrows). They are for drawing only:
+    when the datum view cannot map them (too few points on the origin's plane, or points
+    in line) they are None and ``arrows_note`` says why; ``arrows_note`` is "" otherwise.
     """
 
     mode: str
@@ -166,6 +168,7 @@ class WorldFrame:
     origin_px: Optional[np.ndarray] = None
     x_axis_px: Optional[np.ndarray] = None
     y_axis_px: Optional[np.ndarray] = None
+    arrows_note: str = ""
     # Per-camera (X, Y) mm placement into the SHARED multi-camera rig frame, computed
     # post-fit by the global-coordinate chain (datum + overlap pairs) and added to
     # every calibrated coordinate at apply time. None / absent == (0, 0) == this camera
@@ -282,6 +285,7 @@ def _world_frame_to_dict(wf: WorldFrame) -> Dict[str, Any]:
         "origin_px": _empty_if_none(wf.origin_px),
         "x_axis_px": _empty_if_none(wf.x_axis_px),
         "y_axis_px": _empty_if_none(wf.y_axis_px),
+        "arrows_note": str(wf.arrows_note),
         "rotation": np.asarray(wf.rotation, dtype=np.float64),
         "origin_board_mm": np.asarray(wf.origin_board_mm, dtype=np.float64),
         "origin_mm": np.asarray(wf.origin_mm, dtype=np.float64),
@@ -300,11 +304,16 @@ def _world_frame_from(obj, path: Path) -> WorldFrame:
     def req(name):
         return _require_attr(obj, name, path, "world_frame")
 
+    def text(v) -> str:
+        # loadmat reads an empty string back as an empty char array.
+        return "" if np.asarray(v).size == 0 else str(_scalar(v))
+
     return WorldFrame(
         mode=str(_scalar(req("mode"))),
         origin_px=arr_or_none(req("origin_px")),
         x_axis_px=arr_or_none(req("x_axis_px")),
         y_axis_px=arr_or_none(req("y_axis_px")),
+        arrows_note=text(req("arrows_note")),
         rotation=np.asarray(req("rotation"), dtype=np.float64),
         origin_board_mm=np.asarray(req("origin_board_mm"), dtype=np.float64),
         origin_mm=np.asarray(req("origin_mm"), dtype=np.float64),

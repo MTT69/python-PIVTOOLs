@@ -35,6 +35,7 @@ WORLD_FRAME_FIELDS: Tuple[str, ...] = (
     "origin_px",
     "x_axis_px",
     "y_axis_px",
+    "arrows_note",
     "rotation",
     "origin_board_mm",
     "origin_mm",

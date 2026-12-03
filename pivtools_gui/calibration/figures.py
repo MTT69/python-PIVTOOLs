@@ -309,7 +309,9 @@ def write_world_frame_figure(
 
     The arrows are the frame's own on camera 1 (the clicked pixels in ``clicks`` mode,
     otherwise the image of the origin and of one pitch along +X and +Y); ``arrows_px``
-    ((3, 2): origin, +X, +Y pixels) draws them on another camera's view instead.
+    ((3, 2): origin, +X, +Y pixels) draws them on another camera's view instead. A frame
+    whose arrows could not be mapped (``wf.arrows_note``) is drawn without them, and the
+    title says why.
     """
     try:
         gray = _to_uint8_gray(image)
@@ -384,15 +386,18 @@ def write_world_frame_figure(
                 fontweight="bold",
             )
 
-        if arrows_px is None:
+        if arrows_px is None and wf.origin_px is not None:
             arrows_px = (wf.origin_px, wf.x_axis_px, wf.y_axis_px)
-        o_px, x_px, y_px = (np.asarray(a, np.float64).reshape(2) for a in arrows_px)
-        arrows(o_px, x_px, y_px)
+        if arrows_px is not None:
+            o_px, x_px, y_px = (np.asarray(a, np.float64).reshape(2) for a in arrows_px)
+            arrows(o_px, x_px, y_px)
         om = np.asarray(wf.origin_mm, np.float64).reshape(2)
         sub = (
             f"{wf.mode} frame, origin at ({om[0]:g}, {om[1]:g}) mm, "
             f"spacing={float(spacing):g} mm, +Z toward camera 1"
         )
+        if arrows_px is None:
+            sub += f"\nframe arrows not drawn: {wf.arrows_note}"
 
         ax.set_title(f"{title or 'World frame'}\n{sub}", fontsize=11)
         ax.set_xticks([])
