@@ -92,7 +92,9 @@ from pivtools_gui.calibration.global_grid import (
 )
 from pivtools_gui.calibration.inputs_store import (
     joint_det_key,
+    joint_origin_mm,
     save_inputs,
+    save_joint_inputs,
     save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
@@ -3461,7 +3463,8 @@ def _joint_setup(get: Callable[[str], Any]):
     """Resolve the shared joint inputs from a request.
 
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
-    params, spacing, datum_camera, datum_view). Raises ValueError for the caller to surface.
+    params, spacing, datum_camera, datum_view, origin_mm). ``origin_mm`` is the stored
+    record's (``inputs_store.joint_origin_mm``). Raises ValueError for the caller to surface.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
@@ -3471,12 +3474,12 @@ def _joint_setup(get: Callable[[str], Any]):
     source = _source_path(source_idx)
     settings = _settings_idx(source_idx)
     image_settings = settings.get("image") or {}
-    # The clicked coords (datum + anchors + camera_extends + cameras) live in the sidecar
-    # inputs.mat, not config. Same dict shape as the old global_grid block, so the gg.get(...)
-    # reads below and _joint_spec / _joint_origin_mm are unchanged. A request override (the live
-    # wizard) still wins in _joint_spec.
+    # The clicked coords (datum + anchors + camera_extends + cameras) and the typed origin live
+    # in the sidecar inputs.mat, not config. A request override of the coords (the live wizard)
+    # still wins in _joint_spec; the origin is always the stored one.
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     gg = dict(side.coords) if (side and side.coords) else {}
+    origin_mm = joint_origin_mm(side)
     cameras = (
         _joint_int_list(get("cameras"))
         or _joint_int_list(gg.get("cameras"))
@@ -3527,6 +3530,7 @@ def _joint_setup(get: Callable[[str], Any]):
         spacing,
         datum_camera,
         datum_view,
+        origin_mm,
     )
 
 
@@ -3701,54 +3705,58 @@ def _joint_spec(get, gg, board):
         raise ValueError(str(exc)) from exc
 
 
-def _joint_origin_mm(board, gg) -> tuple:
-    if board == "dotboard":
-        om = (gg.get("datum_clicks", {}) or {}).get("origin_mm", [0.0, 0.0])
-        return (float(om[0]), float(om[1]))
-    return (0.0, 0.0)
-
-
 @calibration_bp.route("/calibration/joint/inputs", methods=["GET"])
 def joint_inputs():
-    """The saved joint clicked-coords block (datum + anchors + camera_extends), or null.
+    """The saved joint clicked-coords block (datum + anchors + camera_extends) and the typed
+    ``origin_mm`` (the world X, Y mm of the origin for a datum without clicks), each null
+    when not saved.
 
-    The Set-Global-Coordinates wizard restores its state from this — it replaces reading the
-    old ``config.calibration.global_grid`` block.
+    The Set-Global-Coordinates wizard restores its state from this.
     """
     get = request.args.get
     board = _request_board(get)[0]
     try:
         source = _source_path(_source_idx(get))
     except (ValueError, IndexError):
-        return jsonify({"coords": None}), 200
+        return jsonify({"coords": None, "origin_mm": None}), 200
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
-    return jsonify({"coords": (side.coords if side else None)}), 200
+    return (
+        jsonify(
+            {
+                "coords": side.coords if side else None,
+                "origin_mm": side.origin_mm if side else None,
+            }
+        ),
+        200,
+    )
 
 
 @calibration_bp.route("/calibration/joint/inputs/save", methods=["POST"])
 def joint_inputs_save():
-    """Persist the joint clicked-coords block into the sidecar ``inputs.mat``.
+    """Persist the joint clicked-coords block (``global_grid``), the typed ``origin_mm``
+    ([X, Y] mm, or null to clear it), or both, into the sidecar ``inputs.mat``.
 
-    Merges, so the detections already stored by ``_joint_detect`` are untouched. Replaces the
-    old ``config.calibration.global_grid`` write.
+    A field the request does not name keeps its stored value, and the detections already
+    stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
+    refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    Answers the stored ``origin_mm``.
     """
     data = request.get_json() or {}
     get = data.get
-    board = _request_board(get)[0]
-    coords = get("global_grid")
-    if coords is None:
-        return jsonify({"success": False, "error": "missing 'global_grid' block"}), 200
+    fields = {
+        name: data[key]
+        for key, name in (("global_grid", "coords"), ("origin_mm", "origin_mm"))
+        if key in data
+    }
     try:
+        board = _request_board(get)[0]
         source = _source_path(_source_idx(get))
-        save_inputs(
-            rec.joint_model_dir_for_source(source, board),
-            path_type="joint",
-            board_type=board,
-            coords=coords,
+        written = save_joint_inputs(
+            rec.joint_model_dir_for_source(source, board), board_type=board, **fields
         )
     except (ValueError, IndexError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
-    return jsonify({"success": True}), 200
+    return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
 
 
 @calibration_bp.route("/calibration/joint/resolve_grid", methods=["POST"])
@@ -3777,6 +3785,7 @@ def joint_resolve_grid():
             spacing,
             datum_camera,
             datum_view,
+            origin_mm,
         ) = _joint_setup(get)
         detections, _, persist_skipped = _joint_detect(
             board,
@@ -3814,7 +3823,7 @@ def joint_resolve_grid():
         # views and reports a per-view reason for the rest, so the overlay fills in as the user
         # clicks instead of blanking on the first unresolved view. ChArUco resolves every view.
         resolved, unresolved, _ = resolve_global_grid_partial(
-            detections, spec, params, _joint_origin_mm(board, gg)
+            detections, spec, params, origin_mm
         )
     except ValueError as exc:
         errors.append(
@@ -3849,7 +3858,7 @@ def joint_resolve_grid():
                     []
                     if gi is not None
                     else first_view_orientation_candidates(
-                        detections, spec, params, cam, v, _joint_origin_mm(board, gg)
+                        detections, spec, params, cam, v, origin_mm
                     )
                 )
                 if not errors
@@ -3961,6 +3970,7 @@ def joint_generate():
             spacing,
             datum_camera,
             datum_view,
+            origin_mm,
         ) = _joint_setup(get)
         model_type = get("model_type") or cs.planar_model_type(_settings_for(get))
         if model_type not in PLANAR_MODEL_TYPES:
@@ -3970,7 +3980,6 @@ def joint_generate():
             )
         board_release = get("board_release") or gg.get("board_release", "full3d")
         spec = _joint_spec(get, gg, board)
-        origin_mm = _joint_origin_mm(board, gg)
         gen_dt = _generate_dt(get, source)
         if board == "charuco":
             # The dotboard wizard persists its datum through the click flow; ChArUco has no

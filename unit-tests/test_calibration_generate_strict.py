@@ -23,6 +23,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   clicks), or both by clicks, is refused before any solve, from fresh or stored
   detections.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
+- The joint origin: ``joint/inputs/save`` stores a typed ``origin_mm`` alone or with the
+  coords (absent keeps it, null clears it), refuses it beside the datum's clicks either
+  way round, and ``joint/inputs`` returns it; the overlay and the solve read it.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
@@ -1005,6 +1008,140 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 
     assert model["exists"] is False
     assert "excluded_views" in model["error"]
+
+
+# ---------------------------------------------------------------------------
+# The joint origin: typed once, stored in the joint sidecar, read by every solve
+# ---------------------------------------------------------------------------
+
+TYPED_ORIGIN = [12.5, -3.0]
+# The joint wizard's coords with the datum's world-frame clicks (pixels + their origin_mm).
+JOINT_DATUM_COORDS = {
+    "cameras": [1],
+    "datum_camera": 1,
+    "datum_view": 0,
+    "datum_clicks": {
+        "origin": [100.0, 400.0],
+        "x_axis": [140.0, 400.0],
+        "y_axis": [100.0, 360.0],
+        "origin_mm": [0.0, 0.0],
+    },
+    "anchors": [],
+}
+
+
+def _joint_save(client, **body):
+    payload = {"method": "planar", "source_path_idx": 0, **body}
+    return client.post("/calibration/joint/inputs/save", json=payload).get_json()
+
+
+def _joint_inputs(client) -> dict:
+    return client.get(
+        "/calibration/joint/inputs",
+        query_string={"source_path_idx": 0, "method": "planar"},
+    ).get_json()
+
+
+def _dot_board_joint(tmp_path, monkeypatch):
+    """The joint inputs routes on a dot-board source (no detection is run)."""
+    _joint_env(tmp_path, monkeypatch)
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": dot_board(pitch_mm=SPACING_MM),
+        },
+    )
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+    return app.test_client()
+
+
+def test_a_joint_origin_saved_alone_is_stored_kept_by_a_coords_save_and_cleared_by_null(
+    tmp_path, monkeypatch
+):
+    client, _body = _joint_route(tmp_path, monkeypatch)
+
+    assert _joint_save(client, origin_mm=TYPED_ORIGIN) == {
+        "success": True,
+        "origin_mm": TYPED_ORIGIN,
+    }
+    assert _joint_inputs(client) == {"coords": None, "origin_mm": TYPED_ORIGIN}
+
+    coords = {"cameras": [1, 2, 3], "datum_camera": 1, "datum_view": 0}
+    assert _joint_save(client, global_grid=coords)["origin_mm"] == TYPED_ORIGIN
+    assert _joint_inputs(client) == {"coords": coords, "origin_mm": TYPED_ORIGIN}
+
+    assert _joint_save(client, origin_mm=None) == {"success": True, "origin_mm": None}
+    assert _joint_inputs(client) == {"coords": coords, "origin_mm": None}
+
+
+def test_joint_inputs_of_a_source_with_nothing_saved_are_null(tmp_path, monkeypatch):
+    client, _body = _joint_route(tmp_path, monkeypatch)
+    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
+
+
+@pytest.mark.parametrize(
+    "body, message",
+    [
+        ({}, "the request names neither global_grid nor origin_mm to save"),
+        ({"origin_mm": [1.0]}, "origin_mm must be two finite numbers"),
+        ({"global_grid": None}, "global_grid must be an object"),
+    ],
+    ids=["nothing", "malformed-origin", "null-coords"],
+)
+def test_a_joint_inputs_save_naming_nothing_or_a_malformed_value_is_refused(
+    tmp_path, monkeypatch, body, message
+):
+    client, _body = _joint_route(tmp_path, monkeypatch)
+    out = _joint_save(client, **body)
+    assert out["success"] is False and message in out["error"], out
+    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
+
+
+def test_a_typed_joint_origin_beside_the_datum_clicks_is_refused_either_way(
+    tmp_path, monkeypatch
+):
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_DATUM_COORDS)["success"]
+
+    refused = _joint_save(client, origin_mm=TYPED_ORIGIN)
+
+    assert refused == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
+    assert _joint_inputs(client)["origin_mm"] is None
+
+    cleared = {**JOINT_DATUM_COORDS, "datum_clicks": None}
+    assert _joint_save(client, global_grid=cleared, origin_mm=TYPED_ORIGIN)["success"]
+    again = _joint_save(client, global_grid=JOINT_DATUM_COORDS)
+    assert again == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
+    assert _joint_inputs(client) == {"coords": cleared, "origin_mm": TYPED_ORIGIN}
+
+
+def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatch):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    assert _joint_save(client, origin_mm=TYPED_ORIGIN)["success"]
+    seen: list = []
+    partial = V.resolve_global_grid_partial
+
+    def _resolve(detections, spec, params, origin_mm):
+        seen.append(("overlay", origin_mm))
+        return partial(detections, spec, params, origin_mm)
+
+    def _solve(*args, **kwargs):
+        seen.append(("solve", kwargs["origin_mm"]))
+        raise RuntimeError("stop after the origin")
+
+    monkeypatch.setattr(V, "resolve_global_grid_partial", _resolve)
+    monkeypatch.setattr(V, "run_joint_from_spec", _solve)
+
+    assert client.post("/calibration/joint/resolve_grid", json=body).get_json()[
+        "success"
+    ]
+    job = client.post("/calibration/joint/generate", json=body).get_json()
+    status = _wait_joint(client, job["job_id"])
+
+    assert status["status"] == "failed" and "stop after the origin" in status["error"]
+    assert seen == [("overlay", tuple(TYPED_ORIGIN)), ("solve", tuple(TYPED_ORIGIN))]
 
 
 # ---------------------------------------------------------------------------
