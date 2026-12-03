@@ -339,6 +339,7 @@ def _stub_units(monkeypatch, tmp_path, cams=(1,)):
 
 
 def _post(client, **body):
+    body.setdefault("source_path_idx", 0)
     body.setdefault("method", "scale_factor")
     body.setdefault("interpolator", "linear")
     return client.post("/calibration/apply", json=body)
@@ -745,7 +746,7 @@ def test_stereo_summary_angle_is_the_optical_axis_angle(route, tmp_path):
     REC.save_stereo(record, REC.stereo_model_dir_for_source(tmp_path, 1, 2, "dotboard"))
     cs.save_settings(tmp_path, {"board": dot_board()})
     body = route.get(
-        "/calibration/model?method=stereo&stereo=1&camera_pair=1,2"
+        "/calibration/model?source_path_idx=0&method=stereo&stereo=1&camera_pair=1,2"
     ).get_json()
     assert body["exists"] is True
     rotation_angle = np.degrees(np.arccos(np.clip((np.trace(R) - 1) / 2, -1, 1)))
@@ -756,7 +757,9 @@ def test_stereo_summary_angle_is_the_optical_axis_angle(route, tmp_path):
 def test_stereo_summary_without_camera_pair_reports_error(route, monkeypatch, tmp_path):
     cs.save_settings(tmp_path, {"board": dot_board()})
     monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
-    body = route.get("/calibration/model?method=stereo&stereo=1").get_json()
+    body = route.get(
+        "/calibration/model?source_path_idx=0&method=stereo&stereo=1"
+    ).get_json()
     assert body["exists"] is False
     assert "camera_pair is required" in body["error"]
 

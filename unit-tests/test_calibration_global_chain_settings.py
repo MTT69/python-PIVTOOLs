@@ -57,7 +57,13 @@ def _loaded_model_type(client, monkeypatch, route, method) -> dict:
 
     monkeypatch.setattr(V.rec, "load_mono", load)
     body = client.post(
-        route, json={"method": method, "datum_camera": 1, "datum_pixel": [1.0, 2.0]}
+        route,
+        json={
+            "method": method,
+            "source_path_idx": 0,
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+        },
     )
     assert "missing mono model" in body.get_json()["error"]
     return seen
@@ -73,6 +79,7 @@ def test_global_frame_without_settings_is_refused_naming_the_file(
     body = client.post(
         route,
         json={
+            "source_path_idx": 0,
             "method": "planar",
             "datum_camera": 1,
             "datum_pixel": [1.0, 2.0],
@@ -121,7 +128,12 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
     with pytest.raises(cs.CalibrationSettingsRefused) as info:
         client.post(
             ROUTES[0],
-            json={"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]},
+            json={
+                "method": "planar",
+                "source_path_idx": 0,
+                "datum_camera": 1,
+                "datum_pixel": [1.0, 2.0],
+            },
         )
     assert info.value is refusal
 
@@ -146,9 +158,35 @@ def test_a_source_the_config_does_not_name_is_reported_as_that(
 
     monkeypatch.setattr(V, "_source_path", unresolved)
     body = client.post(
-        route, json={"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]}
+        route,
+        json={
+            "method": "planar",
+            "source_path_idx": 0,
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+        },
     ).get_json()
     assert body == {"error": f"calibration source not configured ({error})"}
+
+
+@pytest.mark.parametrize("value", [True, [0], 0.5, "abc", -1, None, ""])
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_source_path_idx_that_is_not_an_index_is_refused_in_its_own_words(
+    client, route, value
+):
+    """A malformed or missing index is the request's fault, named as the field: not
+    a source the config does not name."""
+    body = client.post(
+        route,
+        json={
+            "method": "planar",
+            "source_path_idx": value,
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+        },
+    ).get_json()
+    assert body["error"].startswith("source_path_idx "), body
+    assert "not configured" not in body["error"], body
 
 
 _ABSENT = object()

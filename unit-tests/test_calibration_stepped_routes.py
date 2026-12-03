@@ -281,6 +281,7 @@ def _inputs_save(client, stamp, clicks, **where):
 
 def _generate(client, sid, stereo, **extra):
     body = {
+        "source_path_idx": 0,
         "sequence_id": sid,
         "method": "stereo" if stereo else "planar",
         "dt": 1.0,
@@ -1734,6 +1735,7 @@ def test_a_stepped_generate_on_the_stereo_method_fits_the_pair(client):
     r = client.post(
         "/calibration/stepped/generate_model",
         json={
+            "source_path_idx": 0,
             "sequence_id": sid,
             "method": "stereo",
             "camera_pair": [1, 2],
@@ -1911,8 +1913,8 @@ _NOT_A_SOURCE_INDEX = {"POST": [True, [0], 0.5, "abc", -1], "GET": [0.5, "abc", 
 def test_a_stepped_source_path_idx_that_is_not_an_index_is_refused_by_name(
     client, verb, route, value
 ):
-    """Refused naming the field, never a 500 and never read as another source
-    (``true`` as source 1, 0.5 as source 0)."""
+    """Refused in the field's own sentence, never a 500, never read as another source
+    (``true`` as source 1, 0.5 as source 0) and never as a source not configured."""
     body = {
         "method": "planar",
         "camera": 1,
@@ -1932,7 +1934,50 @@ def test_a_stepped_source_path_idx_that_is_not_an_index_is_refused_by_name(
         r = client.get(route, query_string=body)
     answer = r.get_json()
     assert r.status_code in (200, 400), answer
-    assert "source_path_idx" in answer["error"], answer
+    assert answer["error"].startswith("source_path_idx must be a whole number"), answer
+
+
+def _source_request(route: str, source_path_idx: object) -> dict:
+    body = {
+        "method": "planar",
+        "camera": 1,
+        "source_path_idx": source_path_idx,
+        "num_frames": len(FRAMES),
+        "start_frame_idx": 1,
+        "datum_frame_idx": 1,
+        "dt": 1.0,
+        "detection_stamp": "x",
+        "clicks": {"1": {"1": None}},
+    }
+    if route.endswith("generate_model"):
+        del body["clicks"]  # a generate takes no clicks of its own
+    return body
+
+
+@pytest.mark.parametrize(
+    "verb, route",
+    [
+        pytest.param(verb, route, id=route.rsplit("/", 1)[1])
+        for verb, route in _STEPPED_SOURCE_ROUTES
+        if not route.endswith("detect_sequence")
+    ],
+)
+def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
+    client, monkeypatch, tmp_path, verb, route
+):
+    """A whole number the config has no source for is a source not configured."""
+    cfg = _OneSourceConfig(tmp_path)
+    monkeypatch.setattr(sv, "get_config", lambda: cfg)
+    monkeypatch.setattr(V, "get_config", lambda: cfg)
+    body = _source_request(route, 3)
+    if verb == "POST":
+        r = client.post(route, json=body)
+    else:
+        r = client.get(route, query_string=body)
+    answer = r.get_json()
+    assert answer["error"] == (
+        "calibration source not configured (no calibration source 3)"
+    ), answer
 
 
 class _OneSourceConfig(_FakeConfig):
@@ -1948,7 +1993,7 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
     client, tmp_path, monkeypatch
 ):
     """``source_idx`` is not a request field: the stepped routes read the source as the
-    flat routes do, from ``source_path_idx``, else the config's source."""
+    flat routes do, from ``source_path_idx`` alone."""
     _detect(client, [1])
     sv._sequence_cache.clear()
     cfg = _OneSourceConfig(tmp_path)
@@ -1957,7 +2002,12 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
 
     body = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"source_idx": 3, "method": "planar", "camera": 1},
+        query_string={
+            "source_idx": 3,
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+        },
     ).get_json()
 
     assert body["exists"] and body["cameras"] == [1], body

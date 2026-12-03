@@ -155,6 +155,7 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
     resp = client.post(
         "/calibration/apply",
         json={
+            "source_path_idx": 0,
             "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
@@ -213,6 +214,7 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
     resp = client.post(
         "/calibration/apply",
         json={
+            "source_path_idx": 0,
             "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
@@ -243,7 +245,7 @@ def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
     )
     resp = client.post(
         "/calibration/apply",
-        json={"method": "stereo", "stereo": True, "dt": 1e-3},
+        json={"source_path_idx": 0, "method": "stereo", "stereo": True, "dt": 1e-3},
     ).get_json()
     assert resp == {
         "success": False,
@@ -289,6 +291,7 @@ def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypat
     resp = client.post(
         "/calibration/apply",
         json={
+            "source_path_idx": 0,
             "method": "stereo",
             "stereo": True,
             "camera_pair": [1, 2],

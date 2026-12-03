@@ -45,6 +45,7 @@ def test_stereo_apply_reports_skipped_frames(chain):
     resp = client.post(
         "/calibration/apply",
         json={
+            "source_path_idx": 0,
             "method": "stereo",
             "stereo": True,
             "camera_pair": [1, 2],
@@ -74,6 +75,7 @@ def test_stereo_apply_without_skips_reports_zero(chain):
     resp = client.post(
         "/calibration/apply",
         json={
+            "source_path_idx": 0,
             "method": "stereo",
             "stereo": True,
             "camera_pair": [1, 2],

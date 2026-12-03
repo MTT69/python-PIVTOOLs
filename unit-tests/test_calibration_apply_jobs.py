@@ -123,7 +123,12 @@ def env(tmp_path, monkeypatch):
 
 
 def _apply(client, outs):
-    body = {"method": "scale_factor", "interpolator": "linear", "outs": list(outs)}
+    body = {
+        "source_path_idx": 0,
+        "method": "scale_factor",
+        "interpolator": "linear",
+        "outs": list(outs),
+    }
     return client.post("/calibration/apply", json=body).get_json()
 
 
@@ -213,6 +218,7 @@ def test_job_records_request_dt(env):
     client, _base, run = env
     run.gate.set()
     body = {
+        "source_path_idx": 0,
         "method": "scale_factor",
         "interpolator": "linear",
         "outs": ["a"],
