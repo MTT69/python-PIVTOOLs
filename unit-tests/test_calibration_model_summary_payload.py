@@ -1,0 +1,323 @@
+"""The model summary routes answer what the record stores, never a stand-in.
+
+- A world frame's ``origin_mm`` is the record's: every record stores it.
+- A scale factor built without a calibration image names no datum view: its world frame
+  answers ``image_used: false`` with ``datum_frame`` and ``datum_camera`` null, and the
+  record stores ``use_image`` 0 and no frame. One built on an image names the frame and
+  camera the origin was picked on. A record that does not say whether an image was used
+  is refused with the regenerate sentence.
+- Every model fitted to a board carries its board geometry; a record without it is refused
+  with the regenerate sentence (the GUI no longer falls back to its panel defaults). A scale
+  factor has no board, and answers ``geometry: null``.
+"""
+
+from __future__ import annotations
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import pytest
+from flask import Flask
+from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling reuse)
+
+import pivtools_cli.calibration_cli as c2
+import pivtools_gui.calibration.app.views as V
+from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.camera_model import PolynomialModel
+from pivtools_gui.calibration.pipeline import build_scale_factor_record
+
+
+class _FakeConfig:
+    camera_count = 1
+    camera_numbers = [1, 2]
+
+    def __init__(self, base):
+        self._base = base
+        self.calibration = {}
+
+    def get_calibration_source(self, idx):
+        return self._base
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+    return app.test_client(), tmp_path
+
+
+_SCALE_FACTOR_BODY = {
+    "source_path_idx": 0,
+    "px_per_mm": 4.0,
+    "origin_px": [30.0, 40.0],
+    "x_dir": "right",
+    "y_dir": "up",
+    "dt": 0.5,
+    "no_figures": True,
+}
+
+
+def _scale_factor_model(client, camera: int) -> dict:
+    return client.get(
+        "/calibration/model",
+        query_string={"method": "scale_factor", "camera": camera, "source_path_idx": 0},
+    ).get_json()
+
+
+def _scale_factor_dir(base: Path, camera: int) -> Path:
+    return rec.mono_model_dir_for_source(base, camera, "scale_factor")
+
+
+# ---------------------------------------------------------------------------
+# Scale factor: with and without a calibration image
+# ---------------------------------------------------------------------------
+
+
+def test_an_image_less_scale_factor_names_no_datum_view(env):
+    client, base = env
+    r = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_SCALE_FACTOR_BODY, "camera": 2, "frame_idx": 3, "use_image": False},
+    )
+    assert r.get_json()["success"] is True, r.get_json()
+
+    m = _scale_factor_model(client, 2)
+
+    frame = m["world_frame"]
+    assert frame["image_used"] is False
+    assert frame["datum_frame"] is None and frame["datum_camera"] is None
+    assert m["frame_idx"] is None
+    meta = rec.load_mono(_scale_factor_dir(base, 2), "scale_factor").board_meta
+    assert int(meta["use_image"]) == 0
+    assert "frame_idx" not in meta
+
+
+def test_a_scale_factor_on_an_image_names_the_frame_its_origin_was_picked_on(
+    env, monkeypatch
+):
+    client, base = env
+    monkeypatch.setattr(
+        V, "read_calibration_image", lambda *a, **k: np.zeros((300, 400), np.uint8)
+    )
+    r = client.post(
+        "/calibration/scale_factor/generate",
+        json={**_SCALE_FACTOR_BODY, "camera": 2, "frame_idx": 3},
+    )
+    assert r.get_json()["success"] is True, r.get_json()
+
+    m = _scale_factor_model(client, 2)
+
+    frame = m["world_frame"]
+    assert frame["image_used"] is True
+    assert (frame["datum_frame"], frame["datum_camera"]) == (3, 2)
+    assert m["frame_idx"] == 3
+    meta = rec.load_mono(_scale_factor_dir(base, 2), "scale_factor").board_meta
+    assert (int(meta["use_image"]), int(meta["frame_idx"])) == (1, 3)
+
+
+def test_a_scale_factor_answers_its_origin_mm_and_no_board_geometry(env):
+    client, _base = env
+    r = client.post(
+        "/calibration/scale_factor/generate",
+        json={
+            **_SCALE_FACTOR_BODY,
+            "camera": 1,
+            "use_image": False,
+            "origin_mm": [2.5, -1.0],
+        },
+    )
+    assert r.get_json()["success"] is True, r.get_json()
+
+    m = _scale_factor_model(client, 1)
+
+    assert m["world_frame"]["origin_mm"] == [2.5, -1.0]
+    assert m["origin_mm"] == [2.5, -1.0]
+    assert m["geometry"] is None
+
+
+def test_a_scale_factor_record_that_does_not_say_whether_an_image_was_used_is_refused(
+    env,
+):
+    client, base = env
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(10.0, 20.0),
+        px_per_mm=2.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
+        frame_idx=1,
+    )
+    del record.board_meta["use_image"]
+    path = rec.save_mono(record, _scale_factor_dir(base, 1))
+
+    m = _scale_factor_model(client, 1)
+
+    assert m["exists"] is False
+    assert m["error"] == rec.DATUM_VIEW_NOT_RECORDED.format(path=path)
+
+
+def test_an_image_scale_factor_record_without_its_frame_is_refused(env):
+    client, base = env
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(10.0, 20.0),
+        px_per_mm=2.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
+        frame_idx=1,
+    )
+    del record.board_meta["frame_idx"]
+    path = rec.save_mono(record, _scale_factor_dir(base, 1))
+
+    m = _scale_factor_model(client, 1)
+
+    assert m["exists"] is False
+    assert m["error"] == rec.DATUM_VIEW_NOT_RECORDED.format(path=path)
+
+
+def _cli_args(source, **overrides):
+    base = dict(
+        source=str(source),
+        camera=1,
+        image_format="calib%05d.png",
+        frame=4,
+        px_per_mm=4.0,
+        dt=0.5,
+        origin=[30.0, 40.0],
+        origin_mm=None,
+        x_dir="right",
+        y_dir="up",
+        no_figures=True,
+        no_image=False,
+    )
+    base.update(overrides)
+    return argparse.Namespace(**base)
+
+
+def test_the_cli_image_less_scale_factor_stores_no_frame(tmp_path, monkeypatch):
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+
+    path = c2.scale_factor_command(_cli_args(tmp_path, no_image=True))
+
+    meta = rec.load_mono(path, "scale_factor").board_meta
+    assert int(meta["use_image"]) == 0
+    assert "frame_idx" not in meta
+
+
+def test_the_cli_scale_factor_on_an_image_stores_its_frame(tmp_path, monkeypatch):
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", lambda *a, **k: np.zeros((30, 40), np.uint8))
+
+    path = c2.scale_factor_command(_cli_args(tmp_path))
+
+    meta = rec.load_mono(path, "scale_factor").board_meta
+    assert (int(meta["use_image"]), int(meta["frame_idx"])) == (1, 4)
+
+
+# ---------------------------------------------------------------------------
+# Board geometry: required on every board model
+# ---------------------------------------------------------------------------
+
+
+_JOINT_META = {
+    "excluded_views": "",
+    "converged": 1,
+    "cross_camera_board_agreement_mm": 0.01,
+    "n_board_dots": 2,
+}
+
+
+def _save_joint(model_dir: Path, meta: dict) -> Path:
+    record = rec.JointRecord(
+        world_frame=rec.WorldFrame(mode="image"),
+        cameras=[1, 2],
+        board_type="charuco",
+        models={1: _pinhole(0.2), 2: _pinhole(-0.2)},
+        board={(0, 0): np.zeros(3), (1, 0): np.array([15.0, 0.0, 0.0])},
+        spacing_mm=15.0,
+        per_camera_rms={1: 0.2, 2: 0.2},
+        rms_px=0.2,
+        board_meta=dict(meta),
+        pose_diversity={"n_views": np.array([3, 3])},
+    )
+    return rec.save_joint(record, model_dir)
+
+
+def _joint_model(client, model_type: str) -> dict:
+    return client.get(
+        "/calibration/joint/model",
+        query_string={"source_path_idx": 0, "model_type": model_type},
+    ).get_json()
+
+
+@pytest.fixture
+def joint_env(env, monkeypatch):
+    monkeypatch.setattr(V, "_request_board", lambda get: ("charuco", False))
+    # The pose-diversity block is not what these tests read.
+    monkeypatch.setattr(V, "pose_diversity_from_meta", lambda meta: meta)
+    monkeypatch.setattr(V, "_pose_diversity_payload", lambda pd: None)
+    return env
+
+
+def test_a_joint_model_answers_its_board_geometry(joint_env):
+    client, base = joint_env
+    geometry = {"board_type": "charuco", "squares_h": 10, "datum_frame": 1}
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": geometry},
+    )
+
+    m = _joint_model(client, "pinhole")
+
+    assert m["exists"] is True, m
+    assert m["geometry"] == geometry
+
+
+def test_a_joint_model_without_its_board_geometry_is_refused(joint_env):
+    client, base = joint_env
+    path = _save_joint(rec.joint_model_dir_for_source(base, "charuco"), _JOINT_META)
+
+    m = _joint_model(client, "pinhole")
+
+    assert m["exists"] is False
+    assert m["error"] == rec.GEOMETRY_NOT_RECORDED.format(path=path)
+
+
+def _save_polynomial(model_dir: Path, camera: int, meta: dict) -> Path:
+    poly = PolynomialModel(
+        coeffs_x=np.zeros(10),
+        coeffs_y=np.zeros(10),
+        x0=100.0,
+        sx=100.0,
+        y0=50.0,
+        sy=50.0,
+        image_size=(200, 100),
+        rms_x_mm=0.01,
+        rms_y_mm=0.01,
+    )
+    record = rec.MonoRecord(
+        camera=camera,
+        board_type="charuco",
+        camera_model=poly,
+        world_frame=rec.WorldFrame(mode="image"),
+        board_meta=dict(meta),
+    )
+    return rec.save_mono(record, model_dir)
+
+
+def test_a_joint_polynomial_camera_without_its_board_geometry_is_refused(joint_env):
+    client, base = joint_env
+    path = _save_polynomial(
+        rec.mono_model_dir_for_source(base, 1, "charuco"),
+        1,
+        {"excluded_views": ""},
+    )
+
+    m = _joint_model(client, "polynomial")
+
+    assert m["exists"] is False
+    assert rec.GEOMETRY_NOT_RECORDED.format(path=path) in m["error"]

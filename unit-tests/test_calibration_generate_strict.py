@@ -196,6 +196,7 @@ def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
 
     query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
     frame = _load_model(client, **query)["world_frame"]
+    assert frame["image_used"] is True
     assert (frame["datum_frame"], frame["datum_camera"]) == (1, 1)
 
 

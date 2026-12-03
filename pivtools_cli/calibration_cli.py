@@ -1494,7 +1494,8 @@ def scale_factor_command(args):
         dt=dt,
         x_dir=x_dir,
         y_dir=y_dir,
-        frame_idx=frame,
+        # The frame the origin was picked on; none when no calibration image was used.
+        frame_idx=None if args.no_image else frame,
         origin_mm=origin_mm,
     )
     model_dir = rec.mono_model_dir_for_source(source, camera, "scale_factor")

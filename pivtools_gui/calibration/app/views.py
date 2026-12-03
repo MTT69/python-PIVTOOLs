@@ -963,10 +963,16 @@ def _job_status_response(job_id: str):
     return jsonify(data)
 
 
-def _world_frame_payload(wf, datum: Tuple[int, int]) -> dict:
+def _world_frame_payload(wf, datum: Optional[Tuple[int, int]]) -> dict:
     """Saved world frame for the GUI to restore the picked origin/+X/+Y + origin mm, and
     the view it was set on, ``datum`` = ``(datum_frame, datum_camera)``: the image the
-    GUI draws the frame's arrows on."""
+    GUI draws the frame's arrows on.
+
+    ``origin_mm`` is the record's: every record stores the world X, Y of its origin
+    ((0, 0) when none was typed, the origin dot or pixel at the world origin).
+    ``datum`` is None for a scale factor made without a calibration image: no view was
+    used, so ``image_used`` is false and ``datum_frame`` / ``datum_camera`` are null.
+    """
 
     def lst(a):
         return None if a is None else [float(x) for x in np.asarray(a).reshape(-1)]
@@ -978,36 +984,57 @@ def _world_frame_payload(wf, datum: Tuple[int, int]) -> dict:
         "y_axis": lst(wf.y_axis_px),
         # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
         "arrows_note": str(wf.arrows_note),
-        "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
-        "datum_frame": int(datum[0]),
-        "datum_camera": int(datum[1]),
+        "origin_mm": lst(wf.origin_mm),
+        "image_used": datum is not None,
+        "datum_frame": None if datum is None else int(datum[0]),
+        "datum_camera": None if datum is None else int(datum[1]),
     }
 
 
-def _mono_datum_view(record, path: Path) -> Tuple[int, int]:
+def _scale_factor_frame_idx(record, path: Path) -> Optional[int]:
+    """The calibration frame a scale factor's origin was picked on, or None when the
+    record was made without a calibration image (``board_meta["use_image"]`` 0).
+
+    Raises:
+        ValueError: The record does not say whether an image was used, or says one was
+            and names no frame (``record.DATUM_VIEW_NOT_RECORDED``).
+    """
+    meta = record.board_meta or {}
+    if "use_image" not in meta:
+        raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
+    if not int(meta["use_image"]):
+        return None
+    if meta.get("frame_idx") is None:
+        raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
+    return int(meta["frame_idx"])
+
+
+def _mono_datum_view(record, path: Path) -> Optional[Tuple[int, int]]:
     """``(datum_frame, datum_camera)`` of a mono record: a scale factor's frame its
-    origin was picked on (``board_meta["frame_idx"]``) on its own camera, else the view
-    its geometry block names (``record.datum_view``).
+    origin was picked on on its own camera (None when it was made without an image,
+    :func:`_scale_factor_frame_idx`), else the view its geometry block names
+    (``record.datum_view``).
 
     Raises:
         ValueError: The record names no datum view (``record.DATUM_VIEW_NOT_RECORDED``).
     """
     if isinstance(record.camera_model, ScaleFactorModel):
-        frame = (record.board_meta or {}).get("frame_idx")
-        if frame is None:
-            raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
-        return int(frame), int(record.camera)
+        frame = _scale_factor_frame_idx(record, path)
+        return None if frame is None else (frame, int(record.camera))
     return rec.datum_view(record.board_meta, path)
 
 
-def _geometry_payload(board_meta) -> Optional[dict]:
+def _geometry_payload(board_meta, path: Path) -> dict:
     """The stamped board geometry (``board_meta['geometry']``) coerced to JSON-native scalars —
     Flask jsonify rejects numpy types, and the .mat round-trip can return size-1 numpy scalars.
-    None for records saved before geometry stamping, so the GUI falls back to its panel defaults.
+
+    Raises:
+        ValueError: The record ``path`` stores no geometry block
+            (``record.GEOMETRY_NOT_RECORDED``): every model fitted to a board stamps one.
     """
     g = board_meta.get("geometry") if isinstance(board_meta, dict) else None
     if not isinstance(g, dict):
-        return None
+        raise ValueError(rec.GEOMETRY_NOT_RECORDED.format(path=path))
     return {
         k: (v if isinstance(v, str) else (v.item() if hasattr(v, "item") else v))
         for k, v in g.items()
@@ -1083,43 +1110,37 @@ def _polynomial3d_summary(pm: Polynomial3DModel) -> dict:
 
 
 def _scale_factor_summary(
-    sf: ScaleFactorModel, dt: Optional[float], frame_idx=None, wf=None
+    sf: ScaleFactorModel,
+    dt: Optional[float],
+    frame_idx: Optional[int],
+    wf: rec.WorldFrame,
 ) -> dict:
     """Scale-factor params shaped for the GUI results card + restore-on-load.
 
     ``dt`` is the record's stamped dt, or None when the record carries none (a
     stale model) — reported as null, never replaced by a made-up default.
 
-    ``frame_idx`` (the 1-based frame the origin was picked on), when known, lets the GUI
-    restore the origin/axis overlay on that same frame rather than always frame 1.
+    ``frame_idx`` is the 1-based frame the origin was picked on, so the GUI restores the
+    origin/axis overlay on that same frame; null when the model was made without a
+    calibration image (:func:`_scale_factor_frame_idx`).
 
     ``wf`` (the record's WorldFrame) carries the PICKED origin pixel + its world
     ``origin_mm`` — the model's own origin_px is the world-zero pixel, which differs
     from the picked point once origin_mm is non-zero (the offset is baked in by
-    shifting it). The GUI restores what the user picked/typed, so prefer wf.
+    shifting it). The GUI restores what the user picked/typed.
     """
     px_per_mm = (1.0 / sf.mm_per_pixel) if sf.mm_per_pixel else float("nan")
-    picked = (
-        wf.origin_px if (wf is not None and wf.origin_px is not None) else sf.origin_px
-    )
-    origin_mm = (
-        [float(wf.origin_mm[0]), float(wf.origin_mm[1])]
-        if (wf is not None and wf.origin_mm is not None)
-        else [0.0, 0.0]
-    )
-    out = {
+    return {
         "model_type": "scale_factor",
-        "origin_px": [float(picked[0]), float(picked[1])],
-        "origin_mm": origin_mm,
+        "origin_px": [float(wf.origin_px[0]), float(wf.origin_px[1])],
+        "origin_mm": [float(wf.origin_mm[0]), float(wf.origin_mm[1])],
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
         "dt": float(dt) if dt is not None else None,
         "x_dir": sf.x_dir,
         "y_dir": sf.y_dir,
+        "frame_idx": None if frame_idx is None else int(frame_idx),
     }
-    if frame_idx is not None:
-        out["frame_idx"] = int(frame_idx)
-    return out
 
 
 def _figures_dir(get: Callable[[str], Any]) -> Path:
@@ -2561,6 +2582,8 @@ def scale_factor_generate():
             if use_image
             else None
         )
+        # The frame the origin was picked on; none when no calibration image was used.
+        picked_on = frame_idx if use_image else None
         record = build_scale_factor_record(
             camera=camera,
             origin_px=origin_px,
@@ -2568,7 +2591,7 @@ def scale_factor_generate():
             dt=dt,
             x_dir=x_dir,
             y_dir=y_dir,
-            frame_idx=frame_idx,
+            frame_idx=picked_on,
             origin_mm=origin_mm,
         )
         path = rec.save_mono(record, model_dir)
@@ -2597,7 +2620,7 @@ def scale_factor_generate():
         }
         resp.update(
             _scale_factor_summary(
-                record.camera_model, dt, frame_idx=frame_idx, wf=record.world_frame
+                record.camera_model, dt, frame_idx=picked_on, wf=record.world_frame
             )
         )
         resp["figures"] = (
@@ -2666,6 +2689,7 @@ def load_model():
             )
             stereo_method = _require_meta(r.board_meta, "stereo_method", str(mpath))
             datum = rec.datum_view(r.board_meta, mpath)
+            geometry = _geometry_payload(r.board_meta, mpath)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         common = {
@@ -2685,7 +2709,7 @@ def load_model():
             "image_height": int(r.model1.image_size[1]),
             "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
             "n_views": _meta_int(r.board_meta, "n_views"),
-            "geometry": _geometry_payload(r.board_meta),
+            "geometry": geometry,
         }
         if isinstance(r.model1, Polynomial3DModel):
             # A polynomial pair has no extrinsic pose -> no baseline/angle (DaVis poly).
@@ -2745,6 +2769,12 @@ def load_model():
     cm = r.camera_model
     try:
         datum = _mono_datum_view(r, mpath)
+        # A scale factor has no board, so no geometry; every other mono model has one.
+        geometry = (
+            None
+            if isinstance(cm, ScaleFactorModel)
+            else _geometry_payload(r.board_meta, mpath)
+        )
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
@@ -2759,14 +2789,14 @@ def load_model():
         **_saved_frame_inputs(mdir),
         "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
         "n_views": _meta_int(r.board_meta, "n_views"),
-        "geometry": _geometry_payload(r.board_meta),
+        "geometry": geometry,
     }
     if isinstance(cm, ScaleFactorModel):
         summary.update(
             _scale_factor_summary(
                 cm,
                 _meta_float(r.board_meta, "dt"),
-                frame_idx=_meta_int(r.board_meta, "frame_idx"),
+                frame_idx=None if datum is None else datum[0],
                 wf=r.world_frame,
             )
         )
@@ -4337,7 +4367,8 @@ def joint_model():
         for cam in cameras:
             mdir = rec.mono_model_dir_for_source(source, cam, board)
             try:
-                mono = rec.load_mono(mdir, "polynomial")
+                mpath = rec.resolve_mono_path(mdir, "polynomial")
+                mono = rec.load_mono(mpath)
             except FileNotFoundError:
                 missing.append(int(cam))
                 continue
@@ -4355,10 +4386,11 @@ def joint_model():
                 excluded += rec.parse_excluded_views(
                     _require_meta(mono.board_meta, "excluded_views", str(mdir))
                 )
+                camera_geometry = _geometry_payload(mono.board_meta, mpath)
             except ValueError as exc:
                 return jsonify({"exists": False, "error": str(exc)}), 200
             if geom is None:
-                geom = _geometry_payload(mono.board_meta)
+                geom = camera_geometry
             # Full coefficient summary (coeffs_x/y, normalisation, mm RMS) so the results card can
             # show the actual fitted polynomial, mirroring the pinhole per-camera parameters.
             out[str(cam)] = _polynomial_summary(mono.camera_model)
@@ -4393,6 +4425,7 @@ def joint_model():
         excluded = rec.parse_excluded_views(
             _require_meta(meta, "excluded_views", str(jp))
         )
+        geometry = _geometry_payload(meta, jp)
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
 
@@ -4458,7 +4491,7 @@ def joint_model():
             },
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
-            "geometry": _geometry_payload(meta),
+            "geometry": geometry,
             # None when the record predates the diagnostic -- never a default all-clear.
             "pose_diversity": _pose_diversity_payload(
                 pose_diversity_from_meta(jr.pose_diversity)

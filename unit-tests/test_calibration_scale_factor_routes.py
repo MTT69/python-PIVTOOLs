@@ -117,22 +117,6 @@ def test_load_model_without_stamped_dt_reports_none(env):
     assert m["dt"] is None
 
 
-def test_the_scale_factor_model_names_the_frame_its_origin_was_picked_on(env):
-    client, _base = env
-    r = client.post(
-        "/calibration/scale_factor/generate",
-        json={**_GENERATE_BODY, "camera": 2, "frame_idx": 3, "use_image": False},
-    )
-    assert r.get_json()["success"] is True, r.get_json()
-
-    m = client.get(
-        "/calibration/model",
-        query_string={"method": "scale_factor", "camera": 2, "source_path_idx": 0},
-    ).get_json()
-    frame = m["world_frame"]
-    assert (frame["datum_frame"], frame["datum_camera"]) == (3, 2)
-
-
 def test_generate_no_image_overwrites_existing_model(env, monkeypatch):
     client, base = env
     monkeypatch.setattr(V, "read_calibration_image", _never_read_image)
