@@ -49,14 +49,14 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
 
-from .click_records import check_origin_mm, check_stored_record
+from .click_records import check_origin_mm, check_stored_record, stored_origin_mm
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
@@ -622,6 +622,38 @@ def update_inputs(model_dir, mutate: InputsMutator) -> Optional[InputsRecord]:
             return None
         _, written = _write_merged(model_dir, prev, **fields)
     return written
+
+
+def save_typed_origin_mm(
+    model_dir,
+    origin_mm: Any,
+    *,
+    camera: int,
+    datum_frame: int,
+    path_type: str,
+    board_type: str,
+) -> InputsRecord:
+    """Store a generate request's typed origin_mm (the world X, Y mm of the origin for a
+    datum without clicks) and return the record as written, so the solve, every
+    regenerate and the CLI read the same value.
+
+    ``ValueError`` names a malformed value; ``click_records.ClicksRefused``
+    (``TYPED_ORIGIN_BESIDE_CLICKS``) is raised, and nothing written, when ``camera``'s
+    record on ``datum_frame`` names the origin itself. ``path_type`` and ``board_type``
+    are written only when no sidecar exists yet.
+    """
+    typed = check_origin_mm(origin_mm)
+
+    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        datum = prev.clicks.get(camera, {}).get(datum_frame) if prev else None
+        return {
+            "path_type": prev.path_type if prev else path_type,
+            "board_type": prev.board_type if prev else board_type,
+            "origin_mm": stored_origin_mm(True, typed, None, datum),
+        }
+
+    # _mutate always returns fields, so update_inputs always writes and returns the record.
+    return cast(InputsRecord, update_inputs(model_dir, _mutate))
 
 
 def _write_merged(

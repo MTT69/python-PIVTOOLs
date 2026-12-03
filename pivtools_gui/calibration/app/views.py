@@ -91,6 +91,7 @@ from pivtools_gui.calibration.global_grid import (
 from pivtools_gui.calibration.inputs_store import (
     joint_det_key,
     save_inputs,
+    save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
 )
@@ -1900,11 +1901,10 @@ def _fit_knobs(source_idx: int, n_views: int) -> dict:
     return knobs
 
 
-# A generate reads its world frame from the click route's saved inputs only.
+# A generate reads the clicks the click route saved; it takes none of its own.
 REQUEST_FRAME_INPUT_REFUSED = (
-    "the request names {key}, and the world frame is read from the inputs saved with "
-    "/calibration/clicks/save (camera 1's datum clicks, or a typed origin_mm); save them "
-    "with the click route"
+    "the request names {key}, and a generate reads the clicks saved with "
+    "/calibration/clicks/save; save them with the click route"
 )
 
 
@@ -1973,7 +1973,8 @@ def _generate_mono_camera(
     """Solve, persist and summarise ONE camera's mono model; returns the response dict.
 
     The world frame is the sidecar's: the camera's saved datum clicks, else its typed
-    origin_mm. Raises on any failure; the caller reports it.
+    origin_mm (a request's ``origin_mm`` is stored there first). Raises on any failure;
+    the caller reports it.
     """
     model_dir = rec.mono_model_dir_for_source(source, camera, board)
     # Detection sidecar (parity with stereo/joint): reuse stored detections + clicks when
@@ -1981,6 +1982,15 @@ def _generate_mono_camera(
     # re-detecting or re-clicking — and, with figures off, without the images on disk.
     # force_redetect bypasses the cached DETECTIONS only; the stored clicks are kept.
     force_redetect = bool(data.get("force_redetect", False))
+    if "origin_mm" in data:
+        save_typed_origin_mm(
+            model_dir,
+            data["origin_mm"],
+            camera=camera,
+            datum_frame=datum_frame,
+            path_type="mono",
+            board_type=board,
+        )
     side = try_load_inputs(model_dir)
     cached = (side.detections or {}).get(camera) if side else None
     # View count from the request/config/auto-count. When the auto-count fails and the
@@ -2129,12 +2139,19 @@ def generate_model():
     Stereo: camera 1's saved datum clicks (else the typed origin_mm) set the world
     frame; camera 2's features are placed in it by their board labels.
 
-    The world-frame inputs are read from the model dir's ``inputs.mat``, as the click
-    route saved them; a request naming ``clicks``, ``clicks2`` or ``origin_mm`` is
-    refused (``REQUEST_FRAME_INPUT_REFUSED``).
+    The world-frame inputs are read from the model dir's ``inputs.mat``: the clicks as
+    the click route saved them (a request naming ``clicks`` or ``clicks2`` is refused,
+    ``REQUEST_FRAME_INPUT_REFUSED``), and the typed origin_mm, which a request's
+    ``origin_mm`` replaces there before the solve (refused beside camera 1's datum clicks,
+    ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``).
     """
     data = request.get_json() or {}
-    for key in ("clicks", "clicks2", "origin_mm"):
+    if "origin_mm" in data:
+        try:
+            CR.check_origin_mm(data["origin_mm"])
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+    for key in ("clicks", "clicks2"):
         if key in data:
             return (
                 jsonify(
@@ -2189,6 +2206,15 @@ def generate_model():
             # The sidecar is always read: force_redetect bypasses its DETECTIONS only. The
             # saved world-frame clicks beside them survive a Re-detect without a re-click.
             force_redetect = bool(data.get("force_redetect", False))
+            if "origin_mm" in data:
+                save_typed_origin_mm(
+                    model_dir,
+                    data["origin_mm"],
+                    camera=cam1,
+                    datum_frame=datum_frame,
+                    path_type="stereo",
+                    board_type=board,
+                )
             side = try_load_inputs(model_dir)
             used = _frame_inputs(side, cam1, datum_frame)
             imgs1 = _load_views(cam1, frame_total, source_idx, image_format, image_type)

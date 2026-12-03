@@ -191,9 +191,9 @@ def test_generate_without_saved_datum_clicks_on_a_board_without_fiducials_says_t
 
 
 @pytest.mark.parametrize("stereo", [False, True])
-@pytest.mark.parametrize("key", ["clicks", "clicks2", "origin_mm"])
-def test_a_generate_request_naming_a_frame_input_is_refused(env, key, stereo):
-    """Whatever its value: the frame is read from the saved clicks only."""
+@pytest.mark.parametrize("key", ["clicks", "clicks2"])
+def test_a_generate_request_naming_clicks_is_refused(env, key, stereo):
+    """Whatever its value: clicks are saved with the click route only."""
     client, _base, _params = env
     where = {"stereo": True, "camera_pair": [1, 2]} if stereo else {"camera": 1}
 
@@ -201,6 +201,58 @@ def test_a_generate_request_naming_a_frame_input_is_refused(env, key, stereo):
 
     assert r.status_code == 400
     assert r.get_json()["error"] == V.REQUEST_FRAME_INPUT_REFUSED.format(key=key)
+
+
+def _spy_mono(monkeypatch) -> list:
+    """Record each mono solve's frame inputs, and stop there."""
+    seen: list = []
+
+    def _spy(self, images, **kwargs):
+        seen.append((kwargs["clicks"], kwargs["origin_mm"]))
+        raise RuntimeError("stop after the frame inputs")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _spy)
+    return seen
+
+
+def test_a_generate_requests_origin_mm_is_stored_and_read_by_every_regenerate(
+    env, monkeypatch
+):
+    """The request's origin_mm is a user input: it lives in inputs.mat, so a regenerate
+    without it never drops back to (0, 0)."""
+    client, base, _params = env
+    seen = _spy_mono(monkeypatch)
+
+    _gen(client, camera=1, origin_mm=[7.0, -2.0])
+    _gen(client, camera=1)
+
+    assert seen == [(None, [7.0, -2.0]), (None, [7.0, -2.0])]
+    assert INP.load_inputs(_mono_dir(base)).origin_mm == [7.0, -2.0]
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_generate_requests_origin_mm_beside_saved_datum_clicks_is_refused(
+    env, stereo
+):
+    client, base, _params = env
+    _save_frame(client, stereo=stereo)
+    where = {"stereo": True, "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    body = _gen(client, **where, origin_mm=[7.0, -2.0]).get_json()
+
+    assert body["success"] is False
+    assert body["error"] == CR.TYPED_ORIGIN_BESIDE_CLICKS
+    side = INP.load_inputs(_stereo_dir(base) if stereo else _mono_dir(base))
+    assert side.origin_mm is None
+
+
+def test_a_generate_requests_malformed_origin_mm_is_a_caller_error(env):
+    client, _base, _params = env
+
+    r = _gen(client, camera=1, origin_mm=[7.0])
+
+    assert r.status_code == 400
+    assert "origin_mm" in r.get_json()["error"]
 
 
 def test_generate_uses_the_typed_origin_mm_of_a_datum_without_clicks(env, monkeypatch):

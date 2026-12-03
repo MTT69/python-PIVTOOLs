@@ -63,6 +63,7 @@ from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.inputs_store import (
     InputsRecord,
     joint_det_key,
+    save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
 )
@@ -1442,7 +1443,10 @@ def generate_model():
     ``methods.stereo.stereo_config``. A pinhole fit's ``fix_k2``, mono or stereo, is
     the file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
     (``cs.fit_knobs``). A request naming ``model_type``, ``stereo_config`` or a removed
-    input (``REMOVED_REQUEST_INPUTS``) is refused. Returns ``{job_id}``; poll for the
+    input (``REMOVED_REQUEST_INPUTS``) is refused. The world frame is camera 1's saved
+    datum clicks, else the typed ``origin_mm`` in the sidecar, which a request's
+    ``origin_mm`` replaces before the solve (refused beside the datum clicks,
+    ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``). Returns ``{job_id}``; poll for the
     result, which reports each camera's ``datum_anchor`` (fiducials or clicks).
     """
     data = request.get_json() or {}
@@ -1558,6 +1562,21 @@ def generate_model():
         return jsonify({"error": str(exc)}), 400
     if model_dir is None:
         model_dir = _sidecar_model_dir(source, use_cams)
+    if "origin_mm" in data:
+        # The typed origin is a user input: stored first, so every regenerate reads it.
+        try:
+            side = save_typed_origin_mm(
+                model_dir,
+                data["origin_mm"],
+                camera=use_cams[0],
+                datum_frame=int(entry["datum_frame_idx"]),
+                path_type="stepped",
+                board_type="stepped",
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except OSError as exc:
+            return jsonify({"error": f"origin_mm not saved: {exc}"}), 400
     if side is None:
         side = try_load_inputs(model_dir)
     saved_clicks = side.clicks if side else {}
