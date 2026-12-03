@@ -20,6 +20,9 @@ What is asserted:
   that needs clicks from its stored record, and a datum that needs clicks without one is
   refused by name; a request carrying clicks in the old shape is refused by name;
 - a pose that is not ok is left out of the fit;
+- a stereo pair whose cameras label the datum view differently (one by clicks), or both
+  by clicks, is refused before any solve; a clicked pose other than the datum fits its own
+  camera only and the pair is solved;
 - the sidecar keeps detections and clicks across a reload, stamped so stale clicks are
   never written over a re-detected set.
 """
@@ -40,6 +43,7 @@ from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
@@ -798,18 +802,82 @@ def test_a_generate_request_carrying_clicks_is_refused_by_name(client, extra):
     assert r.get_json() == {"error": sv.REQUEST_CLICKS_REFUSED}
 
 
-def test_stereo_generate_labels_camera_1s_datum_from_its_saved_clicks(client, scene):
-    client.unlabelled.add((1, 0))
+def _spy_stepped_mono(monkeypatch) -> list:
+    """Record each stepped mono solve's camera, then let it run."""
+    from pivtools_gui.calibration import stepped_calibrate as SC
+
+    seen: list = []
+    solve = SC.calibrate_stepped_mono
+
+    def _spy(**kwargs):
+        seen.append(kwargs["camera"])
+        return solve(**kwargs)
+
+    monkeypatch.setattr(SC, "calibrate_stepped_mono", _spy)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "clicked, problem",
+    [
+        (
+            [1],
+            CR.MIXED_LABELLING.format(where="the datum view", fiducial=2, clicked=1),
+        ),
+        (
+            [1, 2],
+            CR.CLICKED_PAIR_UNPROVEN.format(where="the datum view", first=1, second=2),
+        ),
+    ],
+    ids=["camera-1-clicked", "both-clicked"],
+)
+def test_a_stereo_datum_the_cameras_label_differently_is_refused_before_any_solve(
+    client, scene, monkeypatch, clicked, problem
+):
+    """Camera 2's datum pose is solved in camera 1's frame from its labels: a datum view
+    labelled by clicks counts from its clicked origin, so the pair is refused."""
+    client.unlabelled.update((camera, 0) for camera in clicked)
     sid, detected = _detect(client, [1, 2])
-    _inputs_save(
+    saved = _inputs_save(
         client,
         detected["detection_stamp"],
-        {1: {1: _clicks(scene, 1)}},
+        {camera: {1: _clicks(scene, camera)} for camera in clicked},
         camera_pair="1,2",
     )
+    assert saved.get_json()["saved"], saved.get_json()
+    seen = _spy_stepped_mono(monkeypatch)
+
     done = _generated(client, sid, True, no_figures=True)
+
+    assert done["status"] == "failed", done
+    assert done["error"] == "ValueError: " + CR.STEREO_LABELLING_REFUSED.format(
+        problems=problem
+    )
+    assert seen == []
+
+
+def test_a_stereo_pose_other_than_the_datum_labelled_by_clicks_fits_its_camera_only(
+    client, scene, monkeypatch
+):
+    """Only the datum ties the two cameras together, so camera 2's clicked pose 2 is fitted
+    into camera 2's intrinsics and the pair is solved."""
+    client.unlabelled.add((2, 1))
+    sid, detected = _detect(client, [1, 2])
+    view = scene["views"][2][1]
+    saved = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {2: {2: _clicks(scene, 2, pose=1, at=_clickable(view, -1))}},
+        camera_pair="1,2",
+    )
+    assert saved.get_json()["saved"], saved.get_json()
+    seen = _spy_stepped_mono(monkeypatch)
+
+    done = _generated(client, sid, True, no_figures=True)
+
     assert done["status"] == "completed", done
-    assert done["datum_anchor"] == {"1": "clicks", "2": "fiducials"}
+    assert done["datum_anchor"] == {"1": "fiducials", "2": "fiducials"}
+    assert seen == [1, 2]
 
 
 def test_detect_labels_a_pose_that_needs_clicks_from_its_saved_record(client, scene):

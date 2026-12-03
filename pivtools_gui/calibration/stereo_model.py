@@ -49,6 +49,7 @@ from pivtools_core.coordinate_utils import image_order_meshgrid
 
 from .apply import local_jacobians
 from .camera_model import CameraModel, DistortionModel, fit_intrinsics
+from .click_records import check_stereo_labelling
 from .detection.base import BoardDetector, DetectionResult
 from .pipeline import Calibrator, not_detected, view_diagnostics_summary
 from .record import StereoRecord, WorldFrame
@@ -135,13 +136,9 @@ def _stereo_correspondence(
     Returns three parallel lists
     (one entry per usable view) of float32 arrays; views sharing fewer than
     ``MIN_SHARED_POINTS`` features are dropped. The object points are expressed in cam1's
-    world frame — the single 3D frame ``cv2.stereoCalibrate`` needs.
+    world frame — the single 3D frame ``cv2.stereoCalibrate`` needs. The two lists are
+    the same length (``StereoCalibrator.run_stereo`` checks it).
     """
-    if len(det1) != len(det2):
-        raise ValueError(
-            f"stereo correspondence pairs views by index, but camera 1 has {len(det1)} "
-            f"views and camera 2 has {len(det2)} -- the two view lists must match"
-        )
     obj_out: list = []
     img1_out: list = []
     img2_out: list = []
@@ -267,6 +264,22 @@ class StereoCalibrator:
         # Caller-supplied detections (the sidecar cache) are reused when given.
         det1 = mono.detect_views(images1) if det1 is None else list(det1)
         det2 = mono.detect_views(images2) if det2 is None else list(det2)
+        if len(det1) != len(det2):
+            raise ValueError(
+                f"stereo pairs views by index, but camera {cam1} has {len(det1)} views "
+                f"and camera {cam2} has {len(det2)} -- the two view lists must match"
+            )
+        # Every view both cameras detect is matched dot for dot by its labels, so both
+        # must carry the board's own labels there; refused before any solve.
+        check_stereo_labelling(
+            [
+                (f"view {n + 1}", d1, d2)
+                for n, (d1, d2) in enumerate(zip(det1, det2, strict=True))
+                if d1.success and d2.success
+            ],
+            cam1,
+            cam2,
+        )
         for cam, dets in ((cam1, det1), (cam2, det2)):
             if not dets[datum_index].success:
                 raise RuntimeError(

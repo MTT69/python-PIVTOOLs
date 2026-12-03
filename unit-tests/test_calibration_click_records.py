@@ -9,7 +9,9 @@ that index. Pinned here, on renders whose truth is every mark's drawing position
   position relative to the clicked origin, turned as the user turned the frame;
 - a mirrored click set on a board with one face is refused, never labelled;
 - a preset view that needs clicks keeps every mark: the clicked lattice has no edge;
-- a re-detection that moves a click onto another dot is refused by naming the click.
+- a re-detection that moves a click onto another dot is refused by naming the click;
+- a stereo pair is refused at every view one camera labels by clicks alone, naming the
+  views and the cameras.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ from dot_board_render import render_board
 
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.boards import load_preset
+from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
 from pivtools_gui.calibration.detection.dots import OK, REFUSED
 
@@ -404,3 +407,109 @@ def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused():
             dets[0], lambda: pytest.fail("no image read"), board, request, False
         )
     assert str(refused.value) == CR.LABELLED_VIEW_NOT_FRAME
+
+
+# ---------------------------------------------------------------------------
+# A stereo pair is matched dot for dot only when both cameras label a view the same way
+# ---------------------------------------------------------------------------
+
+
+def _labelled_by(anchored_by, board_type="dotboard"):
+    """A detected view whose detector says what labelled its dots."""
+    return DetectionResult(
+        success=True,
+        board_type=board_type,
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        diagnostics={} if anchored_by is None else {"anchored_by": anchored_by},
+    )
+
+
+FIDUCIALS = "rings"
+
+
+def test_a_view_labelled_from_clicks_says_so_and_a_view_the_fiducials_label_does_not(
+    custom_front,
+):
+    board, r = custom_front
+    clicked = _detect(r.image, board, _request(r, (3, 9), (8, 9), (3, 4)))
+    _board, fiducial, _request_ = _labelled_view()
+    assert CR.labelled_by_clicks(clicked) is True
+    assert CR.labelled_by_clicks(fiducial[0]) is False
+
+
+def test_stereo_refuses_a_view_one_camera_labels_by_fiducials_and_the_other_by_clicks():
+    pairs = [
+        ("view 1", _labelled_by(FIDUCIALS), _labelled_by(FIDUCIALS)),
+        ("view 2", _labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
+        ("view 3", _labelled_by(CR.ANCHORED_BY_CLICKS), _labelled_by(FIDUCIALS)),
+        ("view 4", _labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
+    ]
+    with pytest.raises(ValueError) as refused:
+        CR.check_stereo_labelling(pairs, 1, 2)
+    assert str(refused.value) == CR.STEREO_LABELLING_REFUSED.format(
+        problems="; ".join(
+            [
+                CR.MIXED_LABELLING.format(
+                    where="view 2 and view 4", fiducial=1, clicked=2
+                ),
+                CR.MIXED_LABELLING.format(where="view 3", fiducial=2, clicked=1),
+            ]
+        )
+    )
+    assert (
+        "at view 2 and view 4, camera 1 is labelled by its fiducials and camera 2 by "
+        "clicks" in str(refused.value)
+    )
+
+
+def test_stereo_refuses_a_view_both_cameras_label_by_clicks():
+    pairs = [
+        (
+            "view 1",
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+        ),
+        (
+            "view 2",
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+        ),
+        (
+            "view 3",
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+            _labelled_by(CR.ANCHORED_BY_CLICKS),
+        ),
+    ]
+    with pytest.raises(ValueError) as refused:
+        CR.check_stereo_labelling(pairs, 3, 1)
+    assert str(refused.value) == CR.STEREO_LABELLING_REFUSED.format(
+        problems=CR.CLICKED_PAIR_UNPROVEN.format(
+            where="view 1, view 2 and view 3", first=3, second=1
+        )
+    )
+
+
+@pytest.mark.parametrize(
+    "anchored_by",
+    [
+        FIDUCIALS,
+        "between_site_fiducials",
+        f"{CR.ANCHORED_BY_CLICKS} (agrees with rings)",
+    ],
+)
+def test_stereo_accepts_views_both_cameras_label_with_the_drawings_labels(anchored_by):
+    """Clicks that agree with the fiducials leave the drawing's labels on the view."""
+    pairs = [("view 1", _labelled_by(anchored_by), _labelled_by(FIDUCIALS))]
+    assert CR.check_stereo_labelling(pairs, 1, 2) is None
+
+
+def test_stereo_accepts_charuco_views_whose_corner_ids_are_the_boards():
+    pairs = [("view 1", _labelled_by(None, "charuco"), _labelled_by(None, "charuco"))]
+    assert CR.check_stereo_labelling(pairs, 1, 2) is None
+
+
+def test_a_dot_board_view_that_does_not_say_what_labelled_it_is_refused():
+    pairs = [("view 1", _labelled_by(FIDUCIALS), _labelled_by(None))]
+    with pytest.raises(ValueError, match="does not say what labelled its dots"):
+        CR.check_stereo_labelling(pairs, 1, 2)
