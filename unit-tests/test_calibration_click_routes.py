@@ -673,7 +673,7 @@ def test_the_frame_route_on_a_source_index_out_of_range_names_the_source(
     client, _ = env
     monkeypatch.setattr(V, "get_config", lambda: _OneSourceConfig(tmp_path))
     r = client.get(
-        "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1}
+        "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1, "idx": 1}
     )
     assert r.status_code == 404
     assert r.get_json()["error"] == (
@@ -692,7 +692,7 @@ def test_an_indexing_fault_in_the_frame_route_is_not_answered_as_a_missing_image
 
     monkeypatch.setattr(V, "_load_one", _bug)
     r = client.get(
-        "/calibration/frame", query_string={"source_path_idx": 0, "camera": 1}
+        "/calibration/frame", query_string={"source_path_idx": 0, "camera": 1, "idx": 1}
     )
     assert r.status_code == 500
 

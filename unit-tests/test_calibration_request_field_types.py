@@ -204,7 +204,7 @@ def test_the_valid_request_each_case_starts_from_passes_every_field(client, name
 # Routes that read the source index with no refusal of their own around it: a malformed
 # one reaches the app's error handlers, which answer a field refusal as bad input.
 _UNGUARDED_SOURCE_READS = [
-    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/frame", {"camera": 1, "idx": 1}),
     ("GET", "/calibration/joint/model", {}),
     ("POST", "/calibration/validate", {"camera": 1}),
     ("POST", "/calibration/snap_fiducial", {"camera": 1, "click_x": 1, "click_y": 1}),
@@ -518,7 +518,7 @@ _SOURCE_REQUIRED = (
 )
 # Each route that reads the calibration source, with a request naming everything but it.
 _SOURCE_READERS = [
-    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/frame", {"camera": 1, "idx": 1}),
     ("GET", "/calibration/model", {"method": "planar", "camera": 1}),
     ("GET", "/calibration/figures", {"method": "planar", "camera": 1}),
     ("GET", "/calibration/settings", {}),
@@ -657,3 +657,41 @@ def test_a_request_field_refusal_answers_400_on_every_route(
     answer = r.get_json()
     assert r.status_code == 400, answer
     assert answer["error"] == error(), answer
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _WHOLE_REQUIRED),
+        ("", _WHOLE_REQUIRED),
+        ("abc", _WHOLE_FROM_1),
+        ("1.5", _WHOLE_FROM_1),
+        ("0", _WHOLE_FROM_1),
+        ("-2", _WHOLE_FROM_1),
+    ],
+    ids=["absent", "blank", "text", "fraction", "zero", "negative"],
+)
+def test_a_frame_request_naming_no_frame_is_refused_by_name(
+    backend, monkeypatch, value, error
+):
+    """The viewer fetches the frame it shows: a frame number that is missing or not a
+    whole number from 1 is refused by name, never served as frame 1 or read before
+    the first frame."""
+    monkeypatch.setattr(V, "_load_one", lambda *a, **k: pytest.fail("a frame was read"))
+    query = {"camera": 1, "source_path_idx": 0}
+    if value is not _ABSENT:
+        query["idx"] = value
+    r = backend.get("/backend/calibration/frame", query_string=query)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field="idx", value=value), answer
+
+
+def test_a_frame_request_serves_the_frame_it_names(backend):
+    r = backend.get(
+        "/backend/calibration/frame",
+        query_string={"camera": 1, "source_path_idx": 0, "idx": "2"},
+    )
+    answer = r.get_json()
+    assert r.status_code == 200, answer
+    assert answer["current_idx"] == 2

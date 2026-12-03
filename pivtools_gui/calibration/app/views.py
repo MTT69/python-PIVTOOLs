@@ -1574,13 +1574,16 @@ def frame_json():
     ``CalibrationImageViewer`` (contrast sliders + colormap + prefetch) works
     unchanged on the calibration backend. All formats via the app-wide reader;
     ``stats.vmin_pct``/``vmax_pct`` drive the auto-contrast window.
+
+    ``idx`` is the 1-based frame the viewer shows, required: one that is missing or not
+    a whole number from 1 is refused by name (400), never served as frame 1.
     """
     _cfg()
     try:
         camera = _require_camera(request.args.get)
     except CameraRefused as exc:
         return jsonify({"error": str(exc)}), 400
-    idx = request.args.get("idx", default=1, type=int)
+    idx = _required_whole_number(request.args.get, "idx", 1)
     source_idx = _source_idx(request.args.get)
     unset = _source_refusal(source_idx)
     if unset is not None:
