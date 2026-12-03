@@ -115,6 +115,10 @@ _CALIBRATION_SOURCE_PURPOSE = (
     "It is the folder that holds the calibration images and where calibration "
     "models are saved (a scale factor without images needs only the folder)."
 )
+CALIBRATION_SOURCE_OUT_OF_RANGE = (
+    "There is no calibration source at index {index}: config.yaml lists {count} "
+    "(calibration.calibration_sources, indexed from 0)"
+)
 
 
 class ConfigSyntaxError(ConfigRefused):
@@ -1599,10 +1603,10 @@ class Config:
         Raises
         ------
         CalibrationSourceError
-            If calibration_sources is not configured, or the entry at
-            source_path_idx is blank (a ValueError subclass)
-        IndexError
-            If source_path_idx is out of range
+            If calibration_sources is not configured, source_path_idx is not an
+            index of it (``CALIBRATION_SOURCE_OUT_OF_RANGE``; a negative index never
+            counts from the end), or the entry at source_path_idx is blank (a
+            ValueError subclass)
         """
         sources = self.calibration_sources
         if not sources:
@@ -1610,10 +1614,11 @@ class Config:
                 f"No calibration source set yet. {_CALIBRATION_SOURCE_PURPOSE} "
                 "(calibration.calibration_sources in config.yaml)"
             )
-        if source_path_idx >= len(sources):
-            raise IndexError(
-                f"calibration_sources index {source_path_idx} out of range "
-                f"(have {len(sources)} sources)"
+        if not 0 <= source_path_idx < len(sources):
+            raise CalibrationSourceError(
+                CALIBRATION_SOURCE_OUT_OF_RANGE.format(
+                    index=source_path_idx, count=len(sources)
+                )
             )
         source = sources[source_path_idx]
         # A blank entry (the GUI saves a cleared source field as '') is Path('') ==
@@ -2138,8 +2143,8 @@ class Config:
         - 'kx4+ky4': both terms, 9 parameters — orientation-agnostic; no
           cross kx^2*ky^2 term (tested and rejected).
 
-        Only meaningful for ``fit_method: kspace``. Selection evidence:
-        wiki/sessions/2026-07-17-fitter-bakeoff-e-debug.md.
+        Only meaningful for ``fit_method: kspace``. Selected by a ten-fitter
+        comparison on clean and noisy synthetic planes and experimental data.
         """
         return self.data["ensemble_piv"]["kspace_shape"]
 
@@ -2164,9 +2169,6 @@ class Config:
           'window_mean') and both correlation chains (std and single).
         - 'flat': the pre-2026-07-24 model att = 1 - N0/F_ref on a
           byte-identical code path — for reproducing older runs only.
-
-        Derivation + validation:
-        wiki/sessions/2026-07-22-noise-floor-colouring-psim.md.
         """
         return self.data["ensemble_piv"]["kspace_floor"]
 

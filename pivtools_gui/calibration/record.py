@@ -676,6 +676,14 @@ DATUM_VIEW_NOT_RECORDED = (
 )
 
 
+# A model fitted to a board stores the board's geometry (``geometry_meta``); a record
+# without it predates the stamp.
+GEOMETRY_NOT_RECORDED = (
+    "{path}: the model does not record the board geometry it was fitted with: it was "
+    "made by an older PIVTOOLs, please regenerate it"
+)
+
+
 def stamp_datum_view(
     board_meta: Dict[str, Any], *, datum_frame: int, datum_camera: int
 ) -> None:

@@ -251,7 +251,9 @@ def test_record_roundtrip(tmp_path):
 def test_frame_idx_stamped_and_roundtrips(tmp_path):
     """The pick frame is stamped into board_meta so the GUI restores the overlay on it.
 
-    Omitted when not given (no spurious key), preserved through save/load when given.
+    A record built without a calibration image (no frame) says so with ``use_image`` 0
+    and names no frame; one built on a frame stamps ``use_image`` 1 and the frame,
+    preserved through save/load.
     """
     rec_no = build_scale_factor_record(
         camera=1,
@@ -261,6 +263,7 @@ def test_frame_idx_stamped_and_roundtrips(tmp_path):
         x_dir="right",
         y_dir="up",
     )
+    assert rec_no.board_meta["use_image"] == 0
     assert "frame_idx" not in rec_no.board_meta
 
     rec = build_scale_factor_record(
@@ -272,8 +275,9 @@ def test_frame_idx_stamped_and_roundtrips(tmp_path):
         x_dir="right",
         y_dir="up",
     )
-    assert rec.board_meta["frame_idx"] == 37
+    assert (rec.board_meta["use_image"], rec.board_meta["frame_idx"]) == (1, 37)
     loaded = REC.load_mono(REC.save_mono(rec, tmp_path))
+    assert int(loaded.board_meta["use_image"]) == 1
     assert int(loaded.board_meta["frame_idx"]) == 37
 
 

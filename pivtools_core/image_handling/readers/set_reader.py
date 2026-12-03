@@ -1466,8 +1466,7 @@ def _decode_raw8(raw: bytes, width: int, height: int) -> np.ndarray:
 # (3528 -> 3536), and in a multi-camera buffer it pads every frame to the LARGEST
 # frame's shape, unmasked (a 1984x1264 stream comes back as 2160x2560 with zeros
 # outside the top-left block). Compare against its top-left `height` x `width`
-# block. Everything else agrees bit for bit, declared corrections included. See
-# [[piv-data-formats]].
+# block. Everything else agrees bit for bit, declared corrections included.
 _IMPLEMENTED_DECODERS: dict[str, Callable[[bytes, int, int], np.ndarray]] = {
     "mono-10p": _decode_mono10p,
     "mono-10pmsb": _decode_mono10pmsb,

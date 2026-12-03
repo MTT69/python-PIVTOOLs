@@ -45,7 +45,7 @@ from flask import Blueprint, Response, jsonify, request
 
 from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
-from pivtools_core.config import get_config
+from pivtools_core.config import CalibrationSourceError, get_config
 from pivtools_core.config_schema.calibration_sidecar import (
     INTERPOLATORS,
     PLANAR_MODEL_TYPES,
@@ -110,6 +110,7 @@ from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsReadError,
+    NewerInputsError,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -322,6 +323,21 @@ REQUEST_SWAP_AXES_REFUSED = (
     "y_dir only: send one of the right-handed pairs "
     + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
 )
+PX_PER_MM_REQUIRED = "px_per_mm is required: send the image scale in pixels per mm"
+
+# Errors the app's JSON handlers answer (``pivtools_gui.errors``): an unset calibration
+# source, a settings file not ready for an image read, a settings file the schema refuses.
+# A generate route re-raises them so they keep that answer, never its refusal envelope.
+APP_ANSWERED_SETTINGS_ERRORS = (
+    CalibrationSourceError,
+    cs.CalibrationSettingsError,
+    cs.CalibrationSettingsRefused,
+)
+# What a generate refuses with its own sentence (``{success: false, error}``, 200): the
+# board, the views, the clicks or the solve, and an inputs.mat made by another PIVTOOLs
+# (ValueError); a damaged inputs.mat (InputsCorrupt); an image, sidecar or model file the
+# disk would not give up (OSError). Anything else is a fault, answered 500 by the app.
+GENERATE_REFUSALS = (ValueError, InputsCorrupt, OSError)
 
 
 def _cfg() -> dict:
@@ -439,7 +455,7 @@ def _source_refusal(source_idx: int) -> Optional[str]:
     image's alone."""
     try:
         _source_path(source_idx)
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         return f"calibration source not configured ({exc})"
     return None
 
@@ -455,7 +471,7 @@ def _settings_idx(source_idx: int) -> dict:
     """
     try:
         source = _source_path(source_idx)
-    except (ValueError, IndexError):
+    except ValueError:
         return cs.default_settings()
     settings = cs.try_load_settings(source)
     return settings if settings is not None else cs.default_settings()
@@ -487,7 +503,7 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
     """
     try:
         source = _source_path(_source_idx(get))
-    except (ValueError, IndexError):
+    except ValueError:
         return {}
     settings = cs.try_load_settings(source)
     return (settings or {}).get("rig") or {}
@@ -593,7 +609,7 @@ def get_calibration_settings():
     """
     try:
         source = _source_path(_source_idx(request.args.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     existing = cs.read_stored_settings(source)
     if existing is not None:
@@ -644,7 +660,7 @@ def reset_calibration_settings():
     data = request.get_json(force=True) or {}
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     path = cs.settings_path(source)
     try:
@@ -715,7 +731,7 @@ def save_calibration_settings():
         return jsonify({"error": "settings must be a mapping"}), 400
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as e:
+    except ValueError as e:
         return jsonify({"error": str(e)}), 400
     on_disk_error = _source_on_disk_error(source)
     if on_disk_error is not None:
@@ -889,24 +905,39 @@ def _png_response(img: np.ndarray):
     return Response(buf.tobytes(), mimetype="image/png")
 
 
+CAMERA_PAIR_REQUIRED = (
+    "camera_pair is required for stereo: none in the request and no settings "
+    "sidecar for this source names rig.camera_pair"
+)
+CAMERA_PAIR_NOT_TWO = "camera_pair must name two cameras, got {pair!r}"
+
+
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
     """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings rig's.
 
-    Raises ``ValueError`` when neither names one: a literal default pair would silently
-    detect, solve or restore cameras the user never chose. Only a real sidecar counts
-    (:func:`_sidecar_rig`), never the defaults template's ``[1, 2]``.
+    Raises ``ValueError`` when neither names one (``CAMERA_PAIR_REQUIRED``): a literal
+    default pair would silently detect, solve or restore cameras the user never chose.
+    Only a real sidecar counts (:func:`_sidecar_rig`), never the defaults template's
+    ``[1, 2]``. A pair that is not two cameras is refused (:func:`_camera_pair_list`).
     """
     pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
     if not pair:
-        raise ValueError(
-            "camera_pair is required for stereo: none in the request and no settings "
-            "sidecar for this source names rig.camera_pair"
-        )
-    if isinstance(pair, str):
-        pair = [int(x) for x in pair.split(",")]
-    if len(pair) != 2:
-        raise ValueError(f"camera_pair must name two cameras, got {pair!r}")
-    return int(pair[0]), int(pair[1])
+        raise ValueError(CAMERA_PAIR_REQUIRED)
+    cam1, cam2 = _camera_pair_list(pair)
+    return cam1, cam2
+
+
+def _camera_pair_list(pair: Any) -> List[int]:
+    """A camera pair as a request or settings file gives it (a list, or "a,b").
+
+    Raises:
+        ValueError: It does not name exactly two cameras (``CAMERA_PAIR_NOT_TWO``), or a
+            camera is not a whole number.
+    """
+    items = pair.split(",") if isinstance(pair, str) else list(pair)
+    if len(items) != 2:
+        raise ValueError(CAMERA_PAIR_NOT_TWO.format(pair=items))
+    return [int(items[0]), int(items[1])]
 
 
 def _require_meta(meta: dict, key: str, what: str):
@@ -963,10 +994,16 @@ def _job_status_response(job_id: str):
     return jsonify(data)
 
 
-def _world_frame_payload(wf, datum: Tuple[int, int]) -> dict:
+def _world_frame_payload(wf, datum: Optional[Tuple[int, int]]) -> dict:
     """Saved world frame for the GUI to restore the picked origin/+X/+Y + origin mm, and
     the view it was set on, ``datum`` = ``(datum_frame, datum_camera)``: the image the
-    GUI draws the frame's arrows on."""
+    GUI draws the frame's arrows on.
+
+    ``origin_mm`` is the record's: every record stores the world X, Y of its origin
+    ((0, 0) when none was typed, the origin dot or pixel at the world origin).
+    ``datum`` is None for a scale factor made without a calibration image: no view was
+    used, so ``image_used`` is false and ``datum_frame`` / ``datum_camera`` are null.
+    """
 
     def lst(a):
         return None if a is None else [float(x) for x in np.asarray(a).reshape(-1)]
@@ -978,36 +1015,57 @@ def _world_frame_payload(wf, datum: Tuple[int, int]) -> dict:
         "y_axis": lst(wf.y_axis_px),
         # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
         "arrows_note": str(wf.arrows_note),
-        "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
-        "datum_frame": int(datum[0]),
-        "datum_camera": int(datum[1]),
+        "origin_mm": lst(wf.origin_mm),
+        "image_used": datum is not None,
+        "datum_frame": None if datum is None else int(datum[0]),
+        "datum_camera": None if datum is None else int(datum[1]),
     }
 
 
-def _mono_datum_view(record, path: Path) -> Tuple[int, int]:
+def _scale_factor_frame_idx(record, path: Path) -> Optional[int]:
+    """The calibration frame a scale factor's origin was picked on, or None when the
+    record was made without a calibration image (``board_meta["use_image"]`` 0).
+
+    Raises:
+        ValueError: The record does not say whether an image was used, or says one was
+            and names no frame (``record.DATUM_VIEW_NOT_RECORDED``).
+    """
+    meta = record.board_meta or {}
+    if "use_image" not in meta:
+        raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
+    if not int(meta["use_image"]):
+        return None
+    if meta.get("frame_idx") is None:
+        raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
+    return int(meta["frame_idx"])
+
+
+def _mono_datum_view(record, path: Path) -> Optional[Tuple[int, int]]:
     """``(datum_frame, datum_camera)`` of a mono record: a scale factor's frame its
-    origin was picked on (``board_meta["frame_idx"]``) on its own camera, else the view
-    its geometry block names (``record.datum_view``).
+    origin was picked on on its own camera (None when it was made without an image,
+    :func:`_scale_factor_frame_idx`), else the view its geometry block names
+    (``record.datum_view``).
 
     Raises:
         ValueError: The record names no datum view (``record.DATUM_VIEW_NOT_RECORDED``).
     """
     if isinstance(record.camera_model, ScaleFactorModel):
-        frame = (record.board_meta or {}).get("frame_idx")
-        if frame is None:
-            raise ValueError(rec.DATUM_VIEW_NOT_RECORDED.format(path=path))
-        return int(frame), int(record.camera)
+        frame = _scale_factor_frame_idx(record, path)
+        return None if frame is None else (frame, int(record.camera))
     return rec.datum_view(record.board_meta, path)
 
 
-def _geometry_payload(board_meta) -> Optional[dict]:
+def _geometry_payload(board_meta, path: Path) -> dict:
     """The stamped board geometry (``board_meta['geometry']``) coerced to JSON-native scalars —
     Flask jsonify rejects numpy types, and the .mat round-trip can return size-1 numpy scalars.
-    None for records saved before geometry stamping, so the GUI falls back to its panel defaults.
+
+    Raises:
+        ValueError: The record ``path`` stores no geometry block
+            (``record.GEOMETRY_NOT_RECORDED``): every model fitted to a board stamps one.
     """
     g = board_meta.get("geometry") if isinstance(board_meta, dict) else None
     if not isinstance(g, dict):
-        return None
+        raise ValueError(rec.GEOMETRY_NOT_RECORDED.format(path=path))
     return {
         k: (v if isinstance(v, str) else (v.item() if hasattr(v, "item") else v))
         for k, v in g.items()
@@ -1083,43 +1141,37 @@ def _polynomial3d_summary(pm: Polynomial3DModel) -> dict:
 
 
 def _scale_factor_summary(
-    sf: ScaleFactorModel, dt: Optional[float], frame_idx=None, wf=None
+    sf: ScaleFactorModel,
+    dt: Optional[float],
+    frame_idx: Optional[int],
+    wf: rec.WorldFrame,
 ) -> dict:
     """Scale-factor params shaped for the GUI results card + restore-on-load.
 
     ``dt`` is the record's stamped dt, or None when the record carries none (a
     stale model) — reported as null, never replaced by a made-up default.
 
-    ``frame_idx`` (the 1-based frame the origin was picked on), when known, lets the GUI
-    restore the origin/axis overlay on that same frame rather than always frame 1.
+    ``frame_idx`` is the 1-based frame the origin was picked on, so the GUI restores the
+    origin/axis overlay on that same frame; null when the model was made without a
+    calibration image (:func:`_scale_factor_frame_idx`).
 
     ``wf`` (the record's WorldFrame) carries the PICKED origin pixel + its world
     ``origin_mm`` — the model's own origin_px is the world-zero pixel, which differs
     from the picked point once origin_mm is non-zero (the offset is baked in by
-    shifting it). The GUI restores what the user picked/typed, so prefer wf.
+    shifting it). The GUI restores what the user picked/typed.
     """
     px_per_mm = (1.0 / sf.mm_per_pixel) if sf.mm_per_pixel else float("nan")
-    picked = (
-        wf.origin_px if (wf is not None and wf.origin_px is not None) else sf.origin_px
-    )
-    origin_mm = (
-        [float(wf.origin_mm[0]), float(wf.origin_mm[1])]
-        if (wf is not None and wf.origin_mm is not None)
-        else [0.0, 0.0]
-    )
-    out = {
+    return {
         "model_type": "scale_factor",
-        "origin_px": [float(picked[0]), float(picked[1])],
-        "origin_mm": origin_mm,
+        "origin_px": [float(wf.origin_px[0]), float(wf.origin_px[1])],
+        "origin_mm": [float(wf.origin_mm[0]), float(wf.origin_mm[1])],
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
         "dt": float(dt) if dt is not None else None,
         "x_dir": sf.x_dir,
         "y_dir": sf.y_dir,
+        "frame_idx": None if frame_idx is None else int(frame_idx),
     }
-    if frame_idx is not None:
-        out["frame_idx"] = int(frame_idx)
-    return out
 
 
 def _figures_dir(get: Callable[[str], Any]) -> Path:
@@ -1185,7 +1237,7 @@ def validate():
     except FileNotFoundError as exc:
         # The only FileNotFoundError reaching here is the missing settings
         # sidecar (validate_images_generic returns read failures in its result
-        # dict, and get_calibration_source raises ValueError/IndexError). That
+        # dict, and get_calibration_source raises CalibrationSourceError). That
         # is the expected first-visit state of every pre-sidecar source, not a
         # fault — the message is already actionable, so no traceback.
         logger.warning("calibration validate: %s", exc)
@@ -1418,7 +1470,9 @@ def detect_views():
     generate from these detections fits (``pipeline.fit_views``), the count the few-view
     k2 rule reads. A sidecar made by an older PIVTOOLs or damaged
     is detected past without its clicks (``clicks_ignored`` says why, else None) and
-    replaced by the new detections.
+    replaced by the new detections. One made by a newer PIVTOOLs, or that the disk will
+    not give up, is not this detection's to replace: its sentence is answered with
+    ``success: false`` and nothing is detected.
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
@@ -1466,7 +1520,13 @@ def detect_views():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
-    records, ignored = _detection_clicks(model_dir)
+    try:
+        records, ignored = _detection_clicks(model_dir)
+    except (NewerInputsError, InputsReadError) as exc:
+        # Not the detection's to replace (a newer PIVTOOLs' file, or one the disk would
+        # not give up): its sentence, as a click save answers it.
+        logger.warning("calibration detect_views: %s", exc)
+        return jsonify({"success": False, "error": str(exc)}), 200
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
@@ -1648,7 +1708,7 @@ def restore_detections():
 
     try:
         source = _source_path(source_idx)
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         logger.warning("calibration restore_detections: %s", exc)
         return jsonify({"exists": False}), 200
 
@@ -2053,7 +2113,7 @@ def _persist_generate_inputs(
 
     def _mutate(prev) -> dict:
         if _frame_inputs(prev, camera, datum_frame) != used:
-            raise RuntimeError(
+            raise ValueError(
                 f"the world-frame clicks in {model_dir / 'inputs.mat'} changed while this "
                 "model was being solved (saved from another tab or the CLI) -- nothing was "
                 "saved; re-run Generate"
@@ -2500,10 +2560,10 @@ def generate_model():
                 image_type=image_type,
             )
         )
-    except (
-        Exception
-    ) as exc:  # surface failures to the GUI (full traceback to the server log)
-        logger.exception("generate_model failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except GENERATE_REFUSALS as exc:
+        logger.warning("calibration generate_model refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
 
@@ -2523,8 +2583,10 @@ def scale_factor_generate():
     try:
         if "swap_axes" in data:
             raise ValueError(REQUEST_SWAP_AXES_REFUSED)
+        if data.get("px_per_mm") is None:
+            raise ValueError(PX_PER_MM_REQUIRED)
         px_per_mm = float(data["px_per_mm"])
-        origin_px = data["origin_px"]
+        origin_px = data.get("origin_px")
         if origin_px is None or len(origin_px) != 2:
             raise ValueError("origin_px must be [x, y] pixels — click the origin first")
         # The tab sends the pair it shows (methods.scale_factor in the settings
@@ -2561,6 +2623,8 @@ def scale_factor_generate():
             if use_image
             else None
         )
+        # The frame the origin was picked on; none when no calibration image was used.
+        picked_on = frame_idx if use_image else None
         record = build_scale_factor_record(
             camera=camera,
             origin_px=origin_px,
@@ -2568,7 +2632,7 @@ def scale_factor_generate():
             dt=dt,
             x_dir=x_dir,
             y_dir=y_dir,
-            frame_idx=frame_idx,
+            frame_idx=picked_on,
             origin_mm=origin_mm,
         )
         path = rec.save_mono(record, model_dir)
@@ -2597,15 +2661,17 @@ def scale_factor_generate():
         }
         resp.update(
             _scale_factor_summary(
-                record.camera_model, dt, frame_idx=frame_idx, wf=record.world_frame
+                record.camera_model, dt, frame_idx=picked_on, wf=record.world_frame
             )
         )
         resp["figures"] = (
             _list_figures(fig_dir) if (make_figs and image is not None) else []
         )
         return jsonify(resp)
-    except Exception as exc:
-        logger.exception("scale_factor_generate failed")
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
+    except GENERATE_REFUSALS as exc:
+        logger.warning("calibration scale_factor_generate refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
 
@@ -2631,7 +2697,7 @@ def load_model():
     _request_method(request.args.get)
     try:
         _source_path(_source_idx(request.args.get))
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"exists": False}), 200
     board = _request_board(request.args.get)[0]
     source = _source_path(_source_idx(request.args.get))
@@ -2641,7 +2707,7 @@ def load_model():
         return jsonify({"exists": False, "error": str(exc)}), 400
     if stereo:
         try:
-            cam1, cam2 = _required_camera_pair(request.args.get)
+            cam1, cam2 = _require_camera_pair(request.args.get)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         mdir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
@@ -2666,6 +2732,7 @@ def load_model():
             )
             stereo_method = _require_meta(r.board_meta, "stereo_method", str(mpath))
             datum = rec.datum_view(r.board_meta, mpath)
+            geometry = _geometry_payload(r.board_meta, mpath)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         common = {
@@ -2685,7 +2752,7 @@ def load_model():
             "image_height": int(r.model1.image_size[1]),
             "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
             "n_views": _meta_int(r.board_meta, "n_views"),
-            "geometry": _geometry_payload(r.board_meta),
+            "geometry": geometry,
         }
         if isinstance(r.model1, Polynomial3DModel):
             # A polynomial pair has no extrinsic pose -> no baseline/angle (DaVis poly).
@@ -2745,6 +2812,12 @@ def load_model():
     cm = r.camera_model
     try:
         datum = _mono_datum_view(r, mpath)
+        # A scale factor has no board, so no geometry; every other mono model has one.
+        geometry = (
+            None
+            if isinstance(cm, ScaleFactorModel)
+            else _geometry_payload(r.board_meta, mpath)
+        )
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
@@ -2759,14 +2832,14 @@ def load_model():
         **_saved_frame_inputs(mdir),
         "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
         "n_views": _meta_int(r.board_meta, "n_views"),
-        "geometry": _geometry_payload(r.board_meta),
+        "geometry": geometry,
     }
     if isinstance(cm, ScaleFactorModel):
         summary.update(
             _scale_factor_summary(
                 cm,
                 _meta_float(r.board_meta, "dt"),
-                frame_idx=_meta_int(r.board_meta, "frame_idx"),
+                frame_idx=None if datum is None else datum[0],
                 wf=r.world_frame,
             )
         )
@@ -2807,7 +2880,7 @@ def list_figures():
         fig_dir = _figures_dir(request.args.get)
     except StereoFlagRefused as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"exists": False, "figures": []}), 200
     figs = _list_figures(fig_dir)
     return jsonify({"exists": bool(figs), "dir": str(fig_dir), "figures": figs})
@@ -2823,7 +2896,7 @@ def get_figure():
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
     except StereoFlagRefused as exc:
         return jsonify({"error": str(exc)}), 400
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"error": "source not configured"}), 404
     path = (fig_dir / name).resolve()
     if path.parent != fig_dir or not path.is_file():
@@ -2867,7 +2940,7 @@ def _global_chain(data):
         cams.add(int(p["camera_b"]))
     try:
         source = _source_path(_source_idx(data.get))
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         # An unset, unparsable or out-of-range source index, named as the stepped
         # generate names it: not a missing model.
         raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
@@ -2972,26 +3045,6 @@ _EXPLICIT_KEYS_STEREO = (
     "uncalibrated_dir_cam2",
     "calibrated_dir",
 )
-
-
-def _required_camera_pair(get: Callable[[str], Any]) -> List[int]:
-    """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings
-    sidecar's ``rig.camera_pair``; neither raises — never the template's ``[1, 2]``
-    (:func:`_sidecar_rig`)."""
-    pair = get("camera_pair") or _sidecar_rig(get).get("camera_pair")
-    if not pair:
-        raise ValueError(
-            "camera_pair is required for stereo: none in the request and no settings "
-            "sidecar for this source names rig.camera_pair"
-        )
-    return _camera_pair_list(pair)
-
-
-def _camera_pair_list(pair: Any) -> List[int]:
-    """A camera pair as a request or settings file gives it (a list, or "a,b")."""
-    if isinstance(pair, str):
-        pair = pair.split(",")
-    return [int(pair[0]), int(pair[1])]
 
 
 def _apply_units(data, full_cfg, source, board, stereo, stored):
@@ -3893,7 +3946,7 @@ def joint_inputs():
     board = _request_board(get)[0]
     try:
         source = _source_path(_source_idx(get))
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"coords": None, "origin_mm": None}), 200
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     return (
@@ -3930,7 +3983,7 @@ def joint_inputs_save():
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields
         )
-    except (ValueError, IndexError, OSError) as exc:
+    except (ValueError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
 
@@ -4337,7 +4390,8 @@ def joint_model():
         for cam in cameras:
             mdir = rec.mono_model_dir_for_source(source, cam, board)
             try:
-                mono = rec.load_mono(mdir, "polynomial")
+                mpath = rec.resolve_mono_path(mdir, "polynomial")
+                mono = rec.load_mono(mpath)
             except FileNotFoundError:
                 missing.append(int(cam))
                 continue
@@ -4355,10 +4409,11 @@ def joint_model():
                 excluded += rec.parse_excluded_views(
                     _require_meta(mono.board_meta, "excluded_views", str(mdir))
                 )
+                camera_geometry = _geometry_payload(mono.board_meta, mpath)
             except ValueError as exc:
                 return jsonify({"exists": False, "error": str(exc)}), 200
             if geom is None:
-                geom = _geometry_payload(mono.board_meta)
+                geom = camera_geometry
             # Full coefficient summary (coeffs_x/y, normalisation, mm RMS) so the results card can
             # show the actual fitted polynomial, mirroring the pinhole per-camera parameters.
             out[str(cam)] = _polynomial_summary(mono.camera_model)
@@ -4393,6 +4448,7 @@ def joint_model():
         excluded = rec.parse_excluded_views(
             _require_meta(meta, "excluded_views", str(jp))
         )
+        geometry = _geometry_payload(meta, jp)
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
 
@@ -4458,7 +4514,7 @@ def joint_model():
             },
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
-            "geometry": _geometry_payload(meta),
+            "geometry": geometry,
             # None when the record predates the diagnostic -- never a default all-clear.
             "pose_diversity": _pose_diversity_payload(
                 pose_diversity_from_meta(jr.pose_diversity)
@@ -4488,7 +4544,7 @@ def _stereo_locators(get: Callable[[str], Any]):
     """
     source = _source_path(_source_idx(get))
     board = _request_board(get)[0]
-    cam1, cam2 = _required_camera_pair(get)
+    cam1, cam2 = _require_camera_pair(get)
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
     figdir = model_dir.parent / "figures" / "self_cal"
     return source, cam1, cam2, board, model_dir, figdir
@@ -4563,7 +4619,7 @@ def self_cal_result():
         )
     except FileNotFoundError:
         return jsonify({"exists": False, "has_self_calibration": False}), 200
-    except (ValueError, IndexError) as exc:
+    except ValueError as exc:
         # A refused record (made by an older PIVTOOLs, a stale contract) or a bad
         # source index: say why, never pass it off as "no model". ``success: false``
         # is what the GUI reads to show ``error``.
@@ -4610,7 +4666,7 @@ def self_cal_run():
         )
         # Images load in the record's order: c2sc.run correlates imgs1 against model1.
         cam1, cam2 = rec.record_pair(record, (req1, req2))
-    except (FileNotFoundError, ValueError, IndexError) as exc:
+    except (FileNotFoundError, ValueError) as exc:
         return (
             jsonify(
                 {
@@ -4751,7 +4807,7 @@ def self_cal_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         _, _, _, _, _, figdir = _stereo_locators(request.args.get)
-    except (ValueError, IndexError):
+    except ValueError:
         return jsonify({"error": "source not configured"}), 404
     figdir_r = Path(figdir).resolve()
     path = (figdir_r / name).resolve()

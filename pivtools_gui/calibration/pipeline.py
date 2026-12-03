@@ -144,7 +144,7 @@ class Calibrator:
             self.detect_views(images) if detections is None else list(detections)
         )
         if not detections[datum_index].success:
-            raise RuntimeError(
+            raise ValueError(
                 not_detected(
                     f"the datum view (view {datum_index + 1})", detections[datum_index]
                 )
@@ -292,9 +292,11 @@ def build_scale_factor_record(
     source's stored ``methods.scale_factor`` pair, whose one default is the settings
     template. ``px_per_mm`` and ``dt`` are stamped into ``board_meta`` for
     provenance (``mm_per_pixel = 1/px_per_mm`` is what the model carries; ``dt`` is
-    consumed at apply time like every other method). ``frame_idx`` (1-based), when
-    given, is stamped too so the GUI can restore the origin/axis overlay on the SAME
-    frame it was picked on.
+    consumed at apply time like every other method). ``frame_idx`` is the 1-based
+    calibration frame the origin was picked on, or None when no calibration image was
+    used (the origin pixel was typed). ``board_meta["use_image"]`` (1 or 0) records
+    which, and ``board_meta["frame_idx"]`` is stamped only when an image was used, so
+    the record never names a view the origin was not picked on.
 
     ``origin_mm`` names the world position of the PICKED pixel. Because the map is
     uniform it is baked in by shifting the model's world-zero pixel; displacements and
@@ -306,7 +308,11 @@ def build_scale_factor_record(
     dt = require_positive_dt(dt, "build_scale_factor_record")
     wf = scale_factor_frame(origin_px, x_dir, y_dir, origin_mm)
     ex, ey = scale_factor_axes(x_dir, y_dir)
-    meta = {"px_per_mm": float(px_per_mm), "dt": float(dt)}
+    meta = {
+        "px_per_mm": float(px_per_mm),
+        "dt": float(dt),
+        "use_image": int(frame_idx is not None),
+    }
     if frame_idx is not None:
         meta["frame_idx"] = int(frame_idx)
 

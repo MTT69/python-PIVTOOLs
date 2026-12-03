@@ -6,8 +6,8 @@ camera, "3" for a single-frame one). StreamSet.xml binds each file to a frame
 stream or to the whole image, never ``N``. With labels the cameras come from
 them; without, from the stream shapes (``test_set_stream_split.py``).
 
-Evidence: attr-decode follow-up REPORT (2026-11-17) §2-§6, decisions of 17 Nov
-(ticket ledger D7). Real fixtures: ``fixtures/davis_attr/`` (NTNU PIV plus PLIF
+Evidence: the attribute files of real recordings decoded and compared with lvpyio
+(17 Nov 2026). Real fixtures: ``fixtures/davis_attr/`` (NTNU PIV plus PLIF
 sample, DaVis 10.2.1; ``Recording_Date=261030_Time=145749``, DaVis 11.4.0.91,
 camera keys on images 1..501 of 900, flagged ``SetIsSuspicious``), each with
 lvpyio 1.3.1's attributes as the ground truth.
@@ -71,8 +71,8 @@ NTNU_CAMERAS = [
     (4, "Camera 4", "Camera.ImagerSCMOS5MCLHS: 61009193", "Imager sCMOS CLHS", (5,)),
 ]
 
-# Keys on which lvpyio and the files legitimately differ (attr-decode REPORT
-# §2 B1-B3, ticket ledger V0). Made up by lvpyio on every buffer; LoadSetType
+# Keys on which lvpyio and the files legitimately differ. Made up by lvpyio on
+# every buffer; LoadSetType
 # only by lvpyio 1.5.0. ExpPathValue_* are parsed from a "Date=..._Time=..."
 # folder name.
 LVPYIO_INVENTED_BUFFER_KEYS = {

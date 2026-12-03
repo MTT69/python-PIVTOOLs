@@ -257,9 +257,14 @@ def _flat_through_routes(root: Path, s: AcceptanceSet, source: Path) -> List[Rou
         }
         records: Dict[int, dict] = {}
         if clicks:
+            # The clicks name the detections they were made on, as the GUI's do.
             saved = client.post(
                 "/calibration/clicks/save",
-                json={**body, "clicks": {str(s.camera): clicks}},
+                json={
+                    **body,
+                    "clicks": {str(s.camera): clicks},
+                    "detection_stamp": first["detection_stamp"],
+                },
             ).get_json()
             assert saved["success"], saved
             for f, view in saved["views"][str(s.camera)].items():
@@ -314,6 +319,7 @@ def _stepped_through_routes(
                 "/calibration/stepped/detect_sequence",
                 json={
                     "source_path_idx": 0,
+                    "method": "planar",
                     "cameras": [s.camera],
                     "num_frames": 1,
                     "start_frame_idx": f,

@@ -90,7 +90,7 @@ def test_requires_two_distinct_planes():
     flat = np.column_stack(
         [np.random.default_rng(0).normal(size=(40, 2)) * 50, np.zeros(40)]
     )
-    with pytest.raises(RuntimeError, match=r">=2 distinct Z planes"):
+    with pytest.raises(ValueError, match=r">=2 distinct Z planes"):
         fit_polynomial3d(
             flat, np.random.default_rng(1).normal(size=(40, 2)), IMAGE_SIZE
         )

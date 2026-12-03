@@ -187,7 +187,18 @@ def _settings_cfg(source: Path) -> dict:
     absent — required keys stay None there and fail loudly downstream); the
     YAML config contributes nothing here.
     """
-    settings = cs.try_load_settings(source) or cs.default_settings()
+    return _flat_settings(cs.try_load_settings(source) or cs.default_settings())
+
+
+def _stored_settings_cfg(source: Path) -> dict:
+    """:func:`_settings_cfg` of the settings file as stored, its image block possibly
+    unset (``cs.read_stored_settings``): for a command that reads no calibration image,
+    such as an image-less scale factor."""
+    return _flat_settings(cs.read_stored_settings(source) or cs.default_settings())
+
+
+def _flat_settings(settings: dict) -> dict:
+    """The flat key view of a settings dict (see :func:`_settings_cfg`)."""
     flat: Dict[str, Any] = {}
     flat.update(settings.get("image") or {})
     flat.update(settings.get("rig") or {})
@@ -284,11 +295,12 @@ def _generate_dt_cli(args, source: Path) -> float:
     """dt to stamp into a generated record: ``--dt`` > settings ``rig.dt`` > error.
 
     Velocity scales linearly with dt so it has no safe default; every generated
-    record carries it, and apply resolves request > model-stamped > error.
+    record carries it, and apply resolves request > model-stamped > error. The file is
+    read as stored: dt needs no image key set.
     """
     v = getattr(args, "dt", None)
     if v is None:
-        settings = cs.try_load_settings(source)
+        settings = cs.read_stored_settings(source)
         v = ((settings or {}).get("rig") or {}).get("dt")
         where = f"rig.dt in {cs.settings_path(source)}"
         if v is None:
@@ -1457,7 +1469,9 @@ def scale_factor_command(args):
     config = get_config()
     cfg = _cfg2(config)
     source = _source(cfg, args.source)
-    scfg = _settings_cfg(source)
+    # Read as stored: an image-less scale factor needs no image key; the image branch
+    # below requires them.
+    scfg = _stored_settings_cfg(source)
     camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
     # The axes default to the source's stored pair, so the CLI and the GUI build the
     # same frame for the same source.
@@ -1477,8 +1491,9 @@ def scale_factor_command(args):
     if args.no_image:
         image = None
     else:
-        # image_format is only needed when a frame is actually loaded — the
+        # The image keys are only needed when a frame is actually loaded — the
         # --no-image path builds the model with no images on disk at all.
+        scfg = _settings_cfg(source)
         image_format = _image_format_cli(args, scfg, source)
         image = _load_one(
             _cam_dir(scfg, source, camera, config.camera_count),
@@ -1494,7 +1509,8 @@ def scale_factor_command(args):
         dt=dt,
         x_dir=x_dir,
         y_dir=y_dir,
-        frame_idx=frame,
+        # The frame the origin was picked on; none when no calibration image was used.
+        frame_idx=None if args.no_image else frame,
         origin_mm=origin_mm,
     )
     model_dir = rec.mono_model_dir_for_source(source, camera, "scale_factor")

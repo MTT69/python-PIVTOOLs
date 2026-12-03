@@ -6,11 +6,9 @@ design (stage-1 LM noise-floor fit + stage-2 transfer-function fit) this module
 carried since 2026-07-08: the stage-1 flat-weight floor over-fit N0 by ~2.4x on
 experimental planes; over-subtraction flattened the ln|T| slope and collapsed the
 k_max trust ellipse, under-reading Reynolds stresses (uu -20%, vv -50%, uv ~0 on the
-Ashley Cam4 validation run vs hot wire). Root cause + the 8-variant offline lab that
-selected this model: wiki/sessions/2026-07-14-noise-floor-overfit-v6-one-stage.md.
-The two-stage predecessor's own lineage (GSL C port minus beta, DC-free anchoring +
-gain g): wiki/sessions/2026-07-07-lm-gsl-replica-fitter.md and
-2026-07-13-window-mean-dc-zero-lm-divergence.md; recover the code from git history.
+Ashley Cam4 validation run vs hot wire). An offline comparison of eight model
+variants on those planes selected this model. The two-stage predecessor (a GSL C port
+minus beta, with DC-free anchoring and the gain g) is recoverable from git history.
 
 Model, fitted per window to the RAW complex ratio T(k) = F_AB / sqrt(|F_AA| |F_BB|)
 on every bin except DC — no noise-floor subtraction, no pre-fit stage, no trust
@@ -28,8 +26,6 @@ the last wrong one in the chain: the floor of F_ref is jagged in ky at ALL f
 1.02x with the coloured floor; centre uu 1.77x -> 0.99x). P carries SHAPE only
 (normalized to unit mean at f=0); the per-window fitted N0 remains the level.
 ``flat`` preserves the pre-promotion behaviour on a byte-identical code path.
-Derivation + validation: wiki/pipelines/ensemble-piv-fitting.md and
-wiki/sessions/2026-07-22-noise-floor-colouring-psim.md.
 
 Optional quartic shape terms (``ensemble_piv.kspace_shape``, added 2026-07-17): the
 Gaussian exponent may be extended with free-signed per-axis quartic terms,
@@ -45,9 +41,8 @@ biases Sigma by approximately gamma_2 * band_depth / 6 (+15-20 % streamwise belo
 y+ 400 on the channel benchmarks). The quartic term absorbs the curvature and
 self-extinguishes (b4 -> 0) where the data has none, so no gating is applied. No
 cross kx^2*ky^2 term (tested and rejected: streamwise curvature leaks into the
-near-Gaussian transverse axis). Selection evidence — 10-fitter bake-off + full
-profiles on clean/noisy synthetic and Cam4:
-wiki/sessions/2026-07-17-fitter-bakeoff-e-debug.md.
+near-Gaussian transverse axis). Selection evidence: a ten-fitter comparison with full
+profiles on clean and noisy synthetic planes and on Cam4.
 
 7 base parameters (mu_x, mu_y, Sxx, Syy, Sxy, g, N0):
   * mu    — mean displacement (phase ramp).
@@ -88,7 +83,7 @@ g and N0 are reported only in the diagnostics dict ('gain', 'N0'), never in the
 centre offsets in 14-15, particle-size slots 6:9 NaN), same as the dormant
 ``fit_windows_kspace_linear``.
 
-Validation trail (full numbers in the 2026-07-14 wiki session page): full validation
+Validation trail (2026-07-14): full validation
 pass-4 grid 5457/5457 data-bearing windows converged, median 5-8 LM iterations;
 calibrated vs hot wire uu+ -22% -> -8%, vv+ 0.50 -> 0.80 (instantaneous upper bound
 1.15), uv unchanged and smooth (the two-stage Sxy=0 spikes vanish); mu shift vs the

@@ -258,12 +258,12 @@ def detect_clicked(
 def clicked_record(request: Mapping[str, Any], detection: DetectionResult) -> dict:
     """The stored click record of a view labelled from ``request``: each click with its label.
 
-    The labels are the detector's of the clicked sites, read before any quality gate, so a
-    clicked dot the detection does not return keeps its label. A detection the clicks did
-    not label raises ``ClicksRefused`` with the detector's reason.
+    The labels are the detection's ``click_labels``: the detector's of the clicked sites,
+    read before any quality gate, so a clicked dot the detection does not return keeps its
+    label. A detection the clicks did not label raises ``ClicksRefused`` with the
+    detector's reason.
     """
-    clicks = detection.diagnostics.get("clicks") or {}
-    labels = clicks.get("labels")
+    labels = detection.click_labels
     if not detection.success or labels is None:
         raise ClicksRefused(f"the clicks did not label this view: {detection.reason}")
     out = {

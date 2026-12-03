@@ -196,6 +196,7 @@ def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
 
     query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
     frame = _load_model(client, **query)["world_frame"]
+    assert frame["image_used"] is True
     assert (frame["datum_frame"], frame["datum_camera"]) == (1, 1)
 
 
@@ -1340,3 +1341,157 @@ def test_a_generate_answers_the_stamp_of_the_detections_it_stored(env):
     body = _gen(client, camera=1).get_json()
     assert body["success"], body
     assert body["detection_stamp"] == INP.load_inputs(_mono_dir(base)).detection_stamp
+
+
+# ---------------------------------------------------------------------------
+# Named refusals keep their answer; anything else is a server error
+# ---------------------------------------------------------------------------
+
+
+class _BackendClient:
+    """The calibration blueprint mounted as production mounts it, under ``/backend`` with
+    the app's JSON error handlers, so an exception the route does not name arrives as a
+    500 carrying its message. ``post`` takes the route path without the prefix."""
+
+    def __init__(self):
+        from pivtools_gui.errors import register_json_error_handlers
+
+        app = Flask(__name__)
+        register_json_error_handlers(app)
+        app.register_blueprint(V.calibration_bp, url_prefix="/backend")
+        self._client = app.test_client()
+
+    def post(self, path: str, **kwargs):
+        return self._client.post("/backend" + path, **kwargs)
+
+
+def _json_app_client() -> _BackendClient:
+    return _BackendClient()
+
+
+def test_an_unexpected_generate_error_is_a_server_error_with_its_message(
+    env, monkeypatch
+):
+    _client, _base, _params = env
+    assert _save_frame(_client).get_json()["success"]
+
+    def _fault(self, images, **kwargs):
+        raise RuntimeError("a fault in the solver")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _fault)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 500
+    assert r.get_json() == {
+        "success": False,
+        "error": "RuntimeError: a fault in the solver",
+    }
+
+
+def test_a_generate_the_solve_refuses_answers_its_sentence(env, monkeypatch):
+    _client, _base, _params = env
+    assert _save_frame(_client).get_json()["success"]
+
+    def _refuse(self, images, **kwargs):
+        raise ValueError("too few views")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _refuse)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 200
+    assert r.get_json() == {"success": False, "error": "too few views"}
+
+
+def test_a_settings_file_the_generate_cannot_read_is_the_apps_config_error(
+    env, monkeypatch
+):
+    """A settings file not ready for the solve is answered as the app answers it
+    everywhere (400 with its sentence), not folded into the solve's refusals."""
+    sentence = "Calibration settings has image.image_format unset."
+
+    def _unready(get, source):
+        raise cs.CalibrationSettingsError(sentence)
+
+    monkeypatch.setattr(V, "_generate_dt", _unready)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": sentence}
+
+
+def test_an_unexpected_scale_factor_error_is_a_server_error_with_its_message(
+    env, monkeypatch
+):
+    def _fault(**kwargs):
+        raise RuntimeError("a fault in the builder")
+
+    monkeypatch.setattr(V, "build_scale_factor_record", _fault)
+
+    r = _json_app_client().post(
+        "/calibration/scale_factor/generate",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "px_per_mm": 4.0,
+            "origin_px": [30.0, 40.0],
+            "x_dir": "right",
+            "y_dir": "up",
+            "dt": 0.5,
+            "use_image": False,
+        },
+    )
+
+    assert r.status_code == 500
+    assert r.get_json()["error"] == "RuntimeError: a fault in the builder"
+
+
+def test_a_scale_factor_request_without_px_per_mm_is_refused_by_name(env):
+    r = _json_app_client().post(
+        "/calibration/scale_factor/generate",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "origin_px": [30.0, 40.0],
+            "x_dir": "right",
+            "y_dir": "up",
+            "dt": 0.5,
+            "use_image": False,
+        },
+    )
+
+    assert r.status_code == 200
+    assert r.get_json() == {"success": False, "error": V.PX_PER_MM_REQUIRED}
+
+
+def test_detect_views_on_inputs_from_a_newer_pivtools_answers_its_sentence(env):
+    """The same answer a click save gives that file: its sentence, success false."""
+    _client, base, _params = env
+    INP.save_inputs(_mono_dir(base), path_type="mono", board_type="dotboard")
+    _rewrite_inputs_version(_mono_dir(base), INP.SCHEMA_VERSION + 1)
+
+    r = _json_app_client().post(
+        "/calibration/detect_views",
+        json={
+            "source_path_idx": 0,
+            "image_format": FMT,
+            "frame_total": N_VIEWS,
+            "camera": 1,
+        },
+    )
+
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["success"] is False
+    assert body["error"].endswith("please update PIVTOOLs")
+
+
+def _rewrite_inputs_version(model_dir, version: int) -> None:
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = version
+    savemat(str(path), mat, oned_as="row")

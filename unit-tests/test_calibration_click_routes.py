@@ -20,6 +20,7 @@ from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration import board_setup, click_save
 from pivtools_gui.calibration import click_records as CR
@@ -258,8 +259,9 @@ def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
     assert (s["lattice"], s["level"]) == ("A", 0)
 
 
-class _SolveSeen(Exception):
-    """Raised by the stub mono solve once it has recorded the detections handed to it."""
+class _SolveSeen(ValueError):
+    """Raised by the stub mono solve once it has recorded the detections handed to it:
+    a refusal, which the generate answers with its sentence."""
 
 
 def _spy_solve(monkeypatch) -> list:
@@ -652,8 +654,8 @@ class _OneSourceConfig(_FakeConfig):
 
     def get_calibration_source(self, idx):
         if int(idx) != 0:
-            raise IndexError(
-                f"calibration_sources index {idx} out of range (have 1 sources)"
+            raise CalibrationSourceError(
+                CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=1)
             )
         return self._base
 
@@ -670,8 +672,8 @@ def test_an_image_route_on_a_source_index_out_of_range_names_the_source(
     r = client.get(route, query_string={"source_path_idx": 3, "camera": 1})
     assert r.status_code == 404
     assert r.get_json()["error"] == (
-        "calibration source not configured (calibration_sources index 3 out of range "
-        "(have 1 sources))"
+        "calibration source not configured "
+        f"({CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=3, count=1)})"
     )
 
 
