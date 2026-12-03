@@ -1,4 +1,4 @@
-"""Calibration P4 brief 1c: paths, counts and forward-only config strictness.
+"""Calibration paths, counts and forward-only config strictness.
 
 Covers, in order:
 

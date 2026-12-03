@@ -1,16 +1,16 @@
-"""Calibration CLI parity with the GUI routes (Calibration P4 brief 1c, items 7-9).
+"""Calibration CLI parity with the GUI routes.
 
-- 8(a) the CLI never reuses an existing model: every detect re-solves, as the GUI does.
-- 8(b) the fit knobs come from ONE reader, ``calibration_settings.fit_knobs``, with
+- (a) the CLI never reuses an existing model: every detect re-solves, as the GUI does.
+- (b) the fit knobs come from ONE reader, ``calibration_settings.fit_knobs``, with
   ``use_release_object`` defaulting False for mono and stereo alike (GUI parity).
-- 8(c) ``apply-calibration`` with the stereo method runs the stereo apply.
-- 8(d) ``calibration.source`` is not read: ``calibration_sources[source_idx]`` only.
-- 8(e) ``_load_clicks`` keeps ``origin_mm``.
-- 8(f) the joint detections sidecar: OSError warns (persist skipped), ValueError raises.
-- 8(g) zero planned apply units exit with "no datasets/cameras configured".
-- 8(h) ``--camera`` with ``--all-paths`` is refused.
-- 8(i) ``detect-stereo --model-type`` other than pinhole is refused.
-- 8(j) dead helpers are gone.
+- (c) ``apply-calibration`` with the stereo method runs the stereo apply.
+- (d) ``calibration.source`` is not read: ``calibration_sources[source_idx]`` only.
+- (e) ``_load_clicks`` keeps ``origin_mm``.
+- (f) the joint detections sidecar: OSError warns (persist skipped), ValueError raises.
+- (g) zero planned apply units exit with "no datasets/cameras configured".
+- (h) ``--camera`` with ``--all-paths`` is refused.
+- (i) ``detect-stereo --model-type`` other than pinhole is refused.
+- (j) dead helpers are gone.
 - 9   ``main`` reports ValueError / FileNotFoundError / InputsCorrupt as one line and
   exit 1; the traceback only under ``--debug`` / ``PIVTOOLS_DEBUG=1``.
 
@@ -110,11 +110,11 @@ def _stub_loading(monkeypatch):
         def detect(self, _img):
             return SimpleNamespace(success=False)
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
 
 
 # ---------------------------------------------------------------------------
-# 8(a) always re-solve
+# (a) always re-solve
 # ---------------------------------------------------------------------------
 
 
@@ -154,16 +154,16 @@ def test_reuse_helpers_removed():
 
 
 # ---------------------------------------------------------------------------
-# 8(b) one fit-knob reader, use_release_object False by default
+# (b) one fit-knob reader, use_release_object False by default
 # ---------------------------------------------------------------------------
 
 
 def test_fit_knobs_defaults():
-    knobs = cs.fit_knobs(cs.default_settings(), cs.FEW_VIEW_LIMIT)
+    knobs = cs.fit_knobs(cs.default_settings())
     assert knobs == {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
-        "fix_k2": False,
+        "few_view_fix_k2": True,
         "use_release_object": False,
     }
 
@@ -173,10 +173,10 @@ def test_fit_knobs_reads_the_fit_block():
     settings["fit"].update(
         distortion_model="rational", fix_aspect_ratio=False, use_release_object=True
     )
-    assert cs.fit_knobs(settings, 2) == {
+    assert cs.fit_knobs(settings) == {
         "distortion_model": "rational",
         "fix_aspect_ratio": False,
-        "fix_k2": True,
+        "few_view_fix_k2": True,
         "use_release_object": True,
     }
 
@@ -202,8 +202,8 @@ def test_cli_use_release_object_defaults_false(source, monkeypatch, command, cal
     with pytest.raises(_Stop):
         getattr(cli, command)(_detect_args(camera=1))
     assert seen["use_release_object"] is False
-    # The source has two views, below the few-view limit, so the stored fix_k2 applies.
-    assert seen["fix_k2"] is True
+    # The stored fix_k2 goes to the fit uncounted; the fit applies it to its views.
+    assert seen["few_view_fix_k2"] is True
     assert seen["fix_aspect_ratio"] is True
     assert seen["distortion_model"].value == "standard"
 
@@ -224,7 +224,7 @@ def test_cli_distortion_flag_overrides_sidecar(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(c) apply-calibration honours the stereo method
+# (c) apply-calibration honours the stereo method
 # ---------------------------------------------------------------------------
 
 
@@ -296,7 +296,7 @@ def test_apply_calibration_explicit_method_stays_mono(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(d) calibration.source is not read
+# (d) calibration.source is not read
 # ---------------------------------------------------------------------------
 
 
@@ -309,7 +309,7 @@ def test_source_ignores_calibration_source_key(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(f) joint detections sidecar persistence
+# (f) joint detections sidecar persistence
 # ---------------------------------------------------------------------------
 
 
@@ -357,7 +357,7 @@ def test_joint_persist_success_returns_none(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(g) zero planned units, 8(h) --camera with --all-paths
+# (g) zero planned units, (h) --camera with --all-paths
 # ---------------------------------------------------------------------------
 
 
@@ -818,7 +818,7 @@ def test_camera_with_all_paths_refused(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(i) detect-stereo is pinhole-only
+# (i) detect-stereo is pinhole-only
 # ---------------------------------------------------------------------------
 
 
@@ -829,7 +829,7 @@ def test_detect_stereo_refuses_polynomial(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(j) dead helpers
+# (j) dead helpers
 # ---------------------------------------------------------------------------
 
 
@@ -953,7 +953,7 @@ def _stub_stereo_solve(monkeypatch, seen: list):
         def detect(self, _img):
             return _stub_dots()
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
     model = SimpleNamespace(image_size=(8, 8), rms=0.1)
     record = SimpleNamespace(
         model1=model,

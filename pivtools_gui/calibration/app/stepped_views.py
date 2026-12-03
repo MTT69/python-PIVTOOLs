@@ -58,6 +58,10 @@ from pivtools_core.image_handling.calibration_loader import (
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import world_frame as WF
+from pivtools_gui.calibration.board_setup import (
+    board_params,
+    build_detector,
+)
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.click_save import (
     ClickSave,
@@ -164,7 +168,7 @@ def _settings(data: dict) -> dict:
     exists but fails validation raises (silently reverting a corrupt file to
     defaults would be the stale-state class this store eliminates). Required
     keys stay None in the template, so anything that truly needs them still
-    fails loudly downstream (``_board_params`` raises on missing geometry).
+    fails loudly downstream (``board_params`` raises on missing geometry).
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
@@ -621,7 +625,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
         )
     settings = _settings(data)
     try:
-        params = c2._board_params(settings, "stepped")
+        params = board_params(settings, "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -758,7 +762,7 @@ def detect_sequence():
     data = request.get_json() or {}
     try:
         cameras = _resolve_cameras(data)
-        params = c2._board_params(_settings(data), "stepped", data.get("board_params"))
+        params = board_params(_settings(data), "stepped", data.get("board_params"))
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -838,7 +842,7 @@ def detect_sequence():
             job_manager.update_job(
                 job_id, status="running", stage="detecting", progress=0
             )
-            detector = c2._build_detector("stepped", params)
+            detector = build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
             # A source no frame can be read from fails the job once, by name, rather
             # than refusing every pose as an image that could not be read.
@@ -1143,9 +1147,9 @@ def stepped_inputs_save():
         typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
-        params = c2._board_params(_settings(data), "stepped")
+        params = board_params(_settings(data), "stepped")
         board = params.board
-        detector = c2._build_detector("stepped", params)
+        detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,
@@ -1489,8 +1493,8 @@ def generate_model():
     file's: ``methods.planar.model_type`` for mono (``cs.planar_model_type``), the
     pinhole for stereo; a stereo fit's configuration is its
     ``methods.stereo.stereo_config``. A pinhole fit's ``fix_k2``, mono or stereo, is
-    the file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
-    (``cs.fit_knobs``). A request naming ``model_type``, ``stereo_config`` or a removed
+    the file's ``fit.fix_k2``, applied when fewer than ``cs.FEW_VIEW_LIMIT`` poses
+    enter the fit (``cs.fix_k2_applies``). A request naming ``model_type``, ``stereo_config`` or a removed
     input (``REMOVED_REQUEST_INPUTS``) is refused. The world frame is camera 1's saved
     datum clicks, else the typed ``origin_mm`` in the sidecar, which a request's
     ``origin_mm`` replaces before the solve (refused beside the datum clicks,
@@ -1572,9 +1576,9 @@ def generate_model():
         stored = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"error": str(exc)}), 400
-    # fix_k2 reaches a pinhole fit of fewer than cs.FEW_VIEW_LIMIT poses only, as on
+    # The fit applies fix_k2 when fewer than cs.FEW_VIEW_LIMIT poses enter it, as on
     # every other pinhole fit; the 3D polynomial has no k2.
-    fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
+    few_view_fix_k2 = cs.fit_knobs(stored)["few_view_fix_k2"]
     if stereo:
         model_type = cs.STEREO_MODEL_TYPE
         stereo_config = str(stored["methods"]["stereo"]["stereo_config"])
@@ -1706,7 +1710,7 @@ def generate_model():
                     datum_index=datum_index,
                     stereo_config=stereo_config,
                     model_type=model_type,
-                    fix_k2=fix_k2,
+                    few_view_fix_k2=few_view_fix_k2,
                     distortion_model=_MODEL,
                     frame_clicks=frame_clicks,
                     origin_mm=typed_origin_mm,
@@ -1766,7 +1770,7 @@ def generate_model():
                     datum_index=datum_index,
                     distortion_model=_MODEL,
                     model_type=model_type,
-                    fix_k2=fix_k2,
+                    few_view_fix_k2=few_view_fix_k2,
                     frame_clicks=frame_clicks,
                     origin_mm=typed_origin_mm,
                     images=entry["images"][camera],

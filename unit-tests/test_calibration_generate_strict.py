@@ -1,4 +1,4 @@
-"""Generate / detect / restore routes: no fabricated values, no silent fallbacks (P4 1b).
+"""Generate / detect / restore routes: no fabricated values, no silent fallbacks.
 
 Drives the REAL Flask handlers against a tmp workspace with ``get_config``, image loading
 and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite):
@@ -410,7 +410,7 @@ def test_a_stereo_regenerate_refuses_stored_detections_the_cameras_label_differe
 
 
 # ---------------------------------------------------------------------------
-# Item 5: nothing fabricated in the responses; rms units stated
+# nothing fabricated in the responses; rms units stated
 # ---------------------------------------------------------------------------
 
 
@@ -471,7 +471,7 @@ def test_mono_generate_and_load_state_rms_units(env):
 
 
 # ---------------------------------------------------------------------------
-# Item 6: snap_fiducial
+# snap_fiducial
 # ---------------------------------------------------------------------------
 
 
@@ -566,7 +566,7 @@ def test_a_datum_detect_that_fails_drops_the_cameras_earlier_datum(
 
 
 # ---------------------------------------------------------------------------
-# Item 7: a cached re-solve that needs images raises naming the frame
+# a cached re-solve that needs images raises naming the frame
 # ---------------------------------------------------------------------------
 
 
@@ -596,7 +596,7 @@ def test_cached_resolve_with_figures_and_missing_image_raises(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 8: model_type resolution
+# model_type resolution
 # ---------------------------------------------------------------------------
 
 
@@ -628,7 +628,7 @@ def test_a_request_model_type_is_refused(env, model_type):
 
 
 # ---------------------------------------------------------------------------
-# Item 10: camera_pair is required (request, else rig)
+# camera_pair is required (request, else rig)
 # ---------------------------------------------------------------------------
 
 
@@ -662,7 +662,7 @@ def test_generate_stereo_without_camera_pair_is_an_error(env, monkeypatch):
 
 def test_stereo_pair_never_comes_from_the_defaults_template(env, monkeypatch):
     """No sidecar + no request pair is an error even though the defaults template
-    carries ``rig.camera_pair = [1, 2]`` (P6: the pair must be a user choice)."""
+    carries ``rig.camera_pair = [1, 2]`` (the pair must be a user choice)."""
     client, _base, _params = env
     monkeypatch.setattr(V, "_rig", lambda get: {"camera_pair": [1, 2]})
     monkeypatch.setattr(V.cs, "try_load_settings", lambda source: None)
@@ -700,7 +700,7 @@ def test_restore_detections_stereo_rig_pair_is_used(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 11: a frame input saved while the model was solving refuses the generate
+# a frame input saved while the model was solving refuses the generate
 # ---------------------------------------------------------------------------
 
 
@@ -733,7 +733,7 @@ def test_frame_clicks_saved_while_solving_refuse_the_generate(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 14: _joint_detect persist
+# _joint_detect persist
 # ---------------------------------------------------------------------------
 
 

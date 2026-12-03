@@ -1,6 +1,6 @@
-"""Targeted tests for the 2026-06 triage fix (dossier item A5).
+"""A model record with an unknown or missing ``model_type`` tag is refused.
 
-A5 — ``record`` must raise on an unrecognized ``model_type`` tag instead of
+``record`` must raise on an unrecognized ``model_type`` tag instead of
 silently loading the record as pinhole (no-silent-fallback rule). Files merely
 MISSING the tag (pre-tag era) now also raise — the legacy pinhole default was
 removed, so a tagless file is not a valid per-type record.
@@ -14,7 +14,7 @@ from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import CameraModel, DistortionModel
 
 # ---------------------------------------------------------------------------
-# A5 — unknown model_type tag
+# Unknown model_type tag
 # ---------------------------------------------------------------------------
 
 

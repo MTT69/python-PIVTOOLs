@@ -1,9 +1,9 @@
-"""CLI honesty fixes (triage items A3, A4).
+"""CLI honesty: the datum view bridge and required board geometry.
 
-A3 — the datum view is the settings sidecar's ``rig.datum_frame`` (1-based, as the
+The datum view is the settings sidecar's ``rig.datum_frame`` (1-based, as the
 GUI writes it); the CLI's 0-based view index is ``datum_frame - 1``.
 
-A4 — board geometry (dot spacing, square count/size) has no safe default: a wrong value
+Board geometry (dot spacing, square count/size) has no safe default: a wrong value
 silently rescales every world coordinate. The board params are built from the settings
 ``board`` block and raise an actionable error naming the unset ``board`` key instead of
 defaulting; detector-tuning knobs come from the settings ``methods`` block.
@@ -14,21 +14,17 @@ from pathlib import Path
 import pytest
 from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
 
-from pivtools_cli.calibration_cli import (
-    _board_params,
-    _build_detector,
-    _cam_dir,
-    _resolve_datum_index,
-)
+from pivtools_cli.calibration_cli import _cam_dir, _resolve_datum_index
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration.board_setup import board_params, build_detector
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     detector_board,
 )
 
 # ---------------------------------------------------------------------------
-# A3 — datum bridge
+# Datum bridge
 # ---------------------------------------------------------------------------
 
 
@@ -39,7 +35,7 @@ def test_datum_frame_bridges_to_index():
 
 
 # ---------------------------------------------------------------------------
-# A4 — required board geometry, read from the settings board block
+# Required board geometry, read from the settings board block
 # ---------------------------------------------------------------------------
 
 
@@ -51,21 +47,21 @@ def _settings(board) -> dict:
 
 def test_dotboard_missing_pitch_raises():
     with pytest.raises(ValueError, match="board.pitch_mm"):
-        _board_params(_settings(dot_board(pitch_mm=None)), "dotboard")
+        board_params(_settings(dot_board(pitch_mm=None)), "dotboard")
 
 
 def test_dotboard_present_builds_the_drawing_the_dot_detector_reads():
     board = dot_board(pitch_mm=15.0)
-    p = _board_params(_settings(board), "dotboard")
+    p = board_params(_settings(board), "dotboard")
     assert p.board == detector_board(board)
     assert p.dot_spacing_mm == 15.0
-    assert isinstance(_build_detector("dotboard", p), DotBoardDetector)
+    assert isinstance(build_detector("dotboard", p), DotBoardDetector)
 
 
 def test_a_dot_board_takes_no_geometry_from_the_request():
     """The settings board block is the one source of a dot board's geometry."""
     with pytest.raises(ValueError, match="settings.yaml"):
-        _board_params(
+        board_params(
             _settings(dot_board(pitch_mm=15.0)),
             "dotboard",
             overrides={"pitch_mm": 10.0},
@@ -75,18 +71,18 @@ def test_a_dot_board_takes_no_geometry_from_the_request():
 def test_charuco_missing_squares_raises():
     board = charuco_board(squares_h=None, squares_v=7, square_size=0.03)
     with pytest.raises(ValueError, match="board.squares_h"):
-        _board_params(_settings(board), "charuco")
+        board_params(_settings(board), "charuco")
 
 
 def test_charuco_missing_square_size_raises():
     board = charuco_board(squares_h=10, squares_v=7, square_size=None)
     with pytest.raises(ValueError, match="board.square_size"):
-        _board_params(_settings(board), "charuco")
+        board_params(_settings(board), "charuco")
 
 
 def test_charuco_present_builds():
     board = charuco_board(squares_h=10, squares_v=7, square_size=0.03)
-    p = _board_params(_settings(board), "charuco")
+    p = board_params(_settings(board), "charuco")
     assert (p.squares_h, p.squares_v, p.square_size_m) == (10, 7, 0.03)
     assert (p.marker_ratio, p.aruco_dict) == (0.5, "DICT_4X4_1000")
     assert p.min_corners == 6  # tuning knob, methods.charuco in the template
@@ -101,17 +97,17 @@ def test_charuco_present_builds():
 )
 def test_stepped_missing_geometry_raises(unset, board_key):
     with pytest.raises(ValueError, match=board_key):
-        _board_params(_settings(stepped_board(**unset)), "stepped")
+        board_params(_settings(stepped_board(**unset)), "stepped")
 
 
 def test_a_custom_stepped_board_is_its_drawing():
-    """Two lattices on one front side, B at the level offset (half the pitch when
-    unset), the step and the plate thickness as typed."""
+    """Two lattices on one front side, B at the typed level offset, the step and the
+    plate thickness as typed."""
     board = stepped_board(pitch_mm=15.0, step_mm=3.0, thickness_mm=14.8)
-    p = _board_params(_settings(board), "stepped")
+    p = board_params(_settings(board), "stepped")
     assert p.stepped and p.dot_spacing_mm == 15.0
     assert p.board["step_mm"] == 3.0
-    assert isinstance(_build_detector("stepped", p), DotBoardDetector)
+    assert isinstance(build_detector("stepped", p), DotBoardDetector)
     assert p.board["plate"] == {"thickness_mm": 14.8}
     levels = p.board["sides"]["front"]["levels"]
     assert [(lv["lattice"], lv["offset_mm"]) for lv in levels] == [
@@ -121,13 +117,13 @@ def test_a_custom_stepped_board_is_its_drawing():
 
 
 def test_a_stepped_preset_gives_its_drawing_unchanged():
-    p = _board_params(_settings(boards.preset_board("lavision-309-15-3")), "stepped")
+    p = board_params(_settings(boards.preset_board("lavision-309-15-3")), "stepped")
     assert p.board == boards.load_preset("lavision-309-15-3")
     assert p.stepped and p.dot_spacing_mm == 15.0
 
 
 def test_a_flat_preset_gives_its_drawing_unchanged():
-    p = _board_params(
+    p = board_params(
         _settings(boards.preset_board("lavision-qr7-560-21.2")), "dotboard"
     )
     assert p.board == boards.load_preset("lavision-qr7-560-21.2")
@@ -138,25 +134,25 @@ def test_a_stepped_board_takes_no_geometry_from_a_request_or_a_record():
     """A stepped dot board is a drawing too: the settings board block is its one source."""
     settings = _settings(stepped_board())
     with pytest.raises(ValueError, match="settings.yaml"):
-        _board_params(settings, "stepped", overrides={"step_mm": 2.0})
+        board_params(settings, "stepped", overrides={"step_mm": 2.0})
     with pytest.raises(ValueError, match="a record"):
-        _board_params(settings, "stepped", sidecar={"step_height_mm": 2.0})
+        board_params(settings, "stepped", sidecar={"step_height_mm": 2.0})
 
 
 def test_a_board_of_another_backend_is_refused():
     """A detector never reads another board's geometry."""
     with pytest.raises(ValueError, match="is a charuco board"):
-        _board_params(_settings(charuco_board()), "dotboard")
+        board_params(_settings(charuco_board()), "dotboard")
 
 
 def test_no_board_is_refused_naming_the_choice():
     with pytest.raises(cs.CalibrationSettingsError, match="no calibration board"):
-        _board_params(cs.default_settings(), "dotboard")
+        board_params(cs.default_settings(), "dotboard")
 
 
 def test_a_geometry_override_wins_over_the_board():
     board = charuco_board(squares_h=10, squares_v=7, square_size=0.03)
-    p = _board_params(_settings(board), "charuco", overrides={"squares_h": 12})
+    p = board_params(_settings(board), "charuco", overrides={"squares_h": 12})
     assert p.squares_h == 12
 
 

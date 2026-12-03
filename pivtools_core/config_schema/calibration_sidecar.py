@@ -116,8 +116,9 @@ PIV_TYPES = ("instantaneous", "ensemble")
 ARUCO_DICTS = tuple(sorted(name for name in dir(cv2.aruco) if name.startswith("DICT_")))
 
 # OpenCV's CharucoBoard needs at least 2 squares a side (one interior corner) and a
-# marker strictly inside its square (0 < marker/square < 1); checked against
-# opencv-python 4.12, which refuses each value outside these.
+# marker strictly inside its square (0 < marker/square < 1): opencv-python 4.14's
+# CharucoBoard asserts size.width > 1 && size.height > 1 && markerLength > 0 &&
+# squareLength > markerLength.
 CHARUCO_MIN_SQUARES = 2
 
 START_INDEX_HINT = (
@@ -188,9 +189,11 @@ BOARD = Tagged(
                 "pitch_mm": _positive(nullable=True),
                 "dot_diameter_mm": _positive(nullable=True),
                 "stepped": Field("bool"),
-                # Stepped boards only: the height between the two levels, the
-                # in-plane shift of the second lattice (null: half the pitch) and
-                # the plate thickness a camera behind the board sees through.
+                # Null until typed; detection refuses a custom board without its
+                # pitch or dot diameter. Stepped boards only: the height between the
+                # two levels and the in-plane shift of the second lattice (both
+                # required at detection), and the plate thickness a camera behind
+                # the board sees through.
                 "step_mm": _positive(nullable=True),
                 "level_offset_mm": Field("float", nullable=True),
                 "thickness_mm": _positive(nullable=True),

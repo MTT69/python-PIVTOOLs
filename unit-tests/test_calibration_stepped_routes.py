@@ -167,8 +167,8 @@ def client(scene, tmp_path, monkeypatch):
 
     monkeypatch.setattr(sv, "read_calibration_image", _fake_read)
     monkeypatch.setattr(
-        sv.c2,
-        "_build_detector",
+        sv,
+        "build_detector",
         lambda board, params: _ReplayDetector(scene, unlabelled),
     )
     # detect_sequence counts the frames (absent num_frames, and to refuse a window past
@@ -374,7 +374,7 @@ def test_a_detector_error_fails_the_job_by_name(client, monkeypatch):
         def detect(self, image, clicks=None):
             raise RuntimeError("the detector broke")
 
-    monkeypatch.setattr(sv.c2, "_build_detector", lambda board, params: _Broken())
+    monkeypatch.setattr(sv, "build_detector", lambda board, params: _Broken())
     _sid, done = _start_detect(client, [1])
     assert done["status"] == "failed"
     assert "RuntimeError: the detector broke" in done["error"]

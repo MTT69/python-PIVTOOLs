@@ -644,7 +644,7 @@ def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
 def test_a_refused_file_answers_a_post_that_names_its_source(tmp_path, client_for):
     src, path = _refused_source(tmp_path)
     response = client_for(src).post(
-        "/backend/calibration/detect_frame", json={"source_path_idx": 0, "camera": 1}
+        "/backend/calibration/detect_datum", json={"source_path_idx": 0, "camera": 1}
     )
     _assert_refused_file_body(response, path)
 
@@ -1356,10 +1356,15 @@ def test_fix_k2_and_use_release_object_are_templated():
     "stored, n_views, applied",
     [(True, 1, True), (True, 2, True), (True, 3, False), (False, 1, False)],
 )
-def test_fix_k2_reaches_the_fit_only_below_three_views(stored, n_views, applied):
+def test_fix_k2_applies_only_below_three_fitted_views(stored, n_views, applied):
+    assert cs.fix_k2_applies(stored, n_views) is applied
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_fit_knobs_carry_the_stored_fix_k2_uncounted(stored):
     settings = _current_file()
     settings["fit"]["fix_k2"] = stored
-    assert cs.fit_knobs(settings, n_views)["fix_k2"] is applied
+    assert cs.fit_knobs(settings)["few_view_fix_k2"] is stored
 
 
 def test_the_fit_knobs_are_read_from_the_fit_block():
@@ -1367,9 +1372,9 @@ def test_the_fit_knobs_are_read_from_the_fit_block():
     settings["fit"]["use_release_object"] = True
     settings["fit"]["distortion_model"] = "rational"
     settings["fit"]["fix_aspect_ratio"] = False
-    assert cs.fit_knobs(settings, 5) == {
+    assert cs.fit_knobs(settings) == {
         "distortion_model": "rational",
         "fix_aspect_ratio": False,
-        "fix_k2": False,
+        "few_view_fix_k2": True,
         "use_release_object": True,
     }

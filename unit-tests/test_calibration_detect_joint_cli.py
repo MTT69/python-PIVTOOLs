@@ -268,7 +268,7 @@ def _stop_at_the_solve(monkeypatch, board_type):
     monkeypatch.setattr(cli, "_load_views", _load_views)
     monkeypatch.setattr(
         cli,
-        "_build_detector",
+        "build_detector",
         lambda board, params: SimpleNamespace(detect=lambda img: detected),
     )
     monkeypatch.setattr(cli, "_persist_joint_detections", lambda *a, **k: None)

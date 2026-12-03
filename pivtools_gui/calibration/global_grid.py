@@ -131,7 +131,7 @@ class Anchor:
 
     ``correspondences`` holds one entry for a within-camera view (orientation resolved by the
     same-camera prior) or two-or-more for a new camera's first view (orientation determined
-    outright). An empty list means "auto-resolve" — left to the GUI layer (S2·P7), which
+    outright). An empty list means "auto-resolve" — left to the GUI layer, which
     fills it or flags the view for a click; this module requires at least one.
     """
 

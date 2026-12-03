@@ -16,6 +16,7 @@ Run with ``--make-figures`` to drop diagnostic PNGs in PyPIVTools/figures/debug/
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as _dt
 from pathlib import Path
 
@@ -221,7 +222,7 @@ def test_charuco_stereo_recovery(stereo_render):
 
 
 def test_stereo_origin_mm_reaches_cam2(stereo_render):
-    """A non-zero origin_mm must shift BOTH cameras' world frames together (A2).
+    """A non-zero origin_mm must shift BOTH cameras' world frames together.
 
     Before the fix, cam2's independently-clicked frame dropped cam1's origin_mm,
     so the composed stereo pose shifted by exactly that offset. The relative pose
@@ -363,6 +364,41 @@ def test_stereo_dotboard_clipped_cam2_is_placed_by_its_labels():
     # 1 mm as in test_charuco_stereo_recovery: the residual (~0.3 mm in z) is camera 2's
     # focal length fitted 0.1 % off from its clipped board, not the correspondence.
     np.testing.assert_allclose(np.asarray(rec.T_stereo).reshape(3), T_gt_mm, atol=1.0)
+
+
+def test_stereo_few_view_rule_counts_each_cameras_fitted_views():
+    """Three frames, camera 2 fails one: camera 2 fits two views, so its k2 is pinned.
+
+    Camera 1 fits all three, so its k2 is fitted. The rule reads the views that enter
+    each camera's fit, not the frames the run was given.
+    """
+    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
+    det2[2] = dataclasses.replace(
+        det2[2],
+        success=False,
+        status="refused",
+        reason="refused for the test",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+    )
+    imgs = [np.zeros((H, W), np.uint8)] * len(det1)
+    sc = StereoCalibrator(
+        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)),
+        "dotboard",
+        few_view_fix_k2=True,
+    )
+    rec = sc.run_stereo(
+        imgs,
+        imgs,
+        1,
+        2,
+        clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
+        spacing_mm=_DOT_SPACING_MM,
+        det1=det1,
+        det2=det2,
+    )
+    assert rec.model2.dist.ravel()[1] == 0.0
+    assert rec.model1.dist.ravel()[1] != 0.0
 
 
 def test_stereo_refuses_unequal_view_counts():
