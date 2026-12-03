@@ -463,11 +463,15 @@ def _resolve_view(
 # ---------------------------------------------------------------------------
 
 
-def _detection(detections_by_cam: dict, cam: int, view: int) -> DetectionResult:
+def _detection(
+    detections_by_cam: dict, cam: int, view: int, remedy: str = ""
+) -> DetectionResult:
     """Fetch a detection with clear ValueErrors for missing/out-of-range/failed views.
 
     ``view`` is the 0-based list index; messages print it as the 1-based frame number
     the GUI shows (``view + 1``). ``cam`` is already the 1-based camera number.
+    ``remedy`` (a clause starting "; ") ends the not-detected and no-grid messages with
+    what the user can do.
     """
     if cam not in detections_by_cam:
         raise ValueError(f"global_grid: camera {cam} not in detections")
@@ -481,11 +485,11 @@ def _detection(detections_by_cam: dict, cam: int, view: int) -> DetectionResult:
     if not det.success:
         raise ValueError(
             f"global_grid: camera {cam} frame {view + 1} was not detected "
-            f"({det.status}: {det.reason})"
+            f"({det.status}: {det.reason}){remedy}"
         )
     if det.grid_indices is None or det.n == 0:
         raise ValueError(
-            f"global_grid: camera {cam} frame {view + 1} has no grid indices"
+            f"global_grid: camera {cam} frame {view + 1} has no grid indices{remedy}"
         )
     return det
 
@@ -510,21 +514,46 @@ def _datum_frame(
 ) -> Tuple[DetectionResult, WorldFrame, np.ndarray]:
     """The datum view, the world frame it defines, and its global indices.
 
-    A click, frame or board problem is a ``global_grid:`` ValueError naming the datum view.
+    The datum view must be on the rig's first camera (its lowest-numbered one, camera 1
+    when the rig has it), because the world frame's +Z points toward camera 1; and it must
+    have been detected, because the frame is read from it. Either refusal, a click that
+    snaps to no dot and a frame the view cannot give are ``global_grid:`` ValueErrors
+    naming the datum view, which the partial resolver reports as the datum view's reason.
+    Any other error is a bug and propagates as it is.
     """
-    datum = _detection(detections_by_cam, spec.datum_camera, spec.datum_view)
+    first_camera = min(detections_by_cam)
     where = f"datum camera {spec.datum_camera} frame {spec.datum_view + 1}"
-    try:
-        if spec.datum_clicks is None:
-            frame = resolve_frame(datum, board_params, None, origin_mm)
-        else:
+    if spec.datum_camera != first_camera:
+        raise ValueError(
+            f"global_grid: the datum view is on camera {spec.datum_camera}, but the world "
+            f"frame's +Z points toward camera {first_camera}, the rig's first camera; pick "
+            f"the datum view on camera {first_camera}"
+        )
+    datum = _detection(
+        detections_by_cam,
+        spec.datum_camera,
+        spec.datum_view,
+        remedy=(
+            f"; the world frame is read from the datum view, so pick another datum "
+            f"view, a frame of camera {spec.datum_camera} where the board was detected"
+        ),
+    )
+    if spec.datum_clicks is None:
+        clicks = None
+    else:
+        try:
             clicks = label_clicks(datum, spec.datum_clicks, origin_mm)
-            frame = resolve_frame(datum, board_params, clicks)
-        return datum, frame, frame_grid_index(frame, datum, board_params)
+        except ValueError as err:  # a click that snaps to no detected dot
+            raise ValueError(f"global_grid: {where}: {err}") from err
+    try:
+        frame = (
+            resolve_frame(datum, board_params, None, origin_mm)
+            if clicks is None
+            else resolve_frame(datum, board_params, clicks)
+        )
     except FrameError as err:
         raise ValueError(f"global_grid: {where}: {err.reason}") from err
-    except (KeyError, ValueError) as err:
-        raise ValueError(f"global_grid: {where}: {err}") from err
+    return datum, frame, frame_grid_index(frame, datum, board_params)
 
 
 def _charuco_grid(
