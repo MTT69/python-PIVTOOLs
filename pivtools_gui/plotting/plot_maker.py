@@ -119,14 +119,95 @@ def make_scalar_settings(
     )
 
 
-def _in_data_order(lim, first: float, last: float) -> tuple[float, float]:
-    """A user window ``lim`` (either order) set to run from ``first`` to ``last``'s side.
+def _median_step(values: np.ndarray, axis: int, what: str) -> float:
+    """The median step of ``values`` along ``axis`` over neighbouring finite nodes.
+
+    Returns 0.0 for an axis with a single node (it has no direction to read).
+
+    Raises:
+        ValueError: the axis has two or more nodes but no two neighbours are both
+            finite, so the plot cannot tell which way it runs.
+    """
+    if values.shape[axis] < 2:
+        return 0.0
+    steps = np.diff(values, axis=axis)
+    steps = steps[np.isfinite(steps)]
+    if steps.size == 0:
+        raise ValueError(
+            f"the plotted grid has no two neighbouring finite nodes {what}, "
+            "so the plot cannot tell which way that axis runs"
+        )
+    return float(np.median(steps))
+
+
+def field_axis_order(X: np.ndarray, Y: np.ndarray) -> tuple[bool, bool]:
+    """Which way each plotted axis runs, read from a grid laid out like the array.
+
+    The plot puts column 0 at the left and row 0 at the top. ``x`` falls left to right
+    when x falls along the columns, and ``y`` rises from the top when y rises down the
+    rows. The median step over neighbouring finite nodes decides, so a turned or
+    distorted calibrated grid, or a few non-finite nodes (rays that miss the sheet, even
+    at a corner), do not.
+
+    Args:
+        X: 2-D x coordinates, row 0 drawn at the top and column 0 at the left.
+        Y: 2-D y coordinates, the same shape.
+
+    Returns:
+        ``(x_falls, y_rises_down)``: x decreases along the columns; y increases down
+        the rows.
+
+    Raises:
+        ValueError: an axis with two or more nodes has no two neighbouring finite nodes.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    Y = np.asarray(Y, dtype=np.float64)
+    x_falls = _median_step(X, 1, "along a row") < 0.0
+    y_rises_down = _median_step(Y, 0, "down a column") > 0.0
+    return x_falls, y_rises_down
+
+
+def _finite_extent(values: np.ndarray, name: str) -> tuple[float, float]:
+    """``(min, max)`` over the finite entries of ``values``.
+
+    Raises:
+        ValueError: no entry is finite, so the field has no extent to draw.
+    """
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        raise ValueError(f"the plotted grid has no finite {name} coordinate to draw")
+    return float(finite.min()), float(finite.max())
+
+
+def field_axis_limits(
+    X: np.ndarray, Y: np.ndarray
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """The drawn ``(xlim, ylim)`` of a field laid out like the array.
+
+    The extent covers every finite node, so a turned or distorted grid is not clipped to
+    its corners. The order puts column 0 at the left and row 0 at the top
+    (:func:`field_axis_order`), so the plot keeps the frame's handedness.
+
+    Returns:
+        ``((left, right), (bottom, top))``, as ``set_xlim``/``set_ylim`` take them.
+    """
+    x_falls, y_rises_down = field_axis_order(X, Y)
+    return (
+        _in_data_order(_finite_extent(X, "x"), x_falls),
+        _in_data_order(_finite_extent(Y, "y"), y_rises_down),
+    )
+
+
+def _in_data_order(lim, descending: bool) -> tuple[float, float]:
+    """A window ``lim`` (either order) as ``(start, end)``, high first if ``descending``.
 
     The window chooses what is shown, never which way an axis runs: the data's own order
-    decides that, so a window cannot mirror the field.
+    decides that, so a window cannot mirror the field. For x the start is the left edge;
+    for y it is the bottom edge, so y is descending when it rises down the rows.
     """
     lo, hi = sorted(float(v) for v in lim)
-    return (hi, lo) if first > last else (lo, hi)
+    return (hi, lo) if descending else (lo, hi)
 
 
 # Function to plot a scalar field with masking and customizable settings
@@ -250,9 +331,11 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Lay the field out like the array, which is camera 1's image order: column 0 at the
     # LEFT, row 0 at the TOP. Each axis runs the way the stored coordinates run along it
     # (a +Y image-down frame has +X image-left, so x falls left to right), so the plot
-    # keeps the frame's handedness. No detection, no per-source branch.
-    ax.set_xlim(float(X[0, 0]), float(X[0, -1]))
-    ax.set_ylim(float(Y[-1, 0]), float(Y[0, 0]))
+    # keeps the frame's handedness, and spans every finite node.
+    x_falls, y_rises_down = field_axis_order(X, Y)
+    full_xlim, full_ylim = field_axis_limits(X, Y)
+    ax.set_xlim(full_xlim)
+    ax.set_ylim(full_ylim)
 
     sm = ScalarMappable(norm=norm, cmap=cmap)
     sm.set_array([])  # required for some Matplotlib versions
@@ -291,8 +374,8 @@ def plot_scalar_field(variable, mask, settings):  # efe
 
     # A user window, in the data's order (column 0 left, row 0 on top).
     if settings.xlim is not None:
-        ax.set_xlim(_in_data_order(settings.xlim, X[0, 0], X[0, -1]))
+        ax.set_xlim(_in_data_order(settings.xlim, x_falls))
     if settings.ylim is not None:
-        ax.set_ylim(_in_data_order(settings.ylim, Y[-1, 0], Y[0, 0]))
+        ax.set_ylim(_in_data_order(settings.ylim, y_rises_down))
 
     return fig, ax, im

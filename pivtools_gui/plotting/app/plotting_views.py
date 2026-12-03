@@ -4,7 +4,7 @@ Plotting views for PIV data visualization.
 Contains endpoints for:
 - Vector field plotting (plot_vector, plot_stats, plot_ensemble)
 - Data inspection (check_vars, check_limits, check_runs, check_available_data)
-- Interactive queries (get_coordinate_at_point, get_vector_at_position, get_stats_value_at_position)
+- Interactive queries (get_vector_at_position, get_stats_value_at_position)
 - Uncalibrated data (get_uncalibrated_image)
 """
 
@@ -35,7 +35,7 @@ from pivtools_gui.vector_statistics.correlation_quality import (
 )
 
 from ...utils import camera_number
-from ..plot_maker import make_scalar_settings
+from ..plot_maker import field_axis_limits, field_axis_order, make_scalar_settings
 from .shared_utils import (
     apply_wall_units,
     b_mask_for,
@@ -82,35 +82,18 @@ def cursor_target(
 
     The plot lays the field out like the array (``plot_maker.plot_scalar_field``): column
     0 at the left and row 0 at the top, each axis running the way the coordinates run
-    along it. So the left edge is the column-0 end of the visible x range and the top edge
-    the row-0 end of the visible y range. ``xlim``/``ylim`` are the rendered limits in
-    either order (the GUI sends them low-to-high), or None for the full extent.
+    along it and spanning every finite node. The same functions decide both here
+    (``field_axis_order``, ``field_axis_limits``), so the cursor reads the drawn plot.
+    ``xlim``/``ylim`` are the rendered limits in either order (the GUI sends them
+    low-to-high), or None for the full extent.
     """
-    cx = np.asarray(cx, dtype=float)
-    cy = np.asarray(cy, dtype=float)
-    x_lo, x_hi = (
-        sorted(float(v) for v in xlim)
-        if xlim is not None
-        else (float(np.nanmin(cx)), float(np.nanmax(cx)))
-    )
-    y_lo, y_hi = (
-        sorted(float(v) for v in ylim)
-        if ylim is not None
-        else (float(np.nanmin(cy)), float(np.nanmax(cy)))
-    )
-    left, right = (x_hi, x_lo) if cx[0, 0] > cx[0, -1] else (x_lo, x_hi)
-    top, bottom = (y_hi, y_lo) if cy[0, 0] > cy[-1, 0] else (y_lo, y_hi)
+    x_falls, y_rises_down = field_axis_order(cx, cy)
+    full_xlim, full_ylim = field_axis_limits(cx, cy)
+    x_lo, x_hi = sorted(float(v) for v in (xlim if xlim is not None else full_xlim))
+    y_lo, y_hi = sorted(float(v) for v in (ylim if ylim is not None else full_ylim))
+    left, right = (x_hi, x_lo) if x_falls else (x_lo, x_hi)
+    top, bottom = (y_lo, y_hi) if y_rises_down else (y_hi, y_lo)
     return left + x_percent * (right - left), top + y_percent * (bottom - top)
-
-
-def index_cursor_coords(
-    x: np.ndarray, y: np.ndarray, xp: float, yp: float
-) -> Tuple[float, float]:
-    """The (x, y) at fraction ``xp`` from the left and ``yp`` from the top of an index
-    plot: the left edge is column 0's x and the top edge row 0's y, as plotted."""
-    x0, x1 = float(x[0, 0]), float(x[0, -1])
-    y0, y1 = float(y[0, 0]), float(y[-1, 0])
-    return x0 + xp * (x1 - x0), y0 + yp * (y1 - y0)
 
 
 @vector_plot_bp.route("/plot_vector", methods=["GET"])
@@ -1273,44 +1256,6 @@ def get_uncalibrated_image():
 # =============================================================================
 
 
-@vector_plot_bp.route("/get_coordinate_at_point", methods=["GET"])
-def get_coordinate_at_point():
-    """Get the real-world coordinate at a specific point in the image."""
-    try:
-        base_path = request.args.get("base_path")
-        camera = camera_number(request.args.get("camera", "1"))
-        x_percent = float(request.args.get("x_percent", 0))
-        y_percent = float(request.args.get("y_percent", 0))
-        frame = int(request.args.get("frame", 1))
-
-        if not base_path:
-            raise ValueError("Base path is required")
-
-        camera_dir = f"Camera_{camera}"
-        vector_path = Path(base_path) / camera_dir / f"vec{int(frame):04d}.npz"
-
-        if not vector_path.exists():
-            raise ValueError(f"Vector file not found: {vector_path}")
-
-        vector_data = np.load(vector_path, allow_pickle=True)
-        x_coords, y_coords = vector_data["x"], vector_data["y"]
-        x_min, x_max = np.min(x_coords), np.max(x_coords)
-        y_min, y_max = np.min(y_coords), np.max(y_coords)
-        x_coord = x_min + x_percent * (x_max - x_min)
-        y_coord = y_min + y_percent * (y_max - y_min)
-
-        return jsonify(
-            {"success": True, "coordinate": {"x": float(x_coord), "y": float(y_coord)}}
-        )
-
-    except ValueError as e:
-        logger.warning(f"get_coordinate_at_point: validation error: {e}")
-        return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("get_coordinate_at_point: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
-
-
 @vector_plot_bp.route("/get_vector_at_position", methods=["GET"])
 def get_vector_at_position():
     """Return physical coordinate and values at a given image position."""
@@ -1408,7 +1353,7 @@ def get_vector_at_position():
             x_coords = np.asarray(getattr(pr, "x", None))
             y_coords = np.asarray(getattr(pr, "y", None))
             if x_coords.shape == var_arr.shape and y_coords.shape == var_arr.shape:
-                coord_x, coord_y = index_cursor_coords(x_coords, y_coords, xp, yp)
+                coord_x, coord_y = float(x_coords[i, j]), float(y_coords[i, j])
             else:
                 coord_x, coord_y = float(j), float(i)
 
@@ -1517,7 +1462,7 @@ def get_stats_value_at_position():
             x_arr = np.asarray(getattr(pr, "x", None))
             y_arr = np.asarray(getattr(pr, "y", None))
             if x_arr.shape == var_arr.shape and y_arr.shape == var_arr.shape:
-                coord_x, coord_y = index_cursor_coords(x_arr, y_arr, xp, yp)
+                coord_x, coord_y = float(x_arr[i, j]), float(y_arr[i, j])
             else:
                 coord_x, coord_y = float(j), float(i)
 
