@@ -254,10 +254,10 @@ def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
     is not bit-reproducible (measured 2026-12-02, true fx 1300): mostly a view with the
     board behind the camera, which the pose-diversity check refuses naming the view; on
     some runs a fit returned at 3.6 to 109 px rms with fx from -51 to 100513, sometimes
-    flagged degenerate and sometimes not. A fit with a non-positive focal length or
-    principal point is now refused naming the camera (measured 2026-12-03: camera 2 with
-    cx -220 px). Every outcome is one of the two refusals or a fit that is visibly bad or
-    flagged, and that is what this pins. That the flag fires on
+    flagged degenerate and sometimes not. A fit with a non-positive focal length is now
+    refused naming the camera (the principal point is asked to be finite only: one seen
+    on 2026-12-03 at cx -220 px is returned, bad or flagged). Every outcome is one of the
+    two refusals or a fit that is visibly bad or flagged, and that is what this pins. That the flag fires on
     fronto-parallel poses is pinned on hand-built poses by
     ``test_fronto_parallel_fires_low_tilt_and_azimuth_is_nan`` and
     ``test_degenerate_is_rig_level``.

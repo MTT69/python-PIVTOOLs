@@ -676,11 +676,14 @@ def require_physical_intrinsics(
 ) -> None:
     """Refuse a pinhole solve whose intrinsics no camera can have.
 
-    A focal length or principal point that is non-finite or not positive (in pixels,
-    from the image's top-left corner), or a non-finite distortion term, is not a poorly
-    constrained model but an impossible one: it cannot be applied, so it must never be
-    saved as a calibration. This checks finiteness and sign only; it makes no judgement
-    on how well the views constrain the fit.
+    A focal length that is non-finite or not positive, a non-finite principal point, or
+    a non-finite distortion term is not a poorly constrained model but an impossible
+    one: it cannot be applied, so it must never be saved as a calibration. The principal
+    point is asked to be finite only, not inside the image: one off the image is
+    physically possible (a Scheimpflug stereo camera fitted without the tilt model, or a
+    shifted lens), so a sign or bounds test could refuse a real rig. This checks
+    finiteness and the focal lengths' sign only; it makes no judgement on how well the
+    views constrain the fit.
 
     Args:
         K: The 3x3 camera matrix the solve returned.
@@ -694,21 +697,21 @@ def require_physical_intrinsics(
     dist = np.asarray(dist, dtype=np.float64).ravel()
     bad = [
         f"{name}={value:g}"
-        for name, value in (
-            ("fx", K[0, 0]),
-            ("fy", K[1, 1]),
-            ("cx", K[0, 2]),
-            ("cy", K[1, 2]),
-        )
+        for name, value in (("fx", K[0, 0]), ("fy", K[1, 1]))
         if not (np.isfinite(value) and value > 0.0)
+    ]
+    bad += [
+        f"{name}={value:g}"
+        for name, value in (("cx", K[0, 2]), ("cy", K[1, 2]))
+        if not np.isfinite(value)
     ]
     if not np.all(np.isfinite(dist)):
         bad.append(f"distortion={np.array2string(dist, precision=4)}")
     if bad:
         raise ImpossibleIntrinsicsError(
             f"camera {camera} pinhole solve returned impossible intrinsics "
-            f"({', '.join(bad)}): focal lengths and the principal point must be finite "
-            "and positive in pixels, and distortion finite. No model was made; add "
+            f"({', '.join(bad)}): focal lengths must be finite and positive in pixels, "
+            "and the principal point and distortion finite. No model was made; add "
             "views with the board tilted and filling more of the image."
         )
 
@@ -766,8 +769,8 @@ def fit_intrinsics(
     Raises
     ------
     ImpossibleIntrinsicsError
-        the solve returned non-finite or non-positive fx, fy, cx or cy, or non-finite
-        distortion (:func:`require_physical_intrinsics`).
+        the solve returned non-finite or non-positive fx or fy, or a non-finite cx, cy
+        or distortion term (:func:`require_physical_intrinsics`).
 
     Returns
     -------
