@@ -193,24 +193,19 @@ def _request_stereo(data: dict) -> bool:
 
 
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
-    """Resolve the camera list: explicit ``cameras`` (``views._request_camera_list``),
-    else the stereo pair when the request acts on it (:func:`_request_stereo`), else the
-    mono camera.
+    """Resolve the camera list: the stereo pair when the request acts on it
+    (:func:`_request_stereo`), else the mono camera.
 
     The stereo pair comes from the request or a real sidecar only
     (``views._require_camera_pair``); the mono camera is the request's ``camera``
     (``views._require_camera``), never a default: every tab names the camera it shows.
 
     Raises:
-        CameraRefused: The request names no camera (pair), or one that is not a camera,
-            or a ``cameras`` that is not a non-empty list of camera numbers.
+        CameraRefused: The request names no camera (pair), or one that is not a camera.
     """
     # local: views imports this module first
-    from .views import _request_camera_list, _require_camera, _require_camera_pair
+    from .views import _require_camera, _require_camera_pair
 
-    cams = data.get("cameras")
-    if cams is not None:
-        return _request_camera_list(cams)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -840,8 +835,8 @@ def detect_sequence():
     """Detect a stepped-board pose sequence for one or two cameras and cache it.
 
     Request JSON: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the
-    config's active method; a ``stereo`` flag beside it must agree), (``cameras`` |
-    ``camera_pair`` for the stereo method | ``camera``), ``num_frames``,
+    config's active method; a ``stereo`` flag beside it must agree), (``camera_pair``
+    for the stereo method | ``camera``), ``num_frames``,
     ``start_frame_idx``, ``datum_frame_idx``, ``image_format``, ``image_type``. The
     board is the source settings' ``board`` block; a request carrying ``board_params``
     is refused.

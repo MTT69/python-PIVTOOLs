@@ -334,7 +334,6 @@ def test_a_snap_click_that_is_not_a_pixel_position_is_refused_by_name(
 
 _WHOLE_REQUIRED = "{field} is required: a whole number from 1"
 _WHOLE_FROM_1 = "{field} must be a whole number from 1, got {value!r}"
-_CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
 _SEQUENCE = {
     "method": "planar",
     "camera": 1,
@@ -359,10 +358,6 @@ _SEQUENCE_CASES = [
         ]
     ),
     *(("num_frames", v, _WHOLE_FROM_1) for v in ("abc", True, 1.5, 0, [2])),
-    *(
-        ("cameras", v, _CAMERAS_REFUSED)
-        for v in ("abc", 5, [], [0], ["x"], [True], [1.5], {"a": 1})
-    ),
 ]
 
 
@@ -405,17 +400,40 @@ def test_the_valid_sequence_request_each_case_starts_from_reaches_the_job(
     assert r.get_json()["error"] == "_JobReached: ", r.get_json()
 
 
+@pytest.mark.parametrize("cameras", ["abc", [2], [1, 2]])
+def test_a_stepped_sequence_picks_its_cameras_by_method_not_by_a_camera_list(
+    stepped_backend, monkeypatch, cameras
+):
+    """The method and its camera (or pair) decide the cameras: a ``cameras`` list,
+    which no tab sends, is not read."""
+    from pivtools_gui.calibration.app import stepped_views as S
+
+    counted = []
+
+    def _count(cam, cfg, src):
+        counted.append(cam)
+        return FrameCount(N_VIEWS, "files")
+
+    monkeypatch.setattr(S, "get_calibration_frame_count", _count)
+    r = stepped_backend.post(
+        "/backend/calibration/stepped/detect_sequence",
+        json={**_SEQUENCE, "cameras": cameras},
+    )
+    assert r.get_json()["error"] == "_JobReached: ", r.get_json()
+    assert set(counted) == {_SEQUENCE["camera"]}
+
+
 @pytest.mark.parametrize(
     "field, value, error",
     _SEQUENCE_CASES,
     ids=[f"{f}-{'absent' if v is _ABSENT else repr(v)}" for f, v, _ in _SEQUENCE_CASES],
 )
-def test_a_stepped_sequence_frame_or_camera_field_of_the_wrong_type_is_refused_by_name(
+def test_a_stepped_sequence_frame_field_of_the_wrong_type_is_refused_by_name(
     stepped_backend, field, value, error
 ):
     """The tab sends the first pose and the datum pose it shows: a frame number that is
     missing, or that is not a whole frame number from 1, is refused by name, never read
-    as frame 1; so is a camera list that is not camera numbers."""
+    as frame 1."""
     body = dict(_SEQUENCE)
     if value is _ABSENT:
         del body[field]

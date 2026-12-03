@@ -210,13 +210,22 @@ def _wait(client, url, timeout=120.0):
     raise AssertionError(f"job at {url} did not finish within {timeout}s")
 
 
+def _cameras_named(cameras) -> dict:
+    """The request fields naming ``cameras``: the stereo method and its pair for two
+    cameras, else the planar method and its camera."""
+    if len(cameras) == 2:
+        return {"method": "stereo", "camera_pair": list(cameras)}
+    (camera,) = cameras
+    return {"method": "planar", "camera": camera}
+
+
 def _start_detect(client, cameras):
     """Start a detect job and return its final status payload (completed or failed)."""
     r = client.post(
         "/calibration/stepped/detect_sequence",
         json={
             "source_path_idx": 0,
-            "cameras": cameras,
+            **_cameras_named(cameras),
             "num_frames": len(FRAMES),
             "start_frame_idx": 1,
             "datum_frame_idx": 1,
@@ -394,7 +403,7 @@ def test_a_detector_error_fails_the_job_by_name(client, monkeypatch):
 def test_detect_refuses_board_params_in_the_request(client):
     r = client.post(
         "/calibration/stepped/detect_sequence",
-        json={"cameras": [1], "board_params": {"dot_spacing_mm": 15.0}},
+        json={"camera": 1, "board_params": {"dot_spacing_mm": 15.0}},
     )
     assert r.status_code == 400
     assert "settings.yaml" in r.get_json()["error"]
@@ -1759,7 +1768,8 @@ def test_an_image_format_no_reader_reads_fails_the_detect_once(client):
         "/calibration/stepped/detect_sequence",
         json={
             "source_path_idx": 0,
-            "cameras": [1],
+            "method": "planar",
+            "camera": 1,
             "num_frames": len(FRAMES),
             "start_frame_idx": 1,
             "datum_frame_idx": 1,
