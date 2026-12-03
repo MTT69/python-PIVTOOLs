@@ -51,6 +51,7 @@ from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
 from pivtools_core.image_handling.calibration_loader import (
+    check_calibration_source,
     get_calibration_frame_count,
     read_calibration_image,
 )
@@ -58,11 +59,18 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import DistortionModel
+from pivtools_gui.calibration.click_save import (
+    ClickSave,
+    load_for_clicks,
+    save_clicks,
+    stamp_refusal,
+)
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
+    InputsReadError,
     InputsRecord,
     joint_det_key,
     load_inputs_for_detection,
@@ -832,6 +840,12 @@ def detect_sequence():
             )
             detector = c2._build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
+            # A source no frame can be read from fails the job once, by name, rather
+            # than refusing every pose as an image that could not be read.
+            for camera in cameras:
+                check_calibration_source(
+                    camera, get_config(), source_idx, image_format, image_type
+                )
             # Each pose that needs clicks is labelled from its saved click record. A
             # sidecar made by an older PIVTOOLs or damaged is detected past without them
             # (clicks_ignored says why) and replaced by this detection's write.
@@ -912,24 +926,31 @@ def detect_sequence():
 
             # Persist to the model dir's inputs.mat so the model can be regenerated from
             # disk (detections + clicks) without re-detecting. Same rule as detect_views: a
-            # read-only source (OSError) completes with persisted=False and the reason shown
-            # in the tab, since the in-memory cache still serves this session. With no
-            # sidecar there is no detection_stamp (null), so inputs/save cannot persist
-            # clicks for this sequence. Anything else (an inputs.mat of a newer
-            # PIVTOOLs, an unresolvable source) fails the job with its message.
+            # file the disk will not read or write (OSError) completes with
+            # persisted=False and the reason shown in the tab, since the in-memory cache
+            # still serves this session. With no sidecar there is no detection_stamp
+            # (null), so inputs/save cannot persist clicks for this sequence. Anything
+            # else (an inputs.mat of a newer PIVTOOLs, an unresolvable source) fails the
+            # job with its message.
             #
-            # On a read-only source the response keeps the stamp of the detections already
-            # on disk when they were made with the same inputs (det_key): clicks echoing it
-            # then reach inputs/save, which reports that nothing can be saved there. Any
-            # other previous set is unrelated to this one, so no stamp is returned.
+            # When the write failed but the file reads (a read-only source) the response
+            # keeps the stamp of the detections already on disk when they were made with
+            # the same inputs (det_key): clicks echoing it then reach inputs/save, which
+            # reports that nothing can be saved there. Any other previous set is
+            # unrelated to this one, so no stamp is returned; neither is one when the
+            # existing file could not be read.
             detection_stamp: Optional[str] = None
             persist_skipped: Optional[str] = None
             try:
                 detection_stamp = _save_sequence_sidecar(src, cache_entry)
                 cache_entry["detection_stamp"] = detection_stamp
+            except InputsReadError as exc:
+                logger.warning("stepped detect: sidecar not read: %s", exc)
+                persist_skipped = f"detections were not saved: {exc}"
+                cache_entry["detection_stamp"] = None
             except OSError as exc:
                 logger.warning("stepped detect: sidecar not written: %s", exc)
-                persist_skipped = f"detections were not saved (read-only source): {exc}"
+                persist_skipped = f"detections were not saved: inputs.mat could not be written ({exc})"
                 cache_entry["detection_stamp"] = None
                 prev, _why = load_inputs_for_detection(_sidecar_model_dir(src, cameras))
                 if prev is not None and prev.det_key == _entry_det_key(
@@ -1012,35 +1033,19 @@ def _clicks_payload(side: Optional[InputsRecord]) -> dict:
     return {str(c): {str(f): r for f, r in v.items()} for c, v in clicks.items()}
 
 
-def _stamp_refusal(side: Optional[InputsRecord], request_stamp: Any) -> Optional[dict]:
-    """Why clicks cannot be saved against ``side``'s detections, or None when they can."""
-    if side is None or not side.detections:
-        return {
-            "saved": False,
-            "error": (
-                "no detections are saved for this camera set -- run Detect sequence "
-                "first (a read-only source cannot save them)"
-            ),
-        }
-    if not side.detection_stamp:
-        return {
-            "saved": False,
-            "stale": True,
-            "error": (
-                "the saved detections carry no detection stamp (written before "
-                "detection stamping existed) -- re-run detection"
-            ),
-        }
-    if request_stamp != side.detection_stamp:
-        return {
-            "saved": False,
-            "stale": True,
-            "error": (
-                "the detections changed since these clicks were made (the sequence "
-                "was re-detected) -- reload the detected sequence and re-pick"
-            ),
-        }
-    return None
+# Stepped clicks are labelled against the stored poses, so a save needs them.
+NO_SAVED_POSES = (
+    "no detections are saved for this camera set -- run Detect sequence first (a "
+    "read-only source cannot save them)"
+)
+
+
+def _not_saved(outcome: ClickSave) -> dict:
+    """The answer of a click save that wrote nothing (``click_save.ClickSave``)."""
+    body: Dict[str, Any] = {"saved": False, "error": outcome.error}
+    if outcome.stale:
+        body["stale"] = True
+    return body
 
 
 def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
@@ -1124,10 +1129,14 @@ def stepped_inputs_save():
         )
     model_dir = _sidecar_model_dir(source, cameras)
     request_stamp = data.get("detection_stamp")
-    side = try_load_inputs(model_dir)
-    stale = _stamp_refusal(side, request_stamp)
+    side, unreadable = load_for_clicks(model_dir)
+    if unreadable is not None:
+        return jsonify(_not_saved(unreadable))
+    if side is None or not side.detections:
+        return jsonify({"saved": False, "error": NO_SAVED_POSES})
+    stale = stamp_refusal(side, request_stamp)
     if stale is not None:
-        return jsonify(stale)
+        return jsonify(_not_saved(ClickSave(None, stale, stale=True)))
     seq = (side.coords or {}).get("sequence") or {}
     typed_given = "origin_mm" in data
     try:
@@ -1188,56 +1197,19 @@ def stepped_inputs_save():
             labelled.setdefault(camera, {})[frame] = record
             out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
 
-    # Why the mutate declined to write; read after update_inputs returns.
-    outcome: Dict[str, Any] = {"saved": False}
-
-    def _mutate(prev: Optional[InputsRecord]) -> Optional[dict]:
-        refused = _stamp_refusal(prev, request_stamp)
-        if refused is not None:
-            outcome.update(refused)
-            return None
-        clicks = {c: dict(v) for c, v in prev.clicks.items()}
-        for camera, by_frame in labelled.items():
-            for frame, record in by_frame.items():
-                if record is None:
-                    clicks.get(camera, {}).pop(frame, None)
-                else:
-                    clicks.setdefault(camera, {})[frame] = record
-        origin_mm = CR.stored_origin_mm(
-            typed_given,
-            typed_origin,
-            prev.origin_mm,
-            clicks.get(cameras[0], {}).get(int(seq["datum_frame_idx"])),
-        )
-        fields: Dict[str, Any] = {
-            "path_type": "stepped",
-            "board_type": "stepped",
-            "clicks": {c: v for c, v in clicks.items() if v},
-            "origin_mm": origin_mm,
-        }
-        if redetected:
-            fields["detections"] = _with_poses(
-                prev.detections, seq["frame_indices"], redetected
-            )
-        return fields
-
-    try:
-        written = update_inputs(model_dir, _mutate)
-    except CR.ClicksRefused as exc:
-        return jsonify({"saved": False, "error": str(exc), "views": views})
-    except OSError as exc:
-        return jsonify(
-            {
-                "saved": False,
-                "error": (
-                    "clicks not saved: detections were not saved (read-only "
-                    f"source): {exc}"
-                ),
-                "views": views,
-            }
-        )
+    outcome = save_clicks(
+        model_dir,
+        request_stamp=request_stamp,
+        records=labelled,
+        typed_origin=(typed_given, typed_origin),
+        datum=(cameras[0], int(seq["datum_frame_idx"])),
+        kind=("stepped", "stepped"),
+        frames=[int(f) for f in seq["frame_indices"]],
+        redetected=redetected,
+    )
+    written = outcome.written
     if written is None:
-        return jsonify({**outcome, "views": views})
+        return jsonify({**_not_saved(outcome), "views": views})
     if redetected:
         _replace_live_poses(request_stamp, written.detection_stamp, redetected)
     return jsonify(

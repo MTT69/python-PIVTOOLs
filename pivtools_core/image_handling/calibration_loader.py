@@ -44,6 +44,7 @@ from .path_utils import (
     resolve_file_path,
     validate_images_generic,
 )
+from .readers import get_reader
 from .readers.cine_reader import get_cine_frame_count
 
 # Import from the concrete submodule: get_set_entry_count is NOT re-exported from
@@ -419,6 +420,56 @@ def read_calibration_image(
     )
 
 
+def _check_frame_source(
+    camera_path: Path, image_format: str, image_type: str, zero_based_indexing: bool
+) -> None:
+    """Refuse what makes every frame of a source unreadable, before any frame is read.
+
+    ``ValueError`` for an image type that is never a calibration type, a 0-based
+    numbering on a container, or a per-file format (a container's reader is its image
+    type's) whose file type no reader reads.
+    """
+    refuse_non_calibration_type(image_type, f"Calibration frame read in {camera_path}")
+    if zero_based_indexing and image_type in CONTAINER_IMAGE_TYPES:
+        raise ValueError(
+            f"image.zero_based_indexing is set, but {image_type} calibration "
+            "sources are containers whose entries the reader numbers itself "
+            "(there are no numbered files to shift). Set the First Frame "
+            "Number back to 1 (image.zero_based_indexing: false) for this source."
+        )
+    if image_type not in CONTAINER_IMAGE_TYPES:
+        get_reader(image_format)
+
+
+def check_calibration_source(
+    camera: int,
+    config: Config,
+    source_path_idx: int = 0,
+    image_format: Optional[str] = None,
+    image_type: Optional[str] = None,
+) -> None:
+    """Refuse a calibration source no frame of ``camera`` can be read from, reading none.
+
+    The checks :func:`read_calibration_image` makes before it opens a frame, with the
+    same arguments: the source's settings (or the overrides) resolve, the image type
+    is a calibration type, and the format's file type has a reader. A caller reading
+    many frames checks once, so a source-wide problem is one error rather than one per
+    frame. Raises as :func:`read_calibration_image` would.
+    """
+    source, image = _resolve_image_settings(
+        config, source_path_idx, image_format, image_type
+    )
+    camera_path = build_calibration_camera_path(
+        source, image, camera, config.camera_count
+    )
+    _check_frame_source(
+        camera_path,
+        image["image_format"],
+        image["image_type"],
+        bool(image.get("zero_based_indexing", False)),
+    )
+
+
 def read_calibration_frame_at(
     camera_path: Path,
     camera: int,
@@ -463,14 +514,7 @@ def read_calibration_frame_at(
         through its ``FirstImageNo``), not by filenames, so the flag has nothing
         to shift; refusing it keeps a 0/1 setting from being silently ignored.
     """
-    refuse_non_calibration_type(image_type, f"Calibration frame read in {camera_path}")
-    if zero_based_indexing and image_type in CONTAINER_IMAGE_TYPES:
-        raise ValueError(
-            f"image.zero_based_indexing is set, but {image_type} calibration "
-            "sources are containers whose entries the reader numbers itself "
-            "(there are no numbered files to shift). Set the First Frame "
-            "Number back to 1 (image.zero_based_indexing: false) for this source."
-        )
+    _check_frame_source(camera_path, image_format, image_type, zero_based_indexing)
     # Pure path arithmetic (no I/O), so building the cache key below is free.
     file_path = resolve_file_path(
         camera_path=camera_path,

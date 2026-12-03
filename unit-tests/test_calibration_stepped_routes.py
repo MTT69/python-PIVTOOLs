@@ -42,7 +42,7 @@ import pivtools_gui.calibration.app.stepped_views as sv
 from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
-from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import boards, click_save
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -67,6 +67,8 @@ class _FakeConfig:
     The calibration block is the pointer only — rig + board live in the source's
     settings sidecar (written by the ``client`` fixture).
     """
+
+    camera_count = 2
 
     def __init__(self, source):
         self.calibration = {"source_idx": 0, "active": "stereo"}
@@ -1211,7 +1213,7 @@ def test_inputs_save_refuses_sidecar_without_stamp(client, scene, tmp_path):
 
     body = _save_clicks(client, scene, "0" * 32).get_json()
     assert body["saved"] is False and body["stale"] is True
-    assert "re-run detection" in body["error"]
+    assert body["error"] == click_save.DETECTIONS_UNSTAMPED
 
 
 def test_inputs_save_concurrent_cameras_both_persist(
@@ -1358,3 +1360,110 @@ def test_detect_on_read_only_source_completes_with_persist_skipped(client, monke
     assert done["persisted"] is False
     assert "read-only file system" in done["persist_skipped"]
     assert done["detection_stamp"] is None
+
+
+# ---------------------------------------------------------------------------
+# 8. Each failure is worded by its cause
+# ---------------------------------------------------------------------------
+
+
+def _locked(*args, **kwargs):
+    """An inputs.mat the disk will not give up (a locked or offline file)."""
+    from pivtools_gui.calibration.inputs_store import InputsReadError
+
+    raise InputsReadError("could not read inputs.mat at X: the file is locked")
+
+
+def test_detect_on_an_inputs_file_that_cannot_be_read_says_so_not_read_only(
+    client, monkeypatch
+):
+    monkeypatch.setattr(sv, "_save_sequence_sidecar", _locked)
+    _sid, done = _start_detect(client, [1, 2])
+    assert done["status"] == "completed", done
+    assert done["persisted"] is False and done["detection_stamp"] is None
+    assert done["persist_skipped"] == (
+        "detections were not saved: could not read inputs.mat at X: the file is locked"
+    )
+
+
+def test_a_click_save_on_an_inputs_file_that_cannot_be_read_says_so(
+    client, scene, monkeypatch
+):
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+    monkeypatch.setattr(click_save, "update_inputs", _locked)
+    body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+    assert body["saved"] is False
+    assert body["error"] == (
+        "clicks not saved: could not read inputs.mat at X: the file is locked"
+    )
+
+
+def test_a_click_save_the_disk_will_not_write_says_so(client, scene, monkeypatch):
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+
+    def _read_only(*args, **kwargs):
+        raise PermissionError("read-only file system")
+
+    monkeypatch.setattr(click_save, "update_inputs", _read_only)
+    body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+    assert body["saved"] is False
+    assert body["error"] == (
+        "clicks not saved: inputs.mat could not be written (read-only file system)"
+    )
+
+
+def test_a_click_save_on_an_outdated_sidecar_answers_its_sentence(
+    client, scene, tmp_path
+):
+    """The remedy is a detection, so the answer is stale: the GUI offers Detect."""
+    from pivtools_gui.calibration import inputs_store as INP
+
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+    model_dir = _stereo_model_dir(tmp_path)
+    _outdate(model_dir)
+    r = _save_clicks(client, scene, done["detection_stamp"])
+    assert r.status_code == 200
+    assert r.get_json() == {
+        "saved": False,
+        "stale": True,
+        "error": INP.OUTDATED_INPUTS.format(path=INP.inputs_path(model_dir)),
+    }
+
+
+def test_a_click_save_on_a_damaged_sidecar_answers_its_sentence(
+    client, scene, tmp_path
+):
+    from pivtools_gui.calibration import inputs_store as INP
+
+    _sid, done = _detect(client, [1, 2])
+    model_dir = _stereo_model_dir(tmp_path)
+    INP.inputs_path(model_dir).write_bytes(b"not a MAT file" * 16)
+    body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+    assert body["saved"] is False and body["stale"] is True
+    assert body["error"].startswith(
+        f"inputs.mat unreadable at {INP.inputs_path(model_dir)}"
+    )
+
+
+def test_an_image_format_no_reader_reads_fails_the_detect_once(client):
+    """A source-wide problem is one job error, not a refusal on every pose."""
+    r = client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": 0,
+            "cameras": [1],
+            "num_frames": len(FRAMES),
+            "start_frame_idx": 1,
+            "datum_frame_idx": 1,
+            "image_format": "calib%05d.xyz",
+        },
+    )
+    body = r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/detect_sequence/status/{body['job_id']}"
+    )
+    assert done["status"] == "failed", done
+    assert "No reader registered for file type: .xyz" in done["error"]
