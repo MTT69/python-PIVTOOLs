@@ -566,7 +566,8 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
         json={
             "source_path_idx": 0,
             "sequence_id": "seq",
-            "cameras": [1],
+            "method": "planar",
+            "camera": 1,
         },
     )
     _assert_refused_file_body(response, path)
@@ -615,7 +616,8 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
         json={
             "source_path_idx": 0,
             "sequence_id": "seq",
-            "cameras": [1],
+            "method": "planar",
+            "camera": 1,
             "dt": 1e-3,
         },
     )
