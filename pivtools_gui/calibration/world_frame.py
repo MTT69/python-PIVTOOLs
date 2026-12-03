@@ -95,6 +95,18 @@ class FrameError(ValueError):
         self.reason = reason
 
 
+class FrameInputError(ValueError):
+    """A malformed input of the world frame: a click record field, or ``origin_mm``.
+
+    The message names the field; it is the user's (or a stored record's) to correct.
+    """
+
+
+class GridIndexError(ValueError):
+    """A view's features are not a whole number of pitches from the frame origin, so the
+    board cannot be placed on the joint solve's world grid."""
+
+
 # ---------------------------------------------------------------------------
 # Board frame
 # ---------------------------------------------------------------------------
@@ -196,15 +208,15 @@ def frame_grid_index(
     """Integer world-grid index (N, 2) of every feature: world (X, Y) less ``origin_mm``, in pitches.
 
     The joint multi-camera solve places its board on this grid (``index * pitch +
-    origin_mm``). Raises ``ValueError`` if a feature is not a whole number of pitches from
-    the origin, which a flat single-lattice board never gives.
+    origin_mm``). Raises ``GridIndexError`` if a feature is not a whole number of pitches
+    from the origin, which a flat single-lattice board never gives.
     """
     pitch = board_pitch(board_params)
     w = world_points(frame, detection, board_params)[:, :2] - frame.origin_mm
     g = w / pitch
     rounded = np.rint(g)
     if not np.allclose(g, rounded, atol=AXIS_TOL_PITCH):
-        raise ValueError(
+        raise GridIndexError(
             "the board's features are not whole pitches from the frame origin; the joint "
             "solve needs a flat board with one lattice"
         )
@@ -237,8 +249,8 @@ def resolve_frame(
     Raises
     ------
     FrameError : the view needs clicks, or the clicks or view are refused (named reason).
-    ValueError : a malformed click record, or ``origin_mm`` given both in the clicks and
-        as the argument.
+    FrameInputError : a malformed click record or ``origin_mm``, or ``origin_mm`` given
+        both in the clicks and as the argument.
     """
     if detection.status != OK:
         raise FrameError(
@@ -247,7 +259,7 @@ def resolve_frame(
         )
     if clicks is not None:
         if origin_mm is not None:
-            raise ValueError(
+            raise FrameInputError(
                 "origin_mm is given both in the click record and on its own; the click "
                 "record's origin_mm is the frame's"
             )
@@ -269,12 +281,16 @@ def resolve_frame(
 
 
 def _origin_mm(value: Optional[Sequence[float]]) -> np.ndarray:
-    """``origin_mm`` as two finite floats ((0, 0) when None), or ValueError."""
+    """``origin_mm`` as two finite floats ((0, 0) when None), or FrameInputError."""
     if value is None:
         return np.zeros(2)
-    om = np.asarray(value, dtype=np.float64).reshape(-1)
+    refusal = f"origin_mm must be two finite numbers [X, Y], got {value!r}"
+    try:
+        om = np.asarray(value, dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise FrameInputError(refusal) from exc
     if om.size != 2 or not np.isfinite(om).all():
-        raise ValueError(f"origin_mm must be two finite numbers [X, Y], got {value!r}")
+        raise FrameInputError(refusal)
     return om
 
 
@@ -428,23 +444,32 @@ def _click_entry(
     clicks: Mapping[str, Any], role: str, board_params: BoardParams
 ) -> Mapping[str, Any]:
     """One role of the click record, validated: ``px`` two finite numbers, ``index`` two
-    integers, and on a dot board ``lattice`` and ``level``. ValueError names the field."""
+    integers, and on a dot board ``lattice`` and ``level``. FrameInputError names the
+    field."""
     entry = clicks.get(role)
     if not isinstance(entry, Mapping):
-        raise ValueError(
+        raise FrameInputError(
             f"clicks.{role} must be {{px, index, lattice, level}}, got {entry!r}"
         )
-    px = np.asarray(entry.get("px"), dtype=np.float64).reshape(-1)
+    px_refusal = f"clicks.{role}.px must be two finite numbers"
+    try:
+        px = np.asarray(entry.get("px"), dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise FrameInputError(px_refusal) from exc
     if px.size != 2 or not np.isfinite(px).all():
-        raise ValueError(f"clicks.{role}.px must be two finite numbers")
-    index = np.asarray(entry.get("index")).reshape(-1)
-    if index.size != 2 or not np.all(np.equal(np.mod(index.astype(float), 1), 0)):
-        raise ValueError(f"clicks.{role}.index must be two integers")
+        raise FrameInputError(px_refusal)
+    index_refusal = f"clicks.{role}.index must be two integers"
+    try:
+        index = np.asarray(entry.get("index"), dtype=np.float64).reshape(-1)
+    except (TypeError, ValueError) as exc:
+        raise FrameInputError(index_refusal) from exc
+    if index.size != 2 or not np.all(np.equal(np.mod(index, 1), 0)):
+        raise FrameInputError(index_refusal)
     if isinstance(board_params, DotBoardParams):
         if not isinstance(entry.get("lattice"), str):
-            raise ValueError(f"clicks.{role}.lattice must name the dot's lattice")
+            raise FrameInputError(f"clicks.{role}.lattice must name the dot's lattice")
         if entry.get("level") is None:
-            raise ValueError(f"clicks.{role}.level must be the dot's level")
+            raise FrameInputError(f"clicks.{role}.level must be the dot's level")
     return entry
 
 
