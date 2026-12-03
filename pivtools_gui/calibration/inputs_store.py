@@ -656,6 +656,71 @@ def save_typed_origin_mm(
     return cast(InputsRecord, update_inputs(model_dir, _mutate))
 
 
+def _joint_datum_clicks(coords: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The joint coords' datum world-frame clicks, or None when the datum has none."""
+    return (coords or {}).get("datum_clicks") or None
+
+
+def save_joint_inputs(
+    model_dir,
+    *,
+    board_type: str,
+    coords: Any = _UNSET,
+    origin_mm: Any = _UNSET,
+) -> InputsRecord:
+    """Store the joint wizard's clicked coords, its typed origin_mm, or both, and return
+    the record as written; a field not given keeps its stored value.
+
+    ``origin_mm`` is the world X, Y mm of the origin for a datum without clicks (None
+    clears it). ``ValueError`` names a malformed value, or a request giving neither;
+    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) is raised, and
+    nothing written, when the result would hold a typed origin beside the datum's
+    clicks, which name the origin themselves.
+    """
+    if coords is _UNSET and origin_mm is _UNSET:
+        raise ValueError("the request names neither global_grid nor origin_mm to save")
+    if coords is not _UNSET and not isinstance(coords, dict):
+        raise ValueError(f"global_grid must be an object, got {coords!r}")
+    typed = origin_mm if origin_mm is _UNSET else check_origin_mm(origin_mm)
+
+    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        kept_coords = prev.coords if prev else None
+        kept_origin = prev.origin_mm if prev else None
+        stored_origin_mm(
+            True,
+            kept_origin if typed is _UNSET else typed,
+            None,
+            _joint_datum_clicks(kept_coords if coords is _UNSET else coords),
+        )
+        fields: Dict[str, Any] = {"path_type": "joint", "board_type": board_type}
+        if coords is not _UNSET:
+            fields["coords"] = coords
+        if typed is not _UNSET:
+            fields["origin_mm"] = typed
+        return fields
+
+    # _mutate always returns fields, so update_inputs always writes and returns the record.
+    return cast(InputsRecord, update_inputs(model_dir, _mutate))
+
+
+def joint_origin_mm(record: Optional[InputsRecord]) -> Tuple[float, float]:
+    """The world X, Y mm of a joint record's origin: its datum clicks' ``origin_mm``, else
+    its typed ``origin_mm``, else (0, 0) (none saved).
+
+    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) when the record holds
+    both, which only a hand-edited file can.
+    """
+    if record is None:
+        return (0.0, 0.0)
+    datum = _joint_datum_clicks(record.coords)
+    typed = stored_origin_mm(False, None, record.origin_mm, datum)
+    if datum is not None:
+        om = datum.get("origin_mm", [0.0, 0.0])
+    else:
+        om = typed if typed is not None else [0.0, 0.0]
+    return (float(om[0]), float(om[1]))
+
+
 def _write_merged(
     model_dir: Path,
     prev: Optional[InputsRecord],

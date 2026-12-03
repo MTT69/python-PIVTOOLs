@@ -86,6 +86,7 @@ from pivtools_gui.calibration.global_grid import (
 )
 from pivtools_gui.calibration.inputs_store import (
     joint_det_key,
+    joint_origin_mm,
     save_inputs,
     try_load_inputs,
 )
@@ -1066,6 +1067,12 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # give the grid); a missing dotboard datum is caught by _global_grid_spec_from_cfg.
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     gg = dict(side.coords) if (side and side.coords) else {}
+    # The world X, Y mm of the origin the GUI stored: the datum clicks' own, else the typed
+    # one (the same reader as the GUI routes).
+    try:
+        origin_mm = joint_origin_mm(side)
+    except CR.ClicksRefused as exc:
+        raise SystemExit(f"detect-joint: {exc}") from exc
 
     cams_arg = (
         [int(x) for x in str(args.cameras).split(",") if x.strip()]
@@ -1195,17 +1202,6 @@ def detect_joint_command(args) -> "Path | List[Path]":
     )
 
     spec = None if board == "charuco" else _global_grid_spec_from_cfg(gg)
-
-    # origin_mm is the world (x, y) offset of the origin dot; the solve consumes it
-    # (resolve_global_grid uses only the origin/+X/+Y clicks). ChArUco has no datum clicks, so
-    # its origin is the corner-id frame origin at (0, 0).
-    if board == "dotboard":
-        origin_mm = tuple(
-            float(x)
-            for x in (gg.get("datum_clicks", {}) or {}).get("origin_mm", [0.0, 0.0])
-        )
-    else:
-        origin_mm = (0.0, 0.0)
 
     # The resolve -> solve -> save core is the driver shared with the GUI routes (CLI/GUI
     # parity); only image loading above is CLI-specific.

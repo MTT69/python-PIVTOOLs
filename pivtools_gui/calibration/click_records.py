@@ -84,7 +84,7 @@ LABELLED_VIEW_NOT_FRAME = (
 
 # The datum's click record carries its own origin_mm: a typed one beside it is refused.
 TYPED_ORIGIN_BESIDE_CLICKS = (
-    "camera 1's datum view has saved clicks, which carry the world X, Y of their origin "
+    "the datum view has saved clicks, which carry the world X, Y of their origin "
     "(their origin_mm); a typed origin_mm is for a datum without clicks: clear the datum's "
     "clicks or the typed origin_mm"
 )
