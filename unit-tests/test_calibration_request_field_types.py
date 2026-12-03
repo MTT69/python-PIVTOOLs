@@ -240,3 +240,42 @@ def test_a_field_refusal_no_route_answers_is_bad_input_not_a_server_error(
     assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
         field="source_path_idx", minimum=0, value="abc"
     ), answer
+
+
+# Routes that answer "nothing saved" when the source is not set: a malformed source index
+# is refused by name, never answered as nothing saved. Each with the rest of its answer.
+_NOTHING_SAVED_ROUTES = [
+    ("GET", "/calibration/model", {"method": "planar", "camera": 1}, 400, {}),
+    ("GET", "/calibration/joint/inputs", {"method": "planar"}, 400, {}),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {"method": "planar", "camera": 1},
+        200,
+        {"exists": False},
+    ),
+    # A stereo request naming no pair reads the pair from the source's settings: the
+    # malformed index is the fault, not the missing pair.
+    ("GET", "/calibration/stepped/restore_sequence", {"method": "stereo"}, 400, {}),
+]
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest, status, answer_rest",
+    _NOTHING_SAVED_ROUTES,
+    ids=[f"{r[0]} {r[1]}" for r in _NOTHING_SAVED_ROUTES],
+)
+def test_a_malformed_source_index_is_refused_not_answered_as_nothing_saved(
+    backend, verb, path, rest, status, answer_rest
+):
+    request = {**rest, "source_path_idx": "abc"}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field="source_path_idx", minimum=0, value="abc"
+    ), answer
+    assert {k: answer[k] for k in answer_rest} == answer_rest

@@ -543,10 +543,12 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
 
     Unlike :func:`_rig` this never falls through to the defaults template, so a caller
     that needs a user-chosen value (the stereo camera pair) cannot pick up the
-    template's ``[1, 2]`` by accident. A present-but-invalid sidecar still raises.
+    template's ``[1, 2]`` by accident. A present-but-invalid sidecar still raises, and
+    so does a malformed ``source_path_idx`` (``RequestFieldRefused``).
     """
+    source_idx = _source_idx(get)
     try:
-        source = _source_path(_source_idx(get))
+        source = _source_path(source_idx)
     except ValueError:
         return {}
     settings = cs.try_load_settings(source)
@@ -1800,6 +1802,8 @@ def restore_detections():
     data = request.get_json() or {}
     try:
         cfg, board, params, detector = _resolve_board(data.get)
+    except RequestFieldRefused as exc:
+        return jsonify({"exists": False, "error": str(exc)}), 200
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
         # first-visit state. Without geometry there is no det_key to compare, so
@@ -2834,16 +2838,17 @@ def _optical_axis_angle_deg(model1: CameraModel, model2: CameraModel) -> float:
 def load_model():
     """Return a summary of a saved model (mono or stereo) for the summary panel.
 
-    The method is checked first; a source that is not set answers ``exists: false``
-    (no model to show), and only then is the board read from the source's settings.
+    The method and the source index are checked first (a malformed one is refused by
+    name); a source that is not set answers ``exists: false`` (no model to show), and
+    only then is the board read from the source's settings.
     """
     _request_method(request.args.get)
+    source_idx = _source_idx(request.args.get)
     try:
-        _source_path(_source_idx(request.args.get))
+        source = _source_path(source_idx)
     except ValueError:
         return jsonify({"exists": False}), 200
     board = _request_board(request.args.get)[0]
-    source = _source_path(_source_idx(request.args.get))
     try:
         stereo = _request_stereo(request.args.get)
     except StereoFlagRefused as exc:
