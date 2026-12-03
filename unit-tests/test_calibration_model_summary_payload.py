@@ -23,6 +23,7 @@ from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling re
 
 import pivtools_cli.calibration_cli as c2
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import PolynomialModel
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -343,3 +344,22 @@ def test_a_stereo_model_request_naming_a_pair_that_is_not_two_cameras_is_refused
     body = r.get_json()
     assert body["exists"] is False
     assert body["error"] == V.CAMERA_PAIR_NOT_TWO.format(pair=pair.split(","))
+
+
+def test_the_cli_image_less_scale_factor_needs_no_image_settings(tmp_path, monkeypatch):
+    """A source whose settings.yaml exists with its image format and type unset (the
+    state the GUI leaves for a scale factor built without images) still builds an
+    image-less scale factor: no image key is read."""
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(
+        c2,
+        "_load_one",
+        lambda *a, **k: pytest.fail("no frame is read without an image"),
+    )
+    cs.save_settings(tmp_path, {"rig": {"dt": 0.25}})
+    assert cs.read_stored_settings(tmp_path)["image"]["image_format"] is None
+
+    path = c2.scale_factor_command(_cli_args(tmp_path, no_image=True, dt=None))
+
+    record = rec.load_mono(path, "scale_factor")
+    assert float(record.board_meta["dt"]) == pytest.approx(0.25)
