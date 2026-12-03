@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import pytest
 from dot_board_render import render_board
+from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import dot_board, stepped_board
 from flask import Flask
 
@@ -81,9 +82,9 @@ def client(tmp_path, monkeypatch, renders):
         "get_calibration_frame_count",
         lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
     )
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client()
+    # Mounted as production mounts it, with the app's JSON error handlers: a field
+    # refusal a route re-raises is answered 400 by name.
+    return backend_client(V.calibration_bp)
 
 
 # A valid request for each route: one field at a time is replaced by a wrong value.
@@ -469,13 +470,6 @@ def test_a_pose_request_naming_no_frame_is_refused_by_name(backend, value, error
     assert answer["error"] == error.format(field="frame_idx", value=value), answer
 
 
-def _refusal(call) -> str:
-    """The sentence ``call`` refuses with."""
-    with pytest.raises(ValueError) as info:
-        call()
-    return str(info.value)
-
-
 _PLANAR_FIGURE = {
     "method": "planar",
     "camera": 1,
@@ -498,7 +492,9 @@ _FIGURE_ROUTES = [
 _FIGURE_FAULTS = {
     "not a method": (
         {"method": "nonsense"},
-        lambda: _refusal(lambda: V.c2runio.parse_active_method("nonsense")),
+        lambda: V.METHOD_REFUSED.format(
+            allowed=", ".join(V.CALIBRATION_ACTIVE_METHODS), value="nonsense"
+        ),
     ),
     "board named": ({"board": "x"}, lambda: V.REQUEST_BOARD_REFUSED.format(board="x")),
     "no board chosen": (None, lambda: cs.NO_BOARD_MESSAGE),

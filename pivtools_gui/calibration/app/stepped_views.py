@@ -841,12 +841,13 @@ def detect_sequence():
     board is the source settings' ``board`` block; a request carrying ``board_params``
     is refused.
     ``start_frame_idx`` and ``datum_frame_idx`` are required whole frame numbers from 1
-    (the tab sends both); ``num_frames``, when sent, is one too.
+    (the tab sends both); ``num_frames``, when sent, is one too. An ``image_format`` or
+    ``image_type`` that is not text is refused by name (400) before any frame is read.
     Returns ``{job_id, sequence_id}``; poll the job for per-pose summaries, each pose
     with the detector's ``status`` and ``reason``.
     """
     # local: views imports this module first
-    from .views import _required_whole_number, _whole_number
+    from .views import _request_text, _required_whole_number, _whole_number
 
     data = request.get_json() or {}
     try:
@@ -857,14 +858,14 @@ def detect_sequence():
         requested_n = (
             None if raw_n in (None, "") else _whole_number(raw_n, "num_frames", 1)
         )
+        image_format = _request_text(data.get, "image_format")
+        image_type = _request_text(data.get, "image_type")
         params = board_params(_settings(data), "stepped")
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(data)
-    image_format = data.get("image_format")
-    image_type = data.get("image_type")
 
     # The frames that exist, per camera: an absent num_frames means "to the last frame",
     # and a window past the last frame is refused rather than detected as load failures.
@@ -1169,7 +1170,9 @@ def stepped_inputs_save():
     The clicks belong to the detection set they were made on, so the request echoes its
     ``detection_stamp``; a mismatch (re-detected meanwhile) or a sidecar without a stamp
     returns ``{saved: false, stale: true, error}`` and writes nothing. A ``stereo_config``,
-    a removed input or clicks in the replaced per-camera shape are refused by name.
+    a removed input or clicks in the replaced per-camera shape are refused by name, and so
+    is a field of the wrong type (a stamp that is not text, clicks that are not an object,
+    an origin_mm that is not two numbers), before the sidecar is read.
     """
     data = request.get_json() or {}
     if "stereo_config" in data:
@@ -1179,8 +1182,17 @@ def stepped_inputs_save():
         return jsonify({"saved": False, "error": removed}), 400
     if _carries_old_clicks(data):
         return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
+    # local: views imports this module first
+    from .views import _request_mapping, _request_origin_mm, _request_text
+
+    typed_given = "origin_mm" in data
     try:
         cameras = _request_cameras(data)
+        # Read before the sidecar, so a field of the wrong type is refused by name,
+        # never answered as no detections saved.
+        request_stamp = _request_text(data.get, "detection_stamp")
+        _request_mapping(data.get, "clicks")
+        typed_origin = _request_origin_mm(data) if typed_given else None
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -1189,7 +1201,6 @@ def stepped_inputs_save():
     # caller's to fix: answered 400 by the app, never as clicks not saved.
     source = get_config().get_calibration_source(_source_idx(data))
     model_dir = _sidecar_model_dir(source, cameras)
-    request_stamp = data.get("detection_stamp")
     side, unreadable = load_for_clicks(model_dir)
     if unreadable is not None:
         return jsonify(_not_saved(unreadable))
@@ -1199,9 +1210,7 @@ def stepped_inputs_save():
     if stale is not None:
         return jsonify(_not_saved(ClickSave(None, stale, stale=True)))
     seq = (side.coords or {}).get("sequence") or {}
-    typed_given = "origin_mm" in data
     try:
-        typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
         params = board_params(_settings(data), "stepped")
@@ -1439,14 +1448,15 @@ def snap_fiducial():
     datum has no dots to snap to: the click is echoed with ``snapped`` false and the
     pose's status and reason, and the detector snaps it when generate re-detects the
     datum with the clicks. A ``refused`` datum cannot be clicked: 400 with its reason.
-    ``click_x``/``click_y`` are required finite pixel numbers, each refused by name (400).
+    ``click_x``/``click_y`` are required finite pixel numbers, each refused by name (400),
+    and so is a ``sequence_id`` that is not text.
     """
     # local: views imports this module
-    from .views import _request_click, _require_camera
+    from .views import _request_click, _request_text, _require_camera
 
     data = request.get_json() or {}
-    sequence_id = data.get("sequence_id")
     try:
+        sequence_id = _request_text(data.get, "sequence_id")
         cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
     except RequestFieldRefused as exc:
@@ -1634,7 +1644,10 @@ def generate_model():
     datum clicks, else the typed ``origin_mm`` in the sidecar, which a request's
     ``origin_mm`` replaces before the solve (refused beside the datum clicks,
     ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``). Returns ``{job_id}``; poll for the
-    result, which reports each camera's ``datum_anchor`` (fiducials or clicks).
+    result, which reports each camera's ``datum_anchor`` (fiducials or clicks). A field
+    of the wrong type (a ``sequence_id`` that is not text, ``no_figures`` that is not true
+    or false, a ``dt`` that is not a number above 0, an ``origin_mm`` that is not two
+    numbers) is refused by name (400) before the sequence is read.
     """
     data = request.get_json() or {}
     try:
@@ -1652,8 +1665,23 @@ def generate_model():
         return jsonify({"error": removed}), 400
     if _carries_old_clicks(data) or "clicks" in data:
         return jsonify({"error": REQUEST_CLICKS_REFUSED}), 400
+    # local: views imports this module first
+    from .views import (
+        _generate_dt,
+        _request_dt,
+        _request_flag,
+        _request_origin_mm,
+        _request_text,
+    )
+
     try:
         cameras_req = _resolve_cameras(data, stereo)
+        # Read before the sequence, so a field of the wrong type is refused by name,
+        # never answered as no saved detections.
+        sequence_id = _request_text(data.get, "sequence_id")
+        make_figs = not _request_flag(data, "no_figures", False)
+        _request_dt(data.get)
+        typed_origin = _request_origin_mm(data) if "origin_mm" in data else None
     except cs.CalibrationSettingsRefused:
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
@@ -1661,7 +1689,6 @@ def generate_model():
 
     # Resolve the detected sequence: the live in-session cache first, else the persisted
     # sidecar (a regenerate after restart / cache expiry / a fresh session with no clicks).
-    sequence_id = data.get("sequence_id")
     entry = None
     model_dir = None
     side = None
@@ -1680,7 +1707,6 @@ def generate_model():
     frame_indices = entry["frame_indices"]
     datum_index = frame_indices.index(entry["datum_frame_idx"])
     board = entry["params"].board
-    make_figs = not bool(data.get("no_figures", False))
     if stereo and len(cameras) < 2:
         return (
             jsonify({"error": "stereo requested but the sequence has one camera"}),
@@ -1740,8 +1766,6 @@ def generate_model():
                 ),
                 409,
             )
-    from .views import _generate_dt  # local: views imports this module first
-
     try:
         gen_dt = _generate_dt(data.get, source)
     except cs.CalibrationSettingsRefused:
@@ -1757,7 +1781,7 @@ def generate_model():
         try:
             side = save_typed_origin_mm(
                 model_dir,
-                data["origin_mm"],
+                typed_origin,
                 camera=use_cams[0],
                 datum_frame=int(entry["datum_frame_idx"]),
                 path_type="stepped",

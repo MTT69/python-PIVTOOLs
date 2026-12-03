@@ -97,15 +97,35 @@ def location_from_body(data: dict) -> dict:
             raise ValueError(
                 f"stereo data needs 'camera_pair' as [cam1, cam2] (got {raw!r})"
             )
-        pair = (camera_number(raw[0]), camera_number(raw[1]))
+        pair = (
+            _location_camera(raw[0], "camera_pair"),
+            _location_camera(raw[1], "camera_pair"),
+        )
     return {
-        "cam": camera_number(data["camera"]),
+        "cam": _location_camera(data["camera"], "camera"),
         "type_name": type_name,
         "use_merged": flags["merged"],
         "use_uncalibrated": flags["is_uncalibrated"],
         "use_stereo": flags["is_stereo"],
         "stereo_camera_pair": pair,
     }
+
+
+def _location_camera(value: object, field: str) -> int:
+    """A location's camera ``value`` (a number, or its text such as "1" or "Cam1"),
+    by :func:`camera_number`.
+
+    Raises:
+        ValueError: It is a flag, a fraction, a list or text naming no camera; the
+            message names ``field`` and quotes the value.
+    """
+    refused = ValueError(f"'{field}' must be a camera number (got {value!r})")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise refused
+    try:
+        return camera_number(value)
+    except ValueError:
+        raise refused from None
 
 
 def camera_number(camera: Union[str, int]) -> int:

@@ -677,10 +677,9 @@ def test_the_frame_route_on_a_source_index_out_of_range_names_the_source(
     r = client.get(
         "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1, "idx": 1}
     )
-    assert r.status_code == 404
-    assert r.get_json()["error"] == (
-        "calibration source not configured "
-        f"({CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=3, count=1)})"
+    assert r.status_code == 400
+    assert r.get_json()["error"] == CALIBRATION_SOURCE_OUT_OF_RANGE.format(
+        index=3, count=1
     )
 
 
