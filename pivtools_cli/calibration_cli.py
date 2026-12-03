@@ -1568,7 +1568,7 @@ def self_calibrate_command(args):
     cam1, cam2 = rec.record_pair(record, (cam1, cam2))
     # Fail on a stale baked block before the expensive correlation loop.
     c2sc.prev_cumulative(record.self_cal)
-    # The particle images must be in the model's pixel frame (ticket K1).
+    # The particle images must be in the model's pixel frame.
     _print_frame_warnings(
         c2sc.check_self_cal_frames(config, source, base_idx, cam1, cam2)
     )

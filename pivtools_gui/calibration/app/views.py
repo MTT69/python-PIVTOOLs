@@ -4513,7 +4513,7 @@ def self_cal_run():
         return jsonify({"success": False, "error": str(exc)}), 200
     overlap = float(data.get("overlap", 50.0))
     apply_filters = bool(data.get("apply_filters", True))
-    # The particle images must be in the model's pixel frame (ticket K1), and a run
+    # The particle images must be in the model's pixel frame, and a run
     # the reader refuses is refused here, before any job, with the reader's text.
     try:
         frame_warnings = list(

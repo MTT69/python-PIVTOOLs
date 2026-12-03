@@ -1,4 +1,4 @@
-"""Per-type model record filenames (triage item 8).
+"""Per-type model record filenames.
 
 Records are saved as ``model_{model_type}.mat`` / ``stereo_model_{model_type}.mat``
 so fitting a second model type never clobbers the first. Resolution rules under
@@ -13,7 +13,7 @@ Stereo model dirs embed the board (``stereo_{board}_cam{A}_cam{B}``), like mono
 pair with different boards never share a record, ``inputs.mat`` or figures folder.
 
 The CLI no longer reuses an existing model at all (it always re-solves, as the GUI
-does), so the former A7 reuse-guard tests went with ``_reusable_stereo``; see
+does), so the former reuse-guard tests went with ``_reusable_stereo``; see
 ``test_calibration_cli_parity.py``.
 """
 

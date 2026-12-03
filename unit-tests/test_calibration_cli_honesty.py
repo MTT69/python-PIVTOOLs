@@ -1,9 +1,9 @@
-"""CLI honesty fixes (triage items A3, A4).
+"""CLI honesty: the datum view bridge and required board geometry.
 
-A3 — the datum view is the settings sidecar's ``rig.datum_frame`` (1-based, as the
+The datum view is the settings sidecar's ``rig.datum_frame`` (1-based, as the
 GUI writes it); the CLI's 0-based view index is ``datum_frame - 1``.
 
-A4 — board geometry (dot spacing, square count/size) has no safe default: a wrong value
+Board geometry (dot spacing, square count/size) has no safe default: a wrong value
 silently rescales every world coordinate. The board params are built from the settings
 ``board`` block and raise an actionable error naming the unset ``board`` key instead of
 defaulting; detector-tuning knobs come from the settings ``methods`` block.
@@ -28,7 +28,7 @@ from pivtools_gui.calibration.detection.dot_board import (
 )
 
 # ---------------------------------------------------------------------------
-# A3 — datum bridge
+# Datum bridge
 # ---------------------------------------------------------------------------
 
 
@@ -39,7 +39,7 @@ def test_datum_frame_bridges_to_index():
 
 
 # ---------------------------------------------------------------------------
-# A4 — required board geometry, read from the settings board block
+# Required board geometry, read from the settings board block
 # ---------------------------------------------------------------------------
 
 

@@ -1,7 +1,7 @@
-"""K1: a calibration is applied only to PIV images in its own pixel frame.
+"""A calibration is applied only to PIV images in its own pixel frame.
 
 Locks in:
-  * T9: ``.pivraw`` is not a calibration image type. A settings sidecar naming
+  * ``.pivraw`` is not a calibration image type. A settings sidecar naming
     it, a live override naming it and a direct frame read of it are all refused
     by name. Calibration images from PIVTOOLS Acquisition are TIFFs with notes.
   * Applying a calibration to a ``.pivraw`` run compares every calibration
@@ -66,7 +66,7 @@ DF_CLEAN = "df_2cam_clean"
 # Two Mono12p cameras SIM1 and SIM2, view_rotation none, in-run dark below.
 DF_DARK = "df_2cam_dark"
 RUN_DARK_ID = "dark_20261117_120000"
-# A calibration is taken at another exposure with its own dark (A3 Q3).
+# A calibration is taken at another exposure with its own dark.
 CAL_DARK_ID = "dark_20261117_090000"
 BOARD = "scale_factor"
 # The calibration method whose model BOARD names.
@@ -171,7 +171,7 @@ class _CalConfig:
 
 
 # ---------------------------------------------------------------------------
-# T9: .pivraw is not a calibration image type
+# .pivraw is not a calibration image type
 # ---------------------------------------------------------------------------
 
 _PIVRAW_REFUSAL = r"'pivraw' is not a calibration image type"
@@ -240,7 +240,7 @@ def test_matching_notes_apply(tmp_path):
 
 
 def test_a_different_dark_id_alone_still_applies(tmp_path):
-    """dark_id is provenance only: the calibration's dark is its own (A3 Q3)."""
+    """dark_id is provenance only: the calibration's dark is its own."""
     run = copy_case(tmp_path, DF_DARK)
     source = _calibration(
         tmp_path, {(1, 1): _note(dark_id="dark_19990101_000000", camera_serial="SIM1")}
@@ -726,7 +726,7 @@ def test_calibration_counts_and_validation_ignore_note_files(tmp_path):
 @pytest.mark.parametrize("picked", ["", "Camera1.pivraw"])
 def test_calibration_diagnosis_never_suggests_pivraw(tmp_path, picked):
     """A run folder (or one of its files) picked as a calibration source gets no
-    'Switch to .pivraw' fix: that type is refused for calibration (T9). The same
+    'Switch to .pivraw' fix: that type is refused for calibration. The same
     folder on the Setup page still gets it."""
     from fixtures.diagnosis import make_ctx
 

@@ -16,10 +16,11 @@ model mapping board index to pixel is fitted to part of the dots and predicts th
 Reported per fold scheme and model: RMS, median and 90th percentile of the 2D prediction
 error norm in pixels, over every held-out dot.
 
-This is the dot-detection benchmark's hold-out ruler, copied so the tests need no
-research code. It is numerically identical to it (``test_holdout_scorer.py`` pins three
-real views to the benchmark's own numbers). One deliberate difference: where the benchmark
-skips a lattice whose trimmed fit raises, this copy raises, so a ruler failure is seen.
+This is a k-fold hold-out reprojection metric, copied from the reference implementation
+it was developed in, so the tests need no outside code. It is numerically identical to that
+implementation (``test_holdout_scorer.py`` pins three real views to its numbers). One
+deliberate difference: where the reference skips a lattice whose trimmed fit raises, this
+copy raises, so a ruler failure is seen.
 
 Read every number as consistency, never accuracy: a smooth bias common to all dots is
 absorbed by the fitted model, and the cubic model can absorb real distortion and real bias
@@ -38,7 +39,9 @@ from scipy.spatial import cKDTree
 FOLDS = 5  # K of the random K-fold: five trains on 80 % of the dots, the usual choice
 BLOCKS = 3  # the blocked folds cut each axis of the index bounding box into this many
 MIN_BLOCK_DOTS = 8  # a block with fewer dots is not a fold (a homography needs 8)
-HOLDOUT_SEED = 20261116  # the benchmark's fixed seed for the random folds
+HOLDOUT_SEED = (
+    20261116  # the reference implementation's fixed seed for the random folds
+)
 LATTICES = ("A", "B")
 FOLD_SCHEMES = ("random", "blocked")
 MODELS = ("planar", "cubic")

@@ -221,7 +221,7 @@ def test_charuco_stereo_recovery(stereo_render):
 
 
 def test_stereo_origin_mm_reaches_cam2(stereo_render):
-    """A non-zero origin_mm must shift BOTH cameras' world frames together (A2).
+    """A non-zero origin_mm must shift BOTH cameras' world frames together.
 
     Before the fix, cam2's independently-clicked frame dropped cam1's origin_mm,
     so the composed stereo pose shifted by exactly that offset. The relative pose
