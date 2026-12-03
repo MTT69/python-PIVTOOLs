@@ -32,6 +32,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 
 from __future__ import annotations
 
+import dataclasses
 import logging
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -65,12 +66,14 @@ from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
 from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import global_coords as gc2
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import runio as c2runio
 from pivtools_gui.calibration import self_cal as c2sc
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import (
+    SCALE_FACTOR_PAIRS,
     CameraModel,
     DistortionModel,
     Polynomial3DModel,
@@ -79,15 +82,20 @@ from pivtools_gui.calibration.camera_model import (
 )
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoBoardDetector
-from pivtools_gui.calibration.detection.dots import REFUSED
+from pivtools_gui.calibration.detection.dot_board import DotBoardParams
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
+    GlobalGridSpec,
     first_view_orientation_candidates,
     resolve_global_grid_partial,
 )
 from pivtools_gui.calibration.inputs_store import (
     joint_det_key,
+    joint_origin_mm,
     save_inputs,
+    save_joint_inputs,
+    save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
 )
@@ -146,7 +154,7 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
     def _one(k):
         d = c2._build_detector(board, params).detect(imgs[k])
         if spacing_mm is not None:
-            d.spacing_mm = spacing_mm
+            d = dataclasses.replace(d, spacing_mm=spacing_mm)
         return k, d
 
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
@@ -157,6 +165,23 @@ def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
             if on_done is not None:
                 on_done()
     return dets
+
+
+def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Path:
+    """The model dir whose sidecar holds ``camera``'s click records for a one-view detect:
+    the stereo pair's with ``stereo`` + ``camera_pair``, else the camera's mono dir.
+    ValueError when ``stereo`` names no pair."""
+    source = _source_path(_source_idx(get))
+    if bool(get("stereo") or False):
+        cam1, cam2 = _require_camera_pair(get)
+        return rec.stereo_model_dir_for_source(source, cam1, cam2, board)
+    return rec.mono_model_dir_for_source(source, camera, board)
+
+
+def _stored_clicks(model_dir: Path, camera: int) -> Dict[int, dict]:
+    """The click records stored for ``camera`` in ``model_dir``'s sidecar, by frame."""
+    side = try_load_inputs(model_dir)
+    return dict(side.clicks.get(camera, {})) if side else {}
 
 
 def _board_not_detected(detector: Any, img: np.ndarray, det: Any) -> Tuple[str, dict]:
@@ -259,6 +284,12 @@ REQUEST_BOARD_REFUSED = (
 REQUEST_BOARD_PARAMS_REFUSED = (
     "the request carries board_params, and a board's geometry is read from the "
     "calibration source's settings.yaml (its board block) only: save the board there"
+)
+
+REQUEST_SWAP_AXES_REFUSED = (
+    "the request carries swap_axes, and a scale-factor frame is set by its x_dir and "
+    "y_dir only: send one of the right-handed pairs "
+    + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_PAIRS)
 )
 
 
@@ -759,99 +790,6 @@ def _png_response(img: np.ndarray):
     return Response(buf.tobytes(), mimetype="image/png")
 
 
-def _clicks_from(payload) -> Optional[dict]:
-    if not payload:
-        return None
-    return {
-        "origin": np.asarray(payload["origin"], dtype=float),
-        "x_axis": np.asarray(payload["x_axis"], dtype=float),
-        "y_axis": np.asarray(payload["y_axis"], dtype=float),
-    }
-
-
-def _origin_mm_from(payload) -> Optional[tuple]:
-    """World (X, Y) mm of the origin dot, carried inside the clicks payload."""
-    if not payload:
-        return None
-    om = payload.get("origin_mm")
-    if om is None:
-        return None
-    return (float(om[0]), float(om[1]))
-
-
-_PICK_ROLES = ("origin", "x_axis", "y_axis")
-
-
-def _stereo_coords(cam1: int, cam2: int, clicks, clicks2) -> Optional[dict]:
-    """Stereo sidecar ``coords`` from a request's per-camera world-frame picks.
-
-    Shape (string camera keys, as the stepped sidecar)::
-
-        {"cameras": {"<cam1>": {"origin": [x, y], "x_axis": [x, y], "y_axis": [x, y]},
-                     "<cam2>": {...}},
-         "origin_mm": [X, Y]}
-
-    ``clicks`` (camera 1) carries the world ``origin_mm`` of the shared frame; any
-    ``origin_mm`` in ``clicks2`` is ignored (camera 2 is labelled into camera 1's frame).
-    A camera without picks is absent from ``cameras``. Returns None when the request
-    carries no picks at all. Raises ``ValueError`` when camera 1's picks lack
-    ``origin_mm``.
-    """
-    if not clicks and not clicks2:
-        return None
-    cams: dict = {}
-    for cam, payload in ((cam1, clicks), (cam2, clicks2)):
-        if payload:
-            cams[str(int(cam))] = {
-                role: [float(v) for v in payload[role]] for role in _PICK_ROLES
-            }
-    origin_mm = None
-    if clicks:
-        om = clicks.get("origin_mm")
-        if om is None:
-            raise ValueError(
-                f"clicks for camera {cam1} must carry origin_mm (the world X, Y mm of the "
-                "origin dot)"
-            )
-        origin_mm = [float(om[0]), float(om[1])]
-    return {"cameras": cams, "origin_mm": origin_mm}
-
-
-def _stereo_cameras_block(coords) -> Optional[dict]:
-    """The ``cameras`` map of a stereo ``coords`` blob, or None when no picks are stored.
-
-    A non-empty stereo blob without ``cameras`` is the pre-2026-10-19 flat shape (camera 1's
-    picks only): raise, never read it as camera 1's frame.
-    """
-    if not coords:
-        return None
-    if not isinstance(coords, dict) or "cameras" not in coords:
-        raise ValueError(
-            "stale sidecar: the stereo world-frame picks in inputs.mat lack 'cameras' "
-            "(written before per-camera picks) -- delete it and re-pick both cameras"
-        )
-    return coords["cameras"]
-
-
-def _stereo_clicks(coords, camera: int) -> Optional[dict]:
-    """One camera's picks from a stereo ``coords`` blob, as ``_clicks_from`` returns them.
-
-    None when the blob is empty or holds no picks for ``camera``.
-    """
-    cams = _stereo_cameras_block(coords)
-    if cams is None:
-        return None
-    return _clicks_from(cams.get(str(int(camera))))
-
-
-def _stereo_origin_mm(coords) -> Optional[tuple]:
-    """The shared frame's world ``origin_mm`` of a stereo ``coords`` blob (None if unset)."""
-    if _stereo_cameras_block(coords) is None:
-        return None
-    om = coords.get("origin_mm")
-    return None if om is None else (float(om[0]), float(om[1]))
-
-
 def _require_camera_pair(get: Callable[[str], Any]) -> Tuple[int, int]:
     """Stereo camera pair: request ``camera_pair`` (list or "a,b"), else the settings rig's.
 
@@ -937,6 +875,8 @@ def _world_frame_payload(wf) -> dict:
         "origin": lst(wf.origin_px),
         "x_axis": lst(wf.x_axis_px),
         "y_axis": lst(wf.y_axis_px),
+        # Why origin / x_axis / y_axis are None on a frame that has them only for drawing.
+        "arrows_note": str(wf.arrows_note),
         "origin_mm": lst(wf.origin_mm) or [0.0, 0.0],
     }
 
@@ -955,36 +895,20 @@ def _geometry_payload(board_meta) -> Optional[dict]:
     }
 
 
-def _inputs_world_frame(model_dir, camera: Optional[int] = None) -> Optional[dict]:
-    """World-frame picks recovered from the model dir's ``inputs.mat`` (the clicks survive a
-    model delete), shaped like ``_world_frame_payload`` so the GUI restores origin/+X/+Y and a
-    deleted model can be re-solved without re-clicking. None when no usable clicks are stored.
-
-    ``camera=None`` reads a mono sidecar's flat coords. ``camera=N`` reads camera N's picks
-    from a stereo sidecar (``coords["cameras"]["N"]``) with the pair's shared ``origin_mm``;
-    a stereo sidecar in the old flat shape raises ``ValueError`` (stale, re-pick). An
-    unreadable sidecar raises ``InputsCorrupt`` (surfaced by the app's JSON error handler).
-    """
+def _saved_frame_inputs(model_dir) -> dict:
+    """The world-frame inputs saved in the model dir's ``inputs.mat``, for the GUI to
+    restore: ``clicks`` (``{"<camera>": {"<frame>": click record}}``) and the typed
+    ``origin_mm`` (or None). Both empty when no sidecar is stored; an unreadable one
+    raises (surfaced by the app's JSON error handler)."""
     side = try_load_inputs(model_dir)
-    c = side.coords if side else None
-    if camera is not None:
-        cams = _stereo_cameras_block(c)
-        picks = (cams or {}).get(str(int(camera)))
-        if not picks:
-            return None
-        c = {**picks, "origin_mm": c.get("origin_mm")}
-    if not isinstance(c, dict) or not c.get("origin"):
-        return None
-
-    def lst(v):
-        return [float(x) for x in v] if v else None
-
+    if side is None:
+        return {"clicks": {}, "origin_mm": None}
     return {
-        "mode": "clicks",
-        "origin": lst(c.get("origin")),
-        "x_axis": lst(c.get("x_axis")),
-        "y_axis": lst(c.get("y_axis")),
-        "origin_mm": lst(c.get("origin_mm")) or [0.0, 0.0],
+        "clicks": {
+            str(c): {str(f): r for f, r in views.items()}
+            for c, views in side.clicks.items()
+        },
+        "origin_mm": side.origin_mm,
     }
 
 
@@ -1071,11 +995,8 @@ def _scale_factor_summary(
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
         "dt": float(dt) if dt is not None else None,
-        "col_sign": int(sf.col_sign),
-        "row_sign": int(sf.row_sign),
-        "swap_axes": int(sf.swap_axes),
-        "x_dir": "right" if sf.col_sign >= 0 else "left",
-        "y_dir": "up" if sf.row_sign < 0 else "down",
+        "x_dir": sf.x_dir,
+        "y_dir": sf.y_dir,
     }
     if frame_idx is not None:
         out["frame_idx"] = int(frame_idx)
@@ -1169,7 +1090,13 @@ def validate():
 
 @calibration_bp.route("/calibration/detect_datum", methods=["POST"])
 def detect_datum():
-    """Detect the datum view for a camera; cache it and return dot pixels for clicking."""
+    """Detect the datum view for a camera; cache it and return dot pixels for clicking.
+
+    A datum that needs clicks and has a click record stored for its frame
+    (``/calibration/clicks/save``; the pair's sidecar with ``stereo`` + ``camera_pair``,
+    else the camera's mono sidecar) is labelled from it. A labelled or needs-clicks datum
+    is cached for ``snap_fiducial``; a refused one is not.
+    """
     data = request.get_json() or {}
     try:
         cfg, board, params, detector = _resolve_board(data.get)
@@ -1182,6 +1109,10 @@ def detect_datum():
     source_idx = _source_idx(data.get)
     frame = _datum_frame(data.get)
     try:
+        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    try:
         img = _load_one(
             camera,
             frame,
@@ -1193,7 +1124,9 @@ def detect_datum():
     except (FileNotFoundError, ValueError, IndexError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
-    det = detector.detect(img)
+    (det,) = CR.with_stored_clicks(
+        params, [detector.detect(img)], [int(frame)], [img], stored
+    )
     h, w = np.asarray(img).shape[:2]
     out = {
         "success": det.success,
@@ -1204,7 +1137,7 @@ def detect_datum():
         "height": int(h),
         **_view_payload(det),
     }
-    if det.success:
+    if det.status != REFUSED:
         with _datum_lock:
             _datum_cache[camera] = (
                 (camera, int(source_idx), str(board), int(frame)),
@@ -1356,6 +1289,10 @@ def detect_frame():
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
     frame = int(data.get("frame", 1))
+    try:
+        stored = _stored_clicks(_clicks_model_dir(data.get, board, camera), camera)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
     frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
     try:
         img = _load_one(
@@ -1378,7 +1315,9 @@ def detect_frame():
             ),
             200,
         )
-    det = detector.detect(img)
+    (det,) = CR.with_stored_clicks(
+        params, [detector.detect(img)], [int(frame)], [img], stored
+    )
     h, w = np.asarray(img).shape[:2]
     out = {
         "success": det.success,
@@ -1407,7 +1346,10 @@ def detect_views():
     the same sidecar the solve will look in, under the same ``det_key``. The response carries
     the successful views per camera for the overlay; the sidecar receives the full per-view
     list with failed detections kept in place (a board legitimately absent from a view is
-    dropped by the solve, not an error). Stored world-frame clicks are left untouched.
+    dropped by the solve, not an error). Each view that needs clicks and has a click
+    record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
+    whose stored click now lands on another dot is refused, naming the click. The stored
+    clicks themselves are left untouched.
 
     A view that fails to LOAD leaves the set incomplete: the overlay still shows what
     detected, but the sidecar keeps its previous contents -- a partial set must never
@@ -1447,6 +1389,12 @@ def detect_views():
         logger.warning("calibration detect_views: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
+    source = _source_path(source_idx)
+    model_dir = (
+        rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
+        if stereo
+        else rec.mono_model_dir_for_source(source, cameras[0], board)
+    )
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
@@ -1480,7 +1428,13 @@ def detect_views():
         # cv2 detector objects are not documented thread-safe). Results come back
         # in image order, so ``loaded`` still lines up with ``dets``. A 40-view
         # Detect Dots was ~30 s sequential on gF_Ramp.
-        dets: list = _detect_parallel(board, params, imgs)
+        dets: list = CR.with_stored_clicks(
+            params,
+            _detect_parallel(board, params, imgs),
+            loaded,
+            imgs,
+            _stored_clicks(model_dir, camera),
+        )
         for frame, det in zip(loaded, dets, strict=True):
             frames[str(frame)] = _view_payload(det)
         by_camera[str(camera)] = {
@@ -1497,12 +1451,6 @@ def detect_views():
     if unloadable:
         persist_skipped = "incomplete set, not persisted: " + "; ".join(unloadable)
     else:
-        source = _source_path(source_idx)
-        model_dir = (
-            rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
-            if stereo
-            else rec.mono_model_dir_for_source(source, cameras[0], board)
-        )
         det_key = joint_det_key(
             board,
             frame_total,
@@ -1703,12 +1651,19 @@ def restore_detections():
 
 @calibration_bp.route("/calibration/snap_fiducial", methods=["POST"])
 def snap_fiducial():
-    """Snap a click to the nearest detected dot; return its pixel + grid index.
+    """Snap a click to the nearest dot of a camera's datum view.
+
+    A click more than half the dot spacing from every detected dot is refused (400).
 
     ``click_x``/``click_y`` are required. The camera, source, board and datum frame resolve
     exactly as in ``detect_datum`` (request, else settings rig / calibration pointer), and
     the cached datum detection must have been made for that same key -- a detection of
     another source, board or datum frame is refused, never snapped against.
+
+    A labelled (``ok``) datum answers the snapped pixel and the dot's label: drawing index
+    (``grid_col``, ``grid_row``), ``lattice`` and ``level`` (null on a ChArUco board). A
+    ``needs_clicks`` datum has no labelled dots: the click is echoed with ``snapped`` false
+    and the view's status and reason (the view is labelled by ``/calibration/clicks/save``).
     """
     data = request.get_json() or {}
     missing = [k for k in ("click_x", "click_y") if data.get(k) is None]
@@ -1737,17 +1692,208 @@ def snap_fiducial():
             400,
         )
     det = cached[1]
-    idx = WF._snap(det.image_points, (cx, cy))
+    if det.status == NEEDS_CLICKS:
+        return jsonify(
+            {
+                "snapped": False,
+                "snapped_x": cx,
+                "snapped_y": cy,
+                "status": det.status,
+                "reason": det.reason,
+            }
+        )
+    try:
+        idx = WF.snap_index(det, (cx, cy), "clicked")
+    except ValueError as exc:
+        return jsonify({"error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
     return jsonify(
         {
+            "snapped": True,
             "snapped_x": float(px[0]),
             "snapped_y": float(px[1]),
             "grid_col": int(gi[0]),
             "grid_row": int(gi[1]),
+            "lattice": None if det.lattice is None else str(det.lattice[idx]),
+            "level": None if det.level is None else int(det.level[idx]),
+            "status": det.status,
+            "reason": det.reason,
         }
     )
+
+
+def _click_requests(raw: Any, cameras: List[int], frame_total: int, stepped: bool):
+    """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
+    naming the first malformed camera, frame or field."""
+    if not isinstance(raw, dict):
+        raise ValueError(
+            'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
+            f"{type(raw).__name__}"
+        )
+    out: Dict[int, Dict[int, Optional[dict]]] = {}
+    for cam_key, views in raw.items():
+        camera = int(cam_key)
+        if camera not in cameras:
+            raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
+        if not isinstance(views, dict):
+            raise ValueError(f"clicks of camera {camera} must map frames to requests")
+        for frame_key, req in views.items():
+            frame = int(frame_key)
+            if not 1 <= frame <= frame_total:
+                raise ValueError(
+                    f"clicks of camera {camera}: frame {frame} is outside 1..{frame_total}"
+                )
+            out.setdefault(camera, {})[frame] = (
+                None if req is None else CR.check_click_request(req, stepped)
+            )
+    return out
+
+
+@calibration_bp.route("/calibration/clicks/save", methods=["POST"])
+def clicks_save():
+    """Label views that need clicks from the user's world-frame clicks, and store them.
+
+    Body: ``source_path_idx``, ``camera`` (mono) or ``stereo`` + ``camera_pair``,
+    ``image_format``, ``image_type``, ``datum_frame``, and ``clicks`` = ``{"<camera>":
+    {"<frame>": request}}``, each request ``{origin: {px}, x_axis: {px}, y_axis: {px},
+    origin_mm}`` (``click_records``: +Y up the board's front face), or null to clear the
+    view's record. Optional ``origin_mm``: the world X, Y mm of the origin for a datum
+    without clicks (null clears it; absent leaves it).
+
+    Each clicked view is detected first. A view that needs clicks is labelled from them; a
+    view the detector labelled keeps its labels, and its clicks are taken only on camera
+    1's datum view, as the world frame (``click_records.view_record``). A stored view goes
+    into the model dir's ``inputs.mat`` (the record, each click with the label of its dot,
+    and the view's detection when the sidecar holds that camera's views). Answers each
+    view's ``status``, ``reason``, ``record`` (null unless stored) and ``n_dots``, and the
+    stored ``origin_mm``; a view the clicks cannot label (mirrored clicks, a click off the
+    detected dots, a labelled view that does not set the frame) is answered with its reason
+    and nothing is stored for it. A typed origin_mm beside saved datum clicks is refused
+    (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is saved. A malformed body
+    is a 400 naming the field.
+    """
+    data = request.get_json() or {}
+    try:
+        _, board, params, detector = _resolve_board(data.get)
+        typed_given = "origin_mm" in data
+        typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
+        if "clicks" not in data and not typed_given:
+            raise ValueError("the request names neither clicks nor origin_mm to save")
+        raw_clicks = data.get("clicks", {})
+        dots_board = isinstance(params, DotBoardParams)
+        if not dots_board and raw_clicks != {}:
+            raise ValueError(
+                "a ChArUco board is labelled by its marker ids; it takes no clicks"
+            )
+        source_idx = _source_idx(data.get)
+        stereo = bool(data.get("stereo", False))
+        cameras = (
+            list(_require_camera_pair(data.get))
+            if stereo
+            else [int(data.get("camera") or _rig(data.get).get("camera") or 1)]
+        )
+        frame_total = (
+            _pair_frame_total(data.get, cameras, source_idx)
+            if stereo
+            else _frame_total(data.get, cameras[0], source_idx)
+        )[0]
+        requests = (
+            _click_requests(
+                raw_clicks, cameras, frame_total, params.board["kind"] == "stepped"
+            )
+            if dots_board
+            else {}
+        )
+        datum_frame = _datum_frame(data.get)
+    except ValueError as exc:
+        return jsonify({"success": False, "error": str(exc)}), 400
+    image_format = data.get("image_format")
+    image_type = data.get("image_type")
+    source = _source_path(source_idx)
+    model_dir = (
+        rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
+        if stereo
+        else rec.mono_model_dir_for_source(source, cameras[0], board)
+    )
+
+    views: Dict[str, Dict[str, dict]] = {}
+    stored: Dict[int, Dict[int, Optional[dict]]] = {}
+    labelled: Dict[int, Dict[int, DetectionResult]] = {}
+    for camera, by_frame in requests.items():
+        for frame, req in by_frame.items():
+            out = views.setdefault(str(camera), {})
+            if req is None:
+                stored.setdefault(camera, {})[frame] = None
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
+            try:
+                img = _load_one(
+                    camera,
+                    frame,
+                    source_idx,
+                    image_format,
+                    image_type,
+                    normalize_uint8=False,
+                )
+            except (FileNotFoundError, ValueError, IndexError) as exc:
+                out[str(frame)] = CR.view_payload(
+                    REFUSED, f"the image could not be read: {exc}", None, 0
+                )
+                continue
+            frame_view = camera == cameras[0] and frame == datum_frame
+            try:
+                det, record = CR.view_record(
+                    detector.detect(img),
+                    lambda img=img: img,
+                    params.board,
+                    req,
+                    frame_view,
+                )
+            except CR.ClicksRefused as exc:
+                out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
+                continue
+            stored.setdefault(camera, {})[frame] = record
+            labelled.setdefault(camera, {})[frame] = det
+            out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
+
+    def _mutate(prev) -> dict:
+        clicks = {c: dict(v) for c, v in (prev.clicks if prev else {}).items()}
+        for camera, by_frame in stored.items():
+            for frame, record in by_frame.items():
+                if record is None:
+                    clicks.get(camera, {}).pop(frame, None)
+                else:
+                    clicks.setdefault(camera, {})[frame] = record
+        origin_mm = CR.stored_origin_mm(
+            typed_given,
+            typed_origin,
+            prev.origin_mm if prev else None,
+            clicks.get(cameras[0], {}).get(datum_frame),
+        )
+        fields: Dict[str, Any] = {
+            "path_type": prev.path_type if prev else ("stereo" if stereo else "mono"),
+            "board_type": prev.board_type if prev else board,
+            "clicks": {c: v for c, v in clicks.items() if v},
+            "origin_mm": origin_mm,
+        }
+        dets = prev.detections if prev else None
+        if dets and labelled:
+            fields["detections"] = {
+                c: [labelled.get(c, {}).get(n + 1, d) for n, d in enumerate(views_c)]
+                for c, views_c in dets.items()
+            }
+        return fields
+
+    try:
+        written = update_inputs(model_dir, _mutate)
+    except CR.ClicksRefused as exc:
+        return jsonify({"success": False, "error": str(exc), "views": views})
+    except OSError as exc:
+        return jsonify(
+            {"success": False, "error": f"clicks not saved: {exc}", "views": views}
+        )
+    return jsonify({"success": True, "views": views, "origin_mm": written.origin_mm})
 
 
 # ---------------------------------------------------------------------------
@@ -1767,52 +1913,60 @@ def _fit_knobs(source_idx: int, n_views: int) -> dict:
     return knobs
 
 
-def _persist_generate_inputs(
-    model_dir: Path, request_coords: Any, used_coords: Any, fields: dict
-) -> None:
-    """Write a generate's detections + picks into the sidecar under its lock.
+# A generate reads the clicks the click route saved; it takes none of its own.
+REQUEST_FRAME_INPUT_REFUSED = (
+    "the request names {key}, and a generate reads the clicks saved with "
+    "/calibration/clicks/save; save them with the click route"
+)
 
-    The solve read the sidecar before it ran. Writing ``used_coords`` back after it would
-    overwrite any pick committed meanwhile (another tab, the CLI) with that stale read. So
-    the coords are only written when the REQUEST carried picks; otherwise the stored ones
-    are left untouched, and if they no longer match what the solve used the generate is
-    refused before the model is saved (the model would carry picks the sidecar no longer
-    holds).
+
+def _frame_inputs(side: Any, camera: int, datum_frame: int) -> Tuple[Any, Any]:
+    """``InputsRecord.frame_inputs`` of the sidecar, ``(None, None)`` without one."""
+    return side.frame_inputs(camera, datum_frame) if side else (None, None)
+
+
+def _persist_generate_inputs(
+    model_dir: Path, camera: int, datum_frame: int, used: Tuple[Any, Any], fields: dict
+) -> None:
+    """Write a generate's detections into the sidecar under its lock.
+
+    The world-frame inputs are the click route's and are never written here. When the
+    ones saved now differ from those the solve read (``used``, from
+    :func:`_frame_inputs`: saved from another tab or the CLI meanwhile) the generate is
+    refused before the model is saved, since the model would carry a frame the sidecar no
+    longer holds.
     """
 
     def _mutate(prev) -> dict:
-        out = dict(fields)
-        if request_coords is not None:
-            out["coords"] = request_coords
-        elif (prev.coords if prev else None) != used_coords:
+        if _frame_inputs(prev, camera, datum_frame) != used:
             raise RuntimeError(
-                f"the world-frame picks in {model_dir / 'inputs.mat'} changed while this "
+                f"the world-frame clicks in {model_dir / 'inputs.mat'} changed while this "
                 "model was being solved (saved from another tab or the CLI) -- nothing was "
                 "saved; re-run Generate"
             )
-        return out
+        return dict(fields)
 
     update_inputs(model_dir, _mutate)
 
 
+REQUEST_MODEL_TYPE_REFUSED = (
+    "the request names a model_type, and a planar fit's model is read from the "
+    "calibration source's settings.yaml (methods.planar.model_type)"
+)
+
+
 def _mono_model_type(data: dict) -> str:
-    """Mono model type: the request's ``model_type``, else the settings' planar type
-    (``cs.planar_model_type``, the CLI rule). An explicit ``null`` is an error, not
-    "use the default"."""
+    """Mono model type: the settings' planar type (``cs.planar_model_type``, the CLI
+    rule). A request naming ``model_type``, whatever its value, is refused with
+    ``REQUEST_MODEL_TYPE_REFUSED``: the route reads the sidecar only."""
     if "model_type" in data:
-        if data["model_type"] is None:
-            raise ValueError(
-                "model_type is null -- send a model type, or omit the key to use the "
-                "settings methods.planar.model_type"
-            )
-        return str(data["model_type"])
+        raise ValueError(REQUEST_MODEL_TYPE_REFUSED)
     return cs.planar_model_type(_settings_for(data.get))
 
 
 def _generate_mono_camera(
     data: dict,
     camera: int,
-    clicks_request: Optional[dict],
     *,
     source: Path,
     source_idx: int,
@@ -1830,8 +1984,9 @@ def _generate_mono_camera(
 ) -> dict:
     """Solve, persist and summarise ONE camera's mono model; returns the response dict.
 
-    ``clicks_request`` is this camera's world-frame picks from the request (None: the
-    picks stored in the sidecar, if any). Raises on any failure; the caller reports it.
+    The world frame is the sidecar's: the camera's saved datum clicks, else its typed
+    origin_mm (a request's ``origin_mm`` is stored there first). Raises on any failure;
+    the caller reports it.
     """
     model_dir = rec.mono_model_dir_for_source(source, camera, board)
     # Detection sidecar (parity with stereo/joint): reuse stored detections + clicks when
@@ -1839,6 +1994,15 @@ def _generate_mono_camera(
     # re-detecting or re-clicking — and, with figures off, without the images on disk.
     # force_redetect bypasses the cached DETECTIONS only; the stored clicks are kept.
     force_redetect = bool(data.get("force_redetect", False))
+    if "origin_mm" in data:
+        save_typed_origin_mm(
+            model_dir,
+            data["origin_mm"],
+            camera=camera,
+            datum_frame=datum_frame,
+            path_type="mono",
+            board_type=board,
+        )
     side = try_load_inputs(model_dir)
     cached = (side.detections or {}).get(camera) if side else None
     # View count from the request/config/auto-count. When the auto-count fails and the
@@ -1881,9 +2045,7 @@ def _generate_mono_camera(
     )
     if cache_hit:
         cached_size = side.image_size_by_cam.get(camera)
-    used_coords = side.coords if side else None
-    # World-frame picks: the live request, else the stored coords (re-solve w/o re-click).
-    clicks_payload = clicks_request or used_coords
+    used = _frame_inputs(side, camera, datum_frame)
     # Load images only to detect or to draw figures; a cached re-solve with figures off
     # touches no image files. (A cached hit lacking a stored size also needs an image.)
     # Whenever images are needed a missing one raises naming its file -- a re-solve after
@@ -1901,12 +2063,22 @@ def _generate_mono_camera(
         model_type=model_type,
         **_fit_knobs(source_idx, frame_total),
     )
-    dets = list(cached) if cache_hit else _detect_parallel(board, params, imgs)
+    dets = (
+        list(cached)
+        if cache_hit
+        else CR.with_stored_clicks(
+            params,
+            _detect_parallel(board, params, imgs),
+            list(range(1, frame_total + 1)),
+            imgs,
+            side.clicks.get(camera, {}) if side else {},
+        )
+    )
     record = calr.run_mono(
         imgs,
         camera=camera,
-        clicks=_clicks_from(clicks_payload),
-        origin_mm=_origin_mm_from(clicks_payload),
+        clicks=used[0],
+        origin_mm=used[1],
         datum_index=datum_index,
         spacing_mm=spacing,
         image_size=cached_size,
@@ -1919,8 +2091,9 @@ def _generate_mono_camera(
     isz = record.camera_model.image_size
     _persist_generate_inputs(
         model_dir,
-        clicks_request,
-        used_coords,
+        camera,
+        datum_frame,
+        used,
         {
             "path_type": "mono",
             "board_type": board,
@@ -1968,17 +2141,6 @@ def _generate_mono_camera(
     return resp
 
 
-def _stereo_dotboard_missing_picks(cam1: int, cam2: int, missing: List[int]) -> str:
-    """Refusal text for a stereo dotboard generate without picks on every camera."""
-    which = " and ".join(str(c) for c in missing)
-    noun = "camera" if len(missing) == 1 else "cameras"
-    return (
-        f"stereo dotboard needs world-frame picks on {noun} {which}: dotboard grid indices "
-        f"are re-zeroed per view, so camera {cam2}'s origin/+X/+Y must mark the same "
-        f"physical dots as camera {cam1}'s"
-    )
-
-
 @calibration_bp.route("/calibration/generate_model", methods=["POST"])
 def generate_model():
     """Run the full calibration (mono or stereo), save it + proof figures into the source.
@@ -1986,12 +2148,32 @@ def generate_model():
     Mono: one ``camera`` (else the rig camera); the GUI solves several cameras with one
     request each.
 
-    Stereo: ``clicks`` (camera 1, carries ``origin_mm``) and ``clicks2`` (camera 2). A
-    dotboard pair needs both (grid indices are re-zeroed per view) and is refused with a
-    400 naming the camera without picks; ChArUco needs at most camera 1's. Without picks in
-    the request the sidecar's per-camera picks are used.
+    Stereo: camera 1's saved datum clicks (else the typed origin_mm) set the world
+    frame; camera 2's features are placed in it by their board labels.
+
+    The world-frame inputs are read from the model dir's ``inputs.mat``: the clicks as
+    the click route saved them (a request naming ``clicks`` or ``clicks2`` is refused,
+    ``REQUEST_FRAME_INPUT_REFUSED``), and the typed origin_mm, which a request's
+    ``origin_mm`` replaces there before the solve (refused beside camera 1's datum clicks,
+    ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``).
     """
     data = request.get_json() or {}
+    if "origin_mm" in data:
+        try:
+            CR.check_origin_mm(data["origin_mm"])
+        except ValueError as exc:
+            return jsonify({"success": False, "error": str(exc)}), 400
+    for key in ("clicks", "clicks2"):
+        if key in data:
+            return (
+                jsonify(
+                    {
+                        "success": False,
+                        "error": REQUEST_FRAME_INPUT_REFUSED.format(key=key),
+                    }
+                ),
+                400,
+            )
     try:
         cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
@@ -2034,35 +2216,19 @@ def generate_model():
                 )
             model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
             # The sidecar is always read: force_redetect bypasses its DETECTIONS only. The
-            # picked world frames stored beside them must survive a Re-detect without a
-            # re-pick.
+            # saved world-frame clicks beside them survive a Re-detect without a re-click.
             force_redetect = bool(data.get("force_redetect", False))
+            if "origin_mm" in data:
+                save_typed_origin_mm(
+                    model_dir,
+                    data["origin_mm"],
+                    camera=cam1,
+                    datum_frame=datum_frame,
+                    path_type="stereo",
+                    board_type=board,
+                )
             side = try_load_inputs(model_dir)
-            used_coords = side.coords if side else None
-            # World-frame picks per camera: the live request, else the sidecar's (so a
-            # deleted-model re-solve rebuilds the shared frame without re-picking).
-            request_coords = _stereo_coords(
-                cam1, cam2, data.get("clicks"), data.get("clicks2")
-            )
-            coords = request_coords if request_coords is not None else used_coords
-            clicks1 = _stereo_clicks(coords, cam1)
-            clicks2 = _stereo_clicks(coords, cam2)
-            if board == "dotboard":
-                missing = [
-                    c for c, k in ((cam1, clicks1), (cam2, clicks2)) if k is None
-                ]
-                if missing:
-                    return (
-                        jsonify(
-                            {
-                                "success": False,
-                                "error": _stereo_dotboard_missing_picks(
-                                    cam1, cam2, missing
-                                ),
-                            }
-                        ),
-                        400,
-                    )
+            used = _frame_inputs(side, cam1, datum_frame)
             imgs1 = _load_views(cam1, frame_total, source_idx, image_format, image_type)
             imgs2 = _load_views(cam2, frame_total, source_idx, image_format, image_type)
             fig_dir = (model_dir.parent / "figures") if make_figs else None
@@ -2089,8 +2255,22 @@ def generate_model():
             if cache_hit:
                 det1, det2 = side.detections[cam1], side.detections[cam2]
             else:
-                det1 = _detect_parallel(board, params, imgs1)
-                det2 = _detect_parallel(board, params, imgs2)
+                frames = list(range(1, frame_total + 1))
+                stored = side.clicks if side else {}
+                det1 = CR.with_stored_clicks(
+                    params,
+                    _detect_parallel(board, params, imgs1),
+                    frames,
+                    imgs1,
+                    stored.get(cam1, {}),
+                )
+                det2 = CR.with_stored_clicks(
+                    params,
+                    _detect_parallel(board, params, imgs2),
+                    frames,
+                    imgs2,
+                    stored.get(cam2, {}),
+                )
             sc = StereoCalibrator(
                 detector=detector,
                 board_type=board,
@@ -2101,9 +2281,8 @@ def generate_model():
                 imgs2,
                 cam1=cam1,
                 cam2=cam2,
-                clicks=clicks1,
-                clicks2=clicks2,
-                origin_mm=_stereo_origin_mm(coords),
+                clicks=used[0],
+                origin_mm=used[1],
                 datum_index=datum_index,
                 spacing_mm=spacing,
                 figure_dir=fig_dir,
@@ -2119,8 +2298,9 @@ def generate_model():
                 record.board_meta["image_format"] = str(image_format)
             _persist_generate_inputs(
                 model_dir,
-                request_coords,
-                used_coords,
+                cam1,
+                datum_frame,
+                used,
                 {
                     "path_type": "stereo",
                     "board_type": board,
@@ -2180,7 +2360,6 @@ def generate_model():
             _generate_mono_camera(
                 data,
                 camera,
-                data.get("clicks"),
                 source=source,
                 source_idx=source_idx,
                 board=board,
@@ -2217,13 +2396,14 @@ def scale_factor_generate():
     camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     make_figs = not bool(data.get("no_figures", False))
     try:
+        if "swap_axes" in data:
+            raise ValueError(REQUEST_SWAP_AXES_REFUSED)
         px_per_mm = float(data["px_per_mm"])
         origin_px = data["origin_px"]
         if origin_px is None or len(origin_px) != 2:
             raise ValueError("origin_px must be [x, y] pixels — click the origin first")
         x_dir = str(data.get("x_dir", "right"))
         y_dir = str(data.get("y_dir", "up"))
-        swap = bool(data.get("swap_axes", False))
         frame_idx = int(data.get("frame_idx", 1))
         origin_mm_raw = data.get("origin_mm")
         if origin_mm_raw is not None and len(origin_mm_raw) != 2:
@@ -2255,7 +2435,6 @@ def scale_factor_generate():
             dt=dt,
             x_dir=x_dir,
             y_dir=y_dir,
-            swap_axes=swap,
             frame_idx=frame_idx,
             origin_mm=origin_mm,
         )
@@ -2271,9 +2450,8 @@ def scale_factor_generate():
                 fig_dir,
                 image=image,
                 origin_px=record.world_frame.origin_px,
-                col_sign=sf.col_sign,
-                row_sign=sf.row_sign,
-                swap_axes=bool(sf.swap_axes),
+                x_dir=sf.x_dir,
+                y_dir=sf.y_dir,
                 mm_per_pixel=sf.mm_per_pixel,
                 dt=dt,
                 origin_mm=origin_mm,
@@ -2344,28 +2522,14 @@ def load_model():
             # rms_cam1 / intrinsics1 are model1's: label them with the record's cam1.
             cam1, cam2 = rec.record_pair(r, (cam1, cam2))
         except FileNotFoundError:
-            # No model: both cameras' picks come back from the sidecar so the GUI can
-            # restore them and re-solve without re-picking.
-            try:
-                return (
-                    jsonify(
-                        {
-                            "exists": False,
-                            "world_frame": _inputs_world_frame(mdir, camera=cam1),
-                            "world_frame2": _inputs_world_frame(mdir, camera=cam2),
-                        }
-                    ),
-                    200,
-                )
-            except ValueError as exc:  # a stale (flat) stereo sidecar
-                return jsonify({"exists": False, "error": str(exc)}), 200
+            # No model: the saved clicks come back from the sidecar so the GUI can restore
+            # them and re-solve without re-clicking.
+            return jsonify({"exists": False, **_saved_frame_inputs(mdir)}), 200
         except ValueError as exc:  # several types and none requested, or other cameras
             return jsonify({"exists": False, "error": str(exc)}), 200
         try:
-            # Camera 2's frame is an input only (the record stores camera 1's): it comes
-            # from the sidecar picks. Pair counts and the stereo method are what the
-            # solve stored, never a stand-in.
-            world_frame2 = _inputs_world_frame(mdir, camera=cam2)
+            # Pair counts and the stereo method are what the solve stored, never a
+            # stand-in.
             num_pairs_used = int(
                 _require_meta(r.board_meta, "n_stereo_views", str(mpath))
             )
@@ -2384,7 +2548,7 @@ def load_model():
             "num_pairs_used": num_pairs_used,
             "world_frame_mode": r.world_frame.mode,
             "world_frame": _world_frame_payload(r.world_frame),
-            "world_frame2": world_frame2,
+            **_saved_frame_inputs(mdir),
             "image_width": int(r.model1.image_size[0]),
             "image_height": int(r.model1.image_size[1]),
             "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
@@ -2425,11 +2589,7 @@ def load_model():
                     "method": stereo_method,
                     "stereo_config": r.board_meta.get("stereo_config"),
                     # Stepped-only (None for the flat boards, which have no levels and
-                    # no reprojection gate): the clicked frame's +Z direction and the
-                    # dots the gate removed per camera.
-                    "world_z_toward_camera": _finite_or_none(
-                        r.board_meta.get("world_z_toward_camera")
-                    ),
+                    # no reprojection gate): the dots the gate removed per camera.
                     "n_gated_points1": r.board_meta.get("n_gated_points1"),
                     "n_gated_points2": r.board_meta.get("n_gated_points2"),
                     "gate_limit_px1": _finite_or_none(
@@ -2447,7 +2607,7 @@ def load_model():
         mpath = rec.resolve_mono_path(mdir, _model_type_arg(request.args.get, board))
         r = rec.load_mono(mpath)
     except FileNotFoundError:
-        return jsonify({"exists": False, "world_frame": _inputs_world_frame(mdir)}), 200
+        return jsonify({"exists": False, **_saved_frame_inputs(mdir)}), 200
     except ValueError as exc:  # several types saved, none requested
         return jsonify({"exists": False, "error": str(exc)}), 200
     cm = r.camera_model
@@ -2460,6 +2620,7 @@ def load_model():
         "per_view_rms": list(r.per_view_rms),
         "world_frame_mode": r.world_frame.mode,
         "world_frame": _world_frame_payload(r.world_frame),
+        **_saved_frame_inputs(mdir),
         "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
         "n_views": _meta_int(r.board_meta, "n_views"),
         "geometry": _geometry_payload(r.board_meta),
@@ -3302,7 +3463,8 @@ def _joint_setup(get: Callable[[str], Any]):
     """Resolve the shared joint inputs from a request.
 
     Returns (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type,
-    params, spacing, datum_camera, datum_view). Raises ValueError for the caller to surface.
+    params, spacing, datum_camera, datum_view, origin_mm). ``origin_mm`` is the stored
+    record's (``inputs_store.joint_origin_mm``). Raises ValueError for the caller to surface.
     """
     cfg = _cfg()
     board = _request_board(get)[0]
@@ -3312,12 +3474,12 @@ def _joint_setup(get: Callable[[str], Any]):
     source = _source_path(source_idx)
     settings = _settings_idx(source_idx)
     image_settings = settings.get("image") or {}
-    # The clicked coords (datum + anchors + camera_extends + cameras) live in the sidecar
-    # inputs.mat, not config. Same dict shape as the old global_grid block, so the gg.get(...)
-    # reads below and _joint_spec / _joint_origin_mm are unchanged. A request override (the live
-    # wizard) still wins in _joint_spec.
+    # The clicked coords (datum + anchors + camera_extends + cameras) and the typed origin live
+    # in the sidecar inputs.mat, not config. A request override of the coords (the live wizard)
+    # still wins in _joint_spec; the origin is always the stored one.
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     gg = dict(side.coords) if (side and side.coords) else {}
+    origin_mm = joint_origin_mm(side)
     cameras = (
         _joint_int_list(get("cameras"))
         or _joint_int_list(gg.get("cameras"))
@@ -3368,6 +3530,7 @@ def _joint_setup(get: Callable[[str], Any]):
         spacing,
         datum_camera,
         datum_view,
+        origin_mm,
     )
 
 
@@ -3542,54 +3705,58 @@ def _joint_spec(get, gg, board):
         raise ValueError(str(exc)) from exc
 
 
-def _joint_origin_mm(board, gg) -> tuple:
-    if board == "dotboard":
-        om = (gg.get("datum_clicks", {}) or {}).get("origin_mm", [0.0, 0.0])
-        return (float(om[0]), float(om[1]))
-    return (0.0, 0.0)
-
-
 @calibration_bp.route("/calibration/joint/inputs", methods=["GET"])
 def joint_inputs():
-    """The saved joint clicked-coords block (datum + anchors + camera_extends), or null.
+    """The saved joint clicked-coords block (datum + anchors + camera_extends) and the typed
+    ``origin_mm`` (the world X, Y mm of the origin for a datum without clicks), each null
+    when not saved.
 
-    The Set-Global-Coordinates wizard restores its state from this — it replaces reading the
-    old ``config.calibration.global_grid`` block.
+    The Set-Global-Coordinates wizard restores its state from this.
     """
     get = request.args.get
     board = _request_board(get)[0]
     try:
         source = _source_path(_source_idx(get))
     except (ValueError, IndexError):
-        return jsonify({"coords": None}), 200
+        return jsonify({"coords": None, "origin_mm": None}), 200
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
-    return jsonify({"coords": (side.coords if side else None)}), 200
+    return (
+        jsonify(
+            {
+                "coords": side.coords if side else None,
+                "origin_mm": side.origin_mm if side else None,
+            }
+        ),
+        200,
+    )
 
 
 @calibration_bp.route("/calibration/joint/inputs/save", methods=["POST"])
 def joint_inputs_save():
-    """Persist the joint clicked-coords block into the sidecar ``inputs.mat``.
+    """Persist the joint clicked-coords block (``global_grid``), the typed ``origin_mm``
+    ([X, Y] mm, or null to clear it), or both, into the sidecar ``inputs.mat``.
 
-    Merges, so the detections already stored by ``_joint_detect`` are untouched. Replaces the
-    old ``config.calibration.global_grid`` write.
+    A field the request does not name keeps its stored value, and the detections already
+    stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
+    refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    Answers the stored ``origin_mm``.
     """
     data = request.get_json() or {}
     get = data.get
-    board = _request_board(get)[0]
-    coords = get("global_grid")
-    if coords is None:
-        return jsonify({"success": False, "error": "missing 'global_grid' block"}), 200
+    fields = {
+        name: data[key]
+        for key, name in (("global_grid", "coords"), ("origin_mm", "origin_mm"))
+        if key in data
+    }
     try:
+        board = _request_board(get)[0]
         source = _source_path(_source_idx(get))
-        save_inputs(
-            rec.joint_model_dir_for_source(source, board),
-            path_type="joint",
-            board_type=board,
-            coords=coords,
+        written = save_joint_inputs(
+            rec.joint_model_dir_for_source(source, board), board_type=board, **fields
         )
     except (ValueError, IndexError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
-    return jsonify({"success": True}), 200
+    return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
 
 
 @calibration_bp.route("/calibration/joint/resolve_grid", methods=["POST"])
@@ -3618,6 +3785,7 @@ def joint_resolve_grid():
             spacing,
             datum_camera,
             datum_view,
+            origin_mm,
         ) = _joint_setup(get)
         detections, _, persist_skipped = _joint_detect(
             board,
@@ -3648,12 +3816,14 @@ def joint_resolve_grid():
     unresolved = []
     errors = []
     try:
-        spec = _joint_spec(get, gg, board)
+        spec = _joint_spec(get, gg, board) or GlobalGridSpec(
+            datum_camera=datum_camera, datum_view=datum_view, datum_clicks=None
+        )
         # Partial (non-raising) resolve: a half-built dotboard spec resolves the datum + linked
         # views and reports a per-view reason for the rest, so the overlay fills in as the user
         # clicks instead of blanking on the first unresolved view. ChArUco resolves every view.
-        resolved, unresolved = resolve_global_grid_partial(
-            detections, spec, spacing_mm=spacing
+        resolved, unresolved, _ = resolve_global_grid_partial(
+            detections, spec, params, origin_mm
         )
     except ValueError as exc:
         errors.append(
@@ -3688,7 +3858,7 @@ def joint_resolve_grid():
                     []
                     if gi is not None
                     else first_view_orientation_candidates(
-                        detections, spec, cam, v, spacing_mm=spacing
+                        detections, spec, params, cam, v, origin_mm
                     )
                 )
                 if not errors
@@ -3800,6 +3970,7 @@ def joint_generate():
             spacing,
             datum_camera,
             datum_view,
+            origin_mm,
         ) = _joint_setup(get)
         model_type = get("model_type") or cs.planar_model_type(_settings_for(get))
         if model_type not in PLANAR_MODEL_TYPES:
@@ -3809,7 +3980,6 @@ def joint_generate():
             )
         board_release = get("board_release") or gg.get("board_release", "full3d")
         spec = _joint_spec(get, gg, board)
-        origin_mm = _joint_origin_mm(board, gg)
         gen_dt = _generate_dt(get, source)
         if board == "charuco":
             # The dotboard wizard persists its datum through the click flow; ChArUco has no

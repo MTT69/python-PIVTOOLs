@@ -15,9 +15,14 @@ What is asserted:
   payload and restore; labelled dots carry their drawing index, lattice and level;
 - mono + stereo recover sub-pixel RMS through the HTTP surface, with the model type and
   the stereo configuration read from the source's settings, never the request;
-- a datum that needs clicks is re-detected with the camera's clicks (request or
-  sidecar), and without them generate is refused by name;
+- clicks are saved once per (camera, pose) with inputs/save, which labels the pose from
+  them and stores each click with its dot's label; detect and generate label every pose
+  that needs clicks from its stored record, and a datum that needs clicks without one is
+  refused by name; a request carrying clicks in the old shape is refused by name;
 - a pose that is not ok is left out of the fit;
+- a stereo pair whose cameras label the datum view differently (one by clicks), or both
+  by clicks, is refused before any solve; a clicked pose other than the datum fits its own
+  camera only and the pair is solved;
 - the sidecar keeps detections and clicks across a reload, stamped so stale clicks are
   never written over a re-detected set.
 """
@@ -38,6 +43,7 @@ from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
@@ -224,28 +230,46 @@ def _detect(client, cameras):
     return sid, done
 
 
-def _clicks(scene, camera):
-    """A camera's datum clicks from the render's truth: A(0, 0), A(1, 0) and A(0, 1).
-
-    Clicked without ``origin_mm``, the origin is index (0, 0), so a view labelled from
-    these clicks is in the same board frame as one labelled from the fiducials.
-    """
-    t = scene["views"][camera][0].truth
+def _clicks(scene, camera, pose=0, at=(0, 1), up=-1):
+    """A pose's world-frame clicks from the render's truth: origin A``at``, +X one index
+    along +i and +Y one index along j by ``up`` (-1 on the front face: one pitch UP the
+    board, DaVis's +Y), and the origin's level."""
+    t = scene["views"][camera][pose].truth
     px = {
         tuple(ij): p
         for ij, p, lat in zip(t.index.tolist(), t.px, t.lattice, strict=True)
         if lat == "A"
     }
-    assert {(0, 0), (1, 0), (0, 1)} <= set(px), "the datum render must show A(0, 0)"
-    origin = (t.lattice == "A") & (t.index[:, 0] == 0) & (t.index[:, 1] == 0)
+    i, j = at
+    assert {(i, j), (i + 1, j), (i, j + up)} <= set(px), f"the render must show A{at}"
+    origin = (t.lattice == "A") & (t.index[:, 0] == i) & (t.index[:, 1] == j)
     return {
-        "fiducials": {
-            "origin": px[(0, 0)].tolist(),
-            "x_axis": px[(1, 0)].tolist(),
-            "y_axis": px[(0, 1)].tolist(),
-        },
-        "clicked_level": "peak" if t.level[origin][0] == 0 else "trough",
+        "origin": {"px": px[(i, j)].tolist(), "level": int(t.level[origin][0])},
+        "x_axis": {"px": px[(i + 1, j)].tolist()},
+        "y_axis": {"px": px[(i, j + up)].tolist()},
+        "origin_mm": None,
     }
+
+
+def _clickable(view, up: int) -> tuple:
+    """The first A index whose +i and j + ``up`` neighbours the render also shows."""
+    seen = {
+        tuple(ij)
+        for ij, lat in zip(view.truth.index.tolist(), view.truth.lattice, strict=True)
+        if lat == "A"
+    }
+    return min(ij for ij in seen if {(ij[0] + 1, ij[1]), (ij[0], ij[1] + up)} <= seen)
+
+
+def _inputs_save(client, stamp, clicks, **where):
+    """POST inputs/save with ``clicks`` = {camera: {frame: request}}."""
+    body = {"source_path_idx": 0, "detection_stamp": stamp, **where}
+    body["clicks"] = {
+        str(c): {str(f): r for f, r in v.items()} for c, v in clicks.items()
+    }
+    if "camera_pair" not in where and "camera" not in where:
+        body["camera"] = 1
+    return client.post("/calibration/stepped/inputs/save", json=body)
 
 
 def _generate(client, sid, stereo, **extra):
@@ -512,21 +536,211 @@ def test_a_pose_that_is_not_ok_is_left_out_of_the_fit(client):
 
 def test_a_datum_that_needs_clicks_is_labelled_by_them(client, scene):
     client.unlabelled.add((1, 0))
-    sid, _ = _detect(client, [1])
-    done = _generated(
-        client, sid, False, no_figures=True, cameras={"1": _clicks(scene, 1)}
+    sid, detected = _detect(client, [1])
+    saved = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
     )
+    assert saved.get_json()["saved"], saved.get_json()
+    done = _generated(client, sid, False, no_figures=True)
     assert done["status"] == "completed", done
     assert done["datum_anchor"] == {"1": "clicks"}
     assert done["num_views_used"] == len(FRAMES)
     assert done["rms"] < FIT_RMS_PX
-    # Clicked at A(0, 0), the datum is in the fiducials' board frame: the pose matches.
+    # The datum's saved clicks are its world frame: +X along +i and +Y up the board, so the
+    # pose's rotation is the board frame's.
     from pivtools_gui.calibration import record as REC
 
     record = REC.load_mono(done["model_path"])
     assert record.world_frame.mode == "clicks"
     truth = scene["views"][1][0].truth
     assert S.rotation_angle_deg(record.camera_model.R, truth.R) < 0.05
+
+
+def test_clicks_saved_on_a_fiducial_labelled_datum_set_its_world_frame(client, scene):
+    """Clicks on a datum the fiducials label are snapped to its dots, keep the drawing's
+    labels, and override the drawing's frame."""
+    from pivtools_gui.calibration import record as REC
+
+    sid, detected = _detect(client, [1])
+    saved = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
+    )
+    view = saved.get_json()["views"]["1"]["1"]
+    assert view["status"] == OK, view
+    assert [view["record"][r]["index"] for r in ("origin", "x_axis", "y_axis")] == [
+        [0, 1],
+        [1, 1],
+        [0, 0],
+    ]
+    done = _generated(client, sid, False, no_figures=True)
+    assert done["status"] == "completed", done
+    assert done["datum_anchor"] == {"1": "fiducials"}
+    record = REC.load_mono(done["model_path"])
+    assert record.world_frame.mode == "clicks"
+    truth = scene["views"][1][0].truth
+    assert S.rotation_angle_deg(record.camera_model.R, truth.R) < 0.05
+
+
+def test_a_fiducial_labelled_datum_without_saved_clicks_keeps_the_drawing_frame(client):
+    from pivtools_gui.calibration import record as REC
+
+    sid, _ = _detect(client, [1])
+    done = _generated(client, sid, False, no_figures=True)
+    assert REC.load_mono(done["model_path"]).world_frame.mode == "fiducials"
+
+
+def test_a_typed_origin_mm_places_a_fiducial_labelled_datums_drawing_frame(client):
+    from pivtools_gui.calibration import record as REC
+
+    sid, detected = _detect(client, [1])
+    saved = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "detection_stamp": detected["detection_stamp"],
+            "origin_mm": [7.0, -2.0],
+        },
+    ).get_json()
+    assert saved["saved"] is True and saved["origin_mm"] == [7.0, -2.0], saved
+    done = _generated(client, sid, False, no_figures=True)
+    frame = REC.load_mono(done["model_path"]).world_frame
+    assert frame.mode == "fiducials"
+    assert frame.origin_mm.tolist() == [7.0, -2.0]
+
+
+def test_a_stepped_generate_requests_origin_mm_is_stored_and_places_the_frame(
+    client, tmp_path
+):
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.inputs_store import load_inputs
+
+    sid, _ = _detect(client, [1])
+    done = _generated(client, sid, False, no_figures=True, origin_mm=[7.0, -2.0])
+    assert REC.load_mono(done["model_path"]).world_frame.origin_mm.tolist() == [
+        7.0,
+        -2.0,
+    ]
+    assert load_inputs(sv._sidecar_model_dir(tmp_path, [1])).origin_mm == [7.0, -2.0]
+
+
+def test_a_stepped_generate_requests_origin_mm_beside_datum_clicks_is_refused(
+    client, scene
+):
+    sid, detected = _detect(client, [1])
+    stamp = detected["detection_stamp"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    r = _generate(client, sid, False, origin_mm=[7.0, -2.0])
+    assert r.status_code == 400
+    assert r.get_json()["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
+
+
+@pytest.fixture(scope="module")
+def back_views():
+    """Camera 1's poses rendered on the board's back face."""
+    return S.views("back", S.BACK_TILTS, 30)
+
+
+def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
+    client, scene, back_views, monkeypatch
+):
+    """The drawing's own frame would put +Z away from a camera on the back face, so the
+    datum needs clicks; once saved, the fit is framed by them."""
+    from pivtools_gui.calibration import record as REC
+
+    monkeypatch.setitem(scene["views"], 1, back_views)
+    monkeypatch.setitem(
+        scene,
+        "where",
+        {
+            id(v.image): (cam, k)
+            for cam, vs in scene["views"].items()
+            for k, v in enumerate(vs)
+        },
+    )
+    sid, detected = _detect(client, [1])
+    assert detected["poses"]["1"][0]["status"] == OK, detected["poses"]["1"][0]
+    unclicked = _generated(client, sid, False, no_figures=True)
+    assert "back face" in str(unclicked.get("error")), unclicked
+
+    # On the back face a right-handed set runs +Y along the drawing's +j (along -j the
+    # clicks make a mirrored frame, refused).
+    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
+    saved = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: clicks}}
+    ).get_json()
+    assert saved["saved"] and saved["views"]["1"]["1"]["status"] == OK, saved
+    done = _generated(client, sid, False, no_figures=True)
+    assert REC.load_mono(done["model_path"]).world_frame.mode == "clicks"
+
+
+def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
+    _sid, detected = _detect(client, [1])
+    stamp = detected["detection_stamp"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    body = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "detection_stamp": stamp,
+            "origin_mm": [7.0, -2.0],
+        },
+    ).get_json()
+    assert body["saved"] is False
+    assert body["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
+
+
+def test_clicks_on_a_fiducial_labelled_pose_that_is_not_the_datum_are_refused(
+    client, scene
+):
+    _sid, detected = _detect(client, [1])
+    body = _inputs_save(
+        client, detected["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
+    ).get_json()
+    view = body["views"]["1"]["2"]
+    assert view["status"] == REFUSED and view["record"] is None
+    assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
+
+
+def test_camera_2s_clicks_on_its_fiducial_labelled_datum_are_refused(client, scene):
+    """Only camera 1's datum sets a pair's world frame."""
+    _sid, detected = _detect(client, [1, 2])
+    body = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {2: {1: _clicks(scene, 2)}},
+        camera_pair="1,2",
+    ).get_json()
+    view = body["views"]["2"]["1"]
+    assert view["status"] == REFUSED
+    assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
+
+
+def test_a_saved_frame_click_that_now_lands_on_another_dot_refuses_the_datum(
+    client, scene, tmp_path
+):
+    from pivtools_gui.calibration.inputs_store import update_inputs
+
+    sid, detected = _detect(client, [1])
+    record = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
+    ).get_json()["views"]["1"]["1"]["record"]
+    record["y_axis"]["index"] = [0, 2]
+    update_inputs(
+        sv._sidecar_model_dir(tmp_path, [1]),
+        lambda prev: {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {1: {1: record}},
+        },
+    )
+    _sid, again = _detect(client, [1])
+    pose = again["poses"]["1"][0]
+    assert (pose["status"], pose["reason"]) == (
+        REFUSED,
+        "the +Y click now lands on a different dot; re-click",
+    )
 
 
 def test_a_datum_that_needs_clicks_without_them_is_refused(client):
@@ -538,29 +752,28 @@ def test_a_datum_that_needs_clicks_without_them_is_refused(client):
     assert error.startswith("camera 1: the datum view needs clicks (")
 
 
-def test_near_collinear_clicks_are_refused(client, scene):
+def test_near_collinear_clicks_are_answered_refused_and_not_stored(
+    client, scene, tmp_path
+):
+    from pivtools_gui.calibration.inputs_store import load_inputs
+
     client.unlabelled.add((1, 0))
-    sid, _ = _detect(client, [1])
+    _sid, done = _detect(client, [1])
     clicks = _clicks(scene, 1)
-    clicks["fiducials"]["y_axis"] = clicks["fiducials"]["x_axis"]
-    r = _generate(client, sid, False, cameras={"1": clicks})
-    assert r.status_code == 400
-    assert "camera 1: click chirality" in r.get_json()["error"]
+    clicks["y_axis"] = clicks["x_axis"]
+    body = _inputs_save(client, done["detection_stamp"], {1: {1: clicks}}).get_json()
+    view = body["views"]["1"]["1"]
+    assert view["status"] == REFUSED and view["record"] is None
+    assert view["reason"].startswith("the +X and +Y clicks are nearly in line")
+    mdir = sv._sidecar_model_dir(tmp_path, [1])
+    assert load_inputs(mdir).clicks == {}
 
 
 def test_saved_clicks_label_the_datum_on_a_regenerate(client, scene, tmp_path):
     """Clicks saved with inputs/save reach a generate whose body carries none."""
     client.unlabelled.add((1, 0))
     sid, done = _detect(client, [1])
-    r = client.post(
-        "/calibration/stepped/inputs/save",
-        json={
-            "camera": 1,
-            "source_path_idx": 0,
-            "detection_stamp": done["detection_stamp"],
-            "cameras": {"1": _clicks(scene, 1)},
-        },
-    )
+    r = _inputs_save(client, done["detection_stamp"], {1: {1: _clicks(scene, 1)}})
     assert r.get_json()["saved"], r.get_json()
     sv._sequence_cache.clear()
 
@@ -569,30 +782,111 @@ def test_saved_clicks_label_the_datum_on_a_regenerate(client, scene, tmp_path):
     assert regen["datum_anchor"] == {"1": "clicks"}
 
 
-def test_generate_keeps_clicks_of_a_camera_it_does_not_use(client, scene, tmp_path):
-    from pivtools_gui.calibration.inputs_store import load_inputs, update_inputs
+@pytest.mark.parametrize(
+    "extra",
+    [
+        {
+            "cameras": {
+                "1": {"fiducials": {"origin": [1.0, 1.0]}, "clicked_level": "peak"}
+            }
+        },
+        {"fiducials": {"origin": [1.0, 1.0]}},
+        {"clicked_level": "peak"},
+        {"clicks": {"1": {}}},
+    ],
+)
+def test_a_generate_request_carrying_clicks_is_refused_by_name(client, extra):
+    sid, _ = _detect(client, [1])
+    r = _generate(client, sid, False, **extra)
+    assert r.status_code == 400
+    assert r.get_json() == {"error": sv.REQUEST_CLICKS_REFUSED}
 
-    client.unlabelled.add((1, 0))
-    sid, _ = _detect(client, [1, 2])
-    mdir = _stereo_model_dir(tmp_path)
-    extra = {"fiducials": {"origin": [1.0, 1.0]}, "clicked_level": "peak"}
 
-    def _add_cam3(prev):
-        coords = dict(prev.coords)
-        coords["cameras"] = {"3": extra}
-        return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
+def _spy_stepped_mono(monkeypatch) -> list:
+    """Record each stepped mono solve's camera, then let it run."""
+    from pivtools_gui.calibration import stepped_calibrate as SC
 
-    update_inputs(mdir, _add_cam3)
+    seen: list = []
+    solve = SC.calibrate_stepped_mono
 
-    done = _generated(
-        client, sid, True, no_figures=True, cameras={"1": _clicks(scene, 1)}
+    def _spy(**kwargs):
+        seen.append(kwargs["camera"])
+        return solve(**kwargs)
+
+    monkeypatch.setattr(SC, "calibrate_stepped_mono", _spy)
+    return seen
+
+
+@pytest.mark.parametrize(
+    "clicked, problem",
+    [
+        (
+            [1],
+            CR.MIXED_LABELLING.format(where="the datum view", fiducial=2, clicked=1),
+        ),
+        (
+            [1, 2],
+            CR.CLICKED_PAIR_UNPROVEN.format(where="the datum view", first=1, second=2),
+        ),
+    ],
+    ids=["camera-1-clicked", "both-clicked"],
+)
+def test_a_stereo_datum_the_cameras_label_differently_is_refused_before_any_solve(
+    client, scene, monkeypatch, clicked, problem
+):
+    """Camera 2's datum pose is solved in camera 1's frame from its labels: a datum view
+    labelled by clicks counts from its clicked origin, so the pair is refused."""
+    client.unlabelled.update((camera, 0) for camera in clicked)
+    sid, detected = _detect(client, [1, 2])
+    saved = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {camera: {1: _clicks(scene, camera)} for camera in clicked},
+        camera_pair="1,2",
     )
+    assert saved.get_json()["saved"], saved.get_json()
+    seen = _spy_stepped_mono(monkeypatch)
+
+    done = _generated(client, sid, True, no_figures=True)
+
+    assert done["status"] == "failed", done
+    assert done["error"] == "ValueError: " + CR.STEREO_LABELLING_REFUSED.format(
+        problems=problem
+    )
+    assert seen == []
+
+
+def test_a_stereo_pose_other_than_the_datum_labelled_by_clicks_fits_its_camera_only(
+    client, scene, monkeypatch
+):
+    """Only the datum ties the two cameras together, so camera 2's clicked pose 2 is fitted
+    into camera 2's intrinsics and the pair is solved."""
+    client.unlabelled.add((2, 1))
+    sid, detected = _detect(client, [1, 2])
+    view = scene["views"][2][1]
+    saved = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {2: {2: _clicks(scene, 2, pose=1, at=_clickable(view, -1))}},
+        camera_pair="1,2",
+    )
+    assert saved.get_json()["saved"], saved.get_json()
+    seen = _spy_stepped_mono(monkeypatch)
+
+    done = _generated(client, sid, True, no_figures=True)
+
     assert done["status"] == "completed", done
-    assert done["datum_anchor"] == {"1": "clicks", "2": "fiducials"}
-    cams = load_inputs(mdir).coords["cameras"]
-    assert sorted(cams) == ["1", "3"]
-    assert cams["3"] == extra
-    assert cams["1"] == _clicks(scene, 1)
+    assert done["datum_anchor"] == {"1": "fiducials", "2": "fiducials"}
+    assert seen == [1, 2]
+
+
+def test_detect_labels_a_pose_that_needs_clicks_from_its_saved_record(client, scene):
+    client.unlabelled.add((1, 1))
+    _sid, first = _detect(client, [1])
+    assert [p["status"] for p in first["poses"]["1"]] == [OK, NEEDS_CLICKS, OK]
+    _inputs_save(client, first["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}})
+    _sid, again = _detect(client, [1])
+    assert [p["status"] for p in again["poses"]["1"]] == [OK, OK, OK]
 
 
 # ---------------------------------------------------------------------------
@@ -742,31 +1036,35 @@ def _stereo_model_dir(tmp_path):
 
 
 def _save_clicks(client, scene, stamp, cams=(1, 2)):
-    return client.post(
-        "/calibration/stepped/inputs/save",
-        json={
-            "camera_pair": "1,2",
-            "source_path_idx": 0,
-            "detection_stamp": stamp,
-            "cameras": {str(c): _clicks(scene, c) for c in cams},
-        },
+    return _inputs_save(
+        client, stamp, {c: {1: _clicks(scene, c)} for c in cams}, camera_pair="1,2"
     )
 
 
 def test_inputs_save_persists_clicks_without_generate(client, scene):
+    """Each click is stored with the label of its dot: origin index (0, 0) of its level's
+    lattice, +X one pitch along +i, +Y one pitch up the board."""
+    client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
     r = _save_clicks(client, scene, done["detection_stamp"])
     assert r.status_code == 200 and r.get_json()["saved"], r.get_json()
+    saved = r.get_json()["views"]
+    assert {c: saved[c]["1"]["status"] for c in saved} == {"1": OK, "2": OK}
 
     sv._sequence_cache.clear()
     body = client.get(
         "/calibration/stepped/restore_sequence",
         query_string={"camera_pair": "1,2", "source_path_idx": 0},
     ).get_json()
-    assert body["exists"] and body["clicks"] == {
-        "1": _clicks(scene, 1),
-        "2": _clicks(scene, 2),
-    }
+    assert body["exists"]
+    assert body["clicks"] == {c: {"1": saved[c]["1"]["record"]} for c in ("1", "2")}
+    record = body["clicks"]["1"]["1"]
+    assert [record[k]["index"] for k in ("origin", "x_axis", "y_axis")] == [
+        [0, 0],
+        [1, 0],
+        [0, -1],
+    ]
+    assert record["origin"]["px"] == _clicks(scene, 1)["origin"]["px"]
 
 
 def test_inputs_save_refuses_a_stereo_config(client, scene):
@@ -778,11 +1076,26 @@ def test_inputs_save_refuses_a_stereo_config(client, scene):
             "source_path_idx": 0,
             "stereo_config": "auto",
             "detection_stamp": done["detection_stamp"],
-            "cameras": {"1": _clicks(scene, 1)},
+            "clicks": {"1": {"1": _clicks(scene, 1)}},
         },
     )
     assert r.status_code == 400
     assert r.get_json() == {"saved": False, "error": sv.REQUEST_STEREO_CONFIG_REFUSED}
+
+
+def test_inputs_save_refuses_clicks_in_the_old_shape_by_name(client, scene):
+    _sid, done = _detect(client, [1])
+    r = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "camera": 1,
+            "source_path_idx": 0,
+            "detection_stamp": done["detection_stamp"],
+            "cameras": {"1": {"fiducials": {}, "clicked_level": "peak"}},
+        },
+    )
+    assert r.status_code == 400
+    assert r.get_json() == {"saved": False, "error": sv.REQUEST_CLICKS_SHAPE_REFUSED}
 
 
 def test_inputs_save_noop_without_detection(client, scene):
@@ -822,7 +1135,7 @@ def test_inputs_save_refuses_stale_stamp_after_redetect(client, scene, tmp_path)
     body = r.get_json()
     assert r.status_code == 200
     assert body["saved"] is False and body["stale"] is True and body["error"]
-    assert load_inputs(_stereo_model_dir(tmp_path)).coords["cameras"] == {}
+    assert load_inputs(_stereo_model_dir(tmp_path)).clicks == {}
 
 
 def test_inputs_save_refuses_missing_request_stamp(client, scene):
@@ -858,6 +1171,7 @@ def test_inputs_save_concurrent_cameras_both_persist(
     load the same previous file unless load + merge + write is one locked step."""
     from pivtools_gui.calibration import inputs_store as INP
 
+    client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
     stamp = done["detection_stamp"]
     real_load = INP.try_load_inputs
@@ -883,8 +1197,7 @@ def test_inputs_save_concurrent_cameras_both_persist(
         t.join()
 
     assert results[1]["saved"] and results[2]["saved"], results
-    coords = real_load(_stereo_model_dir(tmp_path)).coords
-    assert sorted(coords["cameras"]) == ["1", "2"]
+    assert sorted(real_load(_stereo_model_dir(tmp_path)).clicks) == [1, 2]
 
 
 # ---------------------------------------------------------------------------

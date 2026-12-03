@@ -36,7 +36,8 @@ except Exception:  # pragma: no cover
 
     logger = logging.getLogger(__name__)
 
-from scipy.spatial import cKDTree  # noqa: E402
+
+from .camera_model import scale_factor_axes  # noqa: E402
 
 if TYPE_CHECKING:  # annotations only — avoids a runtime import cycle
     from .camera_model import CameraModel, PolynomialModel
@@ -120,16 +121,6 @@ def _draw_grid_network(
                     linewidth=lw,
                     alpha=alpha,
                 )
-
-
-def _dot_at_grid(grid_indices: np.ndarray, image_points: np.ndarray, col, row):
-    """Pixel of the detected dot nearest grid cell (col,row), or None."""
-    gi = np.asarray(grid_indices, np.float64).reshape(-1, 2)
-    d = np.abs(gi[:, 0] - col) + np.abs(gi[:, 1] - row)
-    k = int(np.argmin(d))
-    return (
-        None if d[k] > 0.5 else np.asarray(image_points, np.float64).reshape(-1, 2)[k]
-    )
 
 
 # GUI overlay convention (StereoSteppedCalibration.tsx): peak face blue, trough face red.
@@ -312,19 +303,21 @@ def write_world_frame_figure(
     spacing,
     output_path,
     title=None,
+    arrows_px=None,
 ) -> None:
-    """Datum view: snapped origin ● + +X/+Y arrows to the neighbour dots.
+    """Datum view: the frame's origin and its +X / +Y arrows.
 
-    For ``clicks`` mode the raw clicks are drawn faint and the snapped dots get the
-    arrows; for ``grid`` / ``default`` mode the origin + axis-neighbour dots are
-    located directly from the grid indices.
+    The arrows are the frame's own on camera 1 (the clicked pixels in ``clicks`` mode,
+    otherwise the image of the origin and of one pitch along +X and +Y); ``arrows_px``
+    ((3, 2): origin, +X, +Y pixels) draws them on another camera's view instead. A frame
+    whose arrows could not be mapped (``wf.arrows_note``) is drawn without them, and the
+    title says why.
     """
     try:
         gray = _to_uint8_gray(image)
         h, w = gray.shape[:2]
         scale = max(1, w // 1400)
         pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
-        gi = np.asarray(detection.grid_indices).reshape(-1, 2)
 
         fig, ax = plt.subplots(figsize=(12, 10))
         ax.imshow(gray[::scale, ::scale], cmap="gray")
@@ -393,60 +386,18 @@ def write_world_frame_figure(
                 fontweight="bold",
             )
 
-        sub = f"{wf.mode} frame"
-        if wf.mode == "clicks" and wf.origin_px is not None:
-            tree = cKDTree(pts)
-
-            def snap(click):
-                _, i = tree.query(np.asarray(click, np.float64).reshape(2))
-                return pts[int(i)]
-
-            o, xa, ya = snap(wf.origin_px), snap(wf.x_axis_px), snap(wf.y_axis_px)
-            for c, col in (
-                (wf.origin_px, "white"),
-                (wf.x_axis_px, "yellow"),
-                (wf.y_axis_px, "magenta"),
-            ):
-                c = np.asarray(c, np.float64).reshape(2)
-                ax.plot(c[0] / scale, c[1] / scale, "x", color=col, ms=7, alpha=0.45)
-            arrows(o, xa, ya)
-            if wf.origin_grid is not None:
-                sub = (
-                    f"clicks — origin dot grid (col,row)=("
-                    f"{int(wf.origin_grid[0])},{int(wf.origin_grid[1])}), spacing={float(spacing):g} mm"
-                )
-        elif wf.origin_grid is not None:
-            og = np.asarray(wf.origin_grid, np.float64).reshape(2)
-            # +X / +Y grid steps under the resolved frame.
-            xstep = (wf.col_sign, 0) if not wf.swap_axes else (0, wf.col_sign)
-            ystep = (0, wf.row_sign) if not wf.swap_axes else (wf.row_sign, 0)
-            o = _dot_at_grid(gi, pts, og[0], og[1])
-            xa = _dot_at_grid(gi, pts, og[0] + xstep[0], og[1] + xstep[1])
-            ya = _dot_at_grid(gi, pts, og[0] + ystep[0], og[1] + ystep[1])
-            if o is not None and xa is not None and ya is not None:
-                arrows(o, xa, ya)
-            elif o is not None:
-                ax.scatter(
-                    [o[0] / scale],
-                    [o[1] / scale],
-                    s=180,
-                    facecolors="none",
-                    edgecolors="lime",
-                    linewidths=2.4,
-                    zorder=10,
-                )
-                ax.text(
-                    o[0] / scale + 7,
-                    o[1] / scale - 7,
-                    "O",
-                    color="lime",
-                    fontsize=13,
-                    fontweight="bold",
-                )
-            sub = (
-                f"{wf.mode} — origin dot grid (col,row)=({int(og[0])},{int(og[1])}), "
-                f"spacing={float(spacing):g} mm"
-            )
+        if arrows_px is None and wf.origin_px is not None:
+            arrows_px = (wf.origin_px, wf.x_axis_px, wf.y_axis_px)
+        if arrows_px is not None:
+            o_px, x_px, y_px = (np.asarray(a, np.float64).reshape(2) for a in arrows_px)
+            arrows(o_px, x_px, y_px)
+        om = np.asarray(wf.origin_mm, np.float64).reshape(2)
+        sub = (
+            f"{wf.mode} frame, origin at ({om[0]:g}, {om[1]:g}) mm, "
+            f"spacing={float(spacing):g} mm, +Z toward camera 1"
+        )
+        if arrows_px is None:
+            sub += f"\nframe arrows not drawn: {wf.arrows_note}"
 
         ax.set_title(f"{title or 'World frame'}\n{sub}", fontsize=11)
         ax.set_xticks([])
@@ -1407,8 +1358,12 @@ def write_mono_figures(
     board_meta=None,
     prefix="",
     world_pts=None,
+    frame_arrows_px=None,
 ) -> None:
     """All single-camera proof figures. ``used`` = list of (pose_index, DetectionResult).
+
+    ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
+    other than the one that defined it; None draws the frame's own arrows.
 
     The boards-in-physical-space planes figure and the dewarped-board figure are drawn only
     for a true mono run (``prefix`` empty); stereo per-camera calls skip them (the stereo run
@@ -1437,6 +1392,7 @@ def write_mono_figures(
         spacing,
         figd / f"{prefix}world_frame.png",
         title=f"{prefix}world frame",
+        arrows_px=frame_arrows_px,
     )
     write_reprojection_figure(
         per_view,
@@ -1484,8 +1440,12 @@ def write_stepped_figures(
     datum_index,
     datum_detection,
     prefix="",
+    frame_arrows_px=None,
 ) -> None:
     """All single-camera proof figures for a STEPPED (dual-level) fit.
+
+    ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
+    other than the one that defined it; None draws the frame's own arrows.
 
     The generic ``write_mono_figures`` reprojects ``detection.board_local_points`` (a
     board-canonical neutral frame); a stepped fit instead runs on assembled, oriented,
@@ -1520,6 +1480,7 @@ def write_stepped_figures(
             spacing,
             figd / f"{prefix}world_frame.png",
             title=f"{prefix}world frame",
+            arrows_px=frame_arrows_px,
         )
     write_reprojection_figure(
         per_view=per_view,
@@ -1675,9 +1636,8 @@ def write_scale_factor_figure(
     *,
     image: np.ndarray,
     origin_px,
-    col_sign: int,
-    row_sign: int,
-    swap_axes: bool,
+    x_dir: str,
+    y_dir: str,
     mm_per_pixel: float,
     dt: float,
     prefix: str = "",
@@ -1685,22 +1645,15 @@ def write_scale_factor_figure(
 ) -> None:
     """Proof figure for a scale-factor model: frame + origin + +X/+Y arrows + scale.
 
-    The arrows point along the chosen world axes in PIXEL space, so the user can
-    eyeball that the origin and directions match what they picked. ``col_sign`` is
-    the +X sign, ``row_sign`` the +Y sign, ``swap_axes`` selects which pixel delta
-    feeds X — the same convention the model uses.
+    The arrows point along the chosen +X / +Y image directions (``x_dir``, ``y_dir``,
+    a right-handed pair), so the user can eyeball that the origin and directions match
+    what they picked.
     """
     try:
         gray = _to_uint8_gray(image)
         h, w = gray.shape[:2]
         ox, oy = float(origin_px[0]), float(origin_px[1])
-        # Pixel-space direction of each world axis (see ScaleFactorModel algebra).
-        if not swap_axes:
-            x_dir = (col_sign, 0)  # +X along the column axis
-            y_dir = (0, row_sign)  # +Y along the row axis
-        else:
-            x_dir = (0, col_sign)  # +X along the row axis
-            y_dir = (row_sign, 0)  # +Y along the column axis
+        ex, ey = scale_factor_axes(x_dir, y_dir)
         length = 0.12 * max(w, h)
         px_per_mm = (1.0 / mm_per_pixel) if mm_per_pixel else float("nan")
 
@@ -1709,19 +1662,19 @@ def write_scale_factor_figure(
         ax.plot(ox, oy, "+", color="yellow", markersize=18, markeredgewidth=2.5)
         ax.annotate(
             "",
-            xy=(ox + x_dir[0] * length, oy + x_dir[1] * length),
+            xy=(ox + ex[0] * length, oy + ex[1] * length),
             xytext=(ox, oy),
             arrowprops=dict(arrowstyle="-|>", color="red", lw=2.5),
         )
         ax.annotate(
             "",
-            xy=(ox + y_dir[0] * length, oy + y_dir[1] * length),
+            xy=(ox + ey[0] * length, oy + ey[1] * length),
             xytext=(ox, oy),
             arrowprops=dict(arrowstyle="-|>", color="deepskyblue", lw=2.5),
         )
         ax.text(
-            ox + x_dir[0] * length,
-            oy + x_dir[1] * length,
+            ox + ex[0] * length,
+            oy + ex[1] * length,
             "  +X",
             color="red",
             fontsize=12,
@@ -1729,8 +1682,8 @@ def write_scale_factor_figure(
             va="center",
         )
         ax.text(
-            ox + y_dir[0] * length,
-            oy + y_dir[1] * length,
+            ox + ey[0] * length,
+            oy + ey[1] * length,
             "  +Y",
             color="deepskyblue",
             fontsize=12,

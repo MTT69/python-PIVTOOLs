@@ -125,6 +125,19 @@ START_INDEX_HINT = (
     "set image.zero_based_indexing: true when the first file is numbered 0"
 )
 
+REMOVED_WORLD_FRAME_KEYS = (
+    "world_frame",
+    "world_frame_cam2",
+    "world_frame_grid",
+    "world_frame_grid_cam2",
+)
+"""The headless world-frame inputs the fit block held before the clicks moved out."""
+
+WORLD_FRAME_CLICKS_HINT = (
+    "delete it: the world-frame clicks are stored with the model, in the inputs.mat "
+    "beside it; click them in the GUI Calibration tab"
+)
+
 NEW_FILE_HINT = (
     "every settings.yaml written today has it; see the fix line at the end of this "
     "message"
@@ -144,33 +157,6 @@ def _count(lo: int, nullable: bool = False) -> Field:
 def _pixel(nullable: bool) -> Field:
     """An image point ``[x, y]`` in pixels."""
     return Field("list", item=Field("float"), length=2, nullable=nullable)
-
-
-def _grid_spec_problem(value: Any) -> Optional[str]:
-    """A headless world frame by dot grid indices: a JSON path, or the mapping itself."""
-    if isinstance(value, str):
-        return None
-    if not isinstance(value, dict):
-        return (
-            "must be a path to a grid JSON, or {origin, x_axis, y_axis} "
-            "of [col, row] pairs"
-        )
-    keys = ("origin", "x_axis", "y_axis")
-    if sorted(value) != sorted(keys):
-        return f"must have exactly the keys {', '.join(keys)}, got {', '.join(map(str, value))}"
-    for key in keys:
-        pair = value[key]
-        if not (
-            isinstance(pair, list)
-            and len(pair) == 2
-            and all(isinstance(v, int) and not isinstance(v, bool) for v in pair)
-        ):
-            return f"{key} must be a [col, row] pair of whole numbers, got {pair!r}"
-    return None
-
-
-def _grid_spec() -> Field:
-    return Field("any", nullable=True, check=_grid_spec_problem)
 
 
 def _preset_id_matches(board: dict, path: str) -> List[Issue]:
@@ -275,11 +261,8 @@ SCHEMA = Block(
                 "fix_k2": Field("bool"),
                 "use_release_object": Field("bool"),
                 "self_cal_n_images": _count(1),
-                "world_frame": Field("str"),
-                "world_frame_cam2": Field("str", nullable=True),
-                "world_frame_grid": _grid_spec(),
-                "world_frame_grid_cam2": _grid_spec(),
-            }
+            },
+            removed={key: WORLD_FRAME_CLICKS_HINT for key in REMOVED_WORLD_FRAME_KEYS},
         ),
         "global_coordinates": Block(
             fields={

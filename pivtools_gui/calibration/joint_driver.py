@@ -29,6 +29,7 @@ from .joint import (
 )
 from .pipeline import view_diagnostics_summary
 from .runio import require_positive_dt
+from .world_frame import BoardParams
 
 ViewKey = Tuple[int, int]
 
@@ -125,12 +126,13 @@ def run_joint_from_spec(
     n_views: Optional[int] = None,
     figure_dir: Optional[Path] = None,
     image_loader: Optional[Callable[[int, int], Optional[np.ndarray]]] = None,
-    board_params: Optional[Any] = None,
+    board_params: BoardParams,
 ) -> JointDriverResult:
     """Resolve the global grid, run the joint/polynomial solve, save, and report.
 
     ``spec`` is the dotboard click record (``None`` for ChArUco, whose corner ids give the grid
-    directly). ``cameras`` is the EXPECTED camera set (defaults to the cameras present in
+    directly; its world frame is the image-anchored frame of the datum view). The record's
+    world frame is the one the global grid resolves on the datum view, offset by ``origin_mm``. ``cameras`` is the EXPECTED camera set (defaults to the cameras present in
     ``image_size_by_cam``); it is asserted against the cameras the grid actually resolves so a
     silently-dropped camera fails loudly rather than calibrating a subset. Individual failed views
     are skipped (see :func:`_check_some_detected`); raises ``ValueError`` when a camera detected
@@ -174,18 +176,19 @@ def run_joint_from_spec(
     n_views = int(n_views)
     origin_mm = (float(origin_mm[0]), float(origin_mm[1]))
 
-    global_index = resolve_global_grid(detections_by_cam, spec, spacing_mm=spacing_mm)
+    if spec is None:
+        spec = GlobalGridSpec(
+            datum_camera=datum_camera, datum_view=datum_view, datum_clicks=None
+        )
+    grid = resolve_global_grid(detections_by_cam, spec, board_params, origin_mm)
+    global_index = grid.index
     # The solve uses only global_index keys, so exclusion is read from it, not from
     # det.success: a dotboard view can detect and still never be anchored to the grid.
     excluded_views = _excluded_views(global_index, cams, n_views)
 
     # Board geometry stamped into every record so the joint model is self-describing (the
-    # GUI/CLI read it back instead of config). None when the caller passed no params.
-    geo = (
-        rec.geometry_meta(board, board_params, model_type=model_type)
-        if board_params is not None
-        else None
-    )
+    # GUI/CLI read it back instead of config).
+    geo = rec.geometry_meta(board, board_params, model_type=model_type)
 
     if model_type == "polynomial":
         # board_release and datum_camera are pinhole-only (the polynomial map has no released
@@ -200,9 +203,6 @@ def run_joint_from_spec(
             origin_mm=origin_mm,
             image_size_by_cam=image_size_by_cam,
         )
-        wf = rec.WorldFrame(
-            mode="global_grid", origin_mm=np.asarray(origin_mm, dtype=np.float64)
-        )
         paths: List[Path] = []
         per_cam_rms: Dict[int, float] = {}
         for cam in cams:
@@ -215,7 +215,7 @@ def run_joint_from_spec(
                 camera=cam,
                 board_type=board,
                 camera_model=m,
-                world_frame=wf,
+                world_frame=grid.frame,
                 per_view_rms=[per_cam_rms[cam]],
                 board_meta={
                     "spacing_mm": spacing_mm,
@@ -229,7 +229,7 @@ def run_joint_from_spec(
                     "view_diagnostics": view_diagnostics_summary(
                         detections_by_cam[cam]
                     ),
-                    **({"geometry": geo} if geo else {}),
+                    "geometry": geo,
                 },
             )
             paths.append(
@@ -294,7 +294,7 @@ def run_joint_from_spec(
         board_type=board,
         models=result.models,
         board=result.board,
-        world_frame=result.world_frame,
+        world_frame=grid.frame,
         spacing_mm=result.spacing_mm,
         board_release=result.board_release,
         per_camera_rms=result.per_camera_rms,
@@ -316,7 +316,7 @@ def run_joint_from_spec(
                 f"cam{cam}": view_diagnostics_summary(detections_by_cam[cam])
                 for cam in cams
             },
-            **({"geometry": geo} if geo else {}),
+            "geometry": geo,
         },
     )
     path = rec.save_joint(record, rec.joint_model_dir_for_source(source, board))

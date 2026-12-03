@@ -11,7 +11,14 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     schema_version     int
     path_type          'joint' | 'mono' | 'stereo' | 'stepped'
     board_type         'dotboard' | 'charuco' | 'stepped'
-    coords_json        JSON string of the path-specific clicked inputs (None -> "null")
+    coords_json        JSON string of the path-specific inputs (the joint grid spec, the
+                       stepped sequence descriptor; None -> "null")
+    clicks_json        JSON string {"<camera>": {"<view>": click record}}: the user's
+                       world-frame clicks on each view, each with the label of the dot it
+                       names (``click_records.check_stored_record``); "{}" when none
+    origin_mm_json     JSON string [X, Y]: the world X, Y mm of the origin typed for a
+                       datum without clicks (a clicked datum's record carries its own);
+                       "null" when none
     board_params_json  JSON string of the board geometry (None -> "null")
     det_key            parameter key of the stored detections ('' if not keyed)
     det_count          number of (camera, view) detections stored
@@ -26,9 +33,11 @@ ragged ``anchors`` / ``same_as`` shapes losslessly, and the existing
 ``_global_grid_spec_from_cfg`` consumes that exact dict unchanged. Detections are stored as
 native ``.mat`` arrays (not pickle) so the file is a real model artefact.
 
-Every field above except ``detections`` is always written, so ``load_inputs`` requires it
-and raises naming the file and field when it is absent (a sidecar from an older build —
-regenerate it). ``detections`` is required exactly when ``det_count > 0``.
+``schema_version`` is checked first: a file without it or of an older version raises
+``OutdatedRecordError`` (made by an older PIVTOOLs, please recalibrate), a newer one asks
+for a PIVTOOLs update. Every other field above except ``detections`` is always written, so
+``load_inputs`` requires it and raises naming the file and field when it is absent (a
+damaged file). ``detections`` is required exactly when ``det_count > 0``.
 """
 
 from __future__ import annotations
@@ -40,19 +49,29 @@ import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
 
+from .click_records import check_origin_mm, check_stored_record, stored_origin_mm
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
-from .record import _empty_if_none, _missing_field, _require, _scalar
+from .record import (
+    OutdatedRecordError,
+    _empty_if_none,
+    _missing_field,
+    _outdated,
+    _require,
+    _scalar,
+)
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+"""The ``inputs.mat`` format this build reads and writes (2: each click stored with the
+label of the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
 
 # Serialises the read-merge-write in save_inputs / update_inputs across the Flask worker
@@ -74,6 +93,14 @@ class InputsReadError(OSError):
     An I/O failure (permissions, a dropped network share), not damage: the file may be
     fine, so it is never reported as ``InputsCorrupt`` (whose advice is to delete it).
     Subclasses ``OSError`` so callers that already treat I/O failures as such still do.
+    """
+
+
+class NewerInputsError(ValueError):
+    """The ``inputs.mat`` sidecar was made by a newer PIVTOOLs than this build.
+
+    Not damage: the advice is to update PIVTOOLs, so ``try_load_inputs`` raises it
+    unchanged rather than as ``InputsCorrupt`` (whose advice is to delete the file).
     """
 
 
@@ -101,6 +128,12 @@ class InputsRecord:
     path_type: str
     board_type: str
     coords: Optional[Dict[str, Any]] = None
+    # {camera: {view: click record}}: the clicks of each (camera, view), views numbered as
+    # the frames the routes load.
+    clicks: Dict[int, Dict[int, Dict[str, Any]]] = field(default_factory=dict)
+    # The world X, Y mm of the origin typed for a datum the user did not click (None: the
+    # origin at world (0, 0)); a clicked datum's record carries its own.
+    origin_mm: Optional[List[float]] = None
     detections: Optional[Dict[int, List[DetectionResult]]] = None
     image_size_by_cam: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # Board geometry (the ``record.geometry_meta`` dict) that produced the detections, so a model
@@ -116,6 +149,14 @@ class InputsRecord:
     # made against one detection set proves, by echoing this, that the set has not been
     # replaced (re-detected) since. Empty when no detections were ever written with it.
     detection_stamp: str = ""
+
+    def frame_inputs(
+        self, camera: int, datum_frame: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[List[float]]]:
+        """``(clicks, origin_mm)`` for ``world_frame.resolve_frame``: ``camera``'s saved
+        click record on ``datum_frame`` (None when it was not clicked) and the typed
+        origin_mm."""
+        return self.clicks.get(camera, {}).get(datum_frame), self.origin_mm
 
 
 # Mutator for update_inputs: receives the current sidecar (None when absent or unreadable)
@@ -290,16 +331,13 @@ _DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
 
 
 def _stored_field(obj, name: str) -> Any:
-    """``obj.name`` for a stored detection field the current writer always emits.
+    """``obj.name`` for a stored detection field the writer always emits.
 
-    Absent, the detection was stored by an older PIVTOOLs: it raises with the
-    recalibrate sentence rather than guessing a status or labels for it.
+    Absent in a file of the current schema version, the file is damaged: it raises
+    naming the field rather than guessing a status or labels for it.
     """
     if name not in getattr(obj, "_fieldnames", ()):
-        raise ValueError(
-            f"a stored detection has no {name!r} field: this inputs.mat was made by "
-            "an older PIVTOOLs, please recalibrate"
-        )
+        raise ValueError(f"a stored detection has no {name!r} field")
     return getattr(obj, name)
 
 
@@ -381,12 +419,48 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
 # ---------------------------------------------------------------------------
 
 
+def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
+    """``{camera: {view: record}}`` with integer keys and checked records; ``ValueError``
+    naming the camera, view and field of the first malformed record."""
+    if not isinstance(clicks, dict):
+        raise ValueError(f"clicks must be a mapping of camera to views, got {clicks!r}")
+    out: Dict[int, Dict[int, Dict[str, Any]]] = {}
+    for cam, views in clicks.items():
+        if not isinstance(views, dict):
+            raise ValueError(
+                f"clicks of camera {cam} must be a mapping of view to record"
+            )
+        for view, record in views.items():
+            try:
+                checked = check_stored_record(record)
+            except ValueError as exc:
+                raise ValueError(f"clicks of camera {cam} view {view}: {exc}") from exc
+            out.setdefault(int(cam), {})[int(view)] = checked
+    return out
+
+
+def _check_version(mat: Dict[str, Any], path: Path) -> None:
+    """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
+    if "schema_version" not in mat:
+        raise _outdated(path)
+    version = int(_scalar(mat["schema_version"]))
+    if version < SCHEMA_VERSION:
+        raise _outdated(path)
+    if version > SCHEMA_VERSION:
+        raise NewerInputsError(
+            f"{path} was made by a newer PIVTOOLs (inputs schema {version}; this build "
+            f"reads {SCHEMA_VERSION}), please update PIVTOOLs"
+        )
+
+
 def load_inputs(model_dir) -> InputsRecord:
     """Load the sidecar for a model dir.
 
     Raises ``FileNotFoundError`` if absent, ``OSError`` when the file cannot be read from
-    disk, and ``ValueError`` when it does not parse or an always-written field is missing
-    (a sidecar from an older build), naming the file and field.
+    disk, ``OutdatedRecordError`` when it was made by an older PIVTOOLs (no
+    ``schema_version``, or an older one), ``NewerInputsError`` when it was made by a newer
+    one, and ``ValueError`` when it does not parse or lacks an always-written field,
+    naming the file and field.
     """
     path = inputs_path(model_dir)
     if not path.is_file():
@@ -399,6 +473,7 @@ def load_inputs(model_dir) -> InputsRecord:
         mat = loadmat(io.BytesIO(raw), squeeze_me=True, struct_as_record=False)
     except Exception as exc:
         raise ValueError(f"{path} is not a readable .mat file: {exc}") from exc
+    _check_version(mat, path)
 
     coords = _loads_field(
         _str_field(_require(mat, "coords_json", path), "coords_json"), "coords_json"
@@ -406,6 +481,17 @@ def load_inputs(model_dir) -> InputsRecord:
     board_params = _loads_field(
         _str_field(_require(mat, "board_params_json", path), "board_params_json"),
         "board_params_json",
+    )
+    clicks = _checked_clicks(
+        _loads_field(
+            _str_field(_require(mat, "clicks_json", path), "clicks_json"), "clicks_json"
+        )
+    )
+    origin_mm = check_origin_mm(
+        _loads_field(
+            _str_field(_require(mat, "origin_mm_json", path), "origin_mm_json"),
+            "origin_mm_json",
+        )
     )
 
     # ``detections`` is written exactly when det_count > 0; det_count == 0 -> None.
@@ -434,6 +520,8 @@ def load_inputs(model_dir) -> InputsRecord:
         path_type=_str_field(_require(mat, "path_type", path), "path_type"),
         board_type=_str_field(_require(mat, "board_type", path), "board_type"),
         coords=coords,
+        clicks=clicks,
+        origin_mm=origin_mm,
         detections=detections,
         image_size_by_cam=image_size,
         # Both always written; '' (not keyed / never detected) is legitimate.
@@ -449,8 +537,10 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
     """``load_inputs``, or ``None`` when the sidecar does not exist.
 
     Absence is the only "no sidecar" case. A file that cannot be read from disk raises
-    ``InputsReadError`` (an ``OSError``) with its own message; a file that reads but does
-    not parse, or lacks an always-written field, raises ``InputsCorrupt``. Writes are atomic
+    ``InputsReadError`` (an ``OSError``) with its own message; a file made by an older
+    or a newer PIVTOOLs raises ``OutdatedRecordError`` or ``NewerInputsError`` unchanged,
+    so its one sentence reaches the user; a file that reads but does not parse, or lacks an always-written field, raises
+    ``InputsCorrupt``. Writes are atomic
     (temp-then-replace), so a reader never sees a half-written file and an unparseable one is
     genuinely damaged. Treating either as absent would let ``save_inputs`` /
     ``update_inputs`` overwrite the user's detections and clicks with defaults.
@@ -462,6 +552,8 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
         return load_inputs(model_dir)
     except OSError as exc:
         raise InputsReadError(f"could not read inputs.mat at {path}: {exc}") from exc
+    except (OutdatedRecordError, NewerInputsError):
+        raise
     except Exception as exc:
         raise InputsCorrupt(Path(model_dir), path, exc) from exc
 
@@ -472,6 +564,8 @@ def save_inputs(
     path_type: str,
     board_type: str,
     coords: Any = _UNSET,
+    clicks: Any = _UNSET,
+    origin_mm: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -497,6 +591,8 @@ def save_inputs(
             path_type=path_type,
             board_type=board_type,
             coords=coords,
+            clicks=clicks,
+            origin_mm=origin_mm,
             detections=detections,
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
@@ -528,6 +624,103 @@ def update_inputs(model_dir, mutate: InputsMutator) -> Optional[InputsRecord]:
     return written
 
 
+def save_typed_origin_mm(
+    model_dir,
+    origin_mm: Any,
+    *,
+    camera: int,
+    datum_frame: int,
+    path_type: str,
+    board_type: str,
+) -> InputsRecord:
+    """Store a generate request's typed origin_mm (the world X, Y mm of the origin for a
+    datum without clicks) and return the record as written, so the solve, every
+    regenerate and the CLI read the same value.
+
+    ``ValueError`` names a malformed value; ``click_records.ClicksRefused``
+    (``TYPED_ORIGIN_BESIDE_CLICKS``) is raised, and nothing written, when ``camera``'s
+    record on ``datum_frame`` names the origin itself. ``path_type`` and ``board_type``
+    are written only when no sidecar exists yet.
+    """
+    typed = check_origin_mm(origin_mm)
+
+    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        datum = prev.clicks.get(camera, {}).get(datum_frame) if prev else None
+        return {
+            "path_type": prev.path_type if prev else path_type,
+            "board_type": prev.board_type if prev else board_type,
+            "origin_mm": stored_origin_mm(True, typed, None, datum),
+        }
+
+    # _mutate always returns fields, so update_inputs always writes and returns the record.
+    return cast(InputsRecord, update_inputs(model_dir, _mutate))
+
+
+def _joint_datum_clicks(coords: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """The joint coords' datum world-frame clicks, or None when the datum has none."""
+    return (coords or {}).get("datum_clicks") or None
+
+
+def save_joint_inputs(
+    model_dir,
+    *,
+    board_type: str,
+    coords: Any = _UNSET,
+    origin_mm: Any = _UNSET,
+) -> InputsRecord:
+    """Store the joint wizard's clicked coords, its typed origin_mm, or both, and return
+    the record as written; a field not given keeps its stored value.
+
+    ``origin_mm`` is the world X, Y mm of the origin for a datum without clicks (None
+    clears it). ``ValueError`` names a malformed value, or a request giving neither;
+    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) is raised, and
+    nothing written, when the result would hold a typed origin beside the datum's
+    clicks, which name the origin themselves.
+    """
+    if coords is _UNSET and origin_mm is _UNSET:
+        raise ValueError("the request names neither global_grid nor origin_mm to save")
+    if coords is not _UNSET and not isinstance(coords, dict):
+        raise ValueError(f"global_grid must be an object, got {coords!r}")
+    typed = origin_mm if origin_mm is _UNSET else check_origin_mm(origin_mm)
+
+    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        kept_coords = prev.coords if prev else None
+        kept_origin = prev.origin_mm if prev else None
+        stored_origin_mm(
+            True,
+            kept_origin if typed is _UNSET else typed,
+            None,
+            _joint_datum_clicks(kept_coords if coords is _UNSET else coords),
+        )
+        fields: Dict[str, Any] = {"path_type": "joint", "board_type": board_type}
+        if coords is not _UNSET:
+            fields["coords"] = coords
+        if typed is not _UNSET:
+            fields["origin_mm"] = typed
+        return fields
+
+    # _mutate always returns fields, so update_inputs always writes and returns the record.
+    return cast(InputsRecord, update_inputs(model_dir, _mutate))
+
+
+def joint_origin_mm(record: Optional[InputsRecord]) -> Tuple[float, float]:
+    """The world X, Y mm of a joint record's origin: its datum clicks' ``origin_mm``, else
+    its typed ``origin_mm``, else (0, 0) (none saved).
+
+    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) when the record holds
+    both, which only a hand-edited file can.
+    """
+    if record is None:
+        return (0.0, 0.0)
+    datum = _joint_datum_clicks(record.coords)
+    typed = stored_origin_mm(False, None, record.origin_mm, datum)
+    if datum is not None:
+        om = datum.get("origin_mm", [0.0, 0.0])
+    else:
+        om = typed if typed is not None else [0.0, 0.0]
+    return (float(om[0]), float(om[1]))
+
+
 def _write_merged(
     model_dir: Path,
     prev: Optional[InputsRecord],
@@ -535,6 +728,8 @@ def _write_merged(
     path_type: str,
     board_type: str,
     coords: Any = _UNSET,
+    clicks: Any = _UNSET,
+    origin_mm: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -542,6 +737,16 @@ def _write_merged(
 ) -> Tuple[Path, InputsRecord]:
     """Merge the given fields over ``prev`` and write atomically. Caller holds ``_write_lock``."""
     fin_coords = coords if coords is not _UNSET else (prev.coords if prev else None)
+    fin_clicks = (
+        _checked_clicks(clicks)
+        if clicks is not _UNSET
+        else (prev.clicks if prev else {})
+    )
+    fin_origin_mm = (
+        check_origin_mm(origin_mm)
+        if origin_mm is not _UNSET
+        else (prev.origin_mm if prev else None)
+    )
     fin_dets = (
         detections if detections is not _UNSET else (prev.detections if prev else None)
     )
@@ -567,6 +772,13 @@ def _write_merged(
         "path_type": str(path_type),
         "board_type": str(board_type),
         "coords_json": _dumps(fin_coords),  # None -> "null"
+        "clicks_json": _dumps(
+            {
+                str(c): {str(v): r for v, r in views.items()}
+                for c, views in fin_clicks.items()
+            }
+        ),
+        "origin_mm_json": _dumps(fin_origin_mm),  # None -> "null"
         "board_params_json": _dumps(fin_params),  # None -> "null"
         "det_key": str(fin_key or ""),
         "detection_stamp": str(fin_stamp),
@@ -598,6 +810,8 @@ def _write_merged(
         path_type=str(path_type),
         board_type=str(board_type),
         coords=fin_coords,
+        clicks=fin_clicks,
+        origin_mm=fin_origin_mm,
         detections=fin_dets,
         image_size_by_cam=dict(fin_sizes or {}),
         board_params=fin_params,

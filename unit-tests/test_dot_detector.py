@@ -150,11 +150,29 @@ def test_custom_flat_board_is_labelled_from_three_clicks():
         "origin": _px(r, (3, 4)),
         "x_axis": _px(r, (8, 4)),
         "y_axis": _px(r, (3, 9)),
+        "y_axis_along": "+j",
         "origin_mm": [30.0, 40.0],
     }
     det = detect_dots(r.image, board, clicks)
     assert det.status == OK, det.reason
     assert det.info["anchored_by"] == "clicks"
+    _check_against_truth(det, r)
+
+
+def test_a_y_click_up_the_drawing_is_read_along_minus_j():
+    """y_axis_along "-j": the y click is a dot UP the drawing (decreasing second index), so a corner origin on the
+    drawing's bottom row still names both axes."""
+    board = _custom_board(stepped=False)
+    r = render_board(board, size=(1400, 1100), extent={"A": (16, 12)}, seed=4)
+    clicks = {
+        "origin": _px(r, (3, 9)),
+        "x_axis": _px(r, (8, 9)),
+        "y_axis": _px(r, (3, 4)),
+        "y_axis_along": "-j",
+        "origin_mm": [30.0, 90.0],
+    }
+    det = detect_dots(r.image, board, clicks)
+    assert det.status == OK, det.reason
     _check_against_truth(det, r)
 
 
@@ -167,6 +185,7 @@ def test_custom_stepped_board_is_labelled_from_three_clicks_with_both_levels_rig
         "origin": _px(r, (2, 2)),
         "x_axis": _px(r, (6, 2)),
         "y_axis": _px(r, (2, 6)),
+        "y_axis_along": "+j",
         "origin_mm": [20.0, 20.0],
         "clicked_level": "peak",
         "side": "front",
@@ -258,8 +277,28 @@ def test_clicks_missing_the_stepped_keys_are_a_caller_error():
         detect_dots(
             np.zeros((10, 10), np.uint8),
             board,
-            {"origin": (0, 0), "x_axis": (1, 0), "y_axis": (0, 1)},
+            {
+                "origin": (0, 0),
+                "x_axis": (1, 0),
+                "y_axis": (0, 1),
+                "y_axis_along": "+j",
+            },
         )
+
+
+@pytest.mark.parametrize("along", ["down", ["+j"], None])
+def test_a_y_click_sense_that_is_not_plus_or_minus_j_is_a_caller_error(along):
+    board = _custom_board(stepped=False)
+    clicks = {
+        "origin": (0, 0),
+        "x_axis": (1, 0),
+        "y_axis": (0, 1),
+        "y_axis_along": along,
+    }
+    with pytest.raises(
+        ValueError, match=r"y_axis_along must be one of \['\+j', '-j'\]"
+    ):
+        detect_dots(np.zeros((10, 10), np.uint8), board, clicks)
 
 
 def test_an_image_with_no_board_in_it_is_refused_by_name():
@@ -275,7 +314,8 @@ def test_an_image_with_no_board_in_it_is_refused_by_name():
 SINGLE_THREAD_BUDGET_S = 5.0
 SIZE_25MP = (5800, 4350)
 # The budget is judged on the median of three timed runs: one run slowed by other load on a shared machine does not
-# fail the test, a detector that is slow on most runs does.
+# fail the test, a detector that is slow on most runs does. Under two or more xdist workers the load is the suite
+# itself on every run, so the ``timing`` marker skips the test there (see conftest.py).
 TIMED_RUNS = 3
 WARM_UP_CROP = (
     slice(0, 1200),
@@ -298,6 +338,7 @@ def _one_thread():
 
 
 @pytest.mark.slow
+@pytest.mark.timing
 @pytest.mark.parametrize(
     ("name", "bright"),
     [

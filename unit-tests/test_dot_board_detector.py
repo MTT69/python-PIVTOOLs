@@ -12,6 +12,8 @@
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
 import pytest
 from dot_board_render import render_board
@@ -202,6 +204,7 @@ def test_clicks_label_a_view_the_fiducials_cannot():
         "origin": at[(i, j)].tolist(),
         "x_axis": at[(i + 1, j)].tolist(),
         "y_axis": at[(i, j + 1)].tolist(),
+        "y_axis_along": "+j",
         "origin_mm": [i * 10.0, j * 10.0],
     }
     det = DotBoardDetector(DotBoardParams(board)).detect(r.image, clicks)
@@ -220,6 +223,7 @@ def test_clicks_from_behind_a_board_drawn_on_its_front_only_are_refused_by_name(
             "origin": [10.0, 10.0],
             "x_axis": [20.0, 10.0],
             "y_axis": [10.0, 20.0],
+            "y_axis_along": "+j",
             "clicked_level": "peak",
             "side": "back",
         },
@@ -367,3 +371,16 @@ def test_a_status_that_contradicts_success_is_a_caller_error(success, status):
 def test_an_unknown_status_is_a_caller_error():
     with pytest.raises(ValueError, match="status"):
         _result(success=False, status="maybe")
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [("success", False), ("status", "refused"), ("spacing_mm", 15.0)],
+)
+def test_a_detection_cannot_change_after_it_is_made(field, value):
+    """The status/success agreement is checked once, at construction, so a result is
+    frozen: changing a field afterwards would bypass the check."""
+    result = _result(success=True)
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(result, field, value)
+    assert result.success and result.status == "ok"

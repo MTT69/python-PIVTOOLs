@@ -3,7 +3,8 @@
 Exercised: ``_global_grid_spec_from_cfg`` (the headless reader that turns the
 ``global_grid`` block into a ``GlobalGridSpec``) and ``detect_joint_command``'s
 image-free guard rails (a board the CLI does not detect, missing cameras, the
-pinhole model-fidelity checks).
+pinhole model-fidelity checks), and the origin it solves with: the typed one the GUI
+stored, refused beside the datum's clicks before any image is read.
 The image-driven end-to-end solves were deleted 2026-07-29 — they depended on a
 ``stereo_charuco`` synthetic set that was never generated (see git history to
 recover them if it ever is); the dotboard click path is covered at the resolver
@@ -16,10 +17,14 @@ from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from fixtures.calibration_boards import charuco_board, stepped_board
+from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_core import calibration_settings as cs
+from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.detection.base import DetectionResult
 
 # ---------------------------------------------------------------------------
 # _global_grid_spec_from_cfg — config block -> GlobalGridSpec
@@ -216,3 +221,89 @@ def test_detect_joint_rejects_bad_board_release(tmp_path, monkeypatch):
     _write_settings(tmp_path)
     with pytest.raises(SystemExit, match="board_release must be"):
         cli.detect_joint_command(_args(tmp_path, cameras="1,2", board_release="bogus"))
+
+
+# ---------------------------------------------------------------------------
+# The joint origin the GUI stored is the one the CLI solves with
+# ---------------------------------------------------------------------------
+
+TYPED_ORIGIN = [12.5, -3.0]
+
+
+class _Solved(Exception):
+    """Stops the command at the solve, carrying what it was handed."""
+
+
+def _stop_at_the_solve(monkeypatch, board_type):
+    """Images, detection and the detection persist stubbed; the solve records its origin."""
+    loaded: list = []
+
+    def _load_views(*args, **kwargs):
+        loaded.append(kwargs.get("camera"))
+        return [np.zeros((8, 8), np.uint8)]
+
+    detected = DetectionResult(
+        success=True,
+        board_type=board_type,
+        image_points=np.zeros((4, 2)),
+        board_local_points=np.zeros((4, 3)),
+    )
+    monkeypatch.setattr(cli, "_load_views", _load_views)
+    monkeypatch.setattr(
+        cli,
+        "_build_detector",
+        lambda board, params: SimpleNamespace(detect=lambda img: detected),
+    )
+    monkeypatch.setattr(cli, "_persist_joint_detections", lambda *a, **k: None)
+
+    def _solve(*args, **kwargs):
+        raise _Solved(kwargs["origin_mm"])
+
+    monkeypatch.setattr(cli, "run_joint_from_spec", _solve)
+    return loaded
+
+
+def test_detect_joint_solves_with_the_stored_typed_origin(tmp_path, monkeypatch):
+    _install(monkeypatch, _FakeConfig())
+    _write_settings(tmp_path)
+    INP.save_joint_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "charuco"),
+        board_type="charuco",
+        origin_mm=TYPED_ORIGIN,
+    )
+    _stop_at_the_solve(monkeypatch, "charuco")
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
+
+    assert solved.value.args[0] == tuple(TYPED_ORIGIN)
+
+
+def test_detect_joint_refuses_a_typed_origin_beside_the_datum_clicks_before_detecting(
+    tmp_path, monkeypatch
+):
+    """Only a hand-edited sidecar holds both; the command names it before any image."""
+    _install(monkeypatch, _FakeConfig())
+    _write_settings(tmp_path, board=dot_board(pitch_mm=10.0))
+    INP.save_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
+        path_type="joint",
+        board_type="dotboard",
+        coords={
+            "cameras": [1, 2],
+            "datum_clicks": {
+                "origin": [10.0, 40.0],
+                "x_axis": [14.0, 40.0],
+                "y_axis": [10.0, 36.0],
+                "origin_mm": [0.0, 0.0],
+            },
+        },
+        origin_mm=TYPED_ORIGIN,
+    )
+    loaded = _stop_at_the_solve(monkeypatch, "dotboard")
+
+    with pytest.raises(SystemExit) as refused:
+        cli.detect_joint_command(_args(tmp_path))
+
+    assert str(refused.value) == f"detect-joint: {CR.TYPED_ORIGIN_BESIDE_CLICKS}"
+    assert loaded == []

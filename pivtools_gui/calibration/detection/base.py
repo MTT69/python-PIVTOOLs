@@ -15,7 +15,7 @@ refuses (``refused``, its reason says why), or a dot board that cannot be labell
 until the user clicks its origin, +x and +y (``needs_clicks``)."""
 
 
-@dataclass
+@dataclass(frozen=True)
 class DetectionResult:
     """What a board detector returns. One shape for every board type.
 
@@ -43,10 +43,15 @@ class DetectionResult:
         matching rescue of a missed dot, or model infill of a droplet-biased dot).
         Synthetic points still enter the fit unchanged — the mask exists so figures
         and diagnostics can show them honestly.
-    diagnostics : free-form detector diagnostics. Debug metadata only — never a solve
-        input; stripped before storage and before reaching the frontend.
+    diagnostics : free-form detector diagnostics. Debug metadata, never a solve input;
+        stripped before storage and before reaching the frontend. One entry is read: a
+        dot board's ``anchored_by`` names what labelled the dots, and a stereo pair
+        refuses a view labelled by its clicks alone
+        (``click_records.check_stereo_labelling``).
     status : one of :data:`STATUSES`. A detector with no needs-clicks outcome (ChArUco)
-        passes only ``success``, and the status follows from it.
+        passes only ``success``, and the status follows from it. The result is frozen,
+        so the status and ``success`` agree for its whole life; build a changed result
+        with ``dataclasses.replace``.
     reason : "" when ok, else one plain sentence saying why (for ``needs_clicks``, also
         what to click).
     lattice : (N,) "A" or "B", the drawing lattice of each dot (dot boards; all "A" on
@@ -75,8 +80,13 @@ class DetectionResult:
     anchored: Optional[bool] = None
 
     def __post_init__(self) -> None:
+        # Frozen: the status/success agreement checked here holds for the result's life.
+        # The normalised fields are set once, through object.__setattr__.
+        def put(name: str, value: Any) -> None:
+            object.__setattr__(self, name, value)
+
         if self.status is None:
-            self.status = OK if self.success else REFUSED
+            put("status", OK if self.success else REFUSED)
         if self.status not in STATUSES:
             raise ValueError(
                 f"detection status must be one of {STATUSES}, got {self.status!r}"
@@ -85,24 +95,27 @@ class DetectionResult:
             raise ValueError(
                 f"detection status {self.status!r} contradicts success={self.success}"
             )
-        self.image_points = np.asarray(self.image_points, dtype=np.float64).reshape(
-            -1, 2
+        put(
+            "image_points",
+            np.asarray(self.image_points, dtype=np.float64).reshape(-1, 2),
         )
-        self.board_local_points = np.asarray(
-            self.board_local_points, dtype=np.float64
-        ).reshape(-1, 3)
+        put(
+            "board_local_points",
+            np.asarray(self.board_local_points, dtype=np.float64).reshape(-1, 3),
+        )
         if self.grid_indices is not None:
-            self.grid_indices = np.asarray(self.grid_indices).reshape(-1, 2)
+            put("grid_indices", np.asarray(self.grid_indices).reshape(-1, 2))
         if self.point_ids is not None:
-            self.point_ids = np.asarray(self.point_ids).reshape(-1)
+            put("point_ids", np.asarray(self.point_ids).reshape(-1))
         if self.synthetic_mask is not None:
-            self.synthetic_mask = np.asarray(self.synthetic_mask, dtype=bool).reshape(
-                -1
+            put(
+                "synthetic_mask",
+                np.asarray(self.synthetic_mask, dtype=bool).reshape(-1),
             )
         if self.lattice is not None:
-            self.lattice = np.asarray(self.lattice, dtype="<U1").reshape(-1)
+            put("lattice", np.asarray(self.lattice, dtype="<U1").reshape(-1))
         if self.level is not None:
-            self.level = np.asarray(self.level, dtype=np.int64).reshape(-1)
+            put("level", np.asarray(self.level, dtype=np.int64).reshape(-1))
 
     @property
     def n(self) -> int:
@@ -110,8 +123,13 @@ class DetectionResult:
 
 
 class BoardDetector(Protocol):
-    """Detect a calibration board in one image."""
+    """Detect a calibration board in one image.
+
+    ``params`` is the board the detector looks for (``DotBoardParams`` or
+    ``CharucoParams``); the world frame and the stored geometry are read from it.
+    """
 
     board_type: str
+    params: Any
 
     def detect(self, image: np.ndarray) -> DetectionResult: ...

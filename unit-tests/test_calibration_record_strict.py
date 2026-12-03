@@ -119,6 +119,7 @@ def test_polynomial_stereo_with_a_pose_raises(tmp_path):
 # ---------------------------------------------------------------------------
 
 _SIDECAR_FIELDS = [
+    "origin_mm_json",
     "coords_json",
     "board_params_json",
     "det_count",

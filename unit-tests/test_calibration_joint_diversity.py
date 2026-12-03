@@ -13,7 +13,13 @@ import re
 import cv2
 import numpy as np
 import pytest
-from test_calibration_joint_charuco import _IMG_SIZES, SPACING, _dataset
+from test_calibration_joint_charuco import (
+    _IMG_SIZES,
+    CHARUCO,
+    CHARUCO_SPEC,
+    SPACING,
+    _dataset,
+)
 
 from pivtools_gui.calibration.global_grid import resolve_global_grid
 from pivtools_gui.calibration.joint import (
@@ -254,7 +260,7 @@ def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
     ``test_degenerate_is_rig_level``.
     """
     detections = _dataset(seed=3, fronto=True, noise_px=0.3)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
     try:
         res = run_joint(
             detections,

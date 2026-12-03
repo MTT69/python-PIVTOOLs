@@ -32,17 +32,22 @@ def _pinhole() -> CameraModel:
 
 
 def test_load_mono_raises_on_unknown_model_type(tmp_path):
-    # The tag is dispatched before any other field is read, so a tag-only
-    # file is enough to prove the unknown-tag path raises.
+    # The contract is checked first, then the tag is dispatched before any other
+    # field is read, so a stamped tag-only file proves the unknown-tag path raises.
     path = tmp_path / "model.mat"
-    savemat(str(path), {"model_type": "bogus_future_model"})
+    savemat(
+        str(path),
+        {"contract_version": rec.CONTRACT_VERSION, "model_type": "bogus_future_model"},
+    )
     with pytest.raises(ValueError, match="bogus_future_model"):
         rec.load_mono(path)
 
 
 def test_load_stereo_raises_on_unknown_model_type(tmp_path):
     path = tmp_path / "stereo_model.mat"
-    savemat(str(path), {"model_type": "bogus"})
+    savemat(
+        str(path), {"contract_version": rec.CONTRACT_VERSION, "model_type": "bogus"}
+    )
     with pytest.raises(ValueError, match="bogus"):
         rec.load_stereo(path)
 
@@ -52,10 +57,10 @@ def test_load_mono_missing_tag_raises(tmp_path):
     # silently assumed pinhole — it fails loudly as not-a-per-type-record.
     path = tmp_path / "model.mat"
     data = {
-        "contract_version": 1,
+        "contract_version": rec.CONTRACT_VERSION,
         "board_type": "dotboard",
         "camera": 1,
-        "world_frame": rec._world_frame_to_dict(rec.WorldFrame()),
+        "world_frame": rec._world_frame_to_dict(rec.WorldFrame(mode="image")),
         "per_view_rms": np.zeros((1, 1)),
         "board_meta": {"_empty": 0},
         "camera_model": rec._camera_to_dict(_pinhole()),

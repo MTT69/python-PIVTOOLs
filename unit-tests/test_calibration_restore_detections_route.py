@@ -22,6 +22,8 @@ are exercised against one another rather than against a hand-built sidecar.
 
 from __future__ import annotations
 
+from fixtures.frames import corner_clicks
+
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     FMT,
@@ -34,10 +36,7 @@ from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test 
     _uneven_counts,
     env,  # noqa: F401  (pytest fixture)
 )
-from test_calibration_sidecar_resolve import (  # noqa: E402
-    _clicks_from_detection,
-    _detection,
-)
+from test_calibration_sidecar_resolve import _detection  # noqa: E402
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_gui.calibration import inputs_store as INP
@@ -299,10 +298,16 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
     catches a future drift between this route's det_key construction and
     ``generate_model``'s.
     """
-    client, _base, _params = env
+    client, base, _params = env
     _post_views(client, camera=1)
     restored = _restore(client, camera=1)
     assert restored["fresh"] is True
+    INP.save_inputs(
+        rec.mono_model_dir_for_source(base, 1, "dotboard"),
+        path_type="mono",
+        board_type="dotboard",
+        clicks={1: {1: corner_clicks(_detection(TILTS[0])[0], [2.5, 5.0])}},
+    )
 
     generated = client.post(
         "/calibration/generate_model",
@@ -312,9 +317,7 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
             "camera": 1,
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "model_type": "pinhole",
             "dt": 1.0,
-            "clicks": _clicks_from_detection(_detection(TILTS[0])[0]),
         },
     ).get_json()
 

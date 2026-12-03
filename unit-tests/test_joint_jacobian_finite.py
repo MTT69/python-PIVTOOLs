@@ -15,6 +15,7 @@ import warnings
 import numpy as np
 import pytest
 from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, as elsewhere)
+    PARAMS,
     SPACING,
     _make_dataset,
     _spec,
@@ -31,7 +32,7 @@ def _solve(**kwargs) -> J.JointResult:
     """Run the pinhole joint solve on the noise-free three-camera synthetic dataset."""
     detections, _truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
-    global_index = resolve_global_grid(detections, spec, spacing_mm=SPACING)
+    global_index = resolve_global_grid(detections, spec, PARAMS).index
     return J.run_joint(
         detections,
         global_index,

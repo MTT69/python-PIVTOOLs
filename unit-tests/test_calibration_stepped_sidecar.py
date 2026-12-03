@@ -15,7 +15,7 @@ from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
-from pivtools_gui.calibration.inputs_store import save_inputs, try_load_inputs
+from pivtools_gui.calibration.inputs_store import try_load_inputs, update_inputs
 
 PRESET = "lavision-309-15-3"
 
@@ -138,39 +138,26 @@ def test_det_key_invalidates_on_a_board_change():
     assert key[0] != key[1]
 
 
-def test_clicks_merge_with_the_sequence(tmp_path):
-    """The clicks block persists and merges with the sequence descriptor (no clobber)."""
+def test_saved_click_records_survive_a_redetected_sequence(tmp_path):
+    """A sequence written again (re-detected) keeps the click records stored beside it."""
     sv._save_sequence_sidecar(tmp_path, _entry(_params()))
     model_dir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "stepped")
-
-    clicks = {
-        1: ({"origin": [1.0, 2.0], "x_axis": [3.0, 2.0], "y_axis": [1.0, 4.0]}, "peak"),
-        2: (
-            {"origin": [5.0, 6.0], "x_axis": [7.0, 6.0], "y_axis": [5.0, 8.0]},
-            "trough",
-        ),
+    record = {
+        "origin": {"px": [1.0, 2.0], "index": [0, 0], "lattice": "A", "level": 0},
+        "x_axis": {"px": [3.0, 2.0], "index": [1, 0], "lattice": "A", "level": 0},
+        "y_axis": {"px": [1.0, 0.0], "index": [0, -1], "lattice": "A", "level": 0},
+        "origin_mm": None,
     }
-    coords = dict(try_load_inputs(model_dir).coords)
-    coords.update(sv._clicks_to_coords(clicks))
-    save_inputs(model_dir, path_type="stepped", board_type="stepped", coords=coords)
+    update_inputs(
+        model_dir,
+        lambda prev: {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {2: {1: record}},
+        },
+    )
+    sv._save_sequence_sidecar(tmp_path, _entry(_params()))
 
     side = try_load_inputs(model_dir)
     assert side.coords["sequence"]["frame_indices"] == [1, 2, 3]
-    assert side.coords["cameras"] == {
-        "1": {
-            "fiducials": {
-                "origin": [1.0, 2.0],
-                "x_axis": [3.0, 2.0],
-                "y_axis": [1.0, 4.0],
-            },
-            "clicked_level": "peak",
-        },
-        "2": {
-            "fiducials": {
-                "origin": [5.0, 6.0],
-                "x_axis": [7.0, 6.0],
-                "y_axis": [5.0, 8.0],
-            },
-            "clicked_level": "trough",
-        },
-    }
+    assert side.clicks == {2: {1: record}}

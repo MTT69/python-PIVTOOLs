@@ -1,6 +1,13 @@
 """Calibration dot detection: find, label from the board drawing and its fiducials, measure by the outline fit."""
 
-from .api import NEEDS_CLICKS, OK, REFUSED, DotDetection, detect_dots
+from .api import (
+    ANCHORED_BY_CLICKS,
+    NEEDS_CLICKS,
+    OK,
+    REFUSED,
+    DotDetection,
+    detect_dots,
+)
 
 DETECTOR_VERSION = 6
 """Version of what dot detection returns, folded into every detection cache key
@@ -13,6 +20,7 @@ view that cannot be labelled is refused or asks for clicks; versions up to 4 lab
 each view by its own grid walk."""
 
 __all__ = [
+    "ANCHORED_BY_CLICKS",
     "DETECTOR_VERSION",
     "NEEDS_CLICKS",
     "OK",

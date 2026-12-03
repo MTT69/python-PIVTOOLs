@@ -28,6 +28,7 @@ from pivtools_core.image_handling.calibration_loader import (
     FrameCount,
     get_calibration_frame_count,
 )
+from pivtools_gui.calibration.detection.base import DetectionResult
 
 FMT = "cal_%03d.tif"
 CINE_FMT = "cam%d.cine"
@@ -305,14 +306,21 @@ def test_pair_frame_total_settings_not_compared(counts, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-class _OneDetection:
-    success = False
-    diagnostics: dict = {}
+NO_BOARD = "no lattice of marks was found"
 
 
 class _NeverDetects:
+    """A dot-board detector that refuses every view: no board in view."""
+
     def detect(self, img):
-        return _OneDetection()
+        return DetectionResult(
+            success=False,
+            board_type="dotboard",
+            image_points=np.empty((0, 2)),
+            board_local_points=np.empty((0, 3)),
+            status="refused",
+            reason=NO_BOARD,
+        )
 
 
 @pytest.fixture
@@ -329,7 +337,7 @@ def frame_client(tmp_path, monkeypatch):
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, overrides=None: ({}, "dotboard", None, _NeverDetects()),
+        lambda get: ({}, "dotboard", None, _NeverDetects()),
     )
 
     def _boom(cam, cfg, src):
@@ -377,4 +385,4 @@ def test_detect_frame_reports_count_error(frame_client):
 
     assert data["frame_count"] is None
     assert "cal_*.tif" in data["frame_count_error"]
-    assert data["error"] == "board not detected"
+    assert data["error"] == f"board not detected — {NO_BOARD}"

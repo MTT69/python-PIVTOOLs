@@ -61,12 +61,17 @@ def _polynomial() -> PolynomialModel:
 
 def _mono_record(model, board="dotboard") -> rec.MonoRecord:
     return rec.MonoRecord(
-        camera=1, board_type=board, camera_model=model, per_view_rms=[0.1]
+        world_frame=rec.WorldFrame(mode="image"),
+        camera=1,
+        board_type=board,
+        camera_model=model,
+        per_view_rms=[0.1],
     )
 
 
 def _stereo_record(board="dotboard") -> rec.StereoRecord:
     return rec.StereoRecord(
+        world_frame=rec.WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type=board,

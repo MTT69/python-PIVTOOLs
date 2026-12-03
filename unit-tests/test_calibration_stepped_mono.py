@@ -15,7 +15,9 @@ import dataclasses
 import numpy as np
 import pytest
 import stepped_scenes as S
+from fixtures.frames import screen_axis_clicks
 
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -25,8 +27,8 @@ from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
 from pivtools_gui.calibration.record import load_mono, save_mono
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
-    stepped_click_record,
 )
+from pivtools_gui.calibration.world_frame import FrameError, apply_frame
 
 # The renders carry 1 % noise and a 1 px blur, so the detector's centres sit within a few hundredths of a pixel of
 # the truth: a correct fit reprojects well inside this.
@@ -67,6 +69,18 @@ def _check_intrinsics(cam: CameraModel, truth, focal_tol: float) -> None:
     assert abs(cam.K[1, 2] - K_true[1, 2]) < PRINCIPAL_PX_TOL, (cam.K, K_true)
 
 
+def _check_pose_in_frame(cam: CameraModel, truth, frame) -> None:
+    """The fitted pose is the true board pose carried into the world ``frame``."""
+    ang = S.rotation_angle_deg(cam.R, truth.R @ frame.rotation.T)
+    assert ang < ROTATION_TOL_DEG, f"datum rotation off by {ang:.4f} deg"
+    centre_board = -truth.R.T @ np.ravel(truth.t)
+    want = apply_frame(frame, centre_board[None, :])[0]
+    got = (-cam.R.T @ cam.t).ravel()
+    err = np.linalg.norm(got - want) / np.linalg.norm(centre_board)
+    assert err < TRANSLATION_REL_TOL, (got, want)
+    assert got[2] > 0, "camera 1 must sit on the world frame's +Z side"
+
+
 def _check_pose(cam: CameraModel, truth) -> None:
     ang = S.rotation_angle_deg(cam.R, truth.R)
     assert ang < ROTATION_TOL_DEG, f"datum rotation off by {ang:.4f} deg"
@@ -96,8 +110,8 @@ def test_multi_view_pinhole_recovers_the_camera_and_the_board_frame(
     assert len(record.per_view_rms) == len(views)
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
     _check_pose(cam, views[0].truth)
-    # the front camera looks at the face the board frame's +Z points out of
-    assert record.board_meta["world_z_toward_camera"] == 1.0
+    # +Z toward camera 1 is the frame's construction, so the record carries no sign for it
+    assert "world_z_toward_camera" not in record.board_meta
     assert record.world_frame.mode == "fiducials"
     assert record.board_meta["n_gated_points"] == 0
     if request.config.getoption("--make-figures"):
@@ -114,20 +128,26 @@ def test_one_view_pinhole_recovers_the_camera_and_the_board_frame():
     _check_pose(cam, v[0].truth)
 
 
-def test_a_back_view_puts_the_board_z_away_from_the_camera():
+def test_a_back_view_needs_clicks_for_its_world_frame():
+    """Seen from the back, the drawing's +Z points away from the camera: the frame is clicked."""
     views = S.views("back", S.BACK_TILTS, seed0=30)
     for v in views:
         assert v.detection.status == "ok", v.detection.reason
-    record = _calibrate(views)
+    with pytest.raises(FrameError) as err:
+        _calibrate(views)
+    assert err.value.status == NEEDS_CLICKS
+    record = _calibrate(views, frame_clicks=screen_axis_clicks(views[0].detection))
     cam = record.camera_model
     assert cam.rms < FIT_RMS_PX, cam.rms
+    assert record.world_frame.mode == "clicks"
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
-    _check_pose(cam, views[0].truth)
-    assert record.board_meta["world_z_toward_camera"] == -1.0
+    _check_pose_in_frame(cam, views[0].truth, record.world_frame)
+    assert "world_z_toward_camera" not in record.board_meta
 
 
 def _clicked(v, board):
-    """The view detected on `board` from three clicks: an A dot, its +i neighbour (+x) and its +j neighbour (+y).
+    """The view detected on `board` from three world-frame clicks: an A dot, its +i neighbour (+X) and the A dot
+    one pitch up the board (+Y, drawing -j).
 
     The origin is the first A dot whose two neighbours are in the frame, placed on the drawing by ``origin_mm``.
     """
@@ -138,18 +158,16 @@ def _clicked(v, board):
         if lat == "A"
     }
     i, j = min(
-        ij for ij in on_a if (ij[0] + 1, ij[1]) in on_a and (ij[0], ij[1] + 1) in on_a
+        ij for ij in on_a if (ij[0] + 1, ij[1]) in on_a and (ij[0], ij[1] - 1) in on_a
     )
     origin = (t.lattice == "A") & (t.index[:, 0] == i) & (t.index[:, 1] == j)
-    level = "peak" if t.level[origin][0] == 0 else "trough"
-    clicks = stepped_click_record(
-        {
-            "origin": on_a[(i, j)].tolist(),
-            "x_axis": on_a[(i + 1, j)].tolist(),
-            "y_axis": on_a[(i, j + 1)].tolist(),
-        },
-        level,
-    )
+    request = {
+        "origin": {"px": on_a[(i, j)].tolist(), "level": int(t.level[origin][0])},
+        "x_axis": {"px": on_a[(i + 1, j)].tolist()},
+        "y_axis": {"px": on_a[(i, j - 1)].tolist()},
+        "origin_mm": None,
+    }
+    clicks = CR.detector_clicks(request, board)
     pitch = float(board["pitch_mm"])
     clicks["origin_mm"] = [i * pitch, j * pitch]
     return DotBoardDetector(DotBoardParams(board)).detect(v.image, clicks), clicks
@@ -159,7 +177,10 @@ def _clicked(v, board):
     "side,tilts,seed0", [("front", S.FRONT_TILTS, 10), ("back", S.BACK_TILTS, 30)]
 )
 def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, seed0):
-    """A board without readable fiducials is labelled from three clicks; the face is read from their handedness."""
+    """A board without readable fiducials is labelled from three clicks; the face is read from their handedness.
+
+    Its world frame is clicked on the datum view as a user sees it (+X right, +Y up).
+    """
     views = S.views(side, tilts, seed0)
     board = S.board()
     for s_ in board["sides"].values():
@@ -181,11 +202,11 @@ def test_views_labelled_from_clicks_give_the_fiducial_calibration(side, tilts, s
         detections=[d for d, _ in clicked],
         board=board,
         image_size=S.SIZE,
-        datum_clicks=clicked[0][1],
+        frame_clicks=screen_axis_clicks(clicked[0][0]),
     )
     assert record.world_frame.mode == "clicks"
     _check_intrinsics(record.camera_model, views[0].truth, FOCAL_REL_TOL)
-    _check_pose(record.camera_model, views[0].truth)
+    _check_pose_in_frame(record.camera_model, views[0].truth, record.world_frame)
 
 
 def _anchored_points(v, image_points):
@@ -202,7 +223,8 @@ def test_polynomial3d_fits_the_datum_planes_in_the_board_frame():
     assert isinstance(model, Polynomial3DModel)
     assert model.rms_px < FIT_RMS_PX, model.rms_px
     assert len(model.plane_rms_px) == 2
-    assert record.board_meta["world_z_toward_camera"] == 1.0
+    assert "world_z_toward_camera" not in record.board_meta
+    assert not hasattr(model, "world_z_toward_camera")
     # the polynomial maps board-frame points to the image as the render's camera does (a cubic only approximates
     # a perspective map, so the RMS is tested, not the worst corner)
     d = views[0].detection
@@ -294,7 +316,7 @@ def test_the_record_round_trips(tmp_path):
     np.testing.assert_allclose(
         reloaded.camera_model.R, record.camera_model.R, atol=1e-9
     )
-    assert float(reloaded.board_meta["world_z_toward_camera"]) == 1.0
+    assert "world_z_toward_camera" not in reloaded.board_meta
 
 
 def test_the_record_stamps_the_board_geometry_every_board_reader_reads(tmp_path):
