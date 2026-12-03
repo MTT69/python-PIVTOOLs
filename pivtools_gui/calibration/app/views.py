@@ -1165,16 +1165,28 @@ def _polynomial3d_summary(pm: Polynomial3DModel) -> dict:
     }
 
 
+def _scale_factor_dt(record, path: Path) -> float:
+    """The dt a scale-factor record stamps (``board_meta["dt"]``).
+
+    Raises:
+        ValueError: The record stamps none (``record.DT_NOT_RECORDED``): every scale
+            factor written now stamps it, so such a record predates the stamp.
+    """
+    dt = _meta_float(record.board_meta, "dt")
+    if dt is None:
+        raise ValueError(rec.DT_NOT_RECORDED.format(path=path))
+    return dt
+
+
 def _scale_factor_summary(
     sf: ScaleFactorModel,
-    dt: Optional[float],
+    dt: float,
     frame_idx: Optional[int],
     wf: rec.WorldFrame,
 ) -> dict:
     """Scale-factor params shaped for the GUI results card + restore-on-load.
 
-    ``dt`` is the record's stamped dt, or None when the record carries none (a
-    stale model) — reported as null, never replaced by a made-up default.
+    ``dt`` is the record's stamped dt (:func:`_scale_factor_dt`).
 
     ``frame_idx`` is the 1-based frame the origin was picked on, so the GUI restores the
     origin/axis overlay on that same frame; null when the model was made without a
@@ -1192,7 +1204,7 @@ def _scale_factor_summary(
         "origin_mm": [float(wf.origin_mm[0]), float(wf.origin_mm[1])],
         "mm_per_pixel": float(sf.mm_per_pixel),
         "px_per_mm": float(px_per_mm),
-        "dt": float(dt) if dt is not None else None,
+        "dt": float(dt),
         "x_dir": sf.x_dir,
         "y_dir": sf.y_dir,
         "frame_idx": None if frame_idx is None else int(frame_idx),
@@ -2857,6 +2869,9 @@ def load_model():
             if isinstance(cm, ScaleFactorModel)
             else _geometry_payload(r.board_meta, mpath)
         )
+        scale_factor_dt = (
+            _scale_factor_dt(r, mpath) if isinstance(cm, ScaleFactorModel) else None
+        )
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
@@ -2877,7 +2892,7 @@ def load_model():
         summary.update(
             _scale_factor_summary(
                 cm,
-                _meta_float(r.board_meta, "dt"),
+                scale_factor_dt,
                 frame_idx=None if datum is None else datum[0],
                 wf=r.world_frame,
             )

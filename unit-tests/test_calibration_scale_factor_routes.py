@@ -94,8 +94,10 @@ def test_generate_no_image_needs_no_existing_model(env, monkeypatch):
     assert m["dt"] == pytest.approx(0.5)
 
 
-def test_load_model_without_stamped_dt_reports_none(env):
-    """A record with no dt in board_meta shows dt None — never a fabricated 1.0."""
+def test_load_model_without_stamped_dt_is_refused_as_older(env):
+    """Every scale factor written now stamps its dt; a record without one was made by an
+    older PIVTOOLs and is refused with the regenerate sentence, never shown with a
+    null or made-up dt."""
     client, base = env
     record = build_scale_factor_record(
         camera=1,
@@ -107,14 +109,13 @@ def test_load_model_without_stamped_dt_reports_none(env):
         frame_idx=1,
     )
     del record.board_meta["dt"]
-    rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
+    path = rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
 
     m = client.get(
         "/calibration/model",
         query_string={"method": "scale_factor", "camera": 1, "source_path_idx": 0},
     ).get_json()
-    assert m["exists"] is True and m["model_type"] == "scale_factor"
-    assert m["dt"] is None
+    assert m == {"exists": False, "error": rec.DT_NOT_RECORDED.format(path=path)}
 
 
 def test_generate_no_image_overwrites_existing_model(env, monkeypatch):
