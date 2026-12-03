@@ -9,10 +9,14 @@ Subcommands: ``init-settings``, ``detect-charuco``, ``detect-stereo``,
 ``detect-joint``, ``apply-calibration``, ``apply-stereo``, ``self-calibrate``,
 ``scale-factor``, ``global-frame``.
 
-Detection is ChArUco-only by design. Dotboard and stepped calibration need the
-GUI's interactive world-frame, fiducial and per-pose-level clicks, so there is no
-``detect-dotboard`` or ``detect-stepped``. Any saved model can still be applied
-here regardless of how it was calibrated.
+The detect commands (``detect-charuco``, ``detect-stereo``, ``detect-joint``) and
+``self-calibrate`` solve the board in the source's settings: a ChArUco board or a flat
+dot board (a preset or a custom dot board). Despite its name, ``detect-charuco`` is the
+one-camera solve for either. A stepped board is calibrated in the GUI and refused here.
+In ``detect-charuco`` and ``detect-stereo``, a dot-board view that needs clicks (a
+custom board, or a preset whose fiducials are out of view) is labelled from the clicks
+made in the GUI, stored in the model's ``inputs.mat``; the CLI reads them there and
+makes none of its own. Any saved model can be applied here, however it was calibrated.
 
 Config surface
 --------------
@@ -22,17 +26,20 @@ it is refused when the config is read, naming the key:
     calibration:
       calibration_sources: []    # known calibration source dirs
       source_idx: 0              # which of them the commands use (else --source)
-      active: charuco            # which saved model downstream code should use
+      active: planar             # the saved model downstream code uses: planar |
+                                 # stereo | scale_factor
 
-Everything else — image format, board geometry, ``rig.dt``, global coordinates —
-lives in the per-source sidecar at ``<source>/calibration/settings.yaml``. Seed one
-with ``pivtools-cli init-settings`` or from the GUI calibration tab; see
-:mod:`pivtools_core.calibration_settings` for the schema and which fields are
-required at load versus at generate time. The world-frame clicks are made in the GUI
-and stored with the model, in the ``inputs.mat`` beside it; the CLI reads them there.
+Everything else lives in the per-source sidecar at
+``<source>/calibration/settings.yaml``: the image format, ``rig.dt``, the board, the
+model and fit knobs, and global coordinates. Seed one with ``pivtools-cli
+init-settings`` or from the GUI calibration tab; see
+:mod:`pivtools_core.calibration_settings` for the schema and which fields are required
+at load versus at generate time.
 
-Board geometry is keyed by board under ``methods:`` in that sidecar (one block per
-physical board, shared by its mono and stereo flows), not under ``calibration:``.
+The board is the sidecar's ``board`` block, one per source: a shipped preset copied
+whole, a custom dot board, or a ChArUco board. A dot board's geometry comes from that
+block alone; the ChArUco geometry flags (``--squares-h`` and the rest) override a
+ChArUco board's for one run and are refused for a dot board.
 """
 
 from __future__ import annotations
@@ -1720,7 +1727,8 @@ def _add_geometry_args(p):
     """ChArUco geometry overrides (all default None -> only override when given). These let a
     headless-from-scratch ChArUco run supply geometry without a config block; the GUI passes the
     same values per-request. ``--square-size`` is in metres (ChArUco native unit), matching config.
-    (CLI detection is ChArUco-only; dotboard/stepped geometry args went with those paths.)
+    A dot board's geometry comes from the settings ``board`` block only, so these are refused
+    for one (``_board_params``).
     """
     p.add_argument("--squares-h", type=int, default=None)
     p.add_argument("--squares-v", type=int, default=None)

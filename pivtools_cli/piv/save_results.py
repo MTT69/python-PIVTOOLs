@@ -228,7 +228,9 @@ def save_coordinates_from_config_distributed(
             # Save coords in y-down image convention (matches the compute pipeline):
             # win_ctrs_y is ascending pixel order [low_pixel_y, ..., high_pixel_y], i.e.
             # row 0 = top of image. No flip applied — the saved coordinate y is the raw
-            # pixel center (ascending down the rows). Display layer flips to physical y-up.
+            # pixel center (ascending down the rows). Uncalibrated output stays in raw
+            # pixels, +x right and +y down, and nothing downstream flips it: the viewer
+            # draws row 0 at the top. Only a calibration gives a y-up world frame.
             y_physical = y_centers
 
             # Create meshgrid (MATLAB-style 1-based coords)
@@ -375,7 +377,9 @@ def save_ensemble_coordinates_from_config_distributed(
             # Save coords in y-down image convention (matches the compute pipeline):
             # win_ctrs_y is ascending pixel order [low_pixel_y, ..., high_pixel_y], i.e.
             # row 0 = top of image. No flip applied — the saved coordinate y is the raw
-            # pixel center (ascending down the rows). Display layer flips to physical y-up.
+            # pixel center (ascending down the rows). Uncalibrated output stays in raw
+            # pixels, +x right and +y down, and nothing downstream flips it: the viewer
+            # draws row 0 at the top. Only a calibration gives a y-up world frame.
             y_physical = y_centers
 
             # Create meshgrid (MATLAB-style 1-based coords)
