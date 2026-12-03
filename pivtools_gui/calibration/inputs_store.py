@@ -34,8 +34,10 @@ ragged ``anchors`` / ``same_as`` shapes losslessly, and the existing
 native ``.mat`` arrays (not pickle) so the file is a real model artefact.
 
 ``schema_version`` is checked first: a file without it or of an older version raises
-``OutdatedRecordError`` (made by an older PIVTOOLs, please recalibrate), a newer one asks
-for a PIVTOOLs update. Every other field above except ``detections`` is always written, so
+``OutdatedRecordError`` (made by an older PIVTOOLs, please recalibrate by detecting the
+views again), a newer one asks for a PIVTOOLs update. A fresh detection
+(``load_inputs_for_detection``, then a write with ``replace_unreadable``) replaces an
+outdated or damaged file with a new one; nothing in it is migrated. Every other field above except ``detections`` is always written, so
 ``load_inputs`` requires it and raises naming the file and field when it is absent (a
 damaged file). ``detections`` is required exactly when ``det_count > 0``.
 """
@@ -64,7 +66,6 @@ from .record import (
     OutdatedRecordError,
     _empty_if_none,
     _missing_field,
-    _outdated,
     _require,
     _scalar,
 )
@@ -73,6 +74,16 @@ SCHEMA_VERSION = 2
 """The ``inputs.mat`` format this build reads and writes (2: each click stored with the
 label of the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
+
+# The refusal of an inputs.mat made by an older PIVTOOLs. Its remedy is a fresh detection,
+# which replaces the file (``replace_unreadable``); every read that serves a solve refuses it.
+OUTDATED_INPUTS = (
+    "{path} was made by an older PIVTOOLs, please recalibrate by detecting the views "
+    "again, which replaces it"
+)
+# What a detection reports when it read past such a file (``load_inputs_for_detection``'s
+# ``why``): it detected without the stored clicks.
+STORED_CLICKS_NOT_USED = "the stored clicks were not used, because {why}"
 
 # Serialises the read-merge-write in save_inputs / update_inputs across the Flask worker
 # threads: the detection save and each click-commit both merge into the same file, so without
@@ -108,8 +119,8 @@ class InputsCorrupt(Exception):
     """The ``inputs.mat`` sidecar exists but cannot be read.
 
     Raised by ``try_load_inputs`` and propagated by ``save_inputs`` / ``update_inputs`` so a
-    damaged sidecar is never silently replaced. The file is left in place for the user to
-    inspect or delete.
+    damaged sidecar is never silently replaced: only a fresh detection, which the user
+    asked for, replaces it (``replace_unreadable``).
     """
 
     def __init__(self, model_dir: Path, path: Path, error: BaseException) -> None:
@@ -117,7 +128,8 @@ class InputsCorrupt(Exception):
         self.path = path
         self.error = error
         super().__init__(
-            f"inputs.mat unreadable at {path}: {error}. Delete it, then re-run detection."
+            f"inputs.mat unreadable at {path}: {error}. Detect the views again, which "
+            "replaces it."
         )
 
 
@@ -442,10 +454,10 @@ def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
 def _check_version(mat: Dict[str, Any], path: Path) -> None:
     """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
     if "schema_version" not in mat:
-        raise _outdated(path)
+        raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
     version = int(_scalar(mat["schema_version"]))
     if version < SCHEMA_VERSION:
-        raise _outdated(path)
+        raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
     if version > SCHEMA_VERSION:
         raise NewerInputsError(
             f"{path} was made by a newer PIVTOOLs (inputs schema {version}; this build "
@@ -558,6 +570,36 @@ def try_load_inputs(model_dir) -> Optional[InputsRecord]:
         raise InputsCorrupt(Path(model_dir), path, exc) from exc
 
 
+def load_inputs_for_detection(
+    model_dir,
+) -> Tuple[Optional[InputsRecord], Optional[str]]:
+    """The sidecar a fresh detection reads its stored clicks from: ``(record, None)``,
+    ``(None, None)`` when there is none, and ``(None, why)`` when this build cannot read
+    it, made by an older PIVTOOLs or damaged.
+
+    ``why`` names the file and the reason in one clause, for the caller to say why the
+    stored clicks were not used; a detection that writes then replaces the file
+    (``replace_unreadable``). A file of a newer PIVTOOLs (``NewerInputsError``) or one the
+    disk would not give up (``InputsReadError``) is not the detection's to replace, and
+    raises.
+    """
+    try:
+        return try_load_inputs(model_dir), None
+    except OutdatedRecordError:
+        return None, f"{inputs_path(model_dir)} was made by an older PIVTOOLs"
+    except InputsCorrupt as exc:
+        return None, f"{exc.path} could not be read ({exc.error})"
+
+
+def _previous(model_dir: Path, replace_unreadable: bool) -> Optional[InputsRecord]:
+    """The sidecar a write merges over: None when absent, and with
+    ``replace_unreadable`` when outdated or damaged (the write then replaces it)."""
+    if not replace_unreadable:
+        return try_load_inputs(model_dir)
+    record, _why = load_inputs_for_detection(model_dir)
+    return record
+
+
 def save_inputs(
     model_dir,
     *,
@@ -570,6 +612,7 @@ def save_inputs(
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
     board_params: Any = _UNSET,
+    replace_unreadable: bool = False,
 ) -> Path:
     """Write the sidecar, MERGING with any existing file.
 
@@ -581,13 +624,16 @@ def save_inputs(
     The values passed here must not be derived from an earlier read of the same sidecar —
     that read-then-write would lose a concurrent update. Use ``update_inputs`` for that.
 
-    Raises ``InputsCorrupt`` (and writes nothing) when the existing file is unreadable.
+    Raises ``OutdatedRecordError`` or ``InputsCorrupt`` (and writes nothing) when the
+    existing file was made by an older PIVTOOLs or is unreadable. ``replace_unreadable``
+    is for a fresh detection only: such a file is then replaced by one holding only the
+    fields given here.
     """
     model_dir = Path(model_dir)
     with _write_lock:
         path, _ = _write_merged(
             model_dir,
-            try_load_inputs(model_dir),
+            _previous(model_dir, replace_unreadable),
             path_type=path_type,
             board_type=board_type,
             coords=coords,
@@ -601,11 +647,15 @@ def save_inputs(
     return path
 
 
-def update_inputs(model_dir, mutate: InputsMutator) -> Optional[InputsRecord]:
+def update_inputs(
+    model_dir, mutate: InputsMutator, *, replace_unreadable: bool = False
+) -> Optional[InputsRecord]:
     """Load the sidecar, apply ``mutate``, and write the result — all under one lock.
 
-    ``mutate(prev)`` receives the current ``InputsRecord`` (None when absent; an unreadable
-    file raises ``InputsCorrupt`` before ``mutate`` runs)
+    ``mutate(prev)`` receives the current ``InputsRecord`` (None when absent; a file made
+    by an older PIVTOOLs or unreadable raises before ``mutate`` runs, or, with
+    ``replace_unreadable`` for a fresh detection only, is handed over as None and
+    replaced)
     and returns the ``save_inputs`` keyword fields to write (``path_type`` and
     ``board_type`` required; omitted fields are preserved, exactly as in ``save_inputs``),
     or None to leave the file untouched. Because the read, the decision and the write sit
@@ -616,7 +666,7 @@ def update_inputs(model_dir, mutate: InputsMutator) -> Optional[InputsRecord]:
     """
     model_dir = Path(model_dir)
     with _write_lock:
-        prev = try_load_inputs(model_dir)
+        prev = _previous(model_dir, replace_unreadable)
         fields = mutate(prev)
         if fields is None:
             return None

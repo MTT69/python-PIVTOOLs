@@ -251,6 +251,149 @@ def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
     assert (s["lattice"], s["level"]) == ("A", 0)
 
 
+class _SolveSeen(Exception):
+    """Raised by the stub mono solve once it has recorded the detections handed to it."""
+
+
+def _spy_solve(monkeypatch) -> list:
+    """Record the detections each mono generate hands its solve, then stop it."""
+    seen: list = []
+
+    class _Spy:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_mono(self, images, **kwargs):
+            seen.append([d.status for d in kwargs["detections"]])
+            raise _SolveSeen("stopped after the detections")
+
+    monkeypatch.setattr(V, "Calibrator", _Spy)
+    return seen
+
+
+def test_clearing_a_views_clicks_replaces_its_stored_detection_with_one_without_clicks(
+    env, renders, monkeypatch
+):
+    """After Detect Dots stored each view labelled from its clicks, clearing one view's
+    clicks leaves that view needing clicks again, in the sidecar and in what a generate
+    reusing the stored detections solves from."""
+    client, mdir = env
+    _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
+    _detect_views(client)
+    assert [d.status for d in INP.load_inputs(mdir).detections[1]] == ["ok"] * N_VIEWS
+
+    cleared = _save(client, {"1": {"3": None}})
+    assert cleared.get_json()["views"]["1"]["3"]["status"] == "cleared"
+    stored = INP.load_inputs(mdir)
+    assert [d.status for d in stored.detections[1]] == ["ok", "ok", "needs_clicks"]
+    assert set(stored.clicks[1]) == {1, 2}
+
+    seen = _spy_solve(monkeypatch)
+    out = _generate(client)
+    assert "stopped after the detections" in out["error"], out
+    assert seen == [["ok", "ok", "needs_clicks"]]
+
+
+def test_clearing_a_view_whose_image_cannot_be_read_is_refused_and_keeps_its_clicks(
+    env, renders, monkeypatch
+):
+    client, mdir = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    _detect_views(client)
+
+    def _unreadable(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise FileNotFoundError(f"cal_{frame:03d}.tif")
+
+    monkeypatch.setattr(V, "_load_one", _unreadable)
+    view = _save(client, {"1": {"1": None}}).get_json()["views"]["1"]["1"]
+    assert view["status"] == "refused"
+    assert view["reason"] == "the image could not be read: cal_001.tif"
+    assert set(INP.load_inputs(mdir).clicks[1]) == {1}
+
+
+def _outdate(mdir) -> bytes:
+    """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1); its bytes."""
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(mdir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = 1
+    savemat(str(path), mat, oned_as="row")
+    return path.read_bytes()
+
+
+def _clicks_not_used(mdir) -> str:
+    return INP.STORED_CLICKS_NOT_USED.format(
+        why=f"{INP.inputs_path(mdir)} was made by an older PIVTOOLs"
+    )
+
+
+def _generate(client):
+    body = {
+        "source_path_idx": 0,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+        "camera": 1,
+        "datum_frame": 1,
+        "dt": 1.0,
+        "no_figures": True,
+    }
+    return client.post("/calibration/generate_model", json=body).get_json()
+
+
+def test_an_outdated_sidecar_does_not_block_the_datum_or_frame_detect(env, renders):
+    """Without stored clicks they detect, say why the clicks were not used, and leave the
+    file for a detection of every view to replace."""
+    client, mdir = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    old = _outdate(mdir)
+    datum = _detect_datum(client)
+    assert datum["status"] == "needs_clicks", datum
+    assert datum["clicks_ignored"] == _clicks_not_used(mdir)
+    body = {"source_path_idx": 0, "camera": 1, "frame": 2, "image_format": FMT}
+    frame = client.post("/calibration/detect_frame", json=body).get_json()
+    assert frame["status"] == "needs_clicks", frame
+    assert frame["clicks_ignored"] == _clicks_not_used(mdir)
+    assert INP.inputs_path(mdir).read_bytes() == old
+
+
+def test_a_current_sidecar_reports_no_ignored_clicks(env, renders):
+    client, _ = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    datum = _detect_datum(client)
+    assert datum["status"] == "ok" and datum["clicks_ignored"] is None
+
+
+def test_a_generate_on_an_outdated_sidecar_is_refused_saying_detect_again(env, renders):
+    client, mdir = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    _outdate(mdir)
+    r = _generate(client)
+    assert r["success"] is False
+    assert r["error"] == INP.OUTDATED_INPUTS.format(path=INP.inputs_path(mdir))
+
+
+def test_an_outdated_sidecar_is_replaced_by_detect_and_the_source_calibrates_again(
+    env, renders
+):
+    """The whole recovery: old file, Detect Dots replaces it (its clicks unused), the views
+    are clicked again, and generate solves."""
+    client, mdir = env
+    _save(client, {"1": {"1": _world_clicks(renders[0])}})
+    _outdate(mdir)
+
+    detected = _detect_views(client)
+    assert detected["persisted"] is True, detected
+    assert detected["clicks_ignored"] == _clicks_not_used(mdir)
+    side = INP.load_inputs(mdir)
+    assert side.clicks == {} and len(side.detections[1]) == N_VIEWS
+
+    _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
+    solved = _generate(client)
+    assert solved["success"], solved
+    assert [v["status"] for v in solved["views_by_camera"]["1"]] == ["ok"] * N_VIEWS
+
+
 class _CliConfig:
     """The Config surface the calibration CLI's detect commands read."""
 
@@ -350,3 +493,103 @@ def test_the_cli_detect_labels_each_clicked_view_from_its_stored_record(
     with pytest.raises(_Solved) as solved:
         command(args)
     assert [[d.status for d in dets] for dets in solved.value.args[0]] == want
+
+
+class _SolvedMono:
+    """A mono solve that hands back a record the CLI can save and report."""
+
+    def __init__(self, **kwargs):
+        pass
+
+    def run_mono(self, images, **kwargs):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        model = SimpleNamespace(image_size=SIZE, rms=0.1, K=np.eye(3))
+        return SimpleNamespace(board_meta={}, camera_model=model)
+
+
+class _SolvedStereo:
+    def __init__(self, **kwargs):
+        pass
+
+    def run_stereo(self, imgs1, imgs2, **kwargs):
+        from types import SimpleNamespace
+
+        import numpy as np
+
+        model = SimpleNamespace(image_size=SIZE, rms=0.1)
+        return SimpleNamespace(
+            board_meta={},
+            model1=model,
+            model2=model,
+            R_stereo=np.eye(3),
+            T_stereo=np.zeros(3),
+        )
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_the_cli_detect_force_replaces_an_outdated_sidecar(
+    tmp_path, monkeypatch, renders, capsys, stereo
+):
+    """``--force`` is a fresh detection: it detects without the old file's clicks, says
+    why, and writes a new file. Without it the run is refused, saying to detect again."""
+    from types import SimpleNamespace
+
+    import pivtools_cli.calibration_cli as cli
+
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {
+                "image_format": FMT,
+                "image_type": "standard",
+                "n_views": N_VIEWS,
+            },
+            "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
+            "board": dot_board(pitch_mm=PITCH_MM, dot_diameter_mm=4.0),
+            "methods": {"planar": {"model_type": "pinhole"}},
+        },
+    )
+    if stereo:
+        mdir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "dotboard")
+        monkeypatch.setattr(cli, "StereoCalibrator", _SolvedStereo)
+        monkeypatch.setattr(rec, "save_stereo", lambda record, d: d / "stereo.mat")
+        command, cameras = cli.detect_stereo_command, [1, 2]
+    else:
+        mdir = rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+        monkeypatch.setattr(cli, "Calibrator", _SolvedMono)
+        monkeypatch.setattr(rec, "save_mono", lambda record, d: d / "mono.mat")
+        command, cameras = cli.detect_mono_command, [1]
+    INP.save_inputs(
+        mdir, path_type="mono", board_type="dotboard", det_key="old", origin_mm=[1, 2]
+    )
+    _outdate(mdir)
+    monkeypatch.setattr(cli, "get_config", lambda: _CliConfig(tmp_path))
+    monkeypatch.setattr(cli, "_load_views", lambda *a, **k: [r.image for r in renders])
+
+    def _args(force):
+        return SimpleNamespace(
+            source=None,
+            camera=1,
+            camera_pair=None,
+            image_format=None,
+            n_views=None,
+            distortion=None,
+            model_type=None,
+            no_figures=True,
+            force=force,
+            dt=None,
+        )
+
+    with pytest.raises(SystemExit) as refused:
+        command(_args(False))
+    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(mdir))
+    assert str(refused.value).endswith(f"{sentence} (--force detects them again)")
+
+    command(_args(True))
+    assert _clicks_not_used(mdir) in capsys.readouterr().out
+    side = INP.load_inputs(mdir)
+    assert side.origin_mm is None and side.clicks == {} and side.det_key != "old"
+    assert sorted(side.detections) == cameras

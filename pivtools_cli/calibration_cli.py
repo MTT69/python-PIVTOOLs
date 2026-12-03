@@ -85,8 +85,12 @@ from pivtools_gui.calibration.global_grid import (
     GlobalGridSpec,
 )
 from pivtools_gui.calibration.inputs_store import (
+    STORED_CLICKS_NOT_USED,
+    InputsCorrupt,
+    InputsRecord,
     joint_det_key,
     joint_origin_mm,
+    load_inputs_for_detection,
     save_inputs,
     try_load_inputs,
 )
@@ -664,6 +668,30 @@ def _cli_fit_knobs(args, settings: Dict[str, Any], n_views: int) -> Dict[str, An
     return knobs
 
 
+def _detect_inputs(
+    model_dir: Path, force: bool, command: str
+) -> Optional[InputsRecord]:
+    """The sidecar a detect command reads its stored clicks and world frame from.
+
+    With ``force`` (a fresh detection) a sidecar made by an older PIVTOOLs or damaged is
+    read as absent, the console says its clicks were not used, and the command's write
+    replaces it. Without ``force`` such a sidecar refuses the run, its sentence followed
+    by the flag that detects again.
+    """
+    if force:
+        stored, why = load_inputs_for_detection(model_dir)
+        if why is not None:
+            print(
+                f"[calibration] {STORED_CLICKS_NOT_USED.format(why=why)}; this "
+                "detection replaces it"
+            )
+        return stored
+    try:
+        return try_load_inputs(model_dir)
+    except (rec.OutdatedRecordError, InputsCorrupt) as exc:
+        raise SystemExit(f"{command}: {exc} (--force detects them again)") from exc
+
+
 def detect_mono_command(args):
     config = get_config()
     cfg = _cfg2(config)
@@ -713,8 +741,9 @@ def detect_mono_command(args):
         zero_based=_zero_based(scfg),
     )
     # The click records the GUI stored label the views that need clicks, --force or not.
-    stored = try_load_inputs(model_dir)
-    side = None if getattr(args, "force", False) else stored
+    force = bool(getattr(args, "force", False))
+    stored = _detect_inputs(model_dir, force, "detect-charuco")
+    side = None if force else stored
     cached = (side.detections or {}).get(camera) if side else None
     cache_hit = side is not None and side.det_key == det_key and bool(cached)
     dets = (
@@ -764,6 +793,7 @@ def detect_mono_command(args):
         image_size_by_cam={camera: (int(isz[0]), int(isz[1]))},
         det_key=det_key,
         board_params=rec.geometry_meta(board, params),
+        replace_unreadable=force,
     )
     figmsg = f" figures->{fig_dir}" if fig_dir else ""
     print(
@@ -836,8 +866,9 @@ def detect_stereo_command(args):
         params,
         zero_based=_zero_based(scfg),
     )
-    stored = try_load_inputs(model_dir)
-    side = None if getattr(args, "force", False) else stored
+    force = bool(getattr(args, "force", False))
+    stored = _detect_inputs(model_dir, force, "detect-stereo")
+    side = None if force else stored
     cache_hit = (
         side is not None
         and side.det_key == det_key
@@ -904,6 +935,7 @@ def detect_stereo_command(args):
         },
         det_key=det_key,
         board_params=rec.geometry_meta(board, params),
+        replace_unreadable=force,
     )
     ang = np.degrees(np.arccos(np.clip((np.trace(record.R_stereo) - 1) / 2, -1, 1)))
     print(
@@ -1774,7 +1806,8 @@ def _add_common(p):
         "--force",
         action="store_true",
         help="re-detect even when the stored detections (inputs.mat) match this run "
-        "(the model itself is always re-solved)",
+        "(the model itself is always re-solved); an inputs.mat made by an older "
+        "PIVTOOLs or damaged is replaced, its clicks unused",
     )
 
 

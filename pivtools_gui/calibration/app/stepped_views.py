@@ -42,7 +42,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -61,12 +61,16 @@ from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.inputs_store import (
+    STORED_CLICKS_NOT_USED,
+    InputsCorrupt,
     InputsRecord,
     joint_det_key,
+    load_inputs_for_detection,
     save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
 )
+from pivtools_gui.calibration.record import OutdatedRecordError
 from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
@@ -447,7 +451,8 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
 
     The write merges inside ``update_inputs``' lock, so the saved click records (their own
     field, which this write does not name) are kept, a click commit landing at the same
-    moment included. Returns the new ``detection_stamp``.
+    moment included. A sidecar made by an older PIVTOOLs or damaged is replaced (this is a
+    fresh detection). Returns the new ``detection_stamp``.
     """
     cameras = entry["cameras"]
     model_dir = _sidecar_model_dir(source, cameras)
@@ -476,7 +481,7 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
             "coords": coords,
         }
 
-    written = update_inputs(model_dir, _mutate)
+    written = update_inputs(model_dir, _mutate, replace_unreadable=True)
     return written.detection_stamp
 
 
@@ -542,8 +547,9 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     Returns ``(entry, model_dir, side, None)`` or ``(None, None, None, error)``.
     Images are left ``None`` (the sidecar stores no pixels); call ``_reread_images``
     when figures are needed. Saved detections the current board drawing or 0/1 frame
-    numbering did not make (their det_key differs) are refused with
-    :data:`_STALE_STATUS` and the reason, so no route fits or shows them.
+    numbering did not make (their det_key differs), and a sidecar made by an older
+    PIVTOOLs or damaged, are refused with :data:`_STALE_STATUS` and the reason (for the
+    sidecar, detect again), so no route fits or shows them.
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
@@ -555,7 +561,10 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
             (jsonify({"error": f"calibration source not configured ({exc})"}), 400),
         )
     model_dir = _sidecar_model_dir(source, cameras)
-    side = try_load_inputs(model_dir)
+    try:
+        side = try_load_inputs(model_dir)
+    except (OutdatedRecordError, InputsCorrupt) as exc:
+        return None, None, None, (jsonify({"error": str(exc)}), _STALE_STATUS)
     if side is None or not side.detections:
         return (
             None,
@@ -823,9 +832,14 @@ def detect_sequence():
             )
             detector = c2._build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
-            # Each pose that needs clicks is labelled from its saved click record.
-            saved = try_load_inputs(_sidecar_model_dir(src, cameras))
+            # Each pose that needs clicks is labelled from its saved click record. A
+            # sidecar made by an older PIVTOOLs or damaged is detected past without them
+            # (clicks_ignored says why) and replaced by this detection's write.
+            saved, why = load_inputs_for_detection(_sidecar_model_dir(src, cameras))
             saved_clicks = saved.clicks if saved else {}
+            clicks_ignored = (
+                None if why is None else STORED_CLICKS_NOT_USED.format(why=why)
+            )
             detections: Dict[int, List[DetectionResult]] = {c: [] for c in cameras}
             images: Dict[int, List[Optional[np.ndarray]]] = {c: [] for c in cameras}
             image_size: Dict[int, Tuple[int, int]] = {}
@@ -901,8 +915,8 @@ def detect_sequence():
             # read-only source (OSError) completes with persisted=False and the reason shown
             # in the tab, since the in-memory cache still serves this session. With no
             # sidecar there is no detection_stamp (null), so inputs/save cannot persist
-            # clicks for this sequence. Anything else (a corrupt inputs.mat raising
-            # InputsCorrupt, an unresolvable source) fails the job with its message.
+            # clicks for this sequence. Anything else (an inputs.mat of a newer
+            # PIVTOOLs, an unresolvable source) fails the job with its message.
             #
             # On a read-only source the response keeps the stamp of the detections already
             # on disk when they were made with the same inputs (det_key): clicks echoing it
@@ -917,7 +931,7 @@ def detect_sequence():
                 logger.warning("stepped detect: sidecar not written: %s", exc)
                 persist_skipped = f"detections were not saved (read-only source): {exc}"
                 cache_entry["detection_stamp"] = None
-                prev = try_load_inputs(_sidecar_model_dir(src, cameras))
+                prev, _why = load_inputs_for_detection(_sidecar_model_dir(src, cameras))
                 if prev is not None and prev.det_key == _entry_det_key(
                     src, cache_entry
                 ):
@@ -939,6 +953,7 @@ def detect_sequence():
                 detection_stamp=detection_stamp,
                 persisted=persist_skipped is None,
                 persist_skipped=persist_skipped,
+                clicks_ignored=clicks_ignored,
             )
         except Exception as exc:
             logger.exception("stepped detect_sequence job %s failed", job_id)
@@ -1071,10 +1086,15 @@ def stepped_inputs_save():
     A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
     its labels, and its clicks are taken only on camera 1's datum, as the world frame
     (``click_records.view_record``). A stored pose has its record (each click with the
-    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it.
-    Answers ``{saved, views, origin_mm}``, each view's ``status``, ``reason``, ``record``
-    (null unless stored) and ``n_dots``; a pose the clicks cannot label is answered with
-    its reason and nothing is stored for it. A typed origin_mm beside camera 1's saved
+    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it. A
+    cleared pose is detected again without clicks, and that detection replaces its stored
+    one (a Detect after a click save stores the pose labelled from its clicks), in the
+    sidecar and in every live sequence of the same set; that write is a new detection
+    set, whose stamp the answer carries.
+    Answers ``{saved, views, origin_mm, detection_stamp}``, each view's ``status``,
+    ``reason``, ``record`` (null unless stored) and ``n_dots``; a pose the clicks cannot
+    label, or a cleared pose whose image cannot be read, is answered with its reason and
+    nothing is stored or cleared for it. A typed origin_mm beside camera 1's saved
     datum clicks is refused (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is
     saved.
 
@@ -1114,7 +1134,9 @@ def stepped_inputs_save():
         typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
-        board = c2._board_params(_settings(data), "stepped").board
+        params = c2._board_params(_settings(data), "stepped")
+        board = params.board
+        detector = c2._build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,
@@ -1127,13 +1149,11 @@ def stepped_inputs_save():
 
     views: Dict[str, Dict[str, dict]] = {}
     labelled: Dict[int, Dict[int, Optional[dict]]] = {}
+    # A cleared pose's detection without clicks, which replaces its stored one.
+    redetected: Dict[int, Dict[int, DetectionResult]] = {}
     for camera, by_frame in requests.items():
         for frame, req in by_frame.items():
             out = views.setdefault(str(camera), {})
-            if req is None:
-                labelled.setdefault(camera, {})[frame] = None
-                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
-                continue
 
             def _image(camera=camera, frame=frame) -> np.ndarray:
                 try:
@@ -1149,6 +1169,15 @@ def stepped_inputs_save():
                         f"the image could not be read: {exc}"
                     ) from exc
 
+            if req is None:
+                try:
+                    redetected.setdefault(camera, {})[frame] = detector.detect(_image())
+                except CR.ClicksRefused as exc:
+                    out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
+                    continue
+                labelled.setdefault(camera, {})[frame] = None
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
             frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
             try:
@@ -1180,12 +1209,17 @@ def stepped_inputs_save():
             prev.origin_mm,
             clicks.get(cameras[0], {}).get(int(seq["datum_frame_idx"])),
         )
-        return {
+        fields: Dict[str, Any] = {
             "path_type": "stepped",
             "board_type": "stepped",
             "clicks": {c: v for c, v in clicks.items() if v},
             "origin_mm": origin_mm,
         }
+        if redetected:
+            fields["detections"] = _with_poses(
+                prev.detections, seq["frame_indices"], redetected
+            )
+        return fields
 
     try:
         written = update_inputs(model_dir, _mutate)
@@ -1204,7 +1238,49 @@ def stepped_inputs_save():
         )
     if written is None:
         return jsonify({**outcome, "views": views})
-    return jsonify({"saved": True, "views": views, "origin_mm": written.origin_mm})
+    if redetected:
+        _replace_live_poses(request_stamp, written.detection_stamp, redetected)
+    return jsonify(
+        {
+            "saved": True,
+            "views": views,
+            "origin_mm": written.origin_mm,
+            "detection_stamp": written.detection_stamp,
+        }
+    )
+
+
+def _with_poses(
+    detections: Dict[int, List[DetectionResult]],
+    frames: Sequence[int],
+    poses: Dict[int, Dict[int, DetectionResult]],
+) -> Dict[int, List[DetectionResult]]:
+    """``detections`` (per camera, in ``frames`` order) with each pose in ``poses``
+    (camera -> frame -> detection) replaced."""
+    out = {int(c): list(dets) for c, dets in detections.items()}
+    for camera, by_frame in poses.items():
+        for frame, det in by_frame.items():
+            out[camera][list(frames).index(frame)] = det
+    return out
+
+
+def _replace_live_poses(
+    old_stamp: str, new_stamp: str, poses: Dict[int, Dict[int, DetectionResult]]
+) -> None:
+    """Carry a saved pose replacement into every live sequence of the replaced set.
+
+    A live sequence holding ``old_stamp`` is the set just rewritten, so it takes the
+    replaced poses and ``new_stamp`` and stays the saved set (generate and inputs/save
+    check it). A sequence of any other set is left as it is.
+    """
+    with _sequence_lock:
+        for entry in _sequence_cache.values():
+            if entry.get("detection_stamp") != old_stamp:
+                continue
+            entry["detections"] = _with_poses(
+                entry["detections"], entry["frame_indices"], poses
+            )
+            entry["detection_stamp"] = new_stamp
 
 
 @calibration_stepped_bp.route("/calibration/stepped/restore_sequence", methods=["GET"])
@@ -1612,7 +1688,6 @@ def generate_model():
         else ANCHOR_FIDUCIALS
         for c in use_cams
     }
-    persist_skipped: Optional[str] = None
 
     # Figures need pixels. Both the sidecar restore AND restore_sequence cache image-free
     # entries (images=[None]*N); only a freshly-detected sequence carries them. Gate the
@@ -1708,12 +1783,7 @@ def generate_model():
                         done[key] = _require_meta(
                             record.board_meta, key, "stepped solve"
                         )
-                job_manager.complete_job(
-                    job_id,
-                    **done,
-                    persisted=persist_skipped is None,
-                    persist_skipped=persist_skipped,
-                )
+                job_manager.complete_job(job_id, **done)
             else:
                 camera = use_cams[0]
                 record = calibrate_stepped_mono(
@@ -1760,12 +1830,7 @@ def generate_model():
                             record.board_meta, "gate_limit_px", "stepped solve"
                         ),
                     )
-                job_manager.complete_job(
-                    job_id,
-                    **done,
-                    persisted=persist_skipped is None,
-                    persist_skipped=persist_skipped,
-                )
+                job_manager.complete_job(job_id, **done)
         except Exception as exc:
             logger.exception("stepped generate_model job %s failed", job_id)
             job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")

@@ -49,6 +49,7 @@ from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test 
     _frame_image,
     _mono_key,
     _post_views,
+    _RefusesFrameTwo,
     _tilt,
     env,  # noqa: F401  (pytest fixture)
 )
@@ -535,6 +536,35 @@ def test_two_cameras_keep_separate_datum_detections(env):
     r = _snap(client, camera=1, click_x=px[0], click_y=px[1])
 
     assert r.status_code == 200 and r.get_json()["snapped_x"] == pytest.approx(px[0])
+
+
+@pytest.mark.parametrize("failure", ["refused", "unreadable"])
+def test_a_datum_detect_that_fails_drops_the_cameras_earlier_datum(
+    env, monkeypatch, failure
+):
+    """Snap must never use a datum detected before a later detect of the same datum
+    failed: the image may have changed in between."""
+    client, _base, _params = env
+    datum = _detect_datum(client)
+    px = datum["image_points"][0]
+    assert _snap(client, camera=1, click_x=px[0], click_y=px[1]).status_code == 200
+
+    def _load(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if failure == "unreadable":
+            raise FileNotFoundError("calibration image not found: cal_001.tif")
+        return _frame_image(2, cam)  # a view the refusing detector finds no board in
+
+    monkeypatch.setattr(V, "_load_one", _load)
+    board = V._resolve_board(None)
+    monkeypatch.setattr(
+        V, "_resolve_board", lambda get: (*board[:3], _RefusesFrameTwo())
+    )
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    failed = client.post("/calibration/detect_datum", json=body).get_json()
+    assert failed["success"] is False, failed
+
+    r = _snap(client, camera=1, click_x=px[0], click_y=px[1])
+    assert r.status_code == 400 and "detect the datum first" in r.get_json()["error"]
 
 
 # ---------------------------------------------------------------------------
@@ -1142,6 +1172,59 @@ def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatc
 
     assert status["status"] == "failed" and "stop after the origin" in status["error"]
     assert seen == [("overlay", tuple(TYPED_ORIGIN)), ("solve", tuple(TYPED_ORIGIN))]
+
+
+def _outdate(model_dir) -> None:
+    """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1)."""
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = 1
+    savemat(str(path), mat, oned_as="row")
+
+
+def test_an_outdated_joint_sidecar_is_refused_until_a_detect_replaces_it(
+    tmp_path, monkeypatch
+):
+    """The whole joint recovery: an old file refuses the overlay and the solve, saying
+    to detect again; the Detect (a refreshed resolve) replaces it without its inputs,
+    and the solve runs."""
+    client, body = _joint_route(tmp_path, monkeypatch)
+    assert _joint_save(client, origin_mm=TYPED_ORIGIN)["success"]
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    _outdate(joint_dir)
+    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(joint_dir))
+
+    overlay = client.post("/calibration/joint/resolve_grid", json=body).get_json()
+    assert overlay == {"success": False, "error": sentence}
+    assert client.post("/calibration/joint/generate", json=body).get_json() == {
+        "success": False,
+        "error": sentence,
+    }
+
+    detected = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert detected["success"], detected
+    assert detected["clicks_ignored"] == INP.STORED_CLICKS_NOT_USED.format(
+        why=f"{INP.inputs_path(joint_dir)} was made by an older PIVTOOLs"
+    )
+    side = INP.load_inputs(joint_dir)
+    assert side.origin_mm is None and side.coords is None and side.detections
+
+    job = client.post("/calibration/joint/generate", json=body).get_json()
+    assert _wait_joint(client, job["job_id"])["status"] == "completed"
+
+
+def test_a_joint_detect_on_a_current_sidecar_reports_no_ignored_clicks(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert out["success"] and out["clicks_ignored"] is None, out
 
 
 # ---------------------------------------------------------------------------
