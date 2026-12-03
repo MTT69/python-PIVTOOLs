@@ -17,6 +17,7 @@ import pytest
 from flask import Flask
 
 import pivtools_cli.calibration_cli as c2
+import pivtools_core.calibration_settings as cs
 import pivtools_gui.calibration.app.views as V
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -238,6 +239,53 @@ def test_cli_refuses_a_mirrored_direction_pair(tmp_path, monkeypatch):
     with pytest.raises(ValueError, match="mirrored"):
         c2.scale_factor_command(_cli_args(tmp_path, no_image=True, y_dir="down"))
     assert not rec.mono_model_dir_for_source(tmp_path, 1, "scale_factor").exists()
+
+
+def _stored_axes(source, x_dir, y_dir):
+    """A source whose settings file stores the scale-factor axes ``x_dir``/``y_dir``."""
+    cs.save_settings(
+        source,
+        {
+            "image": {"image_format": "calib%05d.tif", "image_type": "standard"},
+            "methods": {"scale_factor": {"x_dir": x_dir, "y_dir": y_dir}},
+        },
+    )
+
+
+def test_cli_axes_default_to_the_sources_stored_pair(tmp_path, monkeypatch):
+    """Without --x-dir/--y-dir the CLI builds the frame the GUI would for this source:
+    the pair stored in its settings file, not the template's."""
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", _never_read_image)
+    _stored_axes(tmp_path, "left", "down")
+
+    path = c2.scale_factor_command(
+        _cli_args(tmp_path, no_image=True, x_dir=None, y_dir=None)
+    )
+
+    sf = rec.load_mono(path, "scale_factor").camera_model
+    assert (sf.x_dir, sf.y_dir) == ("left", "down")
+
+
+def test_cli_axis_flags_override_the_stored_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", _never_read_image)
+    _stored_axes(tmp_path, "left", "down")
+
+    path = c2.scale_factor_command(
+        _cli_args(tmp_path, no_image=True, x_dir="up", y_dir="left")
+    )
+
+    sf = rec.load_mono(path, "scale_factor").camera_model
+    assert (sf.x_dir, sf.y_dir) == ("up", "left")
+
+
+def test_cli_axis_flags_have_no_parser_default():
+    """The parser leaves the axes unset, so the run reads them from the source."""
+    parser = argparse.ArgumentParser()
+    c2.register_calibration_subparsers(parser.add_subparsers(dest="cmd"))
+    args = parser.parse_args(["scale-factor", "--px-per-mm", "4", "--origin", "1", "2"])
+    assert (args.x_dir, args.y_dir) == (None, None)
 
 
 def test_generate_route_refuses_a_mirrored_direction_pair(env):
