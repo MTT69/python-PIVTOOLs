@@ -1450,7 +1450,9 @@ def validate():
     (``ValueError``) and one the disk will not give up (``OSError``) are answered 200
     with the reason in an empty diagnosis. A source or settings value the app answers
     itself (``APP_ANSWERED_SETTINGS_ERRORS``) keeps that answer; anything else is a
-    fault, answered by the app's 500.
+    fault, answered by the app's 500. A request field of the wrong type (the source
+    index, a view count that is not a whole number from 1, an image format or type
+    that is not text) is refused by name before any image is read, answered 400.
     """
     data = request.get_json() or {}
     try:
@@ -1458,14 +1460,20 @@ def validate():
     except CameraRefused as exc:
         return jsonify(_no_diagnosis(str(exc))), 400
     source_idx = _source_idx(data.get)
+    image_format = _request_text(data.get, "image_format")
+    image_type = _request_text(data.get, "image_type")
+    raw_total = data.get("frame_total")
+    frame_total = (
+        None if raw_total in (None, "") else _whole_number(raw_total, "frame_total", 1)
+    )
     try:
         result = validate_calibration_images(
             camera,
             get_config(),
             source_idx,
-            image_format=data.get("image_format"),
-            num_images=data.get("frame_total"),
-            image_type=data.get("image_type"),
+            image_format=image_format,
+            num_images=frame_total,
+            image_type=image_type,
         )
     except FileNotFoundError as exc:
         # The only FileNotFoundError reaching here is the missing settings
