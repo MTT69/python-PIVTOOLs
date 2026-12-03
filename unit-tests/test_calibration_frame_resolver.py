@@ -513,7 +513,7 @@ def test_a_frame_without_arrows_round_trips_through_a_record(tmp_path):
     det = _charuco_view(30.0, keep=lambda c, r: (c, r) in {(0, 0), (1, 0), (0, 1)})
     frame = resolve_frame(det, CHARUCO)
     record = build_scale_factor_record(
-        camera=1, origin_px=(1.0, 2.0), px_per_mm=4.0, dt=1.0
+        camera=1, origin_px=(1.0, 2.0), px_per_mm=4.0, dt=1.0, x_dir="right", y_dir="up"
     )
     record.world_frame = frame
     loaded = REC.load_mono(REC.save_mono(record, tmp_path)).world_frame

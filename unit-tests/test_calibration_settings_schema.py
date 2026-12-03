@@ -929,7 +929,12 @@ def test_a_seed_from_a_stepped_mono_record_saves(tmp_path):
 
     src = _source(tmp_path)
     record = build_scale_factor_record(
-        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {"geometry": dict(_STEPPED_GEOMETRY)}
     REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "stepped"))
@@ -963,7 +968,12 @@ def test_a_custom_stepped_board_is_seeded_back_from_its_newest_record(tmp_path):
     }
     src = _source(tmp_path)
     record = build_scale_factor_record(
-        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {
         "geometry": REC.geometry_meta(

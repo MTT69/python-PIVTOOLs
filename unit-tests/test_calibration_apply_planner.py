@@ -45,6 +45,8 @@ def _make_source(tmp_path, cams=(1, 2)):
             origin_px=(0.0, 0.0),
             px_per_mm=10.0,
             dt=1.0,
+            x_dir="right",
+            y_dir="up",
         )
         REC.save_mono(recd, REC.mono_model_dir_for_source(source, cam, "scale_factor"))
     return source

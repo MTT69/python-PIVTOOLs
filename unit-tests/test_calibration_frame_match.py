@@ -121,7 +121,12 @@ def _calibration(tmp_path: Path, notes=None, n_images: int = 2) -> Path:
                 (folder / f"{n:05d}.tif.json").write_text(text, encoding="utf-8")
         REC.save_mono(
             build_scale_factor_record(
-                camera=cam, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+                camera=cam,
+                origin_px=(0.0, 0.0),
+                px_per_mm=10.0,
+                dt=1.0,
+                x_dir="right",
+                y_dir="up",
             ),
             REC.mono_model_dir_for_source(source, cam, BOARD),
         )
@@ -437,7 +442,12 @@ def _image_less_calibration(tmp_path: Path) -> Path:
     for cam in (1, 2):
         REC.save_mono(
             build_scale_factor_record(
-                camera=cam, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+                camera=cam,
+                origin_px=(0.0, 0.0),
+                px_per_mm=10.0,
+                dt=1.0,
+                x_dir="right",
+                y_dir="up",
             ),
             REC.mono_model_dir_for_source(source, cam, BOARD),
         )
@@ -570,7 +580,12 @@ def _davis_plan(tmp_path: Path, cal_geometry, piv_geometry):
     )
     REC.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=10.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         REC.mono_model_dir_for_source(cal_set, 1, BOARD),
     )
@@ -616,7 +631,12 @@ def _labelled_calibration(tmp_path: Path, keys) -> Path:
     for cam in range(1, len(keys) + 1):
         REC.save_mono(
             build_scale_factor_record(
-                camera=cam, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+                camera=cam,
+                origin_px=(0.0, 0.0),
+                px_per_mm=10.0,
+                dt=1.0,
+                x_dir="right",
+                y_dir="up",
             ),
             REC.mono_model_dir_for_source(cal_set, cam, BOARD),
         )
@@ -787,7 +807,12 @@ def _plain_one_camera_calibration(tmp_path: Path) -> Path:
     )
     REC.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=10.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         REC.mono_model_dir_for_source(source, 1, BOARD),
     )
@@ -809,7 +834,12 @@ def test_davis_against_plain_applies_with_a_warning_both_ways(tmp_path):
     )
     REC.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=10.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         REC.mono_model_dir_for_source(cal_set, 1, BOARD),
     )

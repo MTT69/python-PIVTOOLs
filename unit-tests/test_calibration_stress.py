@@ -253,10 +253,10 @@ def test_resolve_dt_precedence_and_no_silent_default():
     assert runio.resolve_dt(None, 0.5) == 0.5  # model-stamped next
     # Two cameras with different stamped dt each resolve to THEIR OWN value (not cam1's).
     rec_a = build_scale_factor_record(
-        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=0.5
+        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=0.5, x_dir="right", y_dir="up"
     ).board_meta["dt"]
     rec_b = build_scale_factor_record(
-        camera=2, origin_px=(0, 0), px_per_mm=10.0, dt=2.0
+        camera=2, origin_px=(0, 0), px_per_mm=10.0, dt=2.0, x_dir="right", y_dir="up"
     ).board_meta["dt"]
     assert runio.resolve_dt(None, rec_a) == 0.5
     assert runio.resolve_dt(None, rec_b) == 2.0

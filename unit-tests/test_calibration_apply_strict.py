@@ -49,7 +49,12 @@ PASSES = (None, (4, 5), (8, 10))
 
 def _sf_record(camera: int = 1) -> REC.MonoRecord:
     return build_scale_factor_record(
-        camera=camera, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=camera,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
 
 

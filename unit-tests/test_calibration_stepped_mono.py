@@ -16,9 +16,18 @@ import numpy as np
 import pytest
 import stepped_scenes as S
 from fixtures.frames import screen_axis_clicks
+from fixtures.impossible_solves import (
+    NEGATIVE_FX,
+    NON_FINITE_K2,
+    corrupt_pinhole_solves,
+)
 
 from pivtools_gui.calibration import click_records as CR
-from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
+from pivtools_gui.calibration.camera_model import (
+    CameraModel,
+    ImpossibleIntrinsicsError,
+    Polynomial3DModel,
+)
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
@@ -418,3 +427,17 @@ def _figure(v, record, path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
+
+
+# (views, the fitter's output solve): one view is solved once; three or more are seeded
+# by a coplanar solve and refined by a second, whose output is the fit's.
+@pytest.mark.parametrize("n_views, output_solve", [(1, 1), (3, 2)])
+@pytest.mark.parametrize("how", [NEGATIVE_FX, NON_FINITE_K2])
+def test_a_pinhole_solve_with_impossible_output_is_refused(
+    monkeypatch, n_views, output_solve, how
+):
+    """Both stepped fitters (one or two views, three or more) refuse a solve whose
+    intrinsics no camera can have, naming the camera."""
+    corrupt_pinhole_solves(monkeypatch, how, only_call=output_solve)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 1"):
+        _calibrate(_front()[:n_views])

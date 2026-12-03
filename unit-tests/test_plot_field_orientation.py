@@ -110,13 +110,87 @@ def test_the_cursor_reads_back_the_node_drawn_under_it(
         plt.close(fig)
 
 
+def _rotated_distorted_grid(x_falls: bool, y_falls: bool):
+    """A calibrated mono grid: the world frame turned 12 degrees in the image, with a
+    barrel term, so no single row or column spans the field and the corners do not
+    bound it."""
+    j, i = np.meshgrid(np.linspace(-1.0, 1.0, NX), np.linspace(-1.0, 1.0, NY))
+    r2 = i**2 + j**2
+    u, v = j * (1.0 - 0.08 * r2), i * (1.0 - 0.08 * r2)
+    t = np.deg2rad(12.0)
+    X = 30.0 * (np.cos(t) * u - np.sin(t) * v) * (-1.0 if x_falls else 1.0)
+    Y = 20.0 * (np.sin(t) * u + np.cos(t) * v) * (-1.0 if y_falls else 1.0)
+    return X, Y
+
+
 @pytest.mark.parametrize("x_falls", [True, False])
 @pytest.mark.parametrize("y_falls", [True, False])
-def test_without_a_window_the_index_cursor_runs_from_the_first_node(x_falls, y_falls):
-    """The index fallback (no coordinates file): the left edge is column 0's x and the top
-    edge is row 0's y."""
-    X, Y = _grid(x_falls, y_falls)
-    assert PV.index_cursor_coords(X, Y, 0.0, 0.0) == pytest.approx((X[0, 0], Y[0, 0]))
-    assert PV.index_cursor_coords(X, Y, 1.0, 1.0) == pytest.approx(
-        (X[-1, -1], Y[-1, -1])
-    )
+def test_a_rotated_distorted_grid_is_drawn_whole_and_in_array_order(x_falls, y_falls):
+    """The default limits span every node, each axis running the way the median step
+    along it runs, so the plot is neither clipped nor mirrored."""
+    X, Y = _rotated_distorted_grid(x_falls, y_falls)
+    fig, ax = _plot(X, Y)
+    try:
+        xl, yl = ax.get_xlim(), ax.get_ylim()
+        assert sorted(xl) == pytest.approx([X.min(), X.max()])
+        assert sorted(yl) == pytest.approx([Y.min(), Y.max()])
+        assert (xl[0] > xl[1]) == x_falls, "column 0 must be at the left"
+        assert (yl[0] < yl[1]) == y_falls, "row 0 must be at the top"
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("bad", [np.nan, np.inf])
+def test_a_non_finite_corner_still_renders_over_the_finite_extent(bad):
+    """A ray that misses the sheet leaves a non-finite node; it may sit at a corner.
+    The plot renders over the finite nodes and keeps the array order."""
+    X, Y = _rotated_distorted_grid(x_falls=True, y_falls=False)
+    X[0, 0] = Y[0, 0] = bad
+    X[-1, -1] = Y[-1, -1] = bad
+    fig, ax = _plot(X, Y)
+    try:
+        finite = np.isfinite(X)
+        xl, yl = ax.get_xlim(), ax.get_ylim()
+        assert sorted(xl) == pytest.approx([X[finite].min(), X[finite].max()])
+        assert sorted(yl) == pytest.approx([Y[finite].min(), Y[finite].max()])
+        assert xl[0] > xl[1] and yl[0] > yl[1]
+    finally:
+        plt.close(fig)
+
+
+@pytest.mark.parametrize("x_falls", [True, False])
+@pytest.mark.parametrize("y_falls", [True, False])
+@pytest.mark.parametrize("send_limits", [True, False])
+def test_the_cursor_round_trips_on_a_rotated_grid_with_a_missing_corner(
+    x_falls, y_falls, send_limits
+):
+    """Draw the rotated, distorted grid with a NaN corner, take the drawn position of a
+    node, and map the cursor fraction back: it lands on that node."""
+    X, Y = _rotated_distorted_grid(x_falls, y_falls)
+    X[0, 0] = Y[0, 0] = np.nan
+    X[0, -1] = Y[0, -1] = np.nan
+    fig, ax = _plot(X, Y)
+    try:
+        fig.canvas.draw()
+        box = ax.get_window_extent()
+        sent_xlim = (min(ax.get_xlim()), max(ax.get_xlim())) if send_limits else None
+        sent_ylim = (min(ax.get_ylim()), max(ax.get_ylim())) if send_limits else None
+        for row, col in [(1, 2), (3, 5), (4, 0), (2, 6)]:
+            px, py = _corner_px(ax, X, Y, row, col)
+            x_frac = (px - box.x0) / box.width
+            y_frac = (box.y1 - py) / box.height
+            tx, ty = PV.cursor_target(X, Y, x_frac, y_frac, sent_xlim, sent_ylim)
+            assert (tx, ty) == pytest.approx((X[row, col], Y[row, col]), abs=1e-6)
+    finally:
+        plt.close(fig)
+
+
+def test_a_grid_with_no_finite_neighbours_is_refused_by_name():
+    """A grid whose rows hold no two neighbouring finite nodes gives x no direction; the
+    plot says so rather than guessing an orientation."""
+    X, Y = _grid(x_falls=False, y_falls=False)
+    X[:, ::2] = np.nan
+    with pytest.raises(
+        ValueError, match="no two neighbouring finite nodes along a row"
+    ):
+        _plot(X, Y)

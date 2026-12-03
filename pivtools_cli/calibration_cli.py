@@ -1459,6 +1459,11 @@ def scale_factor_command(args):
     source = _source(cfg, args.source)
     scfg = _settings_cfg(source)
     camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
+    # The axes default to the source's stored pair, so the CLI and the GUI build the
+    # same frame for the same source.
+    stored_axes = scfg["scale_factor"]
+    x_dir = args.x_dir if args.x_dir is not None else stored_axes["x_dir"]
+    y_dir = args.y_dir if args.y_dir is not None else stored_axes["y_dir"]
     frame = int(args.frame if args.frame is not None else FIRST_CALIBRATION_FRAME)
     px_per_mm = float(args.px_per_mm)
     dt = _generate_dt_cli(args, source)
@@ -1487,8 +1492,8 @@ def scale_factor_command(args):
         origin_px=origin,
         px_per_mm=px_per_mm,
         dt=dt,
-        x_dir=args.x_dir,
-        y_dir=args.y_dir,
+        x_dir=x_dir,
+        y_dir=y_dir,
         frame_idx=frame,
         origin_mm=origin_mm,
     )
@@ -1521,7 +1526,7 @@ def scale_factor_command(args):
     print(
         f"[calibration] scale_factor cam{camera} "
         f"origin=({origin[0]:.1f},{origin[1]:.1f})px{mm_msg} {px_per_mm:.4f}px/mm "
-        f"+X={args.x_dir} +Y={args.y_dir} dt={dt:g}s "
+        f"+X={x_dir} +Y={y_dir} dt={dt:g}s "
         f"-> {path}{figmsg}"
     )
     return path
@@ -1932,18 +1937,19 @@ def register_calibration_subparsers(subparsers):
         metavar=("X", "Y"),
         help="world (X, Y) mm assigned to the origin pixel (default 0 0)",
     )
-    scale_factor_axes = cs.default_settings()["methods"]["scale_factor"]
     p.add_argument(
         "--x-dir",
-        default=scale_factor_axes["x_dir"],
+        default=None,
         choices=sorted(SCALE_FACTOR_DIRECTIONS),
-        help="+X image direction (default: the settings template's)",
+        help="+X image direction (default: methods.scale_factor.x_dir in the "
+        "source's settings file)",
     )
     p.add_argument(
         "--y-dir",
-        default=scale_factor_axes["y_dir"],
+        default=None,
         choices=sorted(SCALE_FACTOR_DIRECTIONS),
-        help="+Y image direction; with --x-dir one of the right-handed pairs "
+        help="+Y image direction (default: methods.scale_factor.y_dir in the "
+        "source's settings file); with +X one of the right-handed pairs "
         + ", ".join(f"{x}/{y}" for x, y in SCALE_FACTOR_AXIS_PAIRS)
         + " (the others are mirrored and refused)",
     )
