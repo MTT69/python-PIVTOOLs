@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 from dot_board_render import render_board
-from fixtures.calibration_boards import dot_board
+from fixtures.calibration_boards import dot_board, stepped_board
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
@@ -64,6 +64,8 @@ def client(tmp_path, monkeypatch, renders):
         },
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    # The detection pool's worker count is the machine's config knob: fixed here.
+    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",
@@ -194,3 +196,315 @@ def test_the_valid_request_each_case_starts_from_passes_every_field(client, name
         assert "datum view (view 1) was not detected" in answer["error"], answer
     else:
         assert answer["success"] is True, answer
+
+
+# Routes that read the source index with no refusal of their own around it: a malformed
+# one reaches the app's error handlers, which answer a field refusal as bad input.
+_UNGUARDED_SOURCE_READS = [
+    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/joint/model", {}),
+    ("POST", "/calibration/validate", {"camera": 1}),
+    ("POST", "/calibration/snap_fiducial", {"camera": 1, "click_x": 1, "click_y": 1}),
+]
+
+
+@pytest.fixture
+def backend(client, tmp_path, monkeypatch):
+    """The calibration blueprints under ``/backend`` with the app's JSON error handlers,
+    as production mounts them (``client`` stubs the config and the images; the stepped
+    module reads its own config reference, stubbed the same)."""
+    from pivtools_gui.calibration.app import stepped_views as S
+    from pivtools_gui.calibration.app.stepped_views import calibration_stepped_bp
+    from pivtools_gui.errors import register_json_error_handlers
+
+    monkeypatch.setattr(S, "get_config", lambda: _FakeConfig(tmp_path))
+
+    app = Flask(__name__)
+    register_json_error_handlers(app)
+    app.register_blueprint(V.calibration_bp, url_prefix="/backend")
+    app.register_blueprint(calibration_stepped_bp, url_prefix="/backend")
+    return app.test_client()
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest",
+    _UNGUARDED_SOURCE_READS,
+    ids=[f"{v} {p}" for v, p, _ in _UNGUARDED_SOURCE_READS],
+)
+def test_a_field_refusal_no_route_answers_is_bad_input_not_a_server_error(
+    backend, verb, path, rest
+):
+    """A request field of the wrong type is the caller's error wherever it is read: the
+    answer is a 400 naming the field, never a 500."""
+    request = {**rest, "source_path_idx": "abc"}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field="source_path_idx", minimum=0, value="abc"
+    ), answer
+
+
+# Routes that answer "nothing saved" when the source is not set: a malformed source index
+# is refused by name, never answered as nothing saved. Each with the rest of its answer.
+_NOTHING_SAVED_ROUTES = [
+    ("GET", "/calibration/model", {"method": "planar", "camera": 1}, 400, {}),
+    ("GET", "/calibration/joint/inputs", {"method": "planar"}, 400, {}),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {"method": "planar", "camera": 1},
+        200,
+        {"exists": False},
+    ),
+    # A stereo request naming no pair reads the pair from the source's settings: the
+    # malformed index is the fault, not the missing pair.
+    ("GET", "/calibration/stepped/restore_sequence", {"method": "stereo"}, 400, {}),
+]
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest, status, answer_rest",
+    _NOTHING_SAVED_ROUTES,
+    ids=[f"{r[0]} {r[1]}" for r in _NOTHING_SAVED_ROUTES],
+)
+def test_a_malformed_source_index_is_refused_not_answered_as_nothing_saved(
+    backend, verb, path, rest, status, answer_rest
+):
+    request = {**rest, "source_path_idx": "abc"}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field="source_path_idx", minimum=0, value="abc"
+    ), answer
+    assert {k: answer[k] for k in answer_rest} == answer_rest
+
+
+_ABSENT = object()
+_SNAP_ROUTES = ("/calibration/snap_fiducial", "/calibration/stepped/snap_fiducial")
+_CLICK_REQUIRED = "{field} is required: the pixel position of the click"
+_CLICK_REFUSED = "{field} must be a pixel position (a finite number), got {value!r}"
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _CLICK_REQUIRED),
+        (None, _CLICK_REQUIRED),
+        ("abc", _CLICK_REFUSED),
+        ("12.5", _CLICK_REFUSED),
+        (True, _CLICK_REFUSED),
+        ([12.5], _CLICK_REFUSED),
+    ],
+    ids=["absent", "null", "text", "numeric text", "true", "list"],
+)
+@pytest.mark.parametrize("field", ["click_x", "click_y"])
+@pytest.mark.parametrize("path", _SNAP_ROUTES)
+def test_a_snap_click_that_is_not_a_pixel_position_is_refused_by_name(
+    backend, path, field, value, error
+):
+    """A snap request carries the click it snaps: none, or one that is not a number, is
+    refused naming the coordinate, never snapped at pixel 0 or read as 1."""
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "sequence_id": "s",
+        "click_x": 12.5,
+        "click_y": 20.5,
+    }
+    if value is _ABSENT:
+        del body[field]
+    else:
+        body[field] = value
+    r = backend.post("/backend" + path, json=body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field=field, value=value), answer
+
+
+_WHOLE_REQUIRED = "{field} is required: a whole number from 1"
+_WHOLE_FROM_1 = "{field} must be a whole number from 1, got {value!r}"
+_CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
+_SEQUENCE = {
+    "method": "planar",
+    "camera": 1,
+    "source_path_idx": 0,
+    "start_frame_idx": 1,
+    "datum_frame_idx": 1,
+    "image_format": FMT,
+    "image_type": "standard",
+}
+_SEQUENCE_CASES = [
+    *(
+        (field, value, error)
+        for field in ("start_frame_idx", "datum_frame_idx")
+        for value, error in [
+            (_ABSENT, _WHOLE_REQUIRED),
+            (None, _WHOLE_REQUIRED),
+            ("abc", _WHOLE_FROM_1),
+            (True, _WHOLE_FROM_1),
+            (1.5, _WHOLE_FROM_1),
+            (0, _WHOLE_FROM_1),
+            ([1], _WHOLE_FROM_1),
+        ]
+    ),
+    *(("num_frames", v, _WHOLE_FROM_1) for v in ("abc", True, 1.5, 0, [2])),
+    *(
+        ("cameras", v, _CAMERAS_REFUSED)
+        for v in ("abc", 5, [], [0], ["x"], [True], [1.5], {"a": 1})
+    ),
+]
+
+
+class _JobReached(Exception):
+    """Raised where the sequence job would start: every field before it was read."""
+
+
+@pytest.fixture
+def stepped_backend(backend, tmp_path, monkeypatch):
+    """``backend`` on a source whose settings draw a stepped board, the job never run."""
+    from pivtools_gui.calibration.app import stepped_views as S
+
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": stepped_board(),
+            "rig": {"camera": 1, "camera_pair": [1, 2], "dt": 1.0},
+        },
+    )
+
+    def _reached(*args, **kwargs):
+        raise _JobReached
+
+    monkeypatch.setattr(
+        S,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
+    )
+    monkeypatch.setattr(S.job_manager, "create_job", _reached)
+    return backend
+
+
+def test_the_valid_sequence_request_each_case_starts_from_reaches_the_job(
+    stepped_backend,
+):
+    r = stepped_backend.post(
+        "/backend/calibration/stepped/detect_sequence", json=_SEQUENCE
+    )
+    assert r.get_json()["error"] == "_JobReached: ", r.get_json()
+
+
+@pytest.mark.parametrize(
+    "field, value, error",
+    _SEQUENCE_CASES,
+    ids=[f"{f}-{'absent' if v is _ABSENT else repr(v)}" for f, v, _ in _SEQUENCE_CASES],
+)
+def test_a_stepped_sequence_frame_or_camera_field_of_the_wrong_type_is_refused_by_name(
+    stepped_backend, field, value, error
+):
+    """The tab sends the first pose and the datum pose it shows: a frame number that is
+    missing, or that is not a whole frame number from 1, is refused by name, never read
+    as frame 1; so is a camera list that is not camera numbers."""
+    body = dict(_SEQUENCE)
+    if value is _ABSENT:
+        del body[field]
+    else:
+        body[field] = value
+    r = stepped_backend.post("/backend/calibration/stepped/detect_sequence", json=body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field=field, value=value), answer
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _WHOLE_REQUIRED),
+        ("", _WHOLE_REQUIRED),
+        ("abc", _WHOLE_FROM_1),
+        ("1.5", _WHOLE_FROM_1),
+        ("0", _WHOLE_FROM_1),
+    ],
+    ids=["absent", "blank", "text", "fraction", "zero"],
+)
+def test_a_pose_request_naming_no_frame_is_refused_by_name(backend, value, error):
+    """A pose is fetched by its frame number: none is refused, never read as frame 0."""
+    query = {"sequence_id": "s", "camera": 1}
+    if value is not _ABSENT:
+        query["frame_idx"] = value
+    r = backend.get(
+        "/backend/calibration/stepped/sequence_pose_detection", query_string=query
+    )
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field="frame_idx", value=value), answer
+
+
+def _refusal(call) -> str:
+    """The sentence ``call`` refuses with."""
+    with pytest.raises(ValueError) as info:
+        call()
+    return str(info.value)
+
+
+_PLANAR_FIGURE = {
+    "method": "planar",
+    "camera": 1,
+    "source_path_idx": 0,
+    "name": "a.png",
+}
+_SELF_CAL_FIGURE = {
+    "method": "stereo",
+    "camera_pair": "1,2",
+    "source_path_idx": 0,
+    "name": "a.png",
+}
+# Each figure route, the query naming a model, and the rest of its refusal's answer.
+_FIGURE_ROUTES = [
+    ("/calibration/figures", _PLANAR_FIGURE, {"exists": False, "figures": []}),
+    ("/calibration/figure", _PLANAR_FIGURE, {}),
+    ("/calibration/self_cal/figure", _SELF_CAL_FIGURE, {}),
+]
+# Each fault: what it changes in the query, and the sentence it is refused with.
+_FIGURE_FAULTS = {
+    "not a method": (
+        {"method": "nonsense"},
+        lambda: _refusal(lambda: V.c2runio.parse_active_method("nonsense")),
+    ),
+    "board named": ({"board": "x"}, lambda: V.REQUEST_BOARD_REFUSED.format(board="x")),
+    "no board chosen": (None, lambda: cs.NO_BOARD_MESSAGE),
+    "source index": (
+        {"source_path_idx": "abc"},
+        lambda: V.WHOLE_NUMBER_REFUSED.format(
+            field="source_path_idx", minimum=0, value="abc"
+        ),
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", list(_FIGURE_FAULTS))
+@pytest.mark.parametrize(
+    "path, query, rest", _FIGURE_ROUTES, ids=[r[0] for r in _FIGURE_ROUTES]
+)
+def test_a_figure_request_naming_no_model_is_refused_by_name(
+    backend, tmp_path, path, query, rest, fault
+):
+    """A figure request whose method, board or source names no model is refused by name,
+    never answered as a model with no figures or as a source not configured."""
+    change, expected = _FIGURE_FAULTS[fault]
+    if change is None:
+        cs.save_settings(tmp_path, {"board": None})
+        change = {}
+    r = backend.get("/backend" + path, query_string={**query, **change})
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == expected(), answer
+    assert {k: answer[k] for k in rest} == rest

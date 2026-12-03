@@ -14,6 +14,9 @@ from pathlib import Path
 import cv2
 import pytest
 from flask import Flask
+from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse)
+    _FakeConfig,
+)
 from test_charuco_record_opencv_stamp import (  # noqa: E402  (sibling-test reuse)
     OLD_OPENCV,
     REFUSAL,
@@ -27,6 +30,7 @@ from pivtools_gui.calibration import record as REC
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
     # The board comes from the source's settings file; these routes only need its name.
     monkeypatch.setattr(V, "_request_board", lambda get: ("charuco", False))

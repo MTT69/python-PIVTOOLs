@@ -122,9 +122,23 @@ def test_blank_image_found_nothing():
     assert diag["hint"] == "no ArUco markers found (tried 12 dictionaries)"
 
 
-def test_the_datum_route_carries_the_hint(monkeypatch, dict5x5_image):
+class _PlanarConfig:
+    """A config naming one calibration source, ``source``, with the planar method
+    active: the route reads no config.yaml of the machine running the test."""
+
+    def __init__(self, source: Path):
+        self._source = source
+        self.calibration = {"active": "planar"}
+
+    def get_calibration_source(self, idx: int) -> Path:
+        assert int(idx) == 0, idx
+        return self._source
+
+
+def test_the_datum_route_carries_the_hint(monkeypatch, tmp_path, dict5x5_image):
     """detect_datum says "board not detected — <hint>"."""
     detector = CharucoBoardDetector(CharucoParams())
+    monkeypatch.setattr(V, "get_config", lambda: _PlanarConfig(tmp_path))
     monkeypatch.setattr(
         V,
         "_resolve_board",
@@ -134,7 +148,7 @@ def test_the_datum_route_carries_the_hint(monkeypatch, dict5x5_image):
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
     client = app.test_client()
-    body = {"camera": 1, "source_path_idx": 0, "datum_frame": 1}
+    body = {"method": "planar", "camera": 1, "source_path_idx": 0, "datum_frame": 1}
 
     out = client.post("/calibration/detect_datum", json=body).get_json()
     assert out["success"] is False

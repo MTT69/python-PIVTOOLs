@@ -337,11 +337,13 @@ def test_a_hand_edit_that_refuses_the_file_is_answered_by_the_next_request(
 ) -> None:
     """A valid config.yaml is read and cached; the user then edits it by hand into
     one the schema refuses while the GUI runs. The next request is refused, here by
-    a route that reads the config inside a broad ``except`` (without the gate it
-    answered ``{"exists": false}`` for a refused file)."""
+    a route that answers the config's own faults by name (the valid config sets no
+    calibration source, so its first answer names that)."""
     make_test_config(tmp_path)
     url = "/backend/calibration/figures?source_path_idx=0&camera=1"
-    assert client.get(url).status_code == 200
+    first = client.get(url)
+    assert first.status_code == 400, first.get_json()
+    assert first.get_json()["error"].startswith("No calibration source set yet")
 
     make_refused_test_config(tmp_path, None, REFUSED_SETTING)
     response = client.get(url)

@@ -49,6 +49,7 @@ from pivtools_core.image_handling.readers.set_reader import SetConfigError
 from pivtools_core.run_errors import RunRefused
 from pivtools_core.run_manifest import ManifestError, UnfinishedRunError
 from pivtools_core.validation import ProcessingOptionError
+from pivtools_gui.request_fields import RequestFieldRefused
 
 API_PREFIX = "/backend/"
 # Errors the user fixes in the configuration or the data: answered 400 with
@@ -62,6 +63,7 @@ BAD_INPUT_ERRORS = (
     PairingStrideError,
     PivrawError,
     ProcessingOptionError,
+    RequestFieldRefused,
     RunRefused,
     SetConfigError,
     UnfinishedRunError,
@@ -116,9 +118,11 @@ def register_json_error_handlers(app: Flask) -> None:
     failed (``UnfinishedRunError``), a damaged run manifest
     (``ManifestError``), a PIV mode that is neither instantaneous nor ensemble
     (``ProcessingOptionError``; the processing options themselves are checked
-    when config.yaml is read), and an ensemble resume its output folders refuse
+    when config.yaml is read), an ensemble resume its output folders refuse
     (``RunRefused``; the Run PIV route answers a version change alone with its
-    own 409 first).
+    own 409 first), and a request field of the wrong type or out of its range
+    that the route does not answer itself (``RequestFieldRefused``: the message
+    names the field).
     A config the schema refuses (``ConfigRefused``, which a YAML syntax error is
     too) answers the CONFIG_REFUSED body: :data:`REFUSED_CHANGE_STATUS` for a
     refused change (``ConfigUpdateRefused``), :data:`REFUSED_FILE_STATUS` for a
