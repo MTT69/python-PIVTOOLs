@@ -947,8 +947,21 @@ def test_clearing_a_pose_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
     assert view["reason"] == "the image could not be read: calib00002.tif: no such file"
     model_dir = sv._sidecar_model_dir(sv.get_config().get_calibration_source(0), [1])
     assert set(INP.load_inputs(model_dir).clicks[1]) == {2}
-    # Its clicks cannot label it without its image, so it is not counted as fitted.
-    assert out["n_fit_views"] == {"1": len(FRAMES) - 1}, out
+    # It keeps its saved record, so it is counted from the sidecar; a generate labels it
+    # from its clicks and fails naming the image while that cannot be read.
+    assert out["n_fit_views"] == {"1": len(FRAMES)}, out
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    ).get_json()
+    failed = _generated(client, restored["sequence_id"], False, no_figures=True)
+    assert failed["status"] == "failed", failed
+    assert failed["error"] == "ValueError: " + sv.CLICKED_POSE_NOT_RELABELLED.format(
+        camera=1,
+        frame=2,
+        reason="the image could not be read: calib00002.tif: no such file",
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1083,6 +1096,108 @@ def test_after_a_click_save_the_restored_count_is_what_the_generate_fits(
     else:
         rms = {"1": fitted["per_view_rms"]}
     assert {c: len(v) for c, v in rms.items()} == restored["n_fit_views"]
+
+
+def _no_image_reads(monkeypatch) -> list:
+    """Refuse every calibration-image read from here on, recording each (camera, frame)."""
+    reads: list = []
+
+    def _refuse(frame, camera, *args, **kwargs):
+        reads.append((int(camera), int(frame)))
+        raise OSError(f"calib{int(frame):05d}.tif: no such file")
+
+    monkeypatch.setattr(sv, "read_calibration_image", _refuse)
+    return reads
+
+
+def test_restore_answers_the_fitted_count_from_the_sidecar_without_an_image(
+    client, scene, monkeypatch
+):
+    """A pose labelled by its saved clicks is counted from the sidecar alone: with every
+    calibration image gone, restore reads none and still counts it."""
+    client.unlabelled.add((1, 1))
+    _sid, done = _detect(client, [1])
+    saved = _inputs_save(
+        client, done["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
+    ).get_json()
+    assert saved["n_fit_views"] == {"1": len(FRAMES)}, saved
+    sv._sequence_cache.clear()
+    reads = _no_image_reads(monkeypatch)
+
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    ).get_json()
+
+    assert restored["n_fit_views"] == {"1": len(FRAMES)}, restored
+    assert reads == []
+
+
+def test_a_click_save_counts_the_other_clicked_poses_without_their_images(
+    client, scene, monkeypatch
+):
+    """A save reads the image of the pose it labels only: an earlier clicked pose is
+    counted from its saved record, its image gone."""
+    client.unlabelled.add((1, 1))
+    _sid, done = _detect(client, [1])
+    first = _inputs_save(
+        client, done["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
+    ).get_json()
+    assert first["saved"], first
+    reads = _no_image_reads(monkeypatch)
+
+    typed = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+            "detection_stamp": first["detection_stamp"],
+            "origin_mm": [7.0, -2.0],
+        },
+    ).get_json()
+
+    assert typed["saved"] and typed["n_fit_views"] == {"1": len(FRAMES)}, typed
+    assert reads == []
+
+
+def test_a_generate_refuses_by_name_a_counted_pose_its_clicks_no_longer_label(
+    client, scene, tmp_path
+):
+    """The count trusts a pose's saved click record; the generate labels the pose from
+    it, and when the clicks now land on other dots it fails naming the pose, never
+    fitting one pose fewer than it counted."""
+    from pivtools_gui.calibration.inputs_store import update_inputs
+
+    client.unlabelled.add((1, 1))
+    sid, done = _detect(client, [1])
+    record = _inputs_save(
+        client, done["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
+    ).get_json()["views"]["1"]["2"]["record"]
+    record["y_axis"]["index"][1] += 7
+    update_inputs(
+        sv._sidecar_model_dir(tmp_path, [1]),
+        lambda prev: {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {1: {2: record}},
+        },
+    )
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    ).get_json()
+    assert restored["n_fit_views"] == {"1": len(FRAMES)}, restored
+
+    failed = _generated(client, restored["sequence_id"], False, no_figures=True)
+
+    assert failed["status"] == "failed", failed
+    assert failed["error"] == "ValueError: " + sv.CLICKED_POSE_NOT_RELABELLED.format(
+        camera=1,
+        frame=2,
+        reason="the +Y click now lands on a different dot; re-click",
+    )
 
 
 def test_restore_sequence_stale_after_first_frame_flip(client, tmp_path):
