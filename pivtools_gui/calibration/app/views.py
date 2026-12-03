@@ -1106,9 +1106,14 @@ def detect_datum():
     else the camera's mono sidecar) is labelled from it. A sidecar made by an older
     PIVTOOLs or damaged does not block the detection: it runs without stored clicks and
     ``clicks_ignored`` says why (None otherwise). A labelled or needs-clicks datum is
-    cached for ``snap_fiducial``; a refused one is not.
+    cached for ``snap_fiducial``. Any other outcome (a refused datum, an unreadable image
+    or board, unreadable stored clicks) drops the camera's earlier datum, so no snap uses
+    a detection a later detect could not repeat.
     """
     data = request.get_json() or {}
+    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
+    with _datum_lock:
+        _datum_cache.pop(camera, None)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
     except ValueError as exc:
@@ -1116,7 +1121,6 @@ def detect_datum():
         # the message is already actionable, so one WARNING line, no traceback.
         logger.warning("calibration detect_datum: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
-    camera = int(data.get("camera") or _rig(data.get).get("camera") or 1)
     source_idx = _source_idx(data.get)
     frame = _datum_frame(data.get)
     try:

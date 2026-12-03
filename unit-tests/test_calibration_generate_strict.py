@@ -49,6 +49,7 @@ from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test 
     _frame_image,
     _mono_key,
     _post_views,
+    _RefusesFrameTwo,
     _tilt,
     env,  # noqa: F401  (pytest fixture)
 )
@@ -535,6 +536,35 @@ def test_two_cameras_keep_separate_datum_detections(env):
     r = _snap(client, camera=1, click_x=px[0], click_y=px[1])
 
     assert r.status_code == 200 and r.get_json()["snapped_x"] == pytest.approx(px[0])
+
+
+@pytest.mark.parametrize("failure", ["refused", "unreadable"])
+def test_a_datum_detect_that_fails_drops_the_cameras_earlier_datum(
+    env, monkeypatch, failure
+):
+    """Snap must never use a datum detected before a later detect of the same datum
+    failed: the image may have changed in between."""
+    client, _base, _params = env
+    datum = _detect_datum(client)
+    px = datum["image_points"][0]
+    assert _snap(client, camera=1, click_x=px[0], click_y=px[1]).status_code == 200
+
+    def _load(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if failure == "unreadable":
+            raise FileNotFoundError("calibration image not found: cal_001.tif")
+        return _frame_image(2, cam)  # a view the refusing detector finds no board in
+
+    monkeypatch.setattr(V, "_load_one", _load)
+    board = V._resolve_board(None)
+    monkeypatch.setattr(
+        V, "_resolve_board", lambda get: (*board[:3], _RefusesFrameTwo())
+    )
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    failed = client.post("/calibration/detect_datum", json=body).get_json()
+    assert failed["success"] is False, failed
+
+    r = _snap(client, camera=1, click_x=px[0], click_y=px[1])
+    assert r.status_code == 400 and "detect the datum first" in r.get_json()["error"]
 
 
 # ---------------------------------------------------------------------------
