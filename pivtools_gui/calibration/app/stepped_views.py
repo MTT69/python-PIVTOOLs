@@ -61,12 +61,16 @@ from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.inputs_store import (
+    STORED_CLICKS_NOT_USED,
+    InputsCorrupt,
     InputsRecord,
     joint_det_key,
+    load_inputs_for_detection,
     save_typed_origin_mm,
     try_load_inputs,
     update_inputs,
 )
+from pivtools_gui.calibration.record import OutdatedRecordError
 from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
@@ -447,7 +451,8 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
 
     The write merges inside ``update_inputs``' lock, so the saved click records (their own
     field, which this write does not name) are kept, a click commit landing at the same
-    moment included. Returns the new ``detection_stamp``.
+    moment included. A sidecar made by an older PIVTOOLs or damaged is replaced (this is a
+    fresh detection). Returns the new ``detection_stamp``.
     """
     cameras = entry["cameras"]
     model_dir = _sidecar_model_dir(source, cameras)
@@ -476,7 +481,7 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
             "coords": coords,
         }
 
-    written = update_inputs(model_dir, _mutate)
+    written = update_inputs(model_dir, _mutate, replace_unreadable=True)
     return written.detection_stamp
 
 
@@ -542,8 +547,9 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     Returns ``(entry, model_dir, side, None)`` or ``(None, None, None, error)``.
     Images are left ``None`` (the sidecar stores no pixels); call ``_reread_images``
     when figures are needed. Saved detections the current board drawing or 0/1 frame
-    numbering did not make (their det_key differs) are refused with
-    :data:`_STALE_STATUS` and the reason, so no route fits or shows them.
+    numbering did not make (their det_key differs), and a sidecar made by an older
+    PIVTOOLs or damaged, are refused with :data:`_STALE_STATUS` and the reason (for the
+    sidecar, detect again), so no route fits or shows them.
     """
     try:
         source = get_config().get_calibration_source(_source_idx(data))
@@ -555,7 +561,10 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
             (jsonify({"error": f"calibration source not configured ({exc})"}), 400),
         )
     model_dir = _sidecar_model_dir(source, cameras)
-    side = try_load_inputs(model_dir)
+    try:
+        side = try_load_inputs(model_dir)
+    except (OutdatedRecordError, InputsCorrupt) as exc:
+        return None, None, None, (jsonify({"error": str(exc)}), _STALE_STATUS)
     if side is None or not side.detections:
         return (
             None,
@@ -823,9 +832,14 @@ def detect_sequence():
             )
             detector = c2._build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
-            # Each pose that needs clicks is labelled from its saved click record.
-            saved = try_load_inputs(_sidecar_model_dir(src, cameras))
+            # Each pose that needs clicks is labelled from its saved click record. A
+            # sidecar made by an older PIVTOOLs or damaged is detected past without them
+            # (clicks_ignored says why) and replaced by this detection's write.
+            saved, why = load_inputs_for_detection(_sidecar_model_dir(src, cameras))
             saved_clicks = saved.clicks if saved else {}
+            clicks_ignored = (
+                None if why is None else STORED_CLICKS_NOT_USED.format(why=why)
+            )
             detections: Dict[int, List[DetectionResult]] = {c: [] for c in cameras}
             images: Dict[int, List[Optional[np.ndarray]]] = {c: [] for c in cameras}
             image_size: Dict[int, Tuple[int, int]] = {}
@@ -901,8 +915,8 @@ def detect_sequence():
             # read-only source (OSError) completes with persisted=False and the reason shown
             # in the tab, since the in-memory cache still serves this session. With no
             # sidecar there is no detection_stamp (null), so inputs/save cannot persist
-            # clicks for this sequence. Anything else (a corrupt inputs.mat raising
-            # InputsCorrupt, an unresolvable source) fails the job with its message.
+            # clicks for this sequence. Anything else (an inputs.mat of a newer
+            # PIVTOOLs, an unresolvable source) fails the job with its message.
             #
             # On a read-only source the response keeps the stamp of the detections already
             # on disk when they were made with the same inputs (det_key): clicks echoing it
@@ -917,7 +931,7 @@ def detect_sequence():
                 logger.warning("stepped detect: sidecar not written: %s", exc)
                 persist_skipped = f"detections were not saved (read-only source): {exc}"
                 cache_entry["detection_stamp"] = None
-                prev = try_load_inputs(_sidecar_model_dir(src, cameras))
+                prev, _why = load_inputs_for_detection(_sidecar_model_dir(src, cameras))
                 if prev is not None and prev.det_key == _entry_det_key(
                     src, cache_entry
                 ):
@@ -939,6 +953,7 @@ def detect_sequence():
                 detection_stamp=detection_stamp,
                 persisted=persist_skipped is None,
                 persist_skipped=persist_skipped,
+                clicks_ignored=clicks_ignored,
             )
         except Exception as exc:
             logger.exception("stepped detect_sequence job %s failed", job_id)

@@ -1210,19 +1210,81 @@ def test_detect_reports_persisted(client):
     assert done["persisted"] is True and done["persist_skipped"] is None
 
 
-def test_detect_with_corrupt_sidecar_fails_with_its_message(client, tmp_path):
-    """A corrupt inputs.mat must surface (InputsCorrupt), not be logged and skipped."""
-    from pivtools_gui.calibration.inputs_store import inputs_path
+def test_detect_replaces_a_corrupt_sidecar_and_says_its_clicks_were_not_used(
+    client, tmp_path
+):
+    """A detection is the remedy for a damaged inputs.mat: it detects without the stored
+    clicks, says why, and writes a new file in its place."""
+    from pivtools_gui.calibration import inputs_store as INP
 
     model_dir = _stereo_model_dir(tmp_path)
     model_dir.mkdir(parents=True, exist_ok=True)
-    garbage = b"not a MAT file" * 16
-    inputs_path(model_dir).write_bytes(garbage)
+    INP.inputs_path(model_dir).write_bytes(b"not a MAT file" * 16)
 
     _sid, done = _start_detect(client, [1, 2])
-    assert done["status"] == "failed", done
-    assert "Delete it, then re-run detection" in done["error"]
-    assert inputs_path(model_dir).read_bytes() == garbage
+    assert done["status"] == "completed", done
+    assert done["persisted"] is True
+    assert done["clicks_ignored"].startswith(
+        INP.STORED_CLICKS_NOT_USED.format(
+            why=f"{INP.inputs_path(model_dir)} could not be read ("
+        )
+    )
+    assert INP.load_inputs(model_dir).detection_stamp == done["detection_stamp"]
+
+
+def _outdate(model_dir) -> None:
+    """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1)."""
+    import scipy.io
+
+    from pivtools_gui.calibration.inputs_store import inputs_path
+
+    path = inputs_path(model_dir)
+    mat = scipy.io.loadmat(str(path))
+    mat["schema_version"] = 1
+    scipy.io.savemat(
+        str(path), {k: v for k, v in mat.items() if not k.startswith("__")}
+    )
+
+
+def test_an_outdated_sidecar_is_refused_by_generate_and_replaced_by_detect(
+    client, scene, tmp_path
+):
+    """The whole recovery: a generate from an old file says to detect again; the detect
+    replaces it (its clicks unused); the datum is clicked again and the pair solves."""
+    from pivtools_gui.calibration import inputs_store as INP
+
+    client.unlabelled.update({(1, 0), (2, 0)})
+    _sid, done = _detect(client, [1, 2])
+    assert _save_clicks(client, scene, done["detection_stamp"]).get_json()["saved"]
+    model_dir = _stereo_model_dir(tmp_path)
+    _outdate(model_dir)
+    sv._sequence_cache.clear()
+
+    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(model_dir))
+    refused = _generate_from_sidecar(client)
+    assert refused.status_code == 409
+    assert refused.get_json()["error"] == sentence
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+    ).get_json()
+    assert restored == {"exists": False, "stale_reason": sentence}
+
+    client.unlabelled.clear()
+    sid, again = _detect(client, [1, 2])
+    assert again["persisted"] is True
+    assert again["clicks_ignored"] == INP.STORED_CLICKS_NOT_USED.format(
+        why=f"{INP.inputs_path(model_dir)} was made by an older PIVTOOLs"
+    )
+    assert INP.load_inputs(model_dir).clicks == {}
+    solved = _generated(client, sid, True, no_figures=True)
+    assert solved["status"] == "completed", solved
+
+
+def test_detect_on_a_current_sidecar_reports_no_ignored_clicks(client):
+    _detect(client, [1])
+    _sid, done = _detect(client, [1])
+    assert done["clicks_ignored"] is None
 
 
 def test_detect_on_read_only_source_completes_with_persist_skipped(client, monkeypatch):

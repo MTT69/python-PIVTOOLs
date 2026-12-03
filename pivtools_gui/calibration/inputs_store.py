@@ -81,6 +81,9 @@ OUTDATED_INPUTS = (
     "{path} was made by an older PIVTOOLs, please recalibrate by detecting the views "
     "again, which replaces it"
 )
+# What a detection reports when it read past such a file (``load_inputs_for_detection``'s
+# ``why``): it detected without the stored clicks.
+STORED_CLICKS_NOT_USED = "the stored clicks were not used, because {why}"
 
 # Serialises the read-merge-write in save_inputs / update_inputs across the Flask worker
 # threads: the detection save and each click-commit both merge into the same file, so without
