@@ -391,6 +391,50 @@ def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_moves():
     )
 
 
+def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_is_off_every_dot():
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    record["origin"]["px"] = [-500.0, -500.0]
+    out = CR.apply_clicks(
+        dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+    )
+    assert out[0].status == REFUSED
+    assert out[0].reason.startswith(
+        "the stored clicks no longer land on dots: the origin click is "
+    )
+
+
+def _broken_label_clicks(monkeypatch):
+    """Make the click labeller fail as a bug in it would, with a plain ValueError."""
+
+    def _broken(*args, **kwargs):
+        raise ValueError("operands could not be broadcast together")
+
+    monkeypatch.setattr(CR.WF, "label_clicks", _broken)
+
+
+def test_a_fault_in_the_click_labeller_is_raised_not_read_as_a_moved_click(
+    monkeypatch,
+):
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    _broken_label_clicks(monkeypatch)
+    with pytest.raises(ValueError, match="broadcast"):
+        CR.apply_clicks(
+            dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+        )
+
+
+def test_a_fault_in_the_click_labeller_is_raised_not_answered_as_refused_clicks(
+    monkeypatch,
+):
+    board, dets, request = _labelled_view()
+    _broken_label_clicks(monkeypatch)
+    with pytest.raises(ValueError, match="broadcast") as raised:
+        CR.labelled_record(request, dets[0], board)
+    assert not isinstance(raised.value, CR.ClicksRefused)
+
+
 def test_mirrored_clicks_on_a_view_the_fiducials_label_are_refused():
     board, dets, request = _labelled_view()
     mirrored = {**request, "y_axis": dict(request["y_axis"])}

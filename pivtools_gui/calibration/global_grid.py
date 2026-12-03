@@ -54,6 +54,7 @@ from .detection.charuco import CharucoParams
 from .record import WorldFrame
 from .world_frame import (
     BoardParams,
+    ClickOffDot,
     FrameError,
     FrameInputError,
     GridIndexError,
@@ -546,7 +547,7 @@ def _datum_frame(
     else:
         try:
             clicks = label_clicks(datum, spec.datum_clicks, origin_mm)
-        except ValueError as err:  # a click that snaps to no detected dot
+        except ClickOffDot as err:
             raise ValueError(f"global_grid: {where}: {err}") from err
     try:
         frame = (

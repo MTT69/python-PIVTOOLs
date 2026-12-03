@@ -1727,7 +1727,7 @@ def snap_fiducial():
         )
     try:
         idx = WF.snap_index(det, (cx, cy), "clicked")
-    except ValueError as exc:
+    except WF.ClickOffDot as exc:
         return jsonify({"error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]

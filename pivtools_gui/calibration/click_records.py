@@ -289,7 +289,7 @@ def labelled_record(
     px = {role: request[role]["px"] for role in CLICK_ROLES}
     try:
         record = WF.label_clicks(detection, px, request["origin_mm"])
-    except ValueError as exc:
+    except WF.ClickOffDot as exc:
         raise ClicksRefused(str(exc)) from exc
     level = request["origin"].get("level")
     if level is not None and record["origin"]["level"] != level:
@@ -428,7 +428,7 @@ def apply_clicks(
             px = {role: record[role]["px"] for role in CLICK_ROLES}
             try:
                 fresh = WF.label_clicks(out[n], px, record["origin_mm"])
-            except ValueError as exc:
+            except WF.ClickOffDot as exc:
                 out[n] = _refused(
                     board, f"the stored clicks no longer land on dots: {exc}"
                 )
