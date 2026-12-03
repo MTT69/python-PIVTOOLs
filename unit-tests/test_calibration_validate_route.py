@@ -18,7 +18,12 @@ from pivtools_core.calibration_settings import (
     CalibrationSettingsError,
     CalibrationSettingsMissing,
 )
-from pivtools_gui.errors import register_json_error_handlers
+from pivtools_core.config_schema import ConfigRefused, Issue
+from pivtools_gui.errors import (
+    CONFIG_REFUSED,
+    REFUSED_FILE_STATUS,
+    register_json_error_handlers,
+)
 
 
 @pytest.fixture
@@ -63,6 +68,17 @@ def test_a_settings_value_the_reader_needs_is_the_apps_400(validate):
     status, body = validate(CalibrationSettingsError("image.image_format is not set"))
     assert status == 400
     assert body == {"success": False, "error": "image.image_format is not set"}
+
+
+def test_a_refused_config_is_the_apps_refusal_not_an_empty_diagnosis(validate):
+    """A config.yaml the schema refuses is the config's to fix: the app's refusal,
+    which the GUI shows as one, never the images' diagnosis."""
+    refusal = ConfigRefused(
+        [Issue("calibration.calibration_sources", "must be a list")]
+    )
+    status, body = validate(refusal)
+    assert status == REFUSED_FILE_STATUS, body
+    assert body["status"] == CONFIG_REFUSED and body["error"] == str(refusal)
 
 
 def test_a_fault_reaches_the_apps_500_envelope(validate):

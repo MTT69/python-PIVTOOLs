@@ -643,6 +643,24 @@ _FIELD_REFUSALS = [
             field="source_path_idx", minimum=0, value="abc"
         ),
     ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": "planar", "origin_mm": None},
+        lambda: _SOURCE_REQUIRED,
+    ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": "planar", "source_path_idx": 5, "origin_mm": None},
+        lambda: _OUT_OF_RANGE,
+    ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": 3, "source_path_idx": 0, "origin_mm": None},
+        lambda: V.TEXT_REFUSED.format(field="method", value=3),
+    ),
 ]
 
 

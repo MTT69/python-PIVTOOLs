@@ -452,6 +452,19 @@ def _fit_selection(
     return out
 
 
+def _config_faults() -> Tuple[type, ...]:
+    """What a calibration image read raises that is the config's to fix, not the
+    frame's: ``views.APP_ANSWERED_CONFIG_ERRORS``, each answered by the app.
+
+    A job's read adds ``CalibrationSettingsMissing`` (a source with no settings.yaml
+    and a sequence naming no image format): the job fails naming the file. A
+    request's read keeps it as the frame's reason, the app having no answer for it.
+    """
+    from .views import APP_ANSWERED_CONFIG_ERRORS  # local: as the module's others
+
+    return APP_ANSWERED_CONFIG_ERRORS
+
+
 def _load_one(
     camera: int,
     frame: int,
@@ -787,12 +800,8 @@ def _reread_images(entry: dict) -> None:
                         entry["image_type"],
                     )
                 )
-            except (
-                cs.CalibrationSettingsRefused,
-                cs.CalibrationSettingsMissing,
-                cs.CalibrationSettingsError,
-            ):
-                raise  # the source's settings, not an unreadable frame
+            except (*_config_faults(), cs.CalibrationSettingsMissing):
+                raise  # the config's or the source's settings, not the frame
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "stepped figure image reload cam%s frame%s failed: %s",
@@ -959,12 +968,8 @@ def detect_sequence():
                         img = _load_one(
                             camera, frame, source_idx, image_format, image_type
                         )
-                    except (
-                        cs.CalibrationSettingsRefused,
-                        cs.CalibrationSettingsMissing,
-                        cs.CalibrationSettingsError,
-                    ):
-                        raise  # the source's settings, not an unreadable frame
+                    except (*_config_faults(), cs.CalibrationSettingsMissing):
+                        raise  # the config's or the source's settings, not the frame
                     except (OSError, ValueError) as exc:
                         logger.warning(
                             "stepped detect cam%s frame%s: image not read: %s",
@@ -1234,6 +1239,8 @@ def stepped_inputs_save():
                         seq.get("image_format"),
                         seq.get("image_type"),
                     )
+                except _config_faults():
+                    raise  # the config's to fix, answered by the app: not the frame
                 except (OSError, ValueError) as exc:
                     raise CR.ClicksRefused(
                         f"the image could not be read: {exc}"
@@ -1595,12 +1602,8 @@ def _labelled_poses(
                 entry.get("image_format"),
                 entry.get("image_type"),
             )
-        except (
-            cs.CalibrationSettingsRefused,
-            cs.CalibrationSettingsMissing,
-            cs.CalibrationSettingsError,
-        ):
-            raise  # the source's settings, not an unreadable frame
+        except (*_config_faults(), cs.CalibrationSettingsMissing):
+            raise  # the config's or the source's settings, not the frame
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 

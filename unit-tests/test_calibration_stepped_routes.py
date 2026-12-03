@@ -42,6 +42,7 @@ import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CalibrationSourceError
+from pivtools_core.config_schema import ConfigRefused, Issue
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards, click_save
@@ -51,6 +52,7 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
+from pivtools_gui.errors import REFUSED_FILE_STATUS
 
 # A fit on the renders (1 % noise, 1 px blur) reprojects well inside this.
 FIT_RMS_PX = 0.5
@@ -981,6 +983,80 @@ def test_clearing_a_pose_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
         frame=2,
         reason="the image could not be read: calib00002.tif: no such file",
     )
+
+
+def _source_faults():
+    """A source the config does not list, and a config.yaml the schema refuses: faults
+    the user fixes in the config, raised from an image read."""
+    return [
+        CalibrationSourceError("no calibration source 0"),
+        ConfigRefused([Issue("calibration.calibration_sources", "must be a list")]),
+    ]
+
+
+def _read_raising(client_read, frame_fault):
+    """``read_calibration_image`` raising ``frame_fault`` for camera 1's frame 2 and
+    reading every other frame as ``client_read`` does."""
+
+    def _read(frame, camera, *args, **kwargs):
+        if (int(camera), int(frame)) == (1, 2):
+            raise frame_fault
+        return client_read(frame, camera, *args, **kwargs)
+
+    return _read
+
+
+@pytest.mark.parametrize("fault", _source_faults(), ids=["source", "config"])
+def test_a_config_fault_reading_a_clicked_poses_image_is_not_an_unreadable_frame(
+    client, scene, monkeypatch, fault
+):
+    """A generate labelling a clicked pose from the source's image: a source or config
+    fault is the app's answer, never "the image could not be read", which tells the user
+    to click again."""
+    client.unlabelled.add((1, 1))
+    _sid, first = _detect(client, [1])
+    clicks = {1: {2: _clicks(scene, 1, pose=1)}}
+    saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
+    assert saved["saved"], saved
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    ).get_json()
+    monkeypatch.setattr(
+        sv, "read_calibration_image", _read_raising(sv.read_calibration_image, fault)
+    )
+
+    failed = _generated(client, restored["sequence_id"], False, no_figures=True)
+
+    assert failed["status"] == "failed", failed
+    assert failed["error"] == f"{type(fault).__name__}: {fault}", failed
+
+
+@pytest.mark.parametrize(
+    "fault, status",
+    list(zip(_source_faults(), [400, REFUSED_FILE_STATUS], strict=True)),
+    ids=["source", "config"],
+)
+def test_a_config_fault_reading_a_cleared_poses_image_is_not_an_unreadable_frame(
+    client, scene, monkeypatch, fault, status
+):
+    """Clearing a pose detects it again from the source's image: a source or config
+    fault is answered by the app, never as the pose's image not read."""
+    client.unlabelled.add((1, 1))
+    _sid, first = _detect(client, [1])
+    clicks = {1: {2: _clicks(scene, 1, pose=1)}}
+    saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
+    assert saved["saved"], saved
+    monkeypatch.setattr(
+        sv, "read_calibration_image", _read_raising(sv.read_calibration_image, fault)
+    )
+
+    r = _inputs_save(client, saved["detection_stamp"], {1: {2: None}})
+
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == str(fault), answer
 
 
 # ---------------------------------------------------------------------------

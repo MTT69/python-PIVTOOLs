@@ -369,6 +369,11 @@ APP_ANSWERED_SETTINGS_ERRORS = (
     cs.CalibrationSettingsError,
     cs.CalibrationSettingsRefused,
 )
+# The faults the config, a source or its settings file are to fix, each answered by the
+# app: the errors above and a config.yaml the schema refuses. A route re-raises them
+# before it takes an OSError or ValueError as its own refusal (a frame not read, a
+# save not made), so the user is sent to the config, never to the image or the clicks.
+APP_ANSWERED_CONFIG_ERRORS = (*APP_ANSWERED_SETTINGS_ERRORS, ConfigRefused)
 # What a generate refuses with its own sentence (``{success: false, error}``, 200): the
 # board, the views, the clicks or the solve, and an inputs.mat made by another PIVTOOLs
 # (ValueError); a damaged inputs.mat (InputsCorrupt); an image, sidecar or model file the
@@ -1504,7 +1509,7 @@ def validate():
         # fault — the message is already actionable, so no traceback.
         logger.warning("calibration validate: %s", exc)
         return jsonify(_no_diagnosis(str(exc))), 200
-    except APP_ANSWERED_SETTINGS_ERRORS:
+    except APP_ANSWERED_CONFIG_ERRORS:
         raise
     except (ValueError, OSError) as exc:
         logger.warning("calibration validate refused: %s", exc)
@@ -1559,6 +1564,8 @@ def detect_datum():
             data.get("image_type"),
             normalize_uint8=False,
         )
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the frame
     except (OSError, ValueError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
 
@@ -1639,6 +1646,8 @@ def frame_json():
             request.args.get("image_type"),
             normalize_uint8=False,
         )
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the frame
     except (OSError, ValueError) as exc:
         return (
             jsonify(
@@ -1774,6 +1783,8 @@ def detect_views():
                     image_type,
                     normalize_uint8=False,
                 )
+            except APP_ANSWERED_CONFIG_ERRORS:
+                raise  # the config's to fix, answered by the app: not the frame
             except (OSError, ValueError) as exc:
                 unloadable.append(f"cam{camera} frame {frame}: {exc}")
                 continue
@@ -2227,6 +2238,8 @@ def clicks_save():
                     image_type,
                     normalize_uint8=False,
                 )
+            except APP_ANSWERED_CONFIG_ERRORS:
+                raise  # the config's to fix, answered by the app: not the frame
             except (OSError, ValueError) as exc:
                 out[str(frame)] = CR.view_payload(
                     REFUSED, f"the image could not be read: {exc}", None, 0
@@ -4282,7 +4295,9 @@ def joint_inputs_save():
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
     refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
-    Answers the stored ``origin_mm``.
+    Answers the stored ``origin_mm``. A request field it cannot read, a source the config
+    does not list or a refused config is the app's answer (400, or the refusal), never
+    ``{success: false}``.
     """
     data = request.get_json() or {}
     get = data.get
@@ -4297,6 +4312,8 @@ def joint_inputs_save():
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields
         )
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
     except (ValueError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
