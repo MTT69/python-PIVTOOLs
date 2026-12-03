@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import numpy as np
 
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
+
 from .fiducials import board_side_levels, is_number, level_info, plate_label
 from .find import Candidates
 from .geometry import UNION_BASIS
@@ -54,7 +56,7 @@ def check_clicks(clicks: dict, board: dict) -> dict:
         raise ValueError(
             f"clicks must be a click record dict, got {type(clicks).__name__}"
         )
-    stepped = board["kind"] == "stepped"
+    stepped = board["kind"] == STEPPED_BOARD
     need = CLICK_KEYS + ("y_axis_along",) + (CLICK_KEYS_STEPPED if stepped else ())
     missing = [k for k in need if k not in clicks]
     if missing:

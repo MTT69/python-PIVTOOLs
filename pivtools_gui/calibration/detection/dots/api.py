@@ -21,6 +21,8 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
+
 from .clicks import check_clicks, click_frame, click_labels, click_sites
 from .fiducials import (
     MIDPOINT,
@@ -160,7 +162,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
             info,
         )
     info["noise"] = noise
-    stepped = board["kind"] == "stepped"
+    stepped = board["kind"] == STEPPED_BOARD
     d_over_p = None
     if board.get("pitch_mm") and (board.get("mark") or {}).get("diameter_mm"):
         d_over_p = board["mark"]["diameter_mm"] / board["pitch_mm"]

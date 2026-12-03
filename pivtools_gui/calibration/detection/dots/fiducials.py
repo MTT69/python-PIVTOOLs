@@ -12,7 +12,11 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
-from pivtools_core.config_schema.board_preset import LATTICE_A, drawing_problems
+from pivtools_core.config_schema.board_preset import (
+    FRONT_SIDE,
+    LATTICE_A,
+    drawing_problems,
+)
 
 from .find import MAD_TO_SIGMA, Candidates, chauvenet_k
 from .geometry import D4, UNION_BASIS, apply_h, homography
@@ -493,7 +497,7 @@ def _anchor_between(obs: dict, tested: set, sides: dict, handed: float) -> list:
         return []
     cand = {}
     for side, spec in sides.items():
-        want = 1 if side == "front" else -1
+        want = 1 if side == FRONT_SIDE else -1
         for g in D4:
             if np.sign(handed * round(np.linalg.det(g))) != want:
                 continue

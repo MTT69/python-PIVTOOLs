@@ -1824,9 +1824,7 @@ def clicks_save():
             else _frame_total(data.get, cameras[0], source_idx)
         )[0]
         requests = (
-            _click_requests(
-                raw_clicks, cameras, frame_total, params.board["kind"] == "stepped"
-            )
+            _click_requests(raw_clicks, cameras, frame_total, params.stepped)
             if dots_board
             else {}
         )

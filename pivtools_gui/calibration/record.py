@@ -35,6 +35,7 @@ from scipy.io.matlab import MatReadError
 # Canonical home is pivtools_core (the settings sidecar and image loaders need
 # it without importing pivtools_gui); re-exported here for existing callers.
 from pivtools_core.calibration_settings import root_for_source  # noqa: F401
+from pivtools_core.config_schema.board_preset import FRONT_SIDE
 
 from .camera_model import (
     CameraModel,
@@ -581,7 +582,7 @@ def parse_excluded_views(value: Any) -> List[Tuple[int, int]]:
 # The side whose two levels give a stepped drawing's level offset: every drawing has a
 # front side (a custom stepped board has only that one), and a preset's back side holds
 # the same two lattices.
-_LEVEL_OFFSET_SIDE = "front"
+_LEVEL_OFFSET_SIDE = FRONT_SIDE
 
 
 def _level_offset_mm(drawing: Dict[str, Any]) -> float:
