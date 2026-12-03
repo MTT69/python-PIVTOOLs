@@ -17,6 +17,7 @@ that index. Pinned here, on renders whose truth is every mark's drawing position
 from __future__ import annotations
 
 import copy
+import dataclasses
 
 import numpy as np
 import pytest
@@ -185,6 +186,27 @@ def test_the_stored_record_carries_the_label_of_each_clicked_dot(stepped_back):
         "y_axis": {**request["y_axis"], "index": [0, -3], "lattice": "B", "level": 0},
         "origin_mm": None,
     }
+
+
+def test_the_click_record_reads_the_labels_the_detection_carries_not_its_diagnostics(
+    stepped_back,
+):
+    """The labels of the clicked dots are a field of the detection; the free-form debug
+    diagnostics may be stripped without changing the record."""
+    board, r = stepped_back
+    request = CR.check_click_request(
+        _request(r, (9, 9), (12, 9), (9, 6), lattice="B", level=0), True
+    )
+    det = CR.detect_clicked(r.image, board, request)
+
+    bare = dataclasses.replace(det, diagnostics={})
+
+    assert bare.click_labels == [
+        {"index": [0, 0], "lattice": "B", "level": 0},
+        {"index": [3, 0], "lattice": "B", "level": 0},
+        {"index": [0, -3], "lattice": "B", "level": 0},
+    ]
+    assert CR.clicked_record(request, bare) == CR.clicked_record(request, det)
 
 
 def test_a_detection_the_clicks_did_not_label_has_no_click_record(custom_front):

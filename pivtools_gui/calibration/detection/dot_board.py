@@ -207,6 +207,8 @@ class DotBoardDetector:
             anchored=det.anchored,
             # Set by the detector once the labels are fixed; absent, none were.
             anchored_by=det.info.get("anchored_by"),
+            # Set by the detector once the clicks label the view; absent, they did not.
+            click_labels=(det.info.get("clicks") or {}).get("labels"),
         )
 
     def _refused(self, reason: str) -> DetectionResult:

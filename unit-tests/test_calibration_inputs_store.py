@@ -323,9 +323,31 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
     assert str(info.value).endswith("please update PIVTOOLs")
 
 
-def test_the_inputs_schema_is_version_3():
-    """3: each stored detection's labels name what labelled its dots (anchored_by)."""
-    assert INP.SCHEMA_VERSION == 3
+def test_the_inputs_schema_is_version_4():
+    """4: each stored detection's labels carry the label of each clicked dot."""
+    assert INP.SCHEMA_VERSION == 4
+
+
+def test_the_labels_of_a_clicked_detections_clicks_round_trip(tmp_path):
+    clicked = [
+        {"index": [0, 0], "lattice": "B", "level": 0},
+        None,
+        {"index": [0, -3], "lattice": "B", "level": 1},
+    ]
+    dets = {
+        1: [
+            dataclasses.replace(
+                _labelled_dot_detection(), anchored_by="clicks", click_labels=clicked
+            ),
+            _labelled_dot_detection(),
+        ]
+    }
+    save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
+
+    by_clicks, by_rings = load_inputs(tmp_path).detections[1]
+
+    assert by_clicks.click_labels == clicked
+    assert by_rings.click_labels is None
 
 
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.

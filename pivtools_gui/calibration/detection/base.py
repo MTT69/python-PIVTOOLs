@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol
 
 import numpy as np
 
@@ -63,6 +63,11 @@ class DetectionResult:
         a view no labels were fixed on, or a detector that does not report it. A stereo
         pair refuses a view labelled by its clicks alone
         (``click_records.check_stereo_labelling``).
+    click_labels : the label of each clicked dot, in click order (origin, +X, +Y), read
+        before any quality gate drops a dot: ``{"index": [i, j], "lattice", "level"}``,
+        or None for a click off the drawing (dot boards). None when the clicks did not
+        label the view, or no clicks were given. The stored click record is built from it
+        (``click_records.clicked_record``).
     """
 
     success: bool
@@ -81,6 +86,7 @@ class DetectionResult:
     level: Optional[np.ndarray] = None
     anchored: Optional[bool] = None
     anchored_by: Optional[str] = None
+    click_labels: Optional[List[Optional[Dict[str, Any]]]] = None
 
     def __post_init__(self) -> None:
         # Frozen: the status/success agreement checked here holds for the result's life.
