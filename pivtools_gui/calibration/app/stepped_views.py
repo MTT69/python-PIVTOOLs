@@ -91,6 +91,7 @@ from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
     gate_blueprint,
 )
+from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
 
 calibration_stepped_bp = Blueprint("calibration_stepped", __name__)
@@ -637,7 +638,11 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     sidecar, detect again), so no route fits or shows them.
     """
     try:
-        source = get_config().get_calibration_source(_source_idx(data))
+        source_idx = _source_idx(data)
+    except RequestFieldRefused as exc:
+        return None, None, None, (jsonify({"error": str(exc)}), 400)
+    try:
+        source = get_config().get_calibration_source(source_idx)
     except ValueError as exc:
         return (
             None,
@@ -1181,7 +1186,11 @@ def stepped_inputs_save():
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
     try:
-        source = get_config().get_calibration_source(_source_idx(data))
+        source_idx = _source_idx(data)
+    except RequestFieldRefused as exc:
+        return jsonify({"saved": False, "error": str(exc)})
+    try:
+        source = get_config().get_calibration_source(source_idx)
     except ValueError as exc:
         return jsonify(
             {"saved": False, "error": f"calibration source not configured ({exc})"}
@@ -1401,7 +1410,7 @@ def sequence_pose_detection():
     by name (400).
     """
     # local: views imports this module first
-    from .views import RequestFieldRefused, _require_camera, _required_whole_number
+    from .views import _require_camera, _required_whole_number
 
     sequence_id = request.args.get("sequence_id")
     try:
@@ -1438,7 +1447,7 @@ def snap_fiducial():
     ``click_x``/``click_y`` are required finite pixel numbers, each refused by name (400).
     """
     # local: views imports this module
-    from .views import RequestFieldRefused, _request_click, _require_camera
+    from .views import _request_click, _require_camera
 
     data = request.get_json() or {}
     sequence_id = data.get("sequence_id")

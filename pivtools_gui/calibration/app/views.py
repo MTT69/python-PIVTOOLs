@@ -3157,11 +3157,14 @@ def _global_chain(data):
     for p in overlap_pairs:
         cams.add(int(p["camera_a"]))
         cams.add(int(p["camera_b"]))
+    # A missing or malformed index is refused in the field's own words
+    # (RequestFieldRefused, answered by both global routes).
+    source_idx = _source_idx(data.get)
     try:
-        source = _source_path(_source_idx(data.get))
+        source = _source_path(source_idx)
     except ValueError as exc:
-        # An unset, unparsable or out-of-range source index, named as the stepped
-        # generate names it: not a missing model.
+        # A source the config does not name (unset, blank or past the list), named as
+        # the stepped generate names it: not a missing model.
         raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
     try:
         # The model type a request leaves out comes from the settings file, read
