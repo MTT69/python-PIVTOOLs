@@ -16,8 +16,6 @@ model is the DaVis-matching pinhole (k1,k2,p1,p2) — there is no distortion cho
 Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/validate        -> validate the image source (found-N, preview, suggested pattern)
 - POST /calibration/detect_datum    -> detect the datum view, cache it, return dot pixels
-- GET  /calibration/datum_image     -> datum-view PNG for the click overlay
-- GET  /calibration/frame_image     -> any frame as PNG (frame navigation)
 - POST /calibration/detect_views    -> detect every view, write through to inputs.mat
 - POST /calibration/restore_detections -> stored detections from inputs.mat, detecting nothing
 - POST /calibration/snap_fiducial   -> snap a click to the nearest detected dot
@@ -943,18 +941,6 @@ def _datum_frame(get: Callable[[str], Any]) -> int:
     return _whole_number(v, "datum_frame", 1)
 
 
-def _png_response(img: np.ndarray):
-    """Encode an image as an 8-bit PNG HTTP response (contrast-stretched if needed)."""
-    img = np.asarray(img)
-    if img.dtype != np.uint8:
-        mx = float(img.max()) or 1.0
-        img = (img.astype(np.float64) / mx * 255.0).astype(np.uint8)
-    ok, buf = cv2.imencode(".png", img)
-    if not ok:
-        return jsonify({"error": "encode failed"}), 500
-    return Response(buf.tobytes(), mimetype="image/png")
-
-
 CAMERA_PAIR_REQUIRED = (
     "camera_pair is required for stereo: none in the request and no settings "
     "sidecar for this source names rig.camera_pair"
@@ -1509,56 +1495,6 @@ def detect_datum():
     if det.status == REFUSED:
         out["error"], out["diagnostics"] = _board_not_detected(detector, img, det)
     return jsonify(out), 200
-
-
-@calibration_bp.route("/calibration/datum_image", methods=["GET"])
-def datum_image():
-    """Return the datum-view image (PNG) for a camera, for the click overlay."""
-    try:
-        camera = _require_camera(request.args.get)
-    except CameraRefused as exc:
-        return jsonify({"error": str(exc)}), 400
-    source_idx = _source_idx(request.args.get)
-    unset = _source_refusal(source_idx)
-    if unset is not None:
-        return jsonify({"error": unset}), 404
-    frame = _datum_frame(request.args.get)
-    try:
-        img = _load_one(
-            camera,
-            frame,
-            source_idx,
-            request.args.get("image_format"),
-            request.args.get("image_type"),
-        )
-    except (OSError, ValueError) as exc:
-        return jsonify({"error": str(exc)}), 404
-    return _png_response(img)
-
-
-@calibration_bp.route("/calibration/frame_image", methods=["GET"])
-def frame_image():
-    """Serve any calibration frame (1-based image index) as a PNG."""
-    try:
-        camera = _require_camera(request.args.get)
-    except CameraRefused as exc:
-        return jsonify({"error": str(exc)}), 400
-    source_idx = _source_idx(request.args.get)
-    unset = _source_refusal(source_idx)
-    if unset is not None:
-        return jsonify({"error": unset}), 404
-    frame = int(request.args.get("frame", 1))
-    try:
-        img = _load_one(
-            camera,
-            frame,
-            source_idx,
-            request.args.get("image_format"),
-            request.args.get("image_type"),
-        )
-    except (OSError, ValueError) as exc:
-        return jsonify({"error": str(exc)}), 404
-    return _png_response(img)
 
 
 @calibration_bp.route("/calibration/frame", methods=["GET"])

@@ -665,16 +665,14 @@ class _OneSourceConfig(_FakeConfig):
         return self._base
 
 
-@pytest.mark.parametrize(
-    "route",
-    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
-)
-def test_an_image_route_on_a_source_index_out_of_range_names_the_source(
-    env, monkeypatch, tmp_path, route
+def test_the_frame_route_on_a_source_index_out_of_range_names_the_source(
+    env, monkeypatch, tmp_path
 ):
     client, _ = env
     monkeypatch.setattr(V, "get_config", lambda: _OneSourceConfig(tmp_path))
-    r = client.get(route, query_string={"source_path_idx": 3, "camera": 1})
+    r = client.get(
+        "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1}
+    )
     assert r.status_code == 404
     assert r.get_json()["error"] == (
         "calibration source not configured "
@@ -682,12 +680,8 @@ def test_an_image_route_on_a_source_index_out_of_range_names_the_source(
     )
 
 
-@pytest.mark.parametrize(
-    "route",
-    ["/calibration/frame_image", "/calibration/datum_image", "/calibration/frame"],
-)
-def test_an_indexing_fault_in_an_image_route_is_not_answered_as_a_missing_image(
-    env, monkeypatch, route
+def test_an_indexing_fault_in_the_frame_route_is_not_answered_as_a_missing_image(
+    env, monkeypatch
 ):
     client, _ = env
 
@@ -695,7 +689,9 @@ def test_an_indexing_fault_in_an_image_route_is_not_answered_as_a_missing_image(
         raise IndexError("list index out of range")
 
     monkeypatch.setattr(V, "_load_one", _bug)
-    r = client.get(route, query_string={"source_path_idx": 0, "camera": 1})
+    r = client.get(
+        "/calibration/frame", query_string={"source_path_idx": 0, "camera": 1}
+    )
     assert r.status_code == 500
 
 
@@ -949,8 +945,6 @@ _CAMERA_ROUTES = [
     ("POST", "/calibration/snap_fiducial", 400, {}),
     ("POST", "/calibration/clicks/save", 400, {"success": False}),
     ("POST", "/calibration/restore_detections", 200, {"exists": False}),
-    ("GET", "/calibration/datum_image", 400, {}),
-    ("GET", "/calibration/frame_image", 400, {}),
     ("GET", "/calibration/frame", 400, {}),
     ("GET", "/calibration/figures", 400, {"exists": False, "figures": []}),
     ("GET", "/calibration/figure", 400, {}),
