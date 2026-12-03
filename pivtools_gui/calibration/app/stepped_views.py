@@ -47,7 +47,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from flask import Blueprint, jsonify, request
 
-from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
 from pivtools_core.image_handling.calibration_loader import (
@@ -152,30 +151,29 @@ def _lookup(sequence_id: str):
     return entry, None
 
 
-def _cfg() -> dict:
-    return c2._cfg2(get_config())
+def _source_idx(data: Mapping[str, Any]) -> int:
+    """The request's source index, read as on the flat routes (``views._source_idx``):
+    ``source_path_idx``, else the config's ``calibration.source_idx``.
 
-
-def _source_idx(data: dict) -> int:
-    v = data.get("source_path_idx", data.get("source_idx"))
-    return int(v) if v not in (None, "") else int(_cfg().get("source_idx", 0))
-
-
-def _settings(data: dict) -> dict:
-    """Settings sidecar for the request's source; the defaults template when absent.
-
-    Only a missing/invalid SOURCE INDEX yields the template — a sidecar that
-    exists but fails validation raises (silently reverting a corrupt file to
-    defaults would be the stale-state class this store eliminates). Required
-    keys stay None in the template, so anything that truly needs them still
-    fails loudly downstream (``board_params`` raises on missing geometry).
+    Raises:
+        RequestFieldRefused: ``source_path_idx`` is not a whole number from 0.
     """
-    try:
-        source = get_config().get_calibration_source(_source_idx(data))
-    except ValueError:
-        return cs.default_settings()
-    settings = cs.try_load_settings(source)
-    return settings if settings is not None else cs.default_settings()
+    from .views import _source_idx as source_idx  # local: views imports this module
+
+    return source_idx(data.get)
+
+
+def _settings(data: Mapping[str, Any]) -> dict:
+    """Settings sidecar for the request's source, read as on the flat routes
+    (``views._settings_for``): the defaults template when the source is not set or has
+    no settings file. A sidecar that exists but fails validation raises, and so does a
+    malformed ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
+    the template, so anything that truly needs them still fails loudly downstream
+    (``board_params`` raises on missing geometry).
+    """
+    from .views import _settings_for  # local: views imports this module first
+
+    return _settings_for(data.get)
 
 
 def _request_stereo(data: dict) -> bool:
