@@ -14,7 +14,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import stepped_scenes as S
+from fixtures.impossible_solves import NEGATIVE_FX, corrupt_pinhole_solves
 
+from pivtools_gui.calibration import stepped_calibrate as SC
+from pivtools_gui.calibration.camera_model import ImpossibleIntrinsicsError
 from pivtools_gui.calibration.record import load_stereo, save_stereo
 from pivtools_gui.calibration.stepped_calibrate import calibrate_stepped_stereo
 from pivtools_gui.calibration.stereo_model import reconstruct_3c_at_points
@@ -210,3 +213,27 @@ def _figure(rec, R_gt, T_gt, path) -> None:
     fig.tight_layout()
     fig.savefig(path, dpi=110)
     plt.close(fig)
+
+
+def test_camera_2s_impossible_solve_refuses_the_pair_naming_it(monkeypatch):
+    """Each camera is fitted by the stepped mono machinery; camera 2's impossible solve
+    refuses the pair and names camera 2. Its multi-view fit seeds with one solve and
+    refines with a second, whose output is the fit's: that one is corrupted."""
+    fitting = {"camera": None, "camera_2_solves": 0}
+    real_mono = SC.calibrate_stepped_mono
+
+    def mono(**kw):
+        fitting["camera"] = kw["camera"]
+        return real_mono(**kw)
+
+    monkeypatch.setattr(SC, "calibrate_stepped_mono", mono)
+
+    def camera_2_refine() -> bool:
+        if fitting["camera"] != 2:
+            return False
+        fitting["camera_2_solves"] += 1
+        return fitting["camera_2_solves"] == 2
+
+    corrupt_pinhole_solves(monkeypatch, NEGATIVE_FX, when=camera_2_refine)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 2"):
+        _solve("front")

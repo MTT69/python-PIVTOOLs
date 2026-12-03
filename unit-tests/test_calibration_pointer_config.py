@@ -291,6 +291,8 @@ def test_settings_post_persists_seed_before_partial(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=13.65,
         dt=0.0057,
+        x_dir="right",
+        y_dir="up",
     )
     REC.save_mono(record, REC.mono_model_dir_for_source(source, 1, "scale_factor"))
 

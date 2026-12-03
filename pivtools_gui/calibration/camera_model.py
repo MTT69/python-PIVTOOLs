@@ -667,6 +667,52 @@ def reprojection_rms(
     return float(np.sqrt(np.mean(np.sum((proj - img) ** 2, axis=1))))
 
 
+class ImpossibleIntrinsicsError(ValueError):
+    """A pinhole solve returned intrinsics no camera can have, so no model is made."""
+
+
+def require_physical_intrinsics(
+    K: np.ndarray, dist: np.ndarray, *, camera: int
+) -> None:
+    """Refuse a pinhole solve whose intrinsics no camera can have.
+
+    A focal length or principal point that is non-finite or not positive (in pixels,
+    from the image's top-left corner), or a non-finite distortion term, is not a poorly
+    constrained model but an impossible one: it cannot be applied, so it must never be
+    saved as a calibration. This checks finiteness and sign only; it makes no judgement
+    on how well the views constrain the fit.
+
+    Args:
+        K: The 3x3 camera matrix the solve returned.
+        dist: Its distortion coefficients.
+        camera: The camera the solve was for, named in the refusal.
+
+    Raises:
+        ImpossibleIntrinsicsError: naming each impossible parameter and its value.
+    """
+    K = np.asarray(K, dtype=np.float64)
+    dist = np.asarray(dist, dtype=np.float64).ravel()
+    bad = [
+        f"{name}={value:g}"
+        for name, value in (
+            ("fx", K[0, 0]),
+            ("fy", K[1, 1]),
+            ("cx", K[0, 2]),
+            ("cy", K[1, 2]),
+        )
+        if not (np.isfinite(value) and value > 0.0)
+    ]
+    if not np.all(np.isfinite(dist)):
+        bad.append(f"distortion={np.array2string(dist, precision=4)}")
+    if bad:
+        raise ImpossibleIntrinsicsError(
+            f"camera {camera} pinhole solve returned impossible intrinsics "
+            f"({', '.join(bad)}): focal lengths and the principal point must be finite "
+            "and positive in pixels, and distortion finite. No model was made; add "
+            "views with the board tilted and filling more of the image."
+        )
+
+
 def _release_gauge_index(object_points_one_view: np.ndarray) -> int:
     """Fixed reference-point index for ``cv2.calibrateCameraRO``, guaranteed in [1, N-2].
 
@@ -700,6 +746,8 @@ def fit_intrinsics(
     fix_k3: bool = True,
     fix_k2: bool = False,
     use_release_object: bool = False,
+    *,
+    camera: int,
 ):
     """Stage-1 bundled intrinsic fit across all views (DaVis-matching).
 
@@ -713,6 +761,13 @@ def fit_intrinsics(
     use_release_object : if True and >=3 views, use ``cv2.calibrateCameraRO``
         (Strobl-Hirzinger release-object, better for planar dot grids). Requires every view
         to share IDENTICAL object points (OpenCV's constraint); the caller guarantees that.
+    camera : the camera being fitted, named if the solve is refused
+
+    Raises
+    ------
+    ImpossibleIntrinsicsError
+        the solve returned non-finite or non-positive fx, fy, cx or cy, or non-finite
+        distortion (:func:`require_physical_intrinsics`).
 
     Returns
     -------
@@ -772,6 +827,7 @@ def fit_intrinsics(
         )
 
     dist = np.asarray(dist, dtype=np.float64).reshape(-1)
+    require_physical_intrinsics(K, dist, camera=camera)
     rvecs = [np.asarray(r, dtype=np.float64).reshape(3) for r in rvecs]
     tvecs = [np.asarray(t, dtype=np.float64).reshape(3) for t in tvecs]
     pv = per_view_rms(objp, imgp, K, dist, rvecs, tvecs)

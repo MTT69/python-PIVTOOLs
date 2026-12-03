@@ -43,6 +43,7 @@ from .camera_model import (
     fit_polynomial3d,
     fit_pose,
     per_view_rms,
+    require_physical_intrinsics,
 )
 from .click_records import check_stereo_labelling
 from .detection.base import DetectionResult
@@ -97,6 +98,8 @@ def fit_pinhole(
     img_views: list,
     image_size: Tuple[int, int],
     fix_k2: bool = False,
+    *,
+    camera: int,
 ) -> Tuple[float, np.ndarray, np.ndarray, list, list]:
     """Fit OpenCV pinhole model using multiple views of 3D object points.
 
@@ -113,6 +116,10 @@ def fit_pinhole(
 
     fx == fy enforced (DaVis convention, square pixels): ``CALIB_FIX_ASPECT_RATIO`` in
     both stages, matching the planar, stereo and joint paths.
+
+    ``camera`` is named if the solve is refused: non-finite or non-positive fx, fy, cx
+    or cy, or non-finite distortion, raise ``ImpossibleIntrinsicsError``
+    (:func:`~.camera_model.require_physical_intrinsics`).
 
     Returns (rms, K, dist, rvecs, tvecs).
     """
@@ -155,6 +162,7 @@ def fit_pinhole(
     rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
         obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
     )
+    require_physical_intrinsics(K, dist, camera=camera)
 
     return rms, K, dist, rvecs, tvecs
 
@@ -164,6 +172,8 @@ def fit_pinhole_single_view(
     img_views: list,
     image_size: Tuple[int, int],
     fix_k2: bool = False,
+    *,
+    camera: int,
 ) -> Tuple[float, np.ndarray, np.ndarray, list, list]:
     """Fit an OpenCV pinhole from FEWER than three stepped views.
 
@@ -185,6 +195,8 @@ def fit_pinhole_single_view(
 
     fx == fy enforced (DaVis convention, square pixels): ``CALIB_FIX_ASPECT_RATIO`` holds
     the seed ratio, and the seed has fx == fy.
+
+    ``camera`` and the refusal of impossible intrinsics are as in :func:`fit_pinhole`.
 
     Returns (rms, K, dist, rvecs, tvecs), matching :func:`fit_pinhole`.
     """
@@ -208,6 +220,7 @@ def fit_pinhole_single_view(
     rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
         obj_list, img_list, (W, H), K_init.copy(), dist_init.copy(), flags=flags
     )
+    require_physical_intrinsics(K, dist, camera=camera)
 
     return rms, K, dist, rvecs, tvecs
 
@@ -526,7 +539,7 @@ def calibrate_stepped_mono(
             f"distortion fit (use more views where you can)."
         )
     rms, K, dist, rvecs, tvecs = _fit(
-        pose_obj_views, pose_img_views, W_H, fix_k2=fix_k2
+        pose_obj_views, pose_img_views, W_H, fix_k2=fix_k2, camera=camera
     )
 
     # ---- Reprojection gate: drop gross outlier dots and refit (see _GATE_*) ----
@@ -565,7 +578,7 @@ def calibrate_stepped_mono(
             + "; ".join(dropped)
         )
         rms, K, dist, rvecs, tvecs = _fit(
-            pose_obj_views, pose_img_views, W_H, fix_k2=fix_k2
+            pose_obj_views, pose_img_views, W_H, fix_k2=fix_k2, camera=camera
         )
     datum_obj, datum_img = pose_obj_views[0], pose_img_views[0]
 

@@ -99,3 +99,46 @@ def test_bad_ensemble_file_answers_400_naming_it(
     error = res.get_json()["error"]
     assert str(path) in error
     assert expected in error
+
+
+def test_without_a_coordinates_file_the_cursor_reports_the_node_under_it(
+    tmp_path, monkeypatch
+):
+    """With no coordinates file the plot is an index grid (row 0 on top), so the cursor
+    picks the node at its fraction of the grid and reports that node's stored x and y.
+    A non-finite corner elsewhere in the grid does not leak into the answer."""
+    ny, nx = 4, 6
+    x, y = np.meshgrid(np.linspace(60.0, 0.0, nx), np.linspace(0.0, 30.0, ny))
+    x[0, 0] = y[0, 0] = np.nan
+    ux = np.arange(ny * nx, dtype=float).reshape(ny, nx)
+    path = _ensemble_file(tmp_path)
+    scipy.io.savemat(
+        str(path), {"ensemble_result": {"ux": ux, "uy": -ux, "x": x, "y": y}}
+    )
+    monkeypatch.setattr(PV, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(SU, "get_config", lambda: _FakeConfig(tmp_path))
+    app = Flask(__name__)
+    app.register_blueprint(PV.vector_plot_bp, url_prefix="/plot")
+    url, args = ROUTES["get_vector_at_position"]
+
+    res = app.test_client().get(
+        url,
+        query_string={
+            "base_path": str(tmp_path),
+            "camera": "1",
+            "merged": "0",
+            "is_uncalibrated": "1",
+            "type_name": "ensemble",
+            **args,
+            "x_percent": "0.6",
+            "y_percent": "1.0",
+        },
+    )
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    body = res.get_json()
+    i, j = ny - 1, 3  # round(0.6 * 5) = 3
+    assert (body["i"], body["j"]) == (i, j)
+    assert (body["x"], body["y"], body["ux"]) == pytest.approx(
+        (x[i, j], y[i, j], ux[i, j])
+    )

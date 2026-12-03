@@ -346,6 +346,7 @@ class StereoCalibrator:
             fix_k3=self.fix_k3,
             fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used2)),
             use_release_object=ro2,
+            camera=cam2,
         )
 
         # Cross-camera correspondence over ALL shared views, then the joint relative pose.

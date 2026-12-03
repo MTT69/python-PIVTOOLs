@@ -17,6 +17,7 @@ import pytest
 from flask import Flask
 
 import pivtools_cli.calibration_cli as c2
+import pivtools_core.calibration_settings as cs
 import pivtools_gui.calibration.app.views as V
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -97,7 +98,12 @@ def test_load_model_without_stamped_dt_reports_none(env):
     """A record with no dt in board_meta shows dt None — never a fabricated 1.0."""
     client, base = env
     record = build_scale_factor_record(
-        camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+        camera=1,
+        origin_px=(10.0, 20.0),
+        px_per_mm=2.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     del record.board_meta["dt"]
     rec.save_mono(record, rec.mono_model_dir_for_source(base, 1, "scale_factor"))
@@ -116,7 +122,12 @@ def test_generate_no_image_overwrites_existing_model(env, monkeypatch):
     model_dir = rec.mono_model_dir_for_source(base, 1, "scale_factor")
     rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         model_dir,
     )
@@ -177,7 +188,12 @@ def test_record_with_removed_image_size_fields_still_loads(tmp_path, monkeypatch
     monkeypatch.setattr(rec, "_scale_factor_to_dict", _pre_change_writer)
     path = rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         tmp_path / "model",
     )
@@ -240,6 +256,53 @@ def test_cli_refuses_a_mirrored_direction_pair(tmp_path, monkeypatch):
     assert not rec.mono_model_dir_for_source(tmp_path, 1, "scale_factor").exists()
 
 
+def _stored_axes(source, x_dir, y_dir):
+    """A source whose settings file stores the scale-factor axes ``x_dir``/``y_dir``."""
+    cs.save_settings(
+        source,
+        {
+            "image": {"image_format": "calib%05d.tif", "image_type": "standard"},
+            "methods": {"scale_factor": {"x_dir": x_dir, "y_dir": y_dir}},
+        },
+    )
+
+
+def test_cli_axes_default_to_the_sources_stored_pair(tmp_path, monkeypatch):
+    """Without --x-dir/--y-dir the CLI builds the frame the GUI would for this source:
+    the pair stored in its settings file, not the template's."""
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", _never_read_image)
+    _stored_axes(tmp_path, "left", "down")
+
+    path = c2.scale_factor_command(
+        _cli_args(tmp_path, no_image=True, x_dir=None, y_dir=None)
+    )
+
+    sf = rec.load_mono(path, "scale_factor").camera_model
+    assert (sf.x_dir, sf.y_dir) == ("left", "down")
+
+
+def test_cli_axis_flags_override_the_stored_pair(tmp_path, monkeypatch):
+    monkeypatch.setattr(c2, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(c2, "_load_one", _never_read_image)
+    _stored_axes(tmp_path, "left", "down")
+
+    path = c2.scale_factor_command(
+        _cli_args(tmp_path, no_image=True, x_dir="up", y_dir="left")
+    )
+
+    sf = rec.load_mono(path, "scale_factor").camera_model
+    assert (sf.x_dir, sf.y_dir) == ("up", "left")
+
+
+def test_cli_axis_flags_have_no_parser_default():
+    """The parser leaves the axes unset, so the run reads them from the source."""
+    parser = argparse.ArgumentParser()
+    c2.register_calibration_subparsers(parser.add_subparsers(dest="cmd"))
+    args = parser.parse_args(["scale-factor", "--px-per-mm", "4", "--origin", "1", "2"])
+    assert (args.x_dir, args.y_dir) == (None, None)
+
+
 def test_generate_route_refuses_a_mirrored_direction_pair(env):
     client, base = env
     data = client.post(
@@ -299,7 +362,12 @@ def test_model_route_refuses_a_contract_1_scale_factor_record(env):
     client, base = env
     path = rec.save_mono(
         build_scale_factor_record(
-            camera=1, origin_px=(10.0, 20.0), px_per_mm=2.0, dt=1.0
+            camera=1,
+            origin_px=(10.0, 20.0),
+            px_per_mm=2.0,
+            dt=1.0,
+            x_dir="right",
+            y_dir="up",
         ),
         rec.mono_model_dir_for_source(base, 1, "scale_factor"),
     )
@@ -355,7 +423,14 @@ def test_resolve_dt_accepts_positive():
 @pytest.mark.parametrize("bad", [0, -1e-3, float("nan")])
 def test_build_scale_factor_record_rejects_bad_dt(bad):
     with pytest.raises(ValueError, match="dt"):
-        build_scale_factor_record(camera=1, origin_px=(0.0, 0.0), px_per_mm=4.0, dt=bad)
+        build_scale_factor_record(
+            camera=1,
+            origin_px=(0.0, 0.0),
+            px_per_mm=4.0,
+            dt=bad,
+            x_dir="right",
+            y_dir="up",
+        )
 
 
 def test_generate_route_rejects_zero_dt(env):

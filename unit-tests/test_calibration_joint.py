@@ -8,10 +8,15 @@ reprojection RMS — with one board all cameras agree on (cross-camera agreement
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 import pytest
+from fixtures.impossible_solves import NEGATIVE_FX, corrupt_pinhole_solves
 
+from pivtools_gui.calibration import joint as J
+from pivtools_gui.calibration.camera_model import ImpossibleIntrinsicsError
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.joint import run_joint, run_joint_polynomial
 
@@ -383,3 +388,48 @@ def test_joint_figures_geometry_only_without_images(tmp_path):
     assert "dewarp_dots.png" in names  # back-projected dots need no raw image
     assert not any(n.startswith("detection_") for n in names)
     assert not any(n.startswith("dewarp_cam") for n in names)
+
+
+def test_an_impossible_intrinsic_seed_is_refused_by_name(monkeypatch):
+    """Each camera's intrinsics are seeded by the shared pinhole fitter, which refuses a
+    solve no camera can have; the first camera seeded is named."""
+    detections, gi, _ = _dataset(seed=0)
+    corrupt_pinhole_solves(monkeypatch, NEGATIVE_FX)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 1"):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+
+
+def test_an_impossible_bundle_output_is_refused_by_name(monkeypatch):
+    """The bundle refines every camera's intrinsics; output it hands back with a negative
+    focal length is refused, naming the camera, before any model is made. (A camera turned
+    half a turn about its axis with -fx reprojects identically, so the solve could in
+    principle land there.)"""
+    detections, gi, _ = _dataset(seed=0)
+    real_solve = J.least_squares
+    camera_2_fx = 7 * 1  # the bundle packs 7 intrinsics per camera, cameras in order
+
+    def solve(fun, x0, **kw):
+        sol = real_solve(fun, x0, **kw)
+        x = np.array(sol.x, copy=True)
+        x[camera_2_fx] = -x[camera_2_fx]
+        return SimpleNamespace(x=x, status=sol.status, nfev=sol.nfev)
+
+    monkeypatch.setattr(J, "least_squares", solve)
+    # Accept the corrupted bundle as an improvement, so it becomes the output.
+    monkeypatch.setattr(J._JointBA, "rms", lambda self, x: 0.0)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 2 .*fx="):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
