@@ -910,8 +910,10 @@ def _frame_total(
 
     Raises ``RequestFieldRefused`` (a ``ValueError``) for a request value that is not a
     whole number from 1, and ``ValueError`` naming the camera and source when the
-    auto-count fails: a zero or guessed view count would silently detect, persist or
-    solve the wrong set.
+    auto-count refuses (``FileNotFoundError`` or ``ValueError``): a zero or guessed view
+    count would silently detect, persist or solve the wrong set. A fault of the config or
+    the source's settings (``APP_ANSWERED_CONFIG_ERRORS``) is raised as it is, for the app
+    to answer; so is anything else the counter raises, a fault answered 500.
     """
     v = get("frame_total")
     if v not in (None, ""):
@@ -921,7 +923,9 @@ def _frame_total(
         return n, FRAME_TOTAL_FROM_SETTING
     try:
         count = get_calibration_frame_count(int(camera), get_config(), int(source_idx))
-    except Exception as exc:
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not a view count to set
+    except (FileNotFoundError, ValueError) as exc:
         raise ValueError(
             f"could not auto-detect the number of calibration views for camera "
             f"{camera}, source {source_idx}: {exc} -- set n_views explicitly"
@@ -955,15 +959,20 @@ def _pair_frame_total(
 def _frame_count_or_error(
     camera: int, source_idx: int
 ) -> Tuple[Optional[int], Optional[str]]:
-    """``(frame_count, None)`` from the auto-count, or ``(None, reason)`` when it fails.
+    """``(frame_count, None)`` from the auto-count, or ``(None, reason)`` when it refuses.
 
     For the browsing routes only: they still serve a frame that loads when the count
     cannot be read, and report the reason instead of a fake ``0`` so the GUI can show
-    why the frame range is unknown.
+    why the frame range is unknown. Only the counter's refusals (``FileNotFoundError``,
+    ``ValueError``) are that reason. A fault of the config or the source's settings
+    (``APP_ANSWERED_CONFIG_ERRORS``) is raised for the app to answer, and anything else
+    is a fault answered 500, never shown as an unknown frame range.
     """
     try:
         return get_calibration_frame_count(camera, get_config(), source_idx).n, None
-    except Exception as exc:
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the frame range
+    except (FileNotFoundError, ValueError) as exc:
         logger.warning(
             "calibration frame count failed for camera %s, source %s: %s",
             camera,
@@ -1925,8 +1934,8 @@ def detect_views():
             if stereo
             else _frame_total(data.get, cameras[0], source_idx)
         )
-    except RequestFieldRefused:
-        raise  # a frame_total of the wrong type: answered 400 by the app
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # a frame_total of the wrong type, or the config's fault: the app's
     except ValueError as exc:
         logger.warning("calibration detect_views: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
@@ -2115,7 +2124,7 @@ def restore_detections():
             if stereo
             else _frame_total(data.get, cameras[0], source_idx)
         )
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise
     except ValueError as exc:
         # Without a view count there is no det_key to compare: nothing to restore,
@@ -2390,6 +2399,8 @@ def clicks_save():
         image_type = _request_text(data.get, "image_type")
         # Checked before any view is detected, and again under the sidecar's lock.
         request_stamp = _request_text(data.get, "detection_stamp")
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the request
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     source = _source_path(source_idx)
@@ -2605,8 +2616,8 @@ def _generate_mono_camera(
     # rejects it unless every other detection parameter matches. Logged, not silent.
     try:
         frame_total, frame_total_source = _frame_total(data.get, camera, source_idx)
-    except RequestFieldRefused:
-        raise  # the request's frame_total, never stood in for by the cached count
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's frame_total or the config's fault, never stood in for
     except ValueError as exc:
         if not cached:
             raise
@@ -2990,7 +3001,7 @@ def generate_model():
                 force_redetect=force_redetect,
             )
         )
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
     except GENERATE_REFUSALS as exc:
         logger.warning("calibration generate_model refused: %s", exc)
