@@ -14,6 +14,8 @@ Drives the real Flask handlers over the synthetic rigs of the generate suite:
   other, recording why; only when no candidate survives is the solve refused, naming each.
 - An ``inputs.mat`` whose field has the wrong shape is damage, named with its file and
   field (never a server fault), and a fresh detection replaces it.
+- A model record missing a field every writer emits is refused naming the file and the
+  field, so the settings seed lists it in ``skipped`` instead of failing.
 """
 
 from __future__ import annotations
@@ -33,6 +35,7 @@ from test_calibration_generate_strict import (
     _wait_joint,
 )
 from test_calibration_joint import _IMG_SIZES, SPACING, _dataset
+from test_charuco_record_opencv_stamp import _save_joint, _save_mono, _save_stereo
 
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
@@ -42,6 +45,8 @@ from pivtools_gui.calibration.camera_model import (
     fit_pose,
 )
 from pivtools_gui.calibration.joint import run_joint
+from pivtools_gui.calibration.pipeline import build_scale_factor_record
+from pivtools_gui.calibration.settings_seed import seed_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     fit_pinhole,
     fit_pinhole_single_view,
@@ -367,3 +372,96 @@ def test_a_joint_sidecar_with_a_malformed_field_is_refused_until_a_detect_replac
     ).get_json()
     assert detected["success"], detected
     assert INP.load_inputs(joint_dir).detections
+
+
+# ---------------------------------------------------------------------------
+# A record missing an always-written field is refused by name
+# ---------------------------------------------------------------------------
+
+# A board with no OpenCV stamp, so the records here are checked field by field only.
+RECORD_BOARD = "dotboard"
+
+
+def _save_without(monkeypatch, save, model_dir, field: str):
+    """``save(model_dir, RECORD_BOARD)`` with ``field`` left out of the file it writes."""
+    real_savemat = rec.savemat
+
+    def savemat_without(path, data, **kwargs):
+        real_savemat(path, {k: v for k, v in data.items() if k != field}, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(rec, "savemat", savemat_without)
+        return save(model_dir, RECORD_BOARD)
+
+
+@pytest.mark.parametrize(
+    "save, load, field",
+    [
+        (_save_mono, rec.load_mono, "camera"),
+        (_save_mono, rec.load_mono, "per_view_rms"),
+        (_save_mono, rec.load_mono, "camera_model"),
+        (_save_stereo, rec.load_stereo, "cam1"),
+        (_save_stereo, rec.load_stereo, "cam2"),
+        (_save_stereo, rec.load_stereo, "model1"),
+        (_save_stereo, rec.load_stereo, "model2"),
+        (_save_stereo, rec.load_stereo, "per_view_rms1"),
+        (_save_stereo, rec.load_stereo, "per_view_rms2"),
+        (_save_joint, rec.load_joint, "cameras"),
+        (_save_joint, rec.load_joint, "camera_models"),
+        (_save_joint, rec.load_joint, "board_index"),
+        (_save_joint, rec.load_joint, "board_xyz"),
+        (_save_joint, rec.load_joint, "spacing_mm"),
+        (_save_joint, rec.load_joint, "board_release"),
+        (_save_joint, rec.load_joint, "rms_px"),
+    ],
+    ids=lambda v: v if isinstance(v, str) else getattr(v, "__name__", None),
+)
+def test_a_record_missing_an_always_written_field_is_refused_naming_it(
+    tmp_path, monkeypatch, save, load, field
+):
+    path = _save_without(monkeypatch, save, tmp_path, field)
+
+    with pytest.raises(ValueError) as info:
+        load(path)
+
+    msg = str(info.value)
+    assert str(path) in msg and repr(field) in msg, msg
+
+
+def test_the_seed_skips_a_mono_record_missing_its_camera(tmp_path, monkeypatch):
+    _save_without(
+        monkeypatch,
+        _save_mono,
+        rec.mono_model_dir_for_source(tmp_path, 1, RECORD_BOARD),
+        "camera",
+    )
+    skipped: list = []
+
+    seed_settings(tmp_path, skipped=skipped)
+
+    assert len(skipped) == 1 and "'camera'" in skipped[0], skipped
+
+
+def test_the_seed_skips_a_scale_factor_record_missing_its_px_per_mm(tmp_path):
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(30.0, 40.0),
+        px_per_mm=4.0,
+        dt=0.5,
+        x_dir="right",
+        y_dir="up",
+    )
+    del record.board_meta["px_per_mm"]
+    path = rec.save_mono(
+        record, rec.mono_model_dir_for_source(tmp_path, 1, "scale_factor")
+    )
+    skipped: list = []
+
+    seeded = seed_settings(tmp_path, skipped=skipped)
+
+    assert len(skipped) == 1, skipped
+    assert str(path) in skipped[0] and "'board_meta.px_per_mm'" in skipped[0], skipped
+    assert (
+        seeded["methods"]["scale_factor"]
+        == seed_settings(tmp_path / "none")["methods"]["scale_factor"]
+    )

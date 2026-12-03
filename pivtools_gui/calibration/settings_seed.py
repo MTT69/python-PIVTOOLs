@@ -188,12 +188,22 @@ def _stereo_candidates(root: Path) -> List[Tuple[Path, int, int]]:
     return out
 
 
-def _apply_scale_factor(block: Dict[str, Any], record: Any) -> None:
+def _apply_scale_factor(block: Dict[str, Any], record: Any, path: Path) -> None:
     """The scale-factor form block from a scale-factor record: its ``px_per_mm`` and the
-    image directions of world +X and +Y the model maps (``ScaleFactorModel``)."""
-    block["px_per_mm"] = float(record.board_meta["px_per_mm"])
-    block["x_dir"] = str(record.camera_model.x_dir)
-    block["y_dir"] = str(record.camera_model.y_dir)
+    image directions of world +X and +Y the model maps (``ScaleFactorModel``).
+
+    Raises:
+        ValueError: The record at ``path`` stores no ``board_meta.px_per_mm``, which
+            every scale-factor writer stamps; the block is left untouched.
+    """
+    meta = record.board_meta or {}
+    if "px_per_mm" not in meta:
+        raise rec._missing_field(path, "board_meta.px_per_mm")
+    block.update(
+        px_per_mm=float(meta["px_per_mm"]),
+        x_dir=str(record.camera_model.x_dir),
+        y_dir=str(record.camera_model.y_dir),
+    )
 
 
 def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str, Any]:
@@ -240,13 +250,12 @@ def seed_settings(source: Path, skipped: Optional[List[str]] = None) -> Dict[str
             newest_mono = entry
         try:
             record = rec.load_mono(path)
+            if board == "scale_factor":
+                _apply_scale_factor(settings["methods"]["scale_factor"], record, path)
         except RECORD_UNUSABLE as exc:
             _skip(path, exc)
             continue
-        meta = record.board_meta or {}
-        if board == "scale_factor":
-            _apply_scale_factor(settings["methods"]["scale_factor"], record)
-        readable.append((_mtime(path), meta, True))
+        readable.append((_mtime(path), record.board_meta or {}, True))
 
     if newest_mono is not None:
         settings["rig"]["camera"] = newest_mono[1]
