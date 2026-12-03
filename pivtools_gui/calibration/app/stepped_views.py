@@ -54,6 +54,7 @@ from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
     read_calibration_image,
 )
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.camera_model import DistortionModel
@@ -69,7 +70,6 @@ from pivtools_gui.calibration.settings_gate import gate_settings
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
     calibrate_stepped_stereo,
-    stepped_click_record,
 )
 from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
@@ -208,6 +208,55 @@ REQUEST_STEREO_CONFIG_REFUSED = (
     "the request names a stereo_config, and it is read from the calibration source's "
     "settings.yaml (methods.stereo.stereo_config)"
 )
+# Clicks are saved once per (camera, pose) with inputs/save, which labels the pose from
+# them; generate reads them from the sidecar.
+REQUEST_CLICKS_REFUSED = (
+    "the request carries clicks; a stepped generate reads each pose's clicks from the "
+    "sidecar, where /calibration/stepped/inputs/save stores them"
+)
+REQUEST_CLICKS_SHAPE_REFUSED = (
+    "the request carries clicks as cameras: {camera: {fiducials, clicked_level}}, which "
+    "was replaced: send clicks: {camera: {frame: {origin: {px, level}, x_axis: {px}, "
+    "y_axis: {px}, origin_mm}}}, with +Y up the board's front face"
+)
+
+
+def _carries_old_clicks(data: dict) -> bool:
+    """Whether a request carries clicks in the replaced per-camera shape."""
+    return (
+        isinstance(data.get("cameras"), dict)
+        or "fiducials" in data
+        or "clicked_level" in data
+    )
+
+
+# Inputs of the old stepped flow, where the user labelled each pose's level by hand. The
+# dot detector reads every pose's levels from the board, so a request still carrying one
+# is refused by name rather than dropped unread.
+REMOVED_REQUEST_INPUTS = ("pose_levels", "assumed_poses")
+
+
+def removed_input_refusal(data: Any) -> Optional[str]:
+    """Why a stepped request is refused for a removed input, or None when it has none.
+
+    The input is looked for at the top level and in each camera's entry of ``cameras``.
+    """
+    entries = [("the request", data)]
+    cams = data.get("cameras") if isinstance(data, dict) else None
+    if isinstance(cams, dict):
+        entries += [(f"camera {c}", v) for c, v in cams.items()]
+    for where, entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        for key in REMOVED_REQUEST_INPUTS:
+            if key in entry:
+                return (
+                    f"{where} carries {key}, which was removed: each pose's level is "
+                    "read from the board by the dot detector"
+                )
+    return None
+
+
 # Stereo polynomial3d builds no stereo pose; the UI hides it and a request naming it is
 # answered with this, not the generic refusal, so the reason is plain.
 STEREO_POLYNOMIAL3D_DISABLED = (
@@ -393,11 +442,11 @@ def _entry_det_key(source, entry: dict) -> str:
 
 
 def _save_sequence_sidecar(source, entry: dict) -> str:
-    """Persist a detected sequence's detections + descriptor + det_key + geometry,
-    merging into any existing ``coords`` so a prior generate's clicks are preserved.
+    """Persist a detected sequence's detections + descriptor + det_key + geometry.
 
-    The merge reads the previous coords inside ``update_inputs``' lock, so a click commit
-    landing at the same moment is not lost. Returns the new ``detection_stamp``.
+    The write merges inside ``update_inputs``' lock, so the saved click records (their own
+    field, which this write does not name) are kept, a click commit landing at the same
+    moment included. Returns the new ``detection_stamp``.
     """
     cameras = entry["cameras"]
     model_dir = _sidecar_model_dir(source, cameras)
@@ -414,10 +463,6 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
     def _mutate(prev: Optional[InputsRecord]) -> dict:
         coords = dict(prev.coords) if (prev and prev.coords) else {}
         coords["sequence"] = sequence
-        # The per-camera clicks map is always present, empty until a datum is clicked: a
-        # datum the fiducials label needs none, and the stereo sidecar readers in
-        # ``views`` read a coords blob without it as the old flat-picks shape.
-        coords.setdefault("cameras", {})
         return {
             "path_type": "stepped",
             "board_type": "stepped",
@@ -676,22 +721,6 @@ def _images_missing(entry: dict) -> bool:
     return False
 
 
-def _clicks_to_coords(clicks: Dict[int, tuple]) -> dict:
-    """The per-camera datum clicks to persist in the sidecar ``coords`` (re-loadable)."""
-    return {
-        "cameras": {
-            str(c): {
-                "fiducials": {
-                    k: [float(fid[k][0]), float(fid[k][1])]
-                    for k in ("origin", "x_axis", "y_axis")
-                },
-                "clicked_level": str(lvl),
-            }
-            for c, (fid, lvl) in clicks.items()
-        }
-    }
-
-
 # ===========================================================================
 # ROUTE 1: detect sequence (1 or 2 cameras, N poses) — background job
 # ===========================================================================
@@ -792,6 +821,10 @@ def detect_sequence():
                 job_id, status="running", stage="detecting", progress=0
             )
             detector = c2._build_detector("stepped", params)
+            src = get_config().get_calibration_source(int(source_idx))
+            # Each pose that needs clicks is labelled from its saved click record.
+            saved = try_load_inputs(_sidecar_model_dir(src, cameras))
+            saved_clicks = saved.clicks if saved else {}
             detections: Dict[int, List[DetectionResult]] = {c: [] for c in cameras}
             images: Dict[int, List[Optional[np.ndarray]]] = {c: [] for c in cameras}
             image_size: Dict[int, Tuple[int, int]] = {}
@@ -836,6 +869,15 @@ def detect_sequence():
                         progress=int(done / max(total, 1) * 90),
                         stage=f"cam{camera}_frame{frame}",
                     )
+                detections[camera] = CR.apply_clicks(
+                    detections[camera],
+                    frame_indices,
+                    saved_clicks.get(camera, {}),
+                    lambda f, c=camera: images[c][frame_indices.index(f)],
+                    params.board,
+                )
+                for frame, det in zip(frame_indices, detections[camera], strict=True):
+                    per_frame_status[f"{camera}:{frame}"] = _pose_status_text(det)
 
             cache_entry = {
                 "cameras": cameras,
@@ -867,7 +909,6 @@ def detect_sequence():
             # other previous set is unrelated to this one, so no stamp is returned.
             detection_stamp: Optional[str] = None
             persist_skipped: Optional[str] = None
-            src = get_config().get_calibration_source(int(source_idx))
             try:
                 detection_stamp = _save_sequence_sidecar(src, cache_entry)
                 cache_entry["detection_stamp"] = detection_stamp
@@ -943,30 +984,103 @@ def stepped_inputs():
             "exists": True,
             "det_key": side.det_key,
             "sequence": coords.get("sequence") or {},
-            "cameras": coords.get("cameras") or {},
+            "clicks": _clicks_payload(side),
             "n_detected": {str(c): len(v) for c, v in side.detections.items()},
         }
     )
 
 
+def _clicks_payload(side: Optional[InputsRecord]) -> dict:
+    """The sidecar's click records as JSON: ``{"<camera>": {"<frame>": record}}``."""
+    clicks = side.clicks if side else {}
+    return {str(c): {str(f): r for f, r in v.items()} for c, v in clicks.items()}
+
+
+def _stamp_refusal(side: Optional[InputsRecord], request_stamp: Any) -> Optional[dict]:
+    """Why clicks cannot be saved against ``side``'s detections, or None when they can."""
+    if side is None or not side.detections:
+        return {
+            "saved": False,
+            "error": (
+                "no detections are saved for this camera set -- run Detect sequence "
+                "first (a read-only source cannot save them)"
+            ),
+        }
+    if not side.detection_stamp:
+        return {
+            "saved": False,
+            "stale": True,
+            "error": (
+                "the saved detections carry no detection stamp (written before "
+                "detection stamping existed) -- re-run detection"
+            ),
+        }
+    if request_stamp != side.detection_stamp:
+        return {
+            "saved": False,
+            "stale": True,
+            "error": (
+                "the detections changed since these clicks were made (the sequence "
+                "was re-detected) -- reload the detected sequence and re-pick"
+            ),
+        }
+    return None
+
+
+def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
+    """``{camera: {frame: checked request | None}}`` from a body's ``clicks``; ValueError
+    naming the first malformed camera, frame or field."""
+    if not isinstance(raw, dict):
+        raise ValueError(
+            'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
+            f"{type(raw).__name__}"
+        )
+    out: Dict[int, Dict[int, Optional[dict]]] = {}
+    for cam_key, views in raw.items():
+        camera = int(cam_key)
+        if camera not in cameras:
+            raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
+        if not isinstance(views, dict):
+            raise ValueError(f"clicks of camera {camera} must map frames to requests")
+        for frame_key, req in views.items():
+            frame = int(frame_key)
+            if frame not in frames:
+                raise ValueError(
+                    f"clicks of camera {camera}: frame {frame} is not in the detected "
+                    f"sequence {frames}"
+                )
+            out.setdefault(camera, {})[frame] = (
+                None if req is None else CR.check_click_request(req, stepped=True)
+            )
+    return out
+
+
 @calibration_stepped_bp.route("/calibration/stepped/inputs/save", methods=["POST"])
 def stepped_inputs_save():
-    """Persist the operator's datum clicks (fiducials / clicked_level) to the model
-    dir's ``inputs.mat`` as they are picked — so reopening restores them without a full
-    regenerate (config no longer holds clicks). Merges into the existing sidecar via
-    ``update_inputs`` (detections + sequence descriptor preserved; load, merge and write are
-    one locked step, so per-camera commits racing each other cannot drop one another).
-    No-op until a sequence is detected (clicks are made against the datum pose, so a
-    sidecar normally already exists).
-
-    The clicks are only valid for the detection set they were made on, so the request must
-    echo that set's ``detection_stamp`` (from the detect_sequence result or
-    restore_sequence). A mismatch — the sequence was re-detected meanwhile — or a sidecar
-    carrying no stamp returns ``{saved: false, stale: true, error}`` and writes nothing.
+    """Label poses that need clicks from the user's world-frame clicks, and store them.
 
     Body: ``source_path_idx``, ``camera_pair`` (stereo) or ``camera`` (mono),
-    ``detection_stamp``, and ``cameras`` = ``{"<cam>": {fiducials, clicked_level}}``.
-    A ``stereo_config`` in the body is refused: it is the source settings'.
+    ``detection_stamp``, and ``clicks`` = ``{"<camera>": {"<frame>": request}}``, each
+    request ``{origin: {px, level}, x_axis: {px}, y_axis: {px}, origin_mm}``
+    (``click_records``: +Y up the board's front face; ``level`` 0 for the level nearer
+    the camera, 1 the farther), or null to clear the pose's record. Optional
+    ``origin_mm``: the world X, Y mm of the origin for a datum without clicks (null
+    clears it; absent leaves it).
+
+    A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
+    its labels, and its clicks are taken only on camera 1's datum, as the world frame
+    (``click_records.view_record``). A stored pose has its record (each click with the
+    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it.
+    Answers ``{saved, views, origin_mm}``, each view's ``status``, ``reason``, ``record``
+    (null unless stored) and ``n_dots``; a pose the clicks cannot label is answered with
+    its reason and nothing is stored for it. A typed origin_mm beside camera 1's saved
+    datum clicks is refused (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is
+    saved.
+
+    The clicks belong to the detection set they were made on, so the request echoes its
+    ``detection_stamp``; a mismatch (re-detected meanwhile) or a sidecar without a stamp
+    returns ``{saved: false, stale: true, error}`` and writes nothing. A ``stereo_config``,
+    a removed input or clicks in the replaced per-camera shape are refused by name.
     """
     data = request.get_json() or {}
     pair = data.get("camera_pair")
@@ -976,6 +1090,11 @@ def stepped_inputs_save():
         cameras = [int(data.get("camera", 1))]
     if "stereo_config" in data:
         return jsonify({"saved": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+    removed = removed_input_refusal(data)
+    if removed is not None:
+        return jsonify({"saved": False, "error": removed}), 400
+    if _carries_old_clicks(data):
+        return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
     try:
         source = get_config().get_calibration_source(_source_idx(data))
     except (ValueError, IndexError) as exc:
@@ -984,78 +1103,107 @@ def stepped_inputs_save():
         )
     model_dir = _sidecar_model_dir(source, cameras)
     request_stamp = data.get("detection_stamp")
-    cams_in = data.get("cameras") or {}
-    if not isinstance(cams_in, dict):
-        return jsonify({"saved": False, "error": "cameras must be an object"}), 400
-    bad = [
-        c
-        for c in cameras
-        if str(c) in cams_in and not isinstance(cams_in[str(c)], dict)
-    ]
-    if bad:
-        return (
-            jsonify(
-                {
-                    "saved": False,
-                    "error": "; ".join(
-                        f"camera {c}: picks must be an object of fiducials / "
-                        "clicked_level"
-                        for c in bad
-                    ),
-                }
-            ),
-            400,
+    side = try_load_inputs(model_dir)
+    stale = _stamp_refusal(side, request_stamp)
+    if stale is not None:
+        return jsonify(stale)
+    seq = (side.coords or {}).get("sequence") or {}
+    typed_given = "origin_mm" in data
+    try:
+        typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
+        if "clicks" not in data and not typed_given:
+            raise ValueError("the request names neither clicks nor origin_mm to save")
+        board = c2._board_params(_settings(data), "stepped").board
+        requests = _click_requests(
+            data.get("clicks", {}),
+            cameras,
+            [int(f) for f in seq.get("frame_indices", [])],
         )
+    except cs.CalibrationSettingsRefused:
+        raise  # answered as the refused file: see the module docstring
+    except ValueError as exc:
+        return jsonify({"saved": False, "error": str(exc)}), 400
+
+    views: Dict[str, Dict[str, dict]] = {}
+    labelled: Dict[int, Dict[int, Optional[dict]]] = {}
+    for camera, by_frame in requests.items():
+        for frame, req in by_frame.items():
+            out = views.setdefault(str(camera), {})
+            if req is None:
+                labelled.setdefault(camera, {})[frame] = None
+                out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
+                continue
+
+            def _image(camera=camera, frame=frame) -> np.ndarray:
+                try:
+                    return _load_one(
+                        camera,
+                        frame,
+                        int(seq["source_idx"]),
+                        seq.get("image_format"),
+                        seq.get("image_type"),
+                    )
+                except (OSError, ValueError) as exc:
+                    raise CR.ClicksRefused(
+                        f"the image could not be read: {exc}"
+                    ) from exc
+
+            stored = side.detections[camera][seq["frame_indices"].index(frame)]
+            frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
+            try:
+                det, record = CR.view_record(stored, _image, board, req, frame_view)
+            except CR.ClicksRefused as exc:
+                out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
+                continue
+            labelled.setdefault(camera, {})[frame] = record
+            out[str(frame)] = CR.view_payload(det.status, det.reason, record, det.n)
+
     # Why the mutate declined to write; read after update_inputs returns.
     outcome: Dict[str, Any] = {"saved": False}
 
-    def _mutate(side: Optional[InputsRecord]) -> Optional[dict]:
-        if side is None or not side.detections:
-            # Nothing detected (or saved) for this camera set: no sidecar to attach to.
-            outcome["error"] = (
-                "no detections are saved for this camera set -- run Detect sequence "
-                "first (a read-only source cannot save them)"
-            )
+    def _mutate(prev: Optional[InputsRecord]) -> Optional[dict]:
+        refused = _stamp_refusal(prev, request_stamp)
+        if refused is not None:
+            outcome.update(refused)
             return None
-        if not side.detection_stamp:
-            outcome.update(
-                stale=True,
-                error=(
-                    "the saved detections carry no detection stamp (written before "
-                    "detection stamping existed) -- re-run detection"
-                ),
-            )
-            return None
-        if request_stamp != side.detection_stamp:
-            outcome.update(
-                stale=True,
-                error=(
-                    "the detections changed since these clicks were made (the sequence "
-                    "was re-detected) -- reload the detected sequence and re-pick"
-                ),
-            )
-            return None
-        coords = dict(side.coords or {})
-        cams_out = dict(coords.get("cameras") or {})
-        for cam in cameras:
-            c = cams_in.get(str(cam))
-            if c is not None:
-                cams_out[str(cam)] = c  # stored verbatim; restore handles partial picks
-        coords["cameras"] = cams_out
-        return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
+        clicks = {c: dict(v) for c, v in prev.clicks.items()}
+        for camera, by_frame in labelled.items():
+            for frame, record in by_frame.items():
+                if record is None:
+                    clicks.get(camera, {}).pop(frame, None)
+                else:
+                    clicks.setdefault(camera, {})[frame] = record
+        origin_mm = CR.stored_origin_mm(
+            typed_given,
+            typed_origin,
+            prev.origin_mm,
+            clicks.get(cameras[0], {}).get(int(seq["datum_frame_idx"])),
+        )
+        return {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {c: v for c, v in clicks.items() if v},
+            "origin_mm": origin_mm,
+        }
 
     try:
         written = update_inputs(model_dir, _mutate)
+    except CR.ClicksRefused as exc:
+        return jsonify({"saved": False, "error": str(exc), "views": views})
     except OSError as exc:
         return jsonify(
             {
                 "saved": False,
-                "error": f"clicks not saved: detections were not saved (read-only source): {exc}",
+                "error": (
+                    "clicks not saved: detections were not saved (read-only "
+                    f"source): {exc}"
+                ),
+                "views": views,
             }
         )
     if written is None:
-        return jsonify(outcome)
-    return jsonify({"saved": True})
+        return jsonify({**outcome, "views": views})
+    return jsonify({"saved": True, "views": views, "origin_mm": written.origin_mm})
 
 
 @calibration_stepped_bp.route("/calibration/stepped/restore_sequence", methods=["GET"])
@@ -1093,7 +1241,6 @@ def restore_sequence():
     with _sequence_lock:
         _sequence_cache[sequence_id] = entry
     poses, datum_detection = _summarize_sequence(entry)
-    coords = side.coords or {}
     return jsonify(
         {
             "exists": True,
@@ -1103,7 +1250,7 @@ def restore_sequence():
             "datum_frame_idx": int(entry["datum_frame_idx"]),
             "poses": poses,
             "datum_detection": datum_detection,
-            "clicks": coords.get("cameras") or {},
+            "clicks": _clicks_payload(side),
             # Echoed by inputs/save to prove the clicks belong to this detection set;
             # null for a sidecar written before stamping (inputs/save then refuses).
             "detection_stamp": side.detection_stamp or None,
@@ -1221,65 +1368,6 @@ def snap_fiducial():
 # ===========================================================================
 
 
-def _camera_clicks(
-    data: dict, camera: int, sidecar_coords: Optional[dict]
-) -> Optional[dict]:
-    """A camera's datum clicks ``{fiducials, clicked_level}``, or None when it has none.
-
-    The request's per-camera ``cameras`` map (``{"<cam>": {...}}``) first, or for the
-    mono case the clicks at the top level; else the clicks persisted in the sidecar
-    ``coords`` (a regenerate with an otherwise-empty body).
-    """
-    by_cam = data.get("cameras")
-    if isinstance(by_cam, dict) and str(camera) in by_cam:
-        return by_cam[str(camera)]
-    if any(data.get(k) for k in ("fiducials", "clicked_level")):
-        return data
-    if sidecar_coords:
-        saved = (sidecar_coords.get("cameras") or {}).get(str(camera))
-        if saved:
-            return saved
-    return None
-
-
-def _datum_clicks(spec: Optional[dict], camera: int, det: DetectionResult):
-    """``((fiducials, clicked_level), click_record)`` for a datum that needs clicks, or
-    ``(None, error_response)`` naming what is missing or wrong."""
-    if not isinstance(spec, dict):
-        return None, (
-            jsonify(
-                {
-                    "error": (
-                        f"camera {camera}: the datum view needs clicks ({det.reason}); "
-                        "click its origin, +x and +y dots and the level the origin is on"
-                    )
-                }
-            ),
-            400,
-        )
-    fiducials = spec.get("fiducials") or {}
-    clicked_level = spec.get("clicked_level")
-    if clicked_level not in ("peak", "trough"):
-        return None, (
-            jsonify(
-                {"error": f"camera {camera}: clicked_level must be 'peak' or 'trough'"}
-            ),
-            400,
-        )
-    for key in ("origin", "x_axis", "y_axis"):
-        v = fiducials.get(key)
-        if v is None or len(v) != 2:
-            return None, (
-                jsonify({"error": f"camera {camera}: fiducial '{key}' must be [x, y]"}),
-                400,
-            )
-    try:
-        record = stepped_click_record(fiducials, clicked_level)
-    except ValueError as exc:
-        return None, (jsonify({"error": f"camera {camera}: {exc}"}), 400)
-    return ((fiducials, clicked_level), record), None
-
-
 def _warn_missing_datum_image(
     entry: dict, datum_index: int, camera: int, imgs: list
 ) -> None:
@@ -1307,29 +1395,36 @@ def _warn_missing_datum_image(
 
 
 def _fit_detections(
-    entry: dict, camera: int, datum_index: int, record: Optional[dict]
+    entry: dict, camera: int, records: Dict[int, dict]
 ) -> List[DetectionResult]:
-    """The camera's detections for the fit, in frame order.
+    """The camera's detections for the fit, in frame order: each pose that needs clicks
+    labelled from its saved click record (``click_records.apply_clicks``), its image read
+    from the source when the entry holds none. The cached detections are not changed."""
 
-    With a click ``record`` (a datum that needs clicks) the datum view is detected again
-    with those clicks; its image is read from the source when the entry holds none. The
-    cached detections are not changed: the clicks re-label the datum on every generate.
-    """
-    dets = list(entry["detections"][camera])
-    if record is None:
-        return dets
-    img = entry["images"][camera][datum_index]
-    if img is None:
-        img = _load_one(
+    def _image(frame: int) -> np.ndarray:
+        img = entry["images"][camera][entry["frame_indices"].index(frame)]
+        if img is not None:
+            return img
+        return _load_one(
             camera,
-            entry["frame_indices"][datum_index],
+            frame,
             entry["source_idx"],
             entry["image_format"],
             entry["image_type"],
         )
-    dets[datum_index] = c2._build_detector("stepped", entry["params"]).detect(
-        img, record
+
+    dets = CR.apply_clicks(
+        entry["detections"][camera],
+        entry["frame_indices"],
+        records,
+        _image,
+        entry["params"].board,
     )
+    datum = dets[entry["frame_indices"].index(entry["datum_frame_idx"])]
+    if datum.status != OK:
+        raise ValueError(
+            f"camera {camera}: the datum view is {datum.status}: {datum.reason}"
+        )
     return dets
 
 
@@ -1344,9 +1439,10 @@ def generate_model():
     datum the fiducials labelled needs no clicks. The model is the sequence's source
     file's: ``methods.planar.model_type`` for mono (``cs.planar_model_type``), the
     pinhole for stereo; a stereo fit's configuration is its
-    ``methods.stereo.stereo_config`` and its ``fix_k2`` the file's ``fit.fix_k2``,
-    applied below ``cs.FEW_VIEW_LIMIT`` poses (``cs.fit_knobs``). A request naming
-    ``model_type`` or ``stereo_config`` is refused. Returns ``{job_id}``; poll for the
+    ``methods.stereo.stereo_config``. A pinhole fit's ``fix_k2``, mono or stereo, is
+    the file's ``fit.fix_k2``, applied below ``cs.FEW_VIEW_LIMIT`` poses
+    (``cs.fit_knobs``). A request naming ``model_type``, ``stereo_config`` or a removed
+    input (``REMOVED_REQUEST_INPUTS``) is refused. Returns ``{job_id}``; poll for the
     result, which reports each camera's ``datum_anchor`` (fiducials or clicks).
     """
     data = request.get_json() or {}
@@ -1357,6 +1453,11 @@ def generate_model():
         return jsonify({"error": REQUEST_MODEL_TYPE_REFUSED}), 400
     if "stereo_config" in data:
         return jsonify({"error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+    removed = removed_input_refusal(data)
+    if removed is not None:
+        return jsonify({"error": removed}), 400
+    if _carries_old_clicks(data) or "clicks" in data:
+        return jsonify({"error": REQUEST_CLICKS_REFUSED}), 400
     try:
         cameras_req = _resolve_cameras(data)
     except cs.CalibrationSettingsRefused:
@@ -1419,11 +1520,12 @@ def generate_model():
         stored = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"error": str(exc)}), 400
-    fix_k2 = False
+    # fix_k2 reaches a pinhole fit of fewer than cs.FEW_VIEW_LIMIT poses only, as on
+    # every other pinhole fit; the 3D polynomial has no k2.
+    fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
     if stereo:
         model_type = cs.STEREO_MODEL_TYPE
         stereo_config = str(stored["methods"]["stereo"]["stereo_config"])
-        fix_k2 = cs.fit_knobs(stored, len(frame_indices))["fix_k2"]
     else:
         model_type = cs.planar_model_type(stored)
     # A live sequence whose detections were saved must still BE the saved set: if another
@@ -1458,51 +1560,40 @@ def generate_model():
         model_dir = _sidecar_model_dir(source, use_cams)
     if side is None:
         side = try_load_inputs(model_dir)
-    sidecar_coords = side.coords if (side and side.coords) else None
+    saved_clicks = side.clicks if side else {}
+    typed_origin_mm = side.origin_mm if side else None
 
-    # Each camera whose datum the fiducials could not label needs its clicks (request
-    # first, sidecar clicks as fallback); validated up front, used in the job.
-    clicked: Dict[int, tuple] = {}
-    records: Dict[int, Optional[dict]] = {}
+    # Each camera's datum the fiducials could not label needs its saved click record; the
+    # fit labels every pose that needs clicks from its record. Camera 1's datum record, when
+    # the user saved one, is the world frame (on a fiducial-labelled datum it overrides the
+    # drawing's frame); without one, the typed origin_mm places the frame's origin.
+    datum_frame = entry["datum_frame_idx"]
+    records: Dict[int, Dict[int, dict]] = {}
     for camera in use_cams:
+        records[camera] = dict(saved_clicks.get(camera, {}))
         datum = entry["detections"][camera][datum_index]
         if datum.status != NEEDS_CLICKS:
-            records[camera] = None
             continue
-        parsed, cerr = _datum_clicks(
-            _camera_clicks(data, camera, sidecar_coords), camera, datum
-        )
-        if cerr is not None:
-            return cerr
-        clicked[camera], records[camera] = parsed
+        if records[camera].get(datum_frame) is None:
+            return (
+                jsonify(
+                    {
+                        "error": (
+                            f"camera {camera}: the datum view needs clicks ({datum.reason}); "
+                            "click its origin, +X and +Y dots (+Y up the board) and save them"
+                        )
+                    }
+                ),
+                400,
+            )
+    frame_clicks = records[use_cams[0]].get(datum_frame)
     anchors = {
-        str(c): ANCHOR_FIDUCIALS if records[c] is None else ANCHOR_CLICKS
+        str(c): ANCHOR_CLICKS
+        if entry["detections"][c][datum_index].status == NEEDS_CLICKS
+        else ANCHOR_FIDUCIALS
         for c in use_cams
     }
-
-    # Persist the clicks so a later session regenerates from the file alone. Merged over
-    # the coords read inside update_inputs' lock (not ``sidecar_coords``, read earlier) so
-    # a concurrent click commit or re-detect write is not overwritten.
     persist_skipped: Optional[str] = None
-    if clicked:
-        click_coords = _clicks_to_coords(clicked)
-
-        def _merge_clicks(prev: Optional[InputsRecord]) -> dict:
-            coords = dict(prev.coords) if (prev and prev.coords) else {}
-            # Per camera key: clicks stored for a camera this solve does not use survive.
-            cams = dict(coords.get("cameras") or {})
-            cams.update(click_coords["cameras"])
-            coords["cameras"] = cams
-            return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
-
-        # Same rule as detect_views: only a read-only source (OSError) is reported and
-        # carried on from; a corrupt inputs.mat (InputsCorrupt) propagates to the JSON
-        # error handler.
-        try:
-            update_inputs(model_dir, _merge_clicks)
-        except OSError as exc:
-            logger.warning("stepped generate: sidecar clicks not written: %s", exc)
-            persist_skipped = f"sidecar not written: {exc}"
 
     # Figures need pixels. Both the sidecar restore AND restore_sequence cache image-free
     # entries (images=[None]*N); only a freshly-detected sequence carries them. Gate the
@@ -1531,8 +1622,8 @@ def generate_model():
             fig_dir = (model_dir.parent / "figures") if make_figs else None
             if stereo:
                 cam1, cam2 = use_cams[0], use_cams[1]
-                d1 = _fit_detections(entry, cam1, datum_index, records[cam1])
-                d2 = _fit_detections(entry, cam2, datum_index, records[cam2])
+                d1 = _fit_detections(entry, cam1, records[cam1])
+                d2 = _fit_detections(entry, cam2, records[cam2])
                 i1 = entry["images"][cam1]
                 i2 = entry["images"][cam2]
                 if fig_dir is not None:
@@ -1551,6 +1642,8 @@ def generate_model():
                     model_type=model_type,
                     fix_k2=fix_k2,
                     distortion_model=_MODEL,
+                    frame_clicks=frame_clicks,
+                    origin_mm=typed_origin_mm,
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
@@ -1605,15 +1698,16 @@ def generate_model():
             else:
                 camera = use_cams[0]
                 record = calibrate_stepped_mono(
-                    detections=_fit_detections(
-                        entry, camera, datum_index, records[camera]
-                    ),
+                    detections=_fit_detections(entry, camera, records[camera]),
                     board=board,
                     image_size=entry["image_size"][camera],
                     camera=camera,
                     datum_index=datum_index,
                     distortion_model=_MODEL,
                     model_type=model_type,
+                    fix_k2=fix_k2,
+                    frame_clicks=frame_clicks,
+                    origin_mm=typed_origin_mm,
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
                 )

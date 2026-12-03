@@ -17,6 +17,7 @@ import pytest
 import stepped_scenes as S
 from fixtures.frames import screen_axis_clicks
 
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -26,7 +27,6 @@ from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
 from pivtools_gui.calibration.record import load_mono, save_mono
 from pivtools_gui.calibration.stepped_calibrate import (
     calibrate_stepped_mono,
-    stepped_click_record,
 )
 from pivtools_gui.calibration.world_frame import FrameError, apply_frame
 
@@ -146,7 +146,8 @@ def test_a_back_view_needs_clicks_for_its_world_frame():
 
 
 def _clicked(v, board):
-    """The view detected on `board` from three clicks: an A dot, its +i neighbour (+x) and its +j neighbour (+y).
+    """The view detected on `board` from three world-frame clicks: an A dot, its +i neighbour (+X) and the A dot
+    one pitch up the board (+Y, drawing -j).
 
     The origin is the first A dot whose two neighbours are in the frame, placed on the drawing by ``origin_mm``.
     """
@@ -157,18 +158,16 @@ def _clicked(v, board):
         if lat == "A"
     }
     i, j = min(
-        ij for ij in on_a if (ij[0] + 1, ij[1]) in on_a and (ij[0], ij[1] + 1) in on_a
+        ij for ij in on_a if (ij[0] + 1, ij[1]) in on_a and (ij[0], ij[1] - 1) in on_a
     )
     origin = (t.lattice == "A") & (t.index[:, 0] == i) & (t.index[:, 1] == j)
-    level = "peak" if t.level[origin][0] == 0 else "trough"
-    clicks = stepped_click_record(
-        {
-            "origin": on_a[(i, j)].tolist(),
-            "x_axis": on_a[(i + 1, j)].tolist(),
-            "y_axis": on_a[(i, j + 1)].tolist(),
-        },
-        level,
-    )
+    request = {
+        "origin": {"px": on_a[(i, j)].tolist(), "level": int(t.level[origin][0])},
+        "x_axis": {"px": on_a[(i + 1, j)].tolist()},
+        "y_axis": {"px": on_a[(i, j - 1)].tolist()},
+        "origin_mm": None,
+    }
+    clicks = CR.detector_clicks(request, board)
     pitch = float(board["pitch_mm"])
     clicks["origin_mm"] = [i * pitch, j * pitch]
     return DotBoardDetector(DotBoardParams(board)).detect(v.image, clicks), clicks

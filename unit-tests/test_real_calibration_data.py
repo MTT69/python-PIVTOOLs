@@ -44,12 +44,14 @@ from scipy.spatial import cKDTree
 
 from pivtools_core.image_handling.calibration_loader import read_calibration_frame_at
 from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
+    board_frame_points,
 )
 from pivtools_gui.calibration.world_frame import (
     board_pitch,
@@ -591,3 +593,79 @@ def test_merle_joint_model_and_sidecar_load(real_calibration_data):
     assert inputs.image_size_by_cam == {
         c: tuple(joint.models[c].image_size) for c in MERLE_CAMERAS
     }
+
+
+# ---------------------------------------------------------------------------
+# QR7 views whose fiducial rings are not visible: labelled from world-frame clicks
+# ---------------------------------------------------------------------------
+
+# (dataset folder, rig camera count, camera, view) of every QR7 view the detector asks
+# clicks for: Bailey's seven, and Merle cameras 1 and 3 (camera 2 is ring-anchored).
+QR7_CLICKED_VIEWS = (
+    *[("bailey_calibration/Calibration", 2, 1, v) for v in (3, 4, 5, 6)],
+    *[("bailey_calibration/Calibration", 2, 2, v) for v in (1, 2, 4)],
+    *[("merle/Calibration", 3, 1, v) for v in (1, 2, 3, 4, 5)],
+    *[("merle/Calibration", 3, 3, v) for v in (1, 2, 3)],
+)
+
+
+def _davis_clicks(world: np.ndarray, pitch: float) -> dict:
+    """World-frame clicks on DaVis's marks: the mark nearest DaVis's world origin with a
+    marked neighbour one pitch along +X and one along +Y (up the board), and its world
+    position as ``origin_mm``."""
+    at = {
+        (int(round(w[2] / pitch)), int(round(w[3] / pitch))): n
+        for n, w in enumerate(world)
+    }
+    usable = [k for k in at if (k[0] + 1, k[1]) in at and (k[0], k[1] + 1) in at]
+    o = min(usable, key=lambda k: k[0] ** 2 + k[1] ** 2)
+    return {
+        "origin": {"px": world[at[o], :2].tolist()},
+        "x_axis": {"px": world[at[(o[0] + 1, o[1])], :2].tolist()},
+        "y_axis": {"px": world[at[(o[0], o[1] + 1)], :2].tolist()},
+        "origin_mm": world[at[o], 2:4].tolist(),
+    }
+
+
+@pytest.mark.parametrize(
+    "folder,num_cameras,camera,view",
+    QR7_CLICKED_VIEWS,
+    ids=[
+        f"{f.split('_')[0].split('/')[0]}-cam{c}-view{v}"
+        for f, _, c, v in QR7_CLICKED_VIEWS
+    ],
+)
+def test_qr7_view_clicked_in_the_world_frame_puts_every_mark_at_davis_world(
+    real_calibration_data, folder, num_cameras, camera, view
+):
+    """Each view needs clicks; clicked on DaVis's marks in DaVis's world frame (+Y up the
+    board), every dot DaVis also marks lands at DaVis's world X, Y from the clicked origin's
+    ``origin_mm``, and none is dropped off the drawing."""
+    path = real_calibration_data / folder / f"camera{camera}"
+    image = _read_im7_native(path, camera, view, num_cameras)
+    board = boards.load_preset(QR7_PRESET)
+    assert _detect(QR7_PRESET, image).status == "needs_clicks"
+    world = _davis_world(path / "MarkPositionTable.xml", camera, view)
+    request = CR.check_click_request(_davis_clicks(world, board["pitch_mm"]), False)
+
+    result = CR.detect_clicked(image, board, request)
+
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.diagnostics["dropped_off_drawing"] == 0
+    # the world origin is the board-frame point of the clicked origin's stored label (the
+    # clicked dot itself may be dropped by a quality gate)
+    o = CR.clicked_record(request, result)["origin"]
+    origin = board_frame_points(
+        board, "front", [o["index"]], [o["lattice"]], [o["level"]]
+    )[0]
+    xy = result.board_local_points[:, :2] - origin[:2] + request["origin_mm"]
+    dist, idx = cKDTree(result.image_points).query(world[:, :2])
+    near = dist <= DAVIS_MATCH_PITCH * _spacing_px(result.image_points)
+    print(
+        f"\n[{folder.split('/')[0]} cam{camera} view{view}] returned "
+        f"{len(result.image_points)}, DaVis {len(world)}, compared {int(near.sum())}"
+    )
+    assert near.sum() > 0
+    np.testing.assert_allclose(
+        xy[idx[near]], world[near, 2:4], rtol=0, atol=WORLD_POS_TOL_MM
+    )

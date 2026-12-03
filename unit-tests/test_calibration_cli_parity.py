@@ -92,7 +92,6 @@ def _detect_args(**over) -> SimpleNamespace:
         n_views=None,
         distortion=None,
         model_type=None,
-        world_frame=None,
         no_figures=True,
         force=False,
         dt=None,
@@ -307,37 +306,6 @@ def test_source_ignores_calibration_source_key(tmp_path, monkeypatch):
     cfg = {"source": str(tmp_path / "elsewhere"), "source_idx": 0}
     assert cli._source(cfg) == src
     assert cli._source(cfg, override=str(tmp_path / "flag")) == tmp_path / "flag"
-
-
-# ---------------------------------------------------------------------------
-# 8(e) origin_mm survives _load_clicks
-# ---------------------------------------------------------------------------
-
-
-def test_load_clicks_keeps_origin_mm(tmp_path):
-    import json
-
-    path = tmp_path / "clicks.json"
-    path.write_text(
-        json.dumps(
-            {
-                "origin": [10, 20],
-                "x_axis": [30, 20],
-                "y_axis": [10, 5],
-                "origin_mm": [15.0, -7.5],
-            }
-        )
-    )
-    clicks = cli._load_clicks(str(path))
-    np.testing.assert_allclose(clicks["origin_mm"], [15.0, -7.5])
-
-
-def test_load_clicks_without_origin_mm(tmp_path):
-    import json
-
-    path = tmp_path / "clicks.json"
-    path.write_text(json.dumps({"origin": [1, 2], "x_axis": [3, 2], "y_axis": [1, 0]}))
-    assert "origin_mm" not in cli._load_clicks(str(path))
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +650,26 @@ def test_apply_calibration_scale_factor_without_settings_needs_a_camera(
     )
 
 
+@pytest.mark.parametrize(
+    "command, flag",
+    [
+        ("detect-charuco", "--world-frame"),
+        ("detect-stereo", "--world-frame"),
+        ("detect-stereo", "--world-frame-cam2"),
+    ],
+)
+def test_the_cli_takes_no_world_frame_clicks(command, flag, capsys):
+    """Clicks live only in the model's inputs.mat: the CLI has no click inputs of its own."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, flag, "clicks.json"])
+    assert f"unrecognized arguments: {flag}" in capsys.readouterr().err
+    assert not hasattr(cli, "_load_clicks") and not hasattr(cli, "_load_grid")
+
+
 def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
     import argparse
 
@@ -896,7 +884,7 @@ def test_main_debug_keeps_traceback(monkeypatch, how):
 
 
 # ---------------------------------------------------------------------------
-# Stereo sidecar coords: the per-camera shape the GUI reads
+# Stereo: the frame inputs the GUI saved
 # ---------------------------------------------------------------------------
 
 
@@ -918,19 +906,13 @@ def _dotboard_stereo_source(tmp_path: Path) -> Path:
     return src
 
 
-def _clicks_file(tmp_path: Path, name: str, origin, origin_mm=None) -> str:
-    import json
-
-    data = {
+def _picks(origin) -> dict:
+    """One camera's world-frame picks as the GUI sends them."""
+    return {
         "origin": list(origin),
         "x_axis": [origin[0] + 40.0, origin[1]],
         "y_axis": [origin[0], origin[1] - 40.0],
     }
-    if origin_mm is not None:
-        data["origin_mm"] = list(origin_mm)
-    path = tmp_path / name
-    path.write_text(json.dumps(data))
-    return str(path)
 
 
 # The stub detection: a dot every STUB_DOT_PX pixels, so every pick in these tests lands on
@@ -991,71 +973,46 @@ def _stub_stereo_solve(monkeypatch, seen: list):
     monkeypatch.setattr(cli.rec, "save_stereo", lambda r, d: Path(d) / "stub.mat")
 
 
-def test_cli_stereo_sidecar_round_trips_through_gui(tmp_path, monkeypatch):
-    import pivtools_gui.calibration.app.views as V
-
-    src = _dotboard_stereo_source(tmp_path)
-    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
-    seen: list = []
-    _stub_stereo_solve(monkeypatch, seen)
-    args = _detect_args(
-        world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (15.0, -5.0)),
-        world_frame_cam2=_clicks_file(tmp_path, "c2.json", (300, 210)),
-    )
-    cli.detect_stereo_command(args)
+def _saved_frame(src: Path, **fields) -> None:
+    """Store frame inputs in the stereo sidecar, as the GUI's click route does."""
+    from pivtools_gui.calibration.inputs_store import save_inputs
 
     mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
-    cam2 = V._inputs_world_frame(mdir, camera=2)
-    assert cam2["origin"] == [300.0, 210.0]
-    assert cam2["origin_mm"] == [15.0, -5.0]  # the shared frame's, from camera 1
-    cam1 = V._inputs_world_frame(mdir, camera=1)
-    assert cam1["origin"] == [100.0, 200.0]
+    save_inputs(mdir, path_type="stereo", board_type="dotboard", **fields)
 
-    # The solve gets camera 1's picks as the labelled click record, carrying origin_mm;
-    # camera 2's picks are stored only.
-    kw = seen[0]
-    assert kw["clicks"]["origin"]["px"] == [100.0, 200.0]
-    assert kw["clicks"]["origin"]["index"] == [10, 15]
-    assert kw["clicks"]["origin_mm"] == [15.0, -5.0]
-    assert kw["origin_mm"] is None
-    assert "clicks2" not in kw
 
-    # A re-run with no click files reads the picks back from the sidecar.
+def test_cli_stereo_reads_camera_1s_saved_datum_clicks(tmp_path, monkeypatch):
+    from pivtools_gui.calibration.world_frame import label_clicks
+
+    src = _dotboard_stereo_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    seen: list = []
+    _stub_stereo_solve(monkeypatch, seen)
+    record = label_clicks(_stub_dots(), _picks((100, 200)), [15.0, -5.0])
+    other = label_clicks(_stub_dots(), _picks((300, 210)), None)
+    _saved_frame(src, clicks={1: {1: record, 2: other}, 2: {1: other}})
+
     cli.detect_stereo_command(_detect_args())
-    kw2 = seen[1]
-    assert kw2["clicks"] == kw["clicks"]
-    assert kw2["origin_mm"] is None
+    cli.detect_stereo_command(_detect_args())
+
+    # Camera 1's datum record is the frame, on a re-run too; no other record is read as it.
+    assert [kw["clicks"] for kw in seen] == [record, record]
+    assert [kw["origin_mm"] for kw in seen] == [None, None]
+    assert record["origin"]["index"] == [10, 15]
 
 
-def test_cli_dotboard_stereo_needs_only_camera_1_picks(tmp_path, monkeypatch):
+def test_cli_stereo_reads_the_typed_origin_mm_of_a_datum_without_clicks(
+    tmp_path, monkeypatch
+):
     src = _dotboard_stereo_source(tmp_path)
     monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
-    args = _detect_args(
-        world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (0.0, 0.0)),
-    )
-    cli.detect_stereo_command(args)
-    assert len(seen) == 1
-    assert seen[0]["clicks"]["y_axis"]["index"] == [10, 11]
+    _saved_frame(src, origin_mm=[7.0, -2.0])
 
+    cli.detect_stereo_command(_detect_args())
 
-def test_cli_refuses_a_grid_index_world_frame_in_settings(tmp_path, monkeypatch):
-    """A settings grid-index frame would be ignored by the solve, so the run stops on it."""
-    src = _dotboard_stereo_source(tmp_path)
-    settings = cs.load_settings(src)
-    settings["fit"]["world_frame_grid"] = {
-        "origin": [0, 0],
-        "x_axis": [1, 0],
-        "y_axis": [0, 1],
-    }
-    cs.save_settings(src, settings)
-    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
-    seen: list = []
-    _stub_stereo_solve(monkeypatch, seen)
-    with pytest.raises(SystemExit, match="fit.world_frame_grid"):
-        cli.detect_stereo_command(_detect_args())
-    assert seen == []
+    assert (seen[0]["clicks"], seen[0]["origin_mm"]) == (None, [7.0, -2.0])
 
 
 def test_main_reports_inputs_read_error(monkeypatch, capsys):

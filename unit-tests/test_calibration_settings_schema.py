@@ -110,6 +110,34 @@ def test_file_from_before_the_start_index_removal_is_refused(tmp_path):
     assert str(path) in str(refusal)
 
 
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("world_frame", "default"),
+        ("world_frame_cam2", None),
+        ("world_frame_grid", None),
+        ("world_frame_grid_cam2", None),
+    ],
+)
+def test_the_removed_headless_world_frame_keys_are_refused_naming_the_inputs_file(
+    tmp_path, key, value
+):
+    """The world-frame clicks live only in the model's inputs.mat, never in settings."""
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["fit"][key] = value
+    _write(src, doc)
+    refusal = _refusal(src)
+    assert _paths(refusal) == [f"fit.{key}"]
+    (removed,) = refusal.issues
+    assert removed.message == "was removed"
+    assert "inputs.mat" in removed.hint
+
+
+def test_the_template_has_no_world_frame_keys():
+    assert not [k for k in cs.default_settings()["fit"] if k.startswith("world_frame")]
+
+
 def test_blank_file_is_stored_but_not_loadable(tmp_path):
     """init-settings and the run import write the image block unset, on purpose."""
     src = _source(tmp_path)
