@@ -1205,7 +1205,6 @@ def reconstruct_stereo_run(
             uncal_dir2,
         )
     common = sorted(bmats1)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     coords1 = read_coordinates(uncal_dir1 / "coordinates.mat")
     coords2 = read_coordinates(uncal_dir2 / "coordinates.mat")
@@ -1229,6 +1228,10 @@ def reconstruct_stereo_run(
         tilt_x,
         tilt_y,
     )
+
+    # Made only once the grid is built, so a refused frame (a quarter turn in camera
+    # 1's image, an empty overlap) leaves no output behind.
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     ctx = {
         "model1": record.model1,

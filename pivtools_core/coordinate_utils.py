@@ -4,13 +4,10 @@ Coordinate extraction utilities for PIV data.
 Provides centralized coordinate handling used across calibration and plotting modules.
 """
 
-import logging
 import warnings
 from typing import Tuple
 
 import numpy as np
-
-logger = logging.getLogger(__name__)
 
 
 def extract_coordinates(coords: np.ndarray, run: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -107,8 +104,10 @@ def image_axis_directions(x: np.ndarray, y: np.ndarray) -> Tuple[bool, bool]:
     the sheet) do not.
 
     A world frame turned near a quarter turn in camera 1's image has +X running down
-    the image, so no row and column order reads like camera 1's view; the direction is
-    still the median step's sign, and a warning names the case.
+    the image, so no row and column order reads like camera 1's view, and the sign of
+    a near-zero step would be noise that could flip the layout between calibrations.
+    Such a frame is refused by name: world +X closer to the image's vertical than its
+    horizontal, or +Y closer to its horizontal than its vertical.
 
     Args:
         x: 2-D world x, shape ``(H, W)``, laid out like camera 1's image.
@@ -118,8 +117,9 @@ def image_axis_directions(x: np.ndarray, y: np.ndarray) -> Tuple[bool, bool]:
         ``(x_increases_right, y_increases_down)``.
 
     Raises:
-        ValueError: ``x`` does not change along the columns or ``y`` down the rows, so
-            the grid gives no direction.
+        ValueError: the frame is turned a quarter turn in camera 1's image (the message
+            names the axis and gives both axes' median steps), or ``x`` and ``y`` do not
+            change across the grid, so it gives no direction.
     """
     x = np.asarray(x, dtype=np.float64)
     y = np.asarray(y, dtype=np.float64)
@@ -134,21 +134,25 @@ def image_axis_directions(x: np.ndarray, y: np.ndarray) -> Tuple[bool, bool]:
         dx_rows = float(np.nanmedian(np.diff(x, axis=0)))
         dy_rows = float(np.nanmedian(np.diff(y, axis=0)))
         dy_cols = float(np.nanmedian(np.diff(y, axis=1)))
+    steps = (
+        f"(median steps: x {dx_cols:+.4g} along columns, {dx_rows:+.4g} down rows; "
+        f"y {dy_cols:+.4g} along columns, {dy_rows:+.4g} down rows)"
+    )
+    turned = None
+    if abs(dx_rows) > abs(dx_cols):
+        turned = "world +X runs along camera 1's vertical"
+    elif abs(dy_cols) > abs(dy_rows):
+        turned = "world +Y runs along camera 1's horizontal"
+    if turned is not None:
+        raise ValueError(
+            f"{turned}; click the frame with +X along the image's horizontal {steps}"
+        )
     for name, step in (("x along its columns", dx_cols), ("y down its rows", dy_rows)):
         if not np.isfinite(step) or step == 0.0:
             raise ValueError(
-                f"camera 1's calibrated grid gives world {name} no direction "
-                f"(median step {step!r}); the output grid cannot be laid out like "
-                "camera 1's image"
+                f"camera 1's calibrated grid gives world {name} no direction {steps}; "
+                "the output grid cannot be laid out like camera 1's image"
             )
-    if abs(dx_rows) > abs(dx_cols) or abs(dy_cols) > abs(dy_rows):
-        logger.warning(
-            "world +X runs closer to camera 1's vertical than its horizontal (median x "
-            "step %.4g along columns, %.4g down rows): the calibrated grid keeps x along "
-            "its columns, so it does not read like camera 1's image",
-            dx_cols,
-            dx_rows,
-        )
     return dx_cols > 0.0, dy_rows > 0.0
 
 
