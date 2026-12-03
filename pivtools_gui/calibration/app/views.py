@@ -954,8 +954,9 @@ CAMERA_PAIR_NOT_CAMERAS = (
 )
 # A mono request that detects, solves or saves names its camera: the tab sends the one it
 # shows, and a default would act on a camera the user never chose.
-CAMERA_REQUIRED = "camera is required: the request names no camera"
-CAMERA_NOT_A_CAMERA = "camera must be a camera number (1, 2, ...), got {camera!r}"
+# Each names the request field it refuses (``camera``, ``datum_camera``).
+CAMERA_REQUIRED = "{field} is required: the request names no camera"
+CAMERA_NOT_A_CAMERA = "{field} must be a camera number (1, 2, ...), got {camera!r}"
 
 
 class CameraRefused(RequestFieldRefused):
@@ -1016,24 +1017,26 @@ def _request_flag(data: Mapping[str, Any], field: str, default: bool) -> bool:
     return value
 
 
-def _require_camera(get: Callable[[str], Any]) -> int:
-    """The camera a mono request names (``camera``: a whole number from 1, or its text).
+def _require_camera(get: Callable[[str], Any], field: str = "camera") -> int:
+    """The camera a request names in ``field`` (a whole number from 1, or its text):
+    ``camera`` for a mono request, ``datum_camera`` for the camera a datum is on.
 
     Raises:
         CameraRefused: The request names none (:data:`CAMERA_REQUIRED`), or what it names
             is not a camera number (:data:`CAMERA_NOT_A_CAMERA`).
     """
-    raw = get("camera")
+    raw = get(field)
     if raw is None or raw == "":
-        raise CameraRefused(CAMERA_REQUIRED)
+        raise CameraRefused(CAMERA_REQUIRED.format(field=field))
+    refused = CameraRefused(CAMERA_NOT_A_CAMERA.format(field=field, camera=raw))
     if isinstance(raw, bool) or not isinstance(raw, (int, str)):
-        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw))
+        raise refused
     try:
         camera = int(raw)
     except ValueError:
-        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw)) from None
+        raise refused from None
     if camera < 1:
-        raise CameraRefused(CAMERA_NOT_A_CAMERA.format(camera=raw))
+        raise refused
     return camera
 
 
@@ -3073,10 +3076,11 @@ def _global_chain(data):
     Returns ``(dirs, records, shifts, datum_physical)`` — the per-camera model dirs +
     loaded records, the computed per-camera (shift_x, shift_y) mm, and the datum
     physical point. Raises ``_GlobalChainError`` (with a user-facing message) on a
-    missing datum, a missing model, or a broken chain.
+    missing datum, a missing model, or a broken chain, and ``RequestFieldRefused`` on a
+    method or datum camera that is missing or malformed.
     """
     method = _request_method(data.get)
-    datum_camera = int(data.get("datum_camera", 1))
+    datum_camera = _require_camera(data.get, "datum_camera")
     datum_pixel = data.get("datum_pixel")
     datum_physical = data.get("datum_physical", [0.0, 0.0])
     overlap_pairs = data.get("overlap_pairs") or []
@@ -3146,7 +3150,7 @@ def global_compute():
         _dirs, _records, shifts, datum_physical = _global_chain(
             request.get_json() or {}
         )
-    except _GlobalChainError as exc:
+    except (_GlobalChainError, RequestFieldRefused) as exc:
         return jsonify({"error": str(exc)}), 200
     return jsonify(_shifts_payload(shifts, datum_physical))
 
@@ -3163,7 +3167,7 @@ def global_save():
     """
     try:
         dirs, records, shifts, datum_physical = _global_chain(request.get_json() or {})
-    except _GlobalChainError as exc:
+    except (_GlobalChainError, RequestFieldRefused) as exc:
         return jsonify({"error": str(exc)}), 200
 
     for cam, (sx, sy) in shifts.items():

@@ -966,10 +966,10 @@ def test_a_mono_request_without_a_camera_number_is_refused_by_name(
     if camera is not None:
         body["camera"] = camera
     error = (
-        V.CAMERA_REQUIRED
+        V.CAMERA_REQUIRED.format(field="camera")
         if camera in (None, "")
         else V.CAMERA_NOT_A_CAMERA.format(
-            camera=str(camera) if verb == "GET" else camera
+            field="camera", camera=str(camera) if verb == "GET" else camera
         )
     )
     if verb == "POST":

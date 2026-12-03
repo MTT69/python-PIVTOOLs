@@ -56,7 +56,9 @@ def _loaded_model_type(client, monkeypatch, route, method) -> dict:
         raise FileNotFoundError("no record")
 
     monkeypatch.setattr(V.rec, "load_mono", load)
-    body = client.post(route, json={"method": method, "datum_pixel": [1.0, 2.0]})
+    body = client.post(
+        route, json={"method": method, "datum_camera": 1, "datum_pixel": [1.0, 2.0]}
+    )
     assert "missing mono model" in body.get_json()["error"]
     return seen
 
@@ -70,7 +72,12 @@ def test_global_frame_without_settings_is_refused_naming_the_file(
     )
     body = client.post(
         route,
-        json={"method": "planar", "datum_pixel": [1.0, 2.0], "model_type": "pinhole"},
+        json={
+            "method": "planar",
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+            "model_type": "pinhole",
+        },
     ).get_json()
     assert body == {"error": cs.missing_settings_message(tmp_path)}
     assert not cs.settings_path(tmp_path).exists()
@@ -112,7 +119,10 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
 
     monkeypatch.setattr(V.c2runio, "apply_settings", refuse)
     with pytest.raises(cs.CalibrationSettingsRefused) as info:
-        client.post(ROUTES[0], json={"method": "planar", "datum_pixel": [1.0, 2.0]})
+        client.post(
+            ROUTES[0],
+            json={"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]},
+        )
     assert info.value is refusal
 
 
@@ -136,6 +146,37 @@ def test_a_source_the_config_does_not_name_is_reported_as_that(
 
     monkeypatch.setattr(V, "_source_path", unresolved)
     body = client.post(
-        route, json={"method": "planar", "datum_pixel": [1.0, 2.0]}
+        route, json={"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]}
     ).get_json()
     assert body == {"error": f"calibration source not configured ({error})"}
+
+
+_ABSENT = object()
+
+
+@pytest.mark.parametrize(
+    "datum_camera, error",
+    [
+        (_ABSENT, "datum_camera is required: the request names no camera"),
+        ("", "datum_camera is required: the request names no camera"),
+        ("x", "datum_camera must be a camera number (1, 2, ...), got 'x'"),
+        (0, "datum_camera must be a camera number (1, 2, ...), got 0"),
+        (True, "datum_camera must be a camera number (1, 2, ...), got True"),
+    ],
+    ids=["absent", "blank", "text", "zero", "true"],
+)
+@pytest.mark.parametrize("route", ROUTES)
+def test_a_global_frame_naming_no_datum_camera_is_refused_by_name(
+    client, monkeypatch, route, datum_camera, error
+):
+    """The datum camera is the one the user clicked the datum on: a request naming none,
+    or naming what is not a camera, is refused, never read as camera 1."""
+    monkeypatch.setattr(
+        V.rec, "load_mono", lambda *a, **k: pytest.fail("loaded a model")
+    )
+    body = {"method": "planar", "datum_pixel": [1.0, 2.0]}
+    if datum_camera is not _ABSENT:
+        body["datum_camera"] = datum_camera
+    r = client.post(route, json=body)
+    assert r.status_code == 200
+    assert r.get_json() == {"error": error}

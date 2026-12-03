@@ -560,7 +560,7 @@ def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(env):
     r = _snap(client, click_x=px[0], click_y=px[1])
 
     assert r.status_code == 400
-    assert r.get_json() == {"error": V.CAMERA_REQUIRED}
+    assert r.get_json() == {"error": V.CAMERA_REQUIRED.format(field="camera")}
 
 
 def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(env):

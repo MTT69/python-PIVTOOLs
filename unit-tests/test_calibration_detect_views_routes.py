@@ -534,5 +534,8 @@ def test_a_mono_request_without_a_camera_is_refused_by_name(env, route):
         },
     )
     assert r.status_code == 400
-    assert r.get_json() == {"success": False, "error": V.CAMERA_REQUIRED}
+    assert r.get_json() == {
+        "success": False,
+        "error": V.CAMERA_REQUIRED.format(field="camera"),
+    }
     assert not rec.mono_model_dir_for_source(base, 1, "dotboard").exists()
