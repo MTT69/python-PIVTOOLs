@@ -884,7 +884,7 @@ def test_main_debug_keeps_traceback(monkeypatch, how):
 
 
 # ---------------------------------------------------------------------------
-# Stereo sidecar coords: the per-camera shape the GUI reads
+# Stereo: the frame inputs the GUI saved
 # ---------------------------------------------------------------------------
 
 
@@ -973,60 +973,46 @@ def _stub_stereo_solve(monkeypatch, seen: list):
     monkeypatch.setattr(cli.rec, "save_stereo", lambda r, d: Path(d) / "stub.mat")
 
 
-def test_cli_stereo_reads_the_clicks_the_gui_stored(tmp_path, monkeypatch):
-    import pivtools_gui.calibration.app.views as V
+def _saved_frame(src: Path, **fields) -> None:
+    """Store frame inputs in the stereo sidecar, as the GUI's click route does."""
     from pivtools_gui.calibration.inputs_store import save_inputs
+
+    mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
+    save_inputs(mdir, path_type="stereo", board_type="dotboard", **fields)
+
+
+def test_cli_stereo_reads_camera_1s_saved_datum_clicks(tmp_path, monkeypatch):
+    from pivtools_gui.calibration.world_frame import label_clicks
 
     src = _dotboard_stereo_source(tmp_path)
     monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
-    mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
-    c1 = {**_picks((100, 200)), "origin_mm": [15.0, -5.0]}
-    save_inputs(
-        mdir,
-        path_type="stereo",
-        board_type="dotboard",
-        coords=V._stereo_coords(1, 2, c1, _picks((300, 210))),
-    )
+    record = label_clicks(_stub_dots(), _picks((100, 200)), [15.0, -5.0])
+    other = label_clicks(_stub_dots(), _picks((300, 210)), None)
+    _saved_frame(src, clicks={1: {1: record, 2: other}, 2: {1: other}})
 
     cli.detect_stereo_command(_detect_args())
-
-    # The solve gets camera 1's picks as the labelled click record, carrying origin_mm;
-    # camera 2's picks are stored only.
-    kw = seen[0]
-    assert kw["clicks"]["origin"]["px"] == [100.0, 200.0]
-    assert kw["clicks"]["origin"]["index"] == [10, 15]
-    assert kw["clicks"]["origin_mm"] == [15.0, -5.0]
-    assert kw["origin_mm"] is None
-    assert "clicks2" not in kw
-
-    # A re-run with no click files reads the picks back from the sidecar.
     cli.detect_stereo_command(_detect_args())
-    kw2 = seen[1]
-    assert kw2["clicks"] == kw["clicks"]
-    assert kw2["origin_mm"] is None
+
+    # Camera 1's datum record is the frame, on a re-run too; no other record is read as it.
+    assert [kw["clicks"] for kw in seen] == [record, record]
+    assert [kw["origin_mm"] for kw in seen] == [None, None]
+    assert record["origin"]["index"] == [10, 15]
 
 
-def test_cli_dotboard_stereo_needs_only_camera_1_picks(tmp_path, monkeypatch):
+def test_cli_stereo_reads_the_typed_origin_mm_of_a_datum_without_clicks(
+    tmp_path, monkeypatch
+):
     src = _dotboard_stereo_source(tmp_path)
     monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
-    import pivtools_gui.calibration.app.views as V
-    from pivtools_gui.calibration.inputs_store import save_inputs
+    _saved_frame(src, origin_mm=[7.0, -2.0])
 
-    mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
-    c1 = {**_picks((100, 200)), "origin_mm": [0.0, 0.0]}
-    save_inputs(
-        mdir,
-        path_type="stereo",
-        board_type="dotboard",
-        coords=V._stereo_coords(1, 2, c1, None),
-    )
     cli.detect_stereo_command(_detect_args())
-    assert len(seen) == 1
-    assert seen[0]["clicks"]["y_axis"]["index"] == [10, 11]
+
+    assert (seen[0]["clicks"], seen[0]["origin_mm"]) == (None, [7.0, -2.0])
 
 
 def test_main_reports_inputs_read_error(monkeypatch, capsys):

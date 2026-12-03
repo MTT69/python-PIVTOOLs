@@ -9,8 +9,8 @@ end to end at the unit level (no Flask, no rendered images):
   produced from images, while touching no image array (``images=[]``);
 - the CLI and GUI compute an identical detection key for the same dataset (det_key parity),
   so a sidecar written by one front-end is reused by the other;
-- the model GET's world-frame fallback (``_inputs_world_frame``) shapes the stored clicks so
-  the GUI restores origin/+X/+Y for a deleted-model re-solve.
+- the datum's click record is stored per (camera, view) and read back as the frame inputs
+  (``InputsRecord.frame_inputs``) a deleted-model re-solve needs.
 """
 
 from __future__ import annotations
@@ -20,6 +20,7 @@ from fixtures.calibration_boards import dot_board
 from fixtures.frames import (
     ParamsOnlyDetector,
     corner_click_px,
+    corner_clicks,
     custom_dot_params,
     drawing_points,
     front_labels,
@@ -35,7 +36,6 @@ from pivtools_gui.calibration.detection.dot_board import (
     detector_board,
 )
 from pivtools_gui.calibration.pipeline import Calibrator
-from pivtools_gui.calibration.world_frame import clicks_from_picks
 
 DOT_COLS, DOT_ROWS, SPACING_MM = 15, 12, 14.0
 
@@ -112,10 +112,11 @@ def test_det_key_parity_infer_image_type():
 # ---------------------------------------------------------------------------
 
 
-def test_inputs_roundtrip_detections_coords_geometry(tmp_path):
-    """Detections, clicked coords, and board geometry survive the inputs.mat round-trip."""
+def test_inputs_roundtrip_detections_clicks_geometry(tmp_path):
+    """Detections, the datum's click record, and board geometry survive the inputs.mat
+    round-trip."""
     det, _size = _detection(14.0)
-    clicks = _clicks_from_detection(det)
+    record = corner_clicks(det, [2.5, 5.0])
     geom = REC.geometry_meta(
         "dotboard", DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     )
@@ -127,7 +128,7 @@ def test_inputs_roundtrip_detections_coords_geometry(tmp_path):
         image_size_by_cam={1: (1600, 1200)},
         det_key="abc123",
         board_params=geom,
-        coords=clicks,
+        clicks={1: {1: record}},
     )
     side = INP.load_inputs(tmp_path)
     assert side.det_key == "abc123"
@@ -136,12 +137,11 @@ def test_inputs_roundtrip_detections_coords_geometry(tmp_path):
     back = side.detections[1][0]
     assert np.allclose(back.image_points, det.image_points)
     assert np.array_equal(back.grid_indices, det.grid_indices)
-    # coords round-trip (lists), origin_mm preserved
-    assert np.allclose(side.coords["origin"], clicks["origin"])
-    assert side.coords["origin_mm"] == [2.5, 5.0]
+    assert side.frame_inputs(1, 1) == (record, None)
+    assert side.frame_inputs(1, 2) == (None, None)
 
 
-def _resolve_pair(model_type, n_views, clicks):
+def _resolve_pair(model_type, n_views, origin_mm):
     """(model_from_images, model_from_sidecar_without_images) for a mono solve."""
     tilts = [10.0, 14.0, 18.0][:n_views]
     dets = [_detection(t)[0] for t in tilts]
@@ -153,12 +153,11 @@ def _resolve_pair(model_type, n_views, clicks):
     )
 
     # (1) Solve with images present (images only matter for figures here; we pass detections).
-    frame_clicks, origin_mm = clicks_from_picks(dets[0], clicks)
+    record = corner_clicks(dets[0], origin_mm)
     rec_img = calr.run_mono(
         [np.zeros((size[1], size[0]), np.uint8)] * n_views,
         camera=1,
-        clicks=frame_clicks,
-        origin_mm=origin_mm,
+        clicks=record,
         datum_index=0,
         spacing_mm=SPACING_MM,
         image_size=size,
@@ -181,15 +180,15 @@ def _resolve_pair(model_type, n_views, clicks):
                 "dotboard",
                 DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM))),
             ),
-            coords=clicks,
+            clicks={1: {1: record}},
         )
         side = INP.load_inputs(Path(d))
-        frame_clicks, origin_mm = clicks_from_picks(side.detections[1][0], side.coords)
+        frame_clicks, typed_origin_mm = side.frame_inputs(1, 1)
         rec_side = calr.run_mono(
             [],  # no images
             camera=1,
             clicks=frame_clicks,
-            origin_mm=origin_mm,
+            origin_mm=typed_origin_mm,
             datum_index=0,
             spacing_mm=SPACING_MM,
             image_size=side.image_size_by_cam[1],
@@ -200,8 +199,7 @@ def _resolve_pair(model_type, n_views, clicks):
 
 def test_polynomial_resolve_from_sidecar_matches():
     """A single-plane polynomial re-solved from the sidecar (no images) reproduces the model."""
-    clicks = _clicks_from_detection(_detection(14.0)[0])
-    a, b = _resolve_pair("polynomial", 1, clicks)
+    a, b = _resolve_pair("polynomial", 1, [2.5, 5.0])
     assert np.allclose(a.camera_model.coeffs_x, b.camera_model.coeffs_x)
     assert np.allclose(a.camera_model.coeffs_y, b.camera_model.coeffs_y)
     assert np.allclose(a.world_frame.origin_mm, b.world_frame.origin_mm)
@@ -216,8 +214,7 @@ def test_pinhole_resolve_from_sidecar_matches(single_opencv_thread):
     solves (6.84e-8 against 8.12e-8), over np.allclose's 1e-8 absolute tolerance.
     Single-threaded it failed 0 of 20.
     """
-    clicks = _clicks_from_detection(_detection(14.0)[0])
-    a, b = _resolve_pair("pinhole", 3, clicks)
+    a, b = _resolve_pair("pinhole", 3, [2.5, 5.0])
     assert np.allclose(a.camera_model.K, b.camera_model.K)
     assert np.allclose(a.camera_model.dist, b.camera_model.dist)
     assert np.allclose(a.camera_model.R, b.camera_model.R)
@@ -237,11 +234,10 @@ def test_run_mono_stamps_geometry_from_the_detector_params(tmp_path):
         board_type="dotboard",
         model_type="polynomial",
     )
-    frame_clicks, _ = clicks_from_picks(det, _clicks_from_detection(det))
     record = calr.run_mono(
         [np.zeros((size[1], size[0]), np.uint8)],
         camera=1,
-        clicks=frame_clicks,
+        clicks=corner_clicks(det),
         datum_index=0,
         spacing_mm=SPACING_MM,
         image_size=size,

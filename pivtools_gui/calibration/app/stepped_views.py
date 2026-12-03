@@ -463,10 +463,6 @@ def _save_sequence_sidecar(source, entry: dict) -> str:
     def _mutate(prev: Optional[InputsRecord]) -> dict:
         coords = dict(prev.coords) if (prev and prev.coords) else {}
         coords["sequence"] = sequence
-        # The flat routes' stereo world-frame picks reader (``views``) reads a coords blob
-        # without a ``cameras`` map as its old flat-picks shape; the stepped sidecar's
-        # clicks are in ``clicks``, so the map stays empty.
-        coords.setdefault("cameras", {})
         return {
             "path_type": "stepped",
             "board_type": "stepped",
@@ -1067,12 +1063,19 @@ def stepped_inputs_save():
     ``detection_stamp``, and ``clicks`` = ``{"<camera>": {"<frame>": request}}``, each
     request ``{origin: {px, level}, x_axis: {px}, y_axis: {px}, origin_mm}``
     (``click_records``: +Y up the board's front face; ``level`` 0 for the level nearer
-    the camera, 1 the farther), or null to clear the pose's record. Each clicked pose is
-    detected from its clicks, and a pose they label has its record (each click with the
-    label of its dot) stored in the model dir's ``inputs.mat``; detect and generate label
-    the pose from it. Answers ``{saved, views}``, each view's ``status``, ``reason``,
-    ``record`` (null unless stored) and ``n_dots``; a pose the clicks cannot label is
-    answered with its reason and nothing is stored for it.
+    the camera, 1 the farther), or null to clear the pose's record. Optional
+    ``origin_mm``: the world X, Y mm of the origin for a datum without clicks (null
+    clears it; absent leaves it).
+
+    A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
+    its labels, and its clicks are taken only on camera 1's datum, as the world frame
+    (``click_records.view_record``). A stored pose has its record (each click with the
+    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it.
+    Answers ``{saved, views, origin_mm}``, each view's ``status``, ``reason``, ``record``
+    (null unless stored) and ``n_dots``; a pose the clicks cannot label is answered with
+    its reason and nothing is stored for it. A typed origin_mm beside camera 1's saved
+    datum clicks is refused (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is
+    saved.
 
     The clicks belong to the detection set they were made on, so the request echoes its
     ``detection_stamp``; a mismatch (re-detected meanwhile) or a sidecar without a stamp
@@ -1105,10 +1108,14 @@ def stepped_inputs_save():
     if stale is not None:
         return jsonify(stale)
     seq = (side.coords or {}).get("sequence") or {}
+    typed_given = "origin_mm" in data
     try:
+        typed_origin = CR.check_origin_mm(data["origin_mm"]) if typed_given else None
+        if "clicks" not in data and not typed_given:
+            raise ValueError("the request names neither clicks nor origin_mm to save")
         board = c2._board_params(_settings(data), "stepped").board
         requests = _click_requests(
-            data.get("clicks"),
+            data.get("clicks", {}),
             cameras,
             [int(f) for f in seq.get("frame_indices", [])],
         )
@@ -1166,14 +1173,23 @@ def stepped_inputs_save():
                     clicks.get(camera, {}).pop(frame, None)
                 else:
                     clicks.setdefault(camera, {})[frame] = record
+        origin_mm = CR.stored_origin_mm(
+            typed_given,
+            typed_origin,
+            prev.origin_mm,
+            clicks.get(cameras[0], {}).get(int(seq["datum_frame_idx"])),
+        )
         return {
             "path_type": "stepped",
             "board_type": "stepped",
             "clicks": {c: v for c, v in clicks.items() if v},
+            "origin_mm": origin_mm,
         }
 
     try:
         written = update_inputs(model_dir, _mutate)
+    except CR.ClicksRefused as exc:
+        return jsonify({"saved": False, "error": str(exc), "views": views})
     except OSError as exc:
         return jsonify(
             {
@@ -1187,7 +1203,7 @@ def stepped_inputs_save():
         )
     if written is None:
         return jsonify({**outcome, "views": views})
-    return jsonify({"saved": True, "views": views})
+    return jsonify({"saved": True, "views": views, "origin_mm": written.origin_mm})
 
 
 @calibration_stepped_bp.route("/calibration/stepped/restore_sequence", methods=["GET"])
@@ -1545,11 +1561,12 @@ def generate_model():
     if side is None:
         side = try_load_inputs(model_dir)
     saved_clicks = side.clicks if side else {}
+    typed_origin_mm = side.origin_mm if side else None
 
     # Each camera's datum the fiducials could not label needs its saved click record; the
     # fit labels every pose that needs clicks from its record. Camera 1's datum record, when
     # the user saved one, is the world frame (on a fiducial-labelled datum it overrides the
-    # drawing's frame).
+    # drawing's frame); without one, the typed origin_mm places the frame's origin.
     datum_frame = entry["datum_frame_idx"]
     records: Dict[int, Dict[int, dict]] = {}
     for camera in use_cams:
@@ -1626,6 +1643,7 @@ def generate_model():
                     fix_k2=fix_k2,
                     distortion_model=_MODEL,
                     frame_clicks=frame_clicks,
+                    origin_mm=typed_origin_mm,
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
@@ -1695,6 +1713,7 @@ def generate_model():
                     model_type=model_type,
                     fix_k2=fix_k2,
                     frame_clicks=frame_clicks,
+                    origin_mm=typed_origin_mm,
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
                 )

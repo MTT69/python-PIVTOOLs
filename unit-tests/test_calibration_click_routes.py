@@ -196,12 +196,10 @@ def test_a_malformed_click_save_is_a_caller_error(env, clicks, message):
 def test_generate_detecting_afresh_labels_each_view_from_its_stored_record(
     env, renders
 ):
-    """A generate that re-detects (force_redetect) uses the stored clicks, as Detect Dots does."""
+    """A generate that re-detects (force_redetect) uses the stored clicks, as Detect Dots does;
+    the datum view's record is the world frame."""
     client, _ = env
     _save(client, {"1": {str(n + 1): _world_clicks(r) for n, r in enumerate(renders)}})
-    datum = {
-        k: v["px"] for k, v in _world_clicks(renders[0]).items() if k != "origin_mm"
-    }
     body = {
         "source_path_idx": 0,
         "image_format": FMT,
@@ -211,7 +209,6 @@ def test_generate_detecting_afresh_labels_each_view_from_its_stored_record(
         "dt": 1.0,
         "no_figures": True,
         "force_redetect": True,
-        "clicks": datum,
     }
     r = client.post("/calibration/generate_model", json=body).get_json()
     assert r["success"], r
@@ -326,8 +323,6 @@ def test_the_cli_detect_labels_each_clicked_view_from_its_stored_record(
             ["needs_clicks", "ok", "needs_clicks"],
             ["needs_clicks", "needs_clicks", "ok"],
         ]
-        # The pair's world-frame picks are read by the old picks reader, not under test.
-        monkeypatch.setattr(cli, "_stereo_picks", lambda *a: (None, None))
         monkeypatch.setattr(cli, "StereoCalibrator", _Stereo)
         command = cli.detect_stereo_command
     else:

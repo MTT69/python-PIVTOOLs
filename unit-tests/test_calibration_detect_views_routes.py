@@ -19,10 +19,10 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from fixtures.calibration_boards import dot_board
+from fixtures.frames import corner_clicks
 from flask import Flask
 from test_calibration_sidecar_resolve import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     SPACING_MM,
-    _clicks_from_detection,
     _detection,
 )
 
@@ -175,8 +175,8 @@ def _mono_key(params, n_views=N_VIEWS, cameras=(1,)):
 def test_detect_views_mono_writes_sidecar_and_keeps_clicks(env):
     client, base, params = env
     mdir = rec.mono_model_dir_for_source(base, 1, "dotboard")
-    clicks = _clicks_from_detection(_detection(TILTS[0])[0])
-    INP.save_inputs(mdir, path_type="mono", board_type="dotboard", coords=clicks)
+    clicks = {1: {1: corner_clicks(_detection(TILTS[0])[0], [2.5, 5.0])}}
+    INP.save_inputs(mdir, path_type="mono", board_type="dotboard", clicks=clicks)
 
     data = _post_views(client, camera=1)
 
@@ -192,7 +192,7 @@ def test_detect_views_mono_writes_sidecar_and_keeps_clicks(env):
     assert [d.success for d in side.detections[1]] == [True] * N_VIEWS
     assert side.image_size_by_cam[1] == (W, H)
     assert side.board_params["dot_spacing_mm"] == SPACING_MM
-    assert np.allclose(side.coords["origin"], clicks["origin"])
+    assert side.clicks == clicks
 
 
 def test_detect_views_stereo_writes_pair_sidecar_once(env):
@@ -280,7 +280,7 @@ def test_detect_views_unloadable_view_is_not_persisted(env, monkeypatch):
 def test_generate_force_redetect_keeps_stored_clicks(env):
     client, base, params = env
     mdir = rec.mono_model_dir_for_source(base, 1, "dotboard")
-    clicks = _clicks_from_detection(_detection(TILTS[0])[0])
+    clicks = {1: {1: corner_clicks(_detection(TILTS[0])[0], [2.5, 5.0])}}
     INP.save_inputs(
         mdir,
         path_type="mono",
@@ -288,7 +288,7 @@ def test_generate_force_redetect_keeps_stored_clicks(env):
         detections={1: [_detection(t)[0] for t in TILTS]},
         image_size_by_cam={1: (W, H)},
         det_key=_mono_key(params),
-        coords=clicks,
+        clicks=clicks,
     )
 
     data = client.post(
@@ -302,27 +302,20 @@ def test_generate_force_redetect_keeps_stored_clicks(env):
             "dt": 1.0,
             "no_figures": True,
             "force_redetect": True,
-            # no "clicks": the user pressed Re-detect without re-clicking the world frame
         },
     ).get_json()
 
     assert data["success"] is True, data
     assert data["detections_cached"] is False
-    side = INP.load_inputs(mdir)
-    assert side.coords is not None, (
+    assert INP.load_inputs(mdir).clicks == clicks, (
         "force_redetect erased the stored world-frame clicks"
     )
-    assert np.allclose(side.coords["origin"], clicks["origin"])
-    assert side.coords["origin_mm"] == clicks["origin_mm"]
 
 
 def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
     client, base, params = env
     sdir = rec.stereo_model_dir_for_source(base, 1, 2, "dotboard")
-    clicks = _clicks_from_detection(_detection(_tilt(1, 1))[0])
-    clicks2 = _clicks_from_detection(_detection(_tilt(1, 2))[0])
-    # Stereo sidecars store the picks per camera (a dotboard pair needs both).
-    coords = V._stereo_coords(1, 2, clicks, clicks2)
+    clicks = {1: {1: corner_clicks(_detection(_tilt(1, 1))[0], [2.5, 5.0])}}
     INP.save_inputs(
         sdir,
         path_type="stereo",
@@ -333,7 +326,7 @@ def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
         },
         image_size_by_cam={1: (W, H), 2: (W, H)},
         det_key=_mono_key(params, cameras=(1, 2)),
-        coords=coords,
+        clicks=clicks,
     )
 
     data = client.post(
@@ -355,7 +348,7 @@ def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
     assert data["detections_cached"] is False
     assert data["frame_total"] == N_VIEWS and data["frame_total_source"] == "request"
     side = INP.load_inputs(sdir)
-    assert side.coords == coords, "force_redetect erased the stored world-frame clicks"
+    assert side.clicks == clicks, "force_redetect erased the stored world-frame clicks"
 
 
 # ---------------------------------------------------------------------------

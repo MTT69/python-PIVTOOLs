@@ -573,6 +573,43 @@ def test_a_fiducial_labelled_datum_without_saved_clicks_keeps_the_drawing_frame(
     assert REC.load_mono(done["model_path"]).world_frame.mode == "fiducials"
 
 
+def test_a_typed_origin_mm_places_a_fiducial_labelled_datums_drawing_frame(client):
+    from pivtools_gui.calibration import record as REC
+
+    sid, detected = _detect(client, [1])
+    saved = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "detection_stamp": detected["detection_stamp"],
+            "origin_mm": [7.0, -2.0],
+        },
+    ).get_json()
+    assert saved["saved"] is True and saved["origin_mm"] == [7.0, -2.0], saved
+    done = _generated(client, sid, False, no_figures=True)
+    frame = REC.load_mono(done["model_path"]).world_frame
+    assert frame.mode == "fiducials"
+    assert frame.origin_mm.tolist() == [7.0, -2.0]
+
+
+def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
+    _sid, detected = _detect(client, [1])
+    stamp = detected["detection_stamp"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    body = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "detection_stamp": stamp,
+            "origin_mm": [7.0, -2.0],
+        },
+    ).get_json()
+    assert body["saved"] is False
+    assert body["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
+
+
 def test_clicks_on_a_fiducial_labelled_pose_that_is_not_the_datum_are_refused(
     client, scene
 ):

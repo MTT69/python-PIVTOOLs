@@ -79,6 +79,13 @@ LABELLED_VIEW_NOT_FRAME = (
     "datum view"
 )
 
+# The datum's click record carries its own origin_mm: a typed one beside it is refused.
+TYPED_ORIGIN_BESIDE_CLICKS = (
+    "camera 1's datum view has saved clicks, which carry the world X, Y of their origin "
+    "(their origin_mm); a typed origin_mm is for a datum without clicks: clear the datum's "
+    "clicks or the typed origin_mm"
+)
+
 # The status a click-save route answers for a view whose record it cleared.
 VIEW_CLEARED = "cleared"
 
@@ -100,6 +107,38 @@ def _px(value: Any, field: str) -> list:
     ):
         raise ValueError(f"clicks {field} must be two finite numbers, got {value!r}")
     return [float(value[0]), float(value[1])]
+
+
+def check_origin_mm(value: Any) -> Optional[list]:
+    """The world X, Y mm of the origin typed for a datum without clicks: two finite
+    numbers, or None (the origin at world (0, 0)). ``ValueError`` names a malformed one."""
+    if value is None:
+        return None
+    if not (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(is_number(v) for v in value)
+    ):
+        raise ValueError(
+            f"origin_mm must be two finite numbers [X, Y] or null, got {value!r}"
+        )
+    return [float(value[0]), float(value[1])]
+
+
+def stored_origin_mm(
+    typed_given: bool,
+    typed: Optional[list],
+    stored: Optional[list],
+    datum_record: Optional[Mapping[str, Any]],
+) -> Optional[list]:
+    """The typed origin_mm a click save leaves stored: the request's when it names one
+    (``typed_given``), else the one already ``stored``. ``ClicksRefused``
+    (``TYPED_ORIGIN_BESIDE_CLICKS``) when it would sit beside camera 1's datum click
+    record, which names the origin itself."""
+    origin_mm = typed if typed_given else stored
+    if origin_mm is not None and datum_record is not None:
+        raise ClicksRefused(TYPED_ORIGIN_BESIDE_CLICKS)
+    return origin_mm
 
 
 def check_click_request(request: Mapping[str, Any], stepped: bool) -> dict:

@@ -16,6 +16,9 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     clicks_json        JSON string {"<camera>": {"<view>": click record}}: the user's
                        world-frame clicks on each view, each with the label of the dot it
                        names (``click_records.check_stored_record``); "{}" when none
+    origin_mm_json     JSON string [X, Y]: the world X, Y mm of the origin typed for a
+                       datum without clicks (a clicked datum's record carries its own);
+                       "null" when none
     board_params_json  JSON string of the board geometry (None -> "null")
     det_key            parameter key of the stored detections ('' if not keyed)
     det_count          number of (camera, view) detections stored
@@ -53,7 +56,7 @@ from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
 
-from .click_records import check_stored_record
+from .click_records import check_origin_mm, check_stored_record
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
@@ -128,6 +131,9 @@ class InputsRecord:
     # {camera: {view: click record}}: the clicks of each (camera, view), views numbered as
     # the frames the routes load.
     clicks: Dict[int, Dict[int, Dict[str, Any]]] = field(default_factory=dict)
+    # The world X, Y mm of the origin typed for a datum the user did not click (None: the
+    # origin at world (0, 0)); a clicked datum's record carries its own.
+    origin_mm: Optional[List[float]] = None
     detections: Optional[Dict[int, List[DetectionResult]]] = None
     image_size_by_cam: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # Board geometry (the ``record.geometry_meta`` dict) that produced the detections, so a model
@@ -143,6 +149,14 @@ class InputsRecord:
     # made against one detection set proves, by echoing this, that the set has not been
     # replaced (re-detected) since. Empty when no detections were ever written with it.
     detection_stamp: str = ""
+
+    def frame_inputs(
+        self, camera: int, datum_frame: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[List[float]]]:
+        """``(clicks, origin_mm)`` for ``world_frame.resolve_frame``: ``camera``'s saved
+        click record on ``datum_frame`` (None when it was not clicked) and the typed
+        origin_mm."""
+        return self.clicks.get(camera, {}).get(datum_frame), self.origin_mm
 
 
 # Mutator for update_inputs: receives the current sidecar (None when absent or unreadable)
@@ -473,6 +487,12 @@ def load_inputs(model_dir) -> InputsRecord:
             _str_field(_require(mat, "clicks_json", path), "clicks_json"), "clicks_json"
         )
     )
+    origin_mm = check_origin_mm(
+        _loads_field(
+            _str_field(_require(mat, "origin_mm_json", path), "origin_mm_json"),
+            "origin_mm_json",
+        )
+    )
 
     # ``detections`` is written exactly when det_count > 0; det_count == 0 -> None.
     detections: Optional[Dict[int, List[DetectionResult]]] = None
@@ -501,6 +521,7 @@ def load_inputs(model_dir) -> InputsRecord:
         board_type=_str_field(_require(mat, "board_type", path), "board_type"),
         coords=coords,
         clicks=clicks,
+        origin_mm=origin_mm,
         detections=detections,
         image_size_by_cam=image_size,
         # Both always written; '' (not keyed / never detected) is legitimate.
@@ -544,6 +565,7 @@ def save_inputs(
     board_type: str,
     coords: Any = _UNSET,
     clicks: Any = _UNSET,
+    origin_mm: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -570,6 +592,7 @@ def save_inputs(
             board_type=board_type,
             coords=coords,
             clicks=clicks,
+            origin_mm=origin_mm,
             detections=detections,
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
@@ -609,6 +632,7 @@ def _write_merged(
     board_type: str,
     coords: Any = _UNSET,
     clicks: Any = _UNSET,
+    origin_mm: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -620,6 +644,11 @@ def _write_merged(
         _checked_clicks(clicks)
         if clicks is not _UNSET
         else (prev.clicks if prev else {})
+    )
+    fin_origin_mm = (
+        check_origin_mm(origin_mm)
+        if origin_mm is not _UNSET
+        else (prev.origin_mm if prev else None)
     )
     fin_dets = (
         detections if detections is not _UNSET else (prev.detections if prev else None)
@@ -652,6 +681,7 @@ def _write_merged(
                 for c, views in fin_clicks.items()
             }
         ),
+        "origin_mm_json": _dumps(fin_origin_mm),  # None -> "null"
         "board_params_json": _dumps(fin_params),  # None -> "null"
         "det_key": str(fin_key or ""),
         "detection_stamp": str(fin_stamp),
@@ -684,6 +714,7 @@ def _write_merged(
         board_type=str(board_type),
         coords=fin_coords,
         clicks=fin_clicks,
+        origin_mm=fin_origin_mm,
         detections=fin_dets,
         image_size_by_cam=dict(fin_sizes or {}),
         board_params=fin_params,

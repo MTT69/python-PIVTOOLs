@@ -378,7 +378,9 @@ def test_update_inputs_never_overwrites_corrupt_sidecar(tmp_path, kind):
     assert inputs_path(tmp_path).read_bytes() == data
 
 
-@pytest.mark.parametrize("field", ["coords_json", "board_params_json"])
+@pytest.mark.parametrize(
+    "field", ["coords_json", "board_params_json", "origin_mm_json"]
+)
 def test_unparseable_json_field_raises_naming_the_field(tmp_path, field):
     """A damaged JSON field fails loudly instead of reading back as None."""
     from scipy.io import loadmat, savemat
@@ -594,3 +596,25 @@ def test_a_damaged_click_record_is_refused_naming_its_view_and_field(
         save_inputs(
             tmp_path, path_type="mono", board_type="dotboard", clicks={1: {3: record}}
         )
+
+
+def test_the_typed_origin_mm_round_trips_and_a_detections_write_keeps_it(tmp_path):
+    """The world X, Y of the origin, typed for a datum without clicks, is stored once."""
+    save_inputs(
+        tmp_path, path_type="mono", board_type="dotboard", origin_mm=[12.5, -3.0]
+    )
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="dotboard",
+        detections={1: [_good_detection(charuco=False)]},
+    )
+    assert load_inputs(tmp_path).origin_mm == [12.5, -3.0]
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard", origin_mm=None)
+    assert load_inputs(tmp_path).origin_mm is None
+
+
+@pytest.mark.parametrize("value", [[1.0], [1.0, float("nan")], "12,3", [True, 2.0]])
+def test_a_malformed_typed_origin_mm_is_refused(tmp_path, value):
+    with pytest.raises(ValueError, match="origin_mm"):
+        save_inputs(tmp_path, path_type="mono", board_type="dotboard", origin_mm=value)

@@ -15,6 +15,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import test_calibration_detect_views_routes as DVR
+from fixtures.frames import corner_clicks
 from test_calibration_detect_views_routes import (
     FMT,
     NO_BOARD,
@@ -22,10 +23,12 @@ from test_calibration_detect_views_routes import (
     _tilt,
     env,  # noqa: F401  (pytest fixture)
 )
-from test_calibration_sidecar_resolve import _clicks_from_detection, _detection
+from test_calibration_sidecar_resolve import _detection
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.base import DetectionResult
 
 # Four poses so the pinhole bundle still has the >= 3 successful views it needs after one
@@ -91,14 +94,27 @@ def _load(client, **query):
     return client.get("/calibration/model", query_string=q).get_json()
 
 
-def _clicks(camera: int) -> dict:
-    return _clicks_from_detection(_detection(_tilt(1, camera))[0])
+def _save_datum_clicks(base, stereo: bool = False) -> None:
+    """Camera 1's datum clicks, saved in the sidecar as the click route stores them."""
+    mdir = (
+        rec.stereo_model_dir_for_source(base, 1, 2, "dotboard")
+        if stereo
+        else rec.mono_model_dir_for_source(base, 1, "dotboard")
+    )
+    record = corner_clicks(_detection(_tilt(1, 1))[0], [2.5, 5.0])
+    INP.save_inputs(
+        mdir,
+        path_type="stereo" if stereo else "mono",
+        board_type="dotboard",
+        clicks={1: {1: record}},
+    )
 
 
 def test_mono_pinhole_n_views_is_frame_total(one_view_fails):
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    _save_datum_clicks(base)
 
-    body = _gen(client, camera=1, clicks=_clicks(1))
+    body = _gen(client, camera=1)
 
     assert body["success"] is True, body
     # The fit really did drop the failed view ...
@@ -113,8 +129,9 @@ def test_mono_polynomial_n_views_is_frame_total(one_view_fails):
     """The planar polynomial fits the datum view only; n_views is still the image count."""
     client, base, _params = one_view_fails
     cs.save_settings(base, {"methods": {"planar": {"model_type": "polynomial"}}})
+    _save_datum_clicks(base)
 
-    body = _gen(client, camera=1, clicks=_clicks(1))
+    body = _gen(client, camera=1)
 
     assert body["success"] is True, body
     loaded = _load(client, camera=1, model_type="polynomial")
@@ -123,15 +140,10 @@ def test_mono_polynomial_n_views_is_frame_total(one_view_fails):
 
 
 def test_stereo_n_views_is_frame_total(one_view_fails):
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    _save_datum_clicks(base, stereo=True)
 
-    body = _gen(
-        client,
-        stereo=True,
-        camera_pair=[1, 2],
-        clicks=_clicks(1),
-        clicks2=_clicks(2),
-    )
+    body = _gen(client, stereo=True, camera_pair=[1, 2])
 
     assert body["success"] is True, body
     assert body["num_pairs_used"] == FRAME_TOTAL - 1

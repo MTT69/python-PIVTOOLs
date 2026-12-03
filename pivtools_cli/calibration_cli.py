@@ -95,7 +95,6 @@ from pivtools_gui.calibration.joint_driver import (
 )
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
-from pivtools_gui.calibration.world_frame import clicks_from_picks
 
 logger = logging.getLogger(__name__)
 
@@ -728,8 +727,12 @@ def detect_mono_command(args):
             stored.clicks.get(camera, {}) if stored else {},
         )
     )
-    clicks_payload = stored.coords if stored else None
-    frame_clicks, origin_mm = clicks_from_picks(dets[datum_index], clicks_payload)
+    # The world frame: the datum clicks the GUI saved, else its typed origin_mm.
+    frame_clicks, origin_mm = (
+        stored.frame_inputs(camera, _view_frames(n_views)[datum_index])
+        if stored
+        else (None, None)
+    )
 
     calr = Calibrator(
         detector=detector,
@@ -769,18 +772,6 @@ def detect_mono_command(args):
     return path
 
 
-def _stereo_picks(model_dir: Path, cam1: int) -> Tuple[Optional[dict], Optional[dict]]:
-    """``(picks1, coords)`` for a stereo run: camera 1's world-frame picks and the sidecar blob,
-    read from the model dir's ``inputs.mat``."""
-    from pivtools_gui.calibration.app.views import _stereo_camera_picks
-
-    side = try_load_inputs(model_dir)
-    coords = side.coords if side else None
-    if not coords:
-        return None, None
-    return _stereo_camera_picks(coords, cam1), coords
-
-
 def detect_stereo_command(args):
     # run_stereo solves the pinhole stereo model only; a polynomial request would
     # otherwise be dropped silently and a pinhole record written in its place.
@@ -807,7 +798,6 @@ def detect_stereo_command(args):
 
     # Always re-solve, as the GUI does (see detect_mono_command).
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
-    picks1, coords = _stereo_picks(model_dir, cam1)
 
     fig_dir = (
         None if getattr(args, "no_figures", False) else model_dir.parent / "figures"
@@ -879,7 +869,12 @@ def detect_stereo_command(args):
         board_type=board,
         **knobs,
     )
-    frame_clicks, origin_mm = clicks_from_picks(det1[datum_index], picks1)
+    # The world frame: camera 1's datum clicks the GUI saved, else its typed origin_mm.
+    frame_clicks, origin_mm = (
+        stored.frame_inputs(cam1, _view_frames(n_views)[datum_index])
+        if stored
+        else (None, None)
+    )
     record = sc.run_stereo(
         imgs1,
         imgs2,
