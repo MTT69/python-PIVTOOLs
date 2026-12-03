@@ -110,8 +110,8 @@ def test_multi_view_pinhole_recovers_the_camera_and_the_board_frame(
     assert len(record.per_view_rms) == len(views)
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
     _check_pose(cam, views[0].truth)
-    # the front camera looks at the face the board frame's +Z points out of
-    assert record.board_meta["world_z_toward_camera"] == 1.0
+    # +Z toward camera 1 is the frame's construction, so the record carries no sign for it
+    assert "world_z_toward_camera" not in record.board_meta
     assert record.world_frame.mode == "fiducials"
     assert record.board_meta["n_gated_points"] == 0
     if request.config.getoption("--make-figures"):
@@ -142,7 +142,7 @@ def test_a_back_view_needs_clicks_for_its_world_frame():
     assert record.world_frame.mode == "clicks"
     _check_intrinsics(cam, views[0].truth, FOCAL_REL_TOL)
     _check_pose_in_frame(cam, views[0].truth, record.world_frame)
-    assert record.board_meta["world_z_toward_camera"] == 1.0
+    assert "world_z_toward_camera" not in record.board_meta
 
 
 def _clicked(v, board):
@@ -224,7 +224,8 @@ def test_polynomial3d_fits_the_datum_planes_in_the_board_frame():
     assert isinstance(model, Polynomial3DModel)
     assert model.rms_px < FIT_RMS_PX, model.rms_px
     assert len(model.plane_rms_px) == 2
-    assert record.board_meta["world_z_toward_camera"] == 1.0
+    assert "world_z_toward_camera" not in record.board_meta
+    assert not hasattr(model, "world_z_toward_camera")
     # the polynomial maps board-frame points to the image as the render's camera does (a cubic only approximates
     # a perspective map, so the RMS is tested, not the worst corner)
     d = views[0].detection
@@ -316,7 +317,7 @@ def test_the_record_round_trips(tmp_path):
     np.testing.assert_allclose(
         reloaded.camera_model.R, record.camera_model.R, atol=1e-9
     )
-    assert float(reloaded.board_meta["world_z_toward_camera"]) == 1.0
+    assert "world_z_toward_camera" not in reloaded.board_meta
 
 
 def test_the_record_stamps_the_board_geometry_every_board_reader_reads(tmp_path):

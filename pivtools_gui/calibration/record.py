@@ -381,7 +381,6 @@ def _polynomial3d_to_dict(pm: Polynomial3DModel) -> Dict[str, Any]:
         "image_height": int(pm.image_size[1]),
         "rms_px": float(pm.rms_px),
         "plane_rms_px": np.asarray(pm.plane_rms_px, dtype=np.float64).reshape(1, -1),
-        "world_z_toward_camera": float(pm.world_z_toward_camera),
     }
 
 
@@ -398,7 +397,6 @@ def _polynomial3d_from(obj) -> Polynomial3DModel:
         image_size=(int(_scalar(obj.image_width)), int(_scalar(obj.image_height))),
         rms_px=float(_scalar(obj.rms_px)),
         plane_rms_px=tuple(np.asarray(obj.plane_rms_px, dtype=np.float64).reshape(-1)),
-        world_z_toward_camera=float(_scalar(obj.world_z_toward_camera)),
     )
 
 

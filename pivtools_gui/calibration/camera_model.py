@@ -190,11 +190,9 @@ class Polynomial3DModel:
     not analytically invertible) by 2D Newton iteration on ``(X, Y)``; ``z_world`` /
     ``tilt_x`` / ``tilt_y`` define the sheet ``z = z_world + tan(tx)*X + tan(ty)*Y``.
 
-    ``world_z_toward_camera`` is the +-1 the stereo W convention needs in place of the
-    pinhole ``stereo_model.camera_z_sign`` -- a polynomial has no camera centre to test.
-    +1 means world +Z already points toward the cameras, which is the stepped
-    clicked-level convention (the dotted peak face Z=0 is nearer the camera than the
-    trough Z=-step).
+    A polynomial has no camera centre, so it carries no sign for the out-of-plane axis:
+    the world frame it is fitted in has +Z toward camera 1 by construction
+    (``stereo_model.camera_z_sign``).
     """
 
     coeffs_u: np.ndarray  # (20,) normalised-world basis -> image u (px)
@@ -208,7 +206,6 @@ class Polynomial3DModel:
     image_size: Tuple[int, int]
     rms_px: float = float("nan")
     plane_rms_px: Tuple[float, ...] = ()  # per-plane reprojection RMS (px), Z-ascending
-    world_z_toward_camera: float = 1.0
     model_type: str = "polynomial3d"
 
     def __post_init__(self) -> None:
@@ -218,7 +215,6 @@ class Polynomial3DModel:
             setattr(self, name, float(getattr(self, name)))
         self.image_size = (int(self.image_size[0]), int(self.image_size[1]))
         self.plane_rms_px = tuple(float(v) for v in self.plane_rms_px)
-        self.world_z_toward_camera = float(self.world_z_toward_camera)
 
     def _norm(self, world_pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         wp = np.asarray(world_pts, dtype=np.float64).reshape(-1, 3)
@@ -532,7 +528,6 @@ def fit_polynomial3d(
     world_pts: np.ndarray,
     image_points: np.ndarray,
     image_size: Tuple[int, int],
-    world_z_toward_camera: float = 1.0,
 ) -> "Polynomial3DModel":
     """Fit a single-view 3D cubic world(X,Y,Z) mm -> image(u,v) px by least squares.
 
@@ -544,7 +539,6 @@ def fit_polynomial3d(
     image_points : (N,2) image-down pixels (detector convention, 0-based y-down).
     image_size : (width, height); stored for the model, not used in the fit (the
         normalisation is on world coords, not pixels).
-    world_z_toward_camera : +-1 W-sign convention carried to stereo reconstruction.
 
     Returns
     -------
@@ -600,7 +594,6 @@ def fit_polynomial3d(
         image_size=(w, h),
         rms_px=rms,
         plane_rms_px=plane_rms,
-        world_z_toward_camera=float(world_z_toward_camera),
     )
 
 

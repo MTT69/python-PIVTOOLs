@@ -8,6 +8,7 @@ reconstruction with two polynomial models. No DaVis data, no GUI, no network.
 
 import numpy as np
 import pytest
+import scipy.io
 
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import (
@@ -250,9 +251,30 @@ def test_stereo_record_round_trips_without_pose(world, tmp_path):
     )
 
 
-def test_poly_camera_z_sign_uses_stored_convention(world):
+def test_poly_camera_z_sign_is_the_frame_convention(world):
+    """A polynomial has no camera centre; the world frame's +Z points toward camera 1 by
+    construction, so the sign is +1 and the model stores none."""
     m1, m2 = _stereo_pair(world)
-    assert camera_z_sign(m1, m2) == 1.0  # stepped clicked-level convention
+    assert camera_z_sign(m1, m2) == 1.0
+    assert not hasattr(m1, "world_z_toward_camera")
+
+
+def test_a_polynomial3d_stereo_record_stores_no_z_sign(world, tmp_path):
+    m1, m2 = _stereo_pair(world)
+    sr = rec.StereoRecord(
+        cam1=1,
+        cam2=2,
+        board_type="stepped",
+        model1=m1,
+        model2=m2,
+        R_stereo=None,
+        T_stereo=None,
+        world_frame=rec.WorldFrame(mode="clicks"),
+    )
+    mat = scipy.io.loadmat(
+        str(rec.save_stereo(sr, tmp_path)), squeeze_me=True, struct_as_record=False
+    )
+    assert "world_z_toward_camera" not in mat["model1"]._fieldnames
 
 
 def test_3c_reconstruction_recovers_known_displacement(world):
