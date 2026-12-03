@@ -13,10 +13,11 @@ from __future__ import annotations
 import numpy as np
 import pytest
 import scipy.io
-from flask import Flask
+from fixtures.backend_app import backend_client
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core.config import CalibrationSourceError
+from pivtools_core.run_manifest import UnfinishedRunError
 
 _NUM_FRAME_PAIRS = 10
 
@@ -79,9 +80,8 @@ def _grid(x0=0.0, y0=0.0):
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), tmp_path
+    # Mounted as production mounts it, with the app's JSON error handlers.
+    return backend_client(V.calibration_bp), tmp_path
 
 
 def _inst_coords_path(base, cam=1, type_name="instantaneous"):
@@ -237,3 +237,62 @@ def test_explicit_base_path_wins_over_idx(env):
     assert r.status_code == 200
     el = _read_coords(coords_path, 1)
     np.testing.assert_allclose(np.asarray(el.x), gx + 2.0)
+
+
+def test_a_base_path_index_the_config_does_not_list_is_refused_by_name(env):
+    client, _ = env
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 3, **_location(), "x_offset": 1.0},
+    )
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == V.BASE_PATH_IDX_OUT_OF_RANGE.format(index=3, count=1)
+
+
+def test_an_unfinished_run_is_refused_in_the_readers_words(env, monkeypatch):
+    """A running or failed PIV run is the user's to finish: 400 with its sentence, and
+    its coordinates are not rewritten."""
+    client, base = env
+    coords_path = _inst_coords_path(base)
+    gx, gy = _grid()
+    _write_coords(coords_path, [(gx, gy)])
+
+    def _running(folder):
+        raise UnfinishedRunError(f"the PIV run in {folder} is still running")
+
+    monkeypatch.setattr(V, "require_finished_run", _running)
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), "x_offset": 1.0},
+    )
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert (
+        answer["error"].startswith("the PIV run in ")
+        and "still running" in (answer["error"])
+    )
+    np.testing.assert_allclose(np.asarray(_read_coords(coords_path, 1).x), gx)
+
+
+@pytest.mark.parametrize("fault", [RuntimeError, ValueError])
+def test_a_fault_in_the_rewrite_reaches_the_app_with_its_type_and_message(
+    env, monkeypatch, fault
+):
+    """A fault no refusal names (here in the coordinate reader) is a server error that
+    says what it was, never "Internal server error" and never a 400 blaming the
+    request."""
+    client, base = env
+    _write_coords(_inst_coords_path(base), [_grid()])
+
+    def _broken(coords, run):
+        raise fault("a fault in the coordinate reader")
+
+    monkeypatch.setattr(V, "extract_coordinates", _broken)
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), "x_offset": 1.0},
+    )
+    answer = r.get_json()
+    assert r.status_code == 500, answer
+    assert answer["error"] == f"{fault.__name__}: a fault in the coordinate reader"
