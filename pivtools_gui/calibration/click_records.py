@@ -5,7 +5,16 @@ the board's front face and +Z = X x Y out of it, as DaVis has it for a LaVision 
 board frame, :func:`~.detection.dot_board.board_frame_points`), up to a turn about Z. Seen
 from the front, +Y turns counter-clockwise from +X on the image; seen from the back, the
 board frame is mirrored on the image and +Y turns clockwise. So the turn of the clicks on
-the image says which face the camera sees.
+the image says which face the camera sees. A clockwise set on a drawing with no back face
+is a mirrored click set, and is refused.
+
+The limit: on a two-sided stepped drawing with no fiducials in view, a mirrored click set
+on the front face cannot be told apart from a correct click set on the back face (the two
+differ by a reflection through the board plane and a translation, which the image of
+unmarked dots does not show), so it is read as the back face.
+
+A view the fiducials label keeps its drawing labels; clicks on it are read only as the
+world frame, on camera 1's datum view (:func:`labelled_record`).
 
 A view the board's fiducials cannot label is labelled from its clicks on the drawing's
 lattices with no extent: the origin dot is index (0, 0) of its level's lattice and every
@@ -28,10 +37,11 @@ the same shape, with each role carrying the label of the dot it snapped to:
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, List, Mapping, Optional, Sequence
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import world_frame as WF
 from .detection.base import DetectionResult
 from .detection.dot_board import (
     BACK_SIDE,
@@ -39,7 +49,7 @@ from .detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
 )
-from .detection.dots import NEEDS_CLICKS, REFUSED
+from .detection.dots import NEEDS_CLICKS, OK, REFUSED
 from .detection.dots.fiducials import is_number
 
 CLICK_ROLES = ("origin", "x_axis", "y_axis")
@@ -60,6 +70,14 @@ MIRRORED_CLICKS = (
     "camera to be seeing; click +Y on the other side of the origin"
 )
 
+
+# Clicks on a view the fiducials labelled do not label it; they are read only as the
+# world frame, on the view that sets it.
+LABELLED_VIEW_NOT_FRAME = (
+    "this view is labelled by the board's fiducials, and clicks on such a view are read "
+    "only as the world frame, on camera 1's datum view; clear these clicks or click on the "
+    "datum view"
+)
 
 # The status a click-save route answers for a view whose record it cleared.
 VIEW_CLEARED = "cleared"
@@ -199,6 +217,60 @@ def clicked_record(request: Mapping[str, Any], detection: DetectionResult) -> di
     return out
 
 
+def labelled_record(
+    request: Mapping[str, Any], detection: DetectionResult, board: Mapping[str, Any]
+) -> dict:
+    """The click record of clicks on a view the fiducials labelled: its world frame.
+
+    Each click is snapped to its dot (:func:`world_frame.label_clicks`) and keeps the
+    drawing's label; on a stepped board the origin's level must be the one the request
+    names, and the frame the clicks make must resolve (:func:`world_frame.resolve_frame`
+    refuses a mirrored frame or one whose handedness disagrees with the face seen).
+    ``ClicksRefused`` names why not.
+    """
+    px = {role: request[role]["px"] for role in CLICK_ROLES}
+    try:
+        record = WF.label_clicks(detection, px, request["origin_mm"])
+    except ValueError as exc:
+        raise ClicksRefused(str(exc)) from exc
+    level = request["origin"].get("level")
+    if level is not None and record["origin"]["level"] != level:
+        raise ClicksRefused(
+            f"the origin click is on level {record['origin']['level']} of the board and "
+            f"the clicks name level {level}; click the origin on the level it names"
+        )
+    try:
+        WF.resolve_frame(detection, DotBoardParams(dict(board)), record)
+    except ValueError as exc:
+        raise ClicksRefused(str(exc)) from exc
+    return record
+
+
+def view_record(
+    detection: DetectionResult,
+    load_image: Callable[[], np.ndarray],
+    board: Mapping[str, Any],
+    request: Mapping[str, Any],
+    frame_view: bool,
+) -> Tuple[DetectionResult, dict]:
+    """``(detection, record)`` of one view the user clicked, from its detection without clicks.
+
+    A view that needs clicks is detected from them (:func:`detect_clicked`, its image from
+    ``load_image``) and its record holds the labels they land on. A view the fiducials
+    labelled keeps its detection, and its clicks are accepted only on the view that sets
+    the world frame (``frame_view``: camera 1's datum view) as :func:`labelled_record`. A
+    refused view, or clicks that cannot be read, raise ``ClicksRefused`` naming why.
+    """
+    if detection.status == NEEDS_CLICKS:
+        det = detect_clicked(load_image(), board, request)
+        return det, clicked_record(request, det)
+    if detection.status != OK:
+        raise ClicksRefused(f"the view was not detected: {detection.reason}")
+    if not frame_view:
+        raise ClicksRefused(LABELLED_VIEW_NOT_FRAME)
+    return detection, labelled_record(request, detection, board)
+
+
 def check_stored_record(record: Any) -> dict:
     """A stored click record as plain lists; ``ValueError`` naming the first malformed field.
 
@@ -285,13 +357,27 @@ def apply_clicks(
     stored click record. A view that needs clicks and has a record is detected again from
     its clicks (``load_image(frame)`` gives its image), and the labels its clicks land on
     must be the stored ones: a view whose click now lands on another dot is refused, naming
-    the click. Every other view is returned as it is (a labelled view's record serves its
-    frame, not its labels).
+    the click. A view the fiducials labelled keeps its labels (its record is the world
+    frame), and its stored clicks must still snap to the dots they were saved on, or it is
+    refused the same way. Every other view is returned as it is.
     """
     out = list(detections)
     for n, frame in enumerate(frames):
         record = records.get(int(frame))
-        if record is None or out[n].status != NEEDS_CLICKS:
+        if record is None or out[n].status not in (NEEDS_CLICKS, OK):
+            continue
+        if out[n].status == OK:
+            px = {role: record[role]["px"] for role in CLICK_ROLES}
+            try:
+                fresh = WF.label_clicks(out[n], px, record["origin_mm"])
+            except ValueError as exc:
+                out[n] = _refused(
+                    board, f"the stored clicks no longer land on dots: {exc}"
+                )
+                continue
+            refusal = relabel_refusal(record, fresh)
+            if refusal is not None:
+                out[n] = _refused(board, refusal)
             continue
         request = request_from_record(record, board)
         try:

@@ -1126,22 +1126,25 @@ def stepped_inputs_save():
                 labelled.setdefault(camera, {})[frame] = None
                 out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
                 continue
+
+            def _image(camera=camera, frame=frame) -> np.ndarray:
+                try:
+                    return _load_one(
+                        camera,
+                        frame,
+                        int(seq["source_idx"]),
+                        seq.get("image_format"),
+                        seq.get("image_type"),
+                    )
+                except (OSError, ValueError) as exc:
+                    raise CR.ClicksRefused(
+                        f"the image could not be read: {exc}"
+                    ) from exc
+
+            stored = side.detections[camera][seq["frame_indices"].index(frame)]
+            frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
             try:
-                img = _load_one(
-                    camera,
-                    frame,
-                    int(seq["source_idx"]),
-                    seq.get("image_format"),
-                    seq.get("image_type"),
-                )
-            except (OSError, ValueError) as exc:
-                out[str(frame)] = CR.view_payload(
-                    REFUSED, f"the image could not be read: {exc}", None, 0
-                )
-                continue
-            try:
-                det = CR.detect_clicked(img, board, req)
-                record = CR.clicked_record(req, det)
+                det, record = CR.view_record(stored, _image, board, req, frame_view)
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
@@ -1544,18 +1547,17 @@ def generate_model():
     saved_clicks = side.clicks if side else {}
 
     # Each camera's datum the fiducials could not label needs its saved click record; the
-    # fit labels every pose that needs clicks from its record.
+    # fit labels every pose that needs clicks from its record. Camera 1's datum record, when
+    # the user saved one, is the world frame (on a fiducial-labelled datum it overrides the
+    # drawing's frame).
     datum_frame = entry["datum_frame_idx"]
     records: Dict[int, Dict[int, dict]] = {}
-    datum_px: Dict[int, Optional[dict]] = {}
     for camera in use_cams:
         records[camera] = dict(saved_clicks.get(camera, {}))
         datum = entry["detections"][camera][datum_index]
         if datum.status != NEEDS_CLICKS:
-            datum_px[camera] = None
             continue
-        record = records[camera].get(datum_frame)
-        if record is None:
+        if records[camera].get(datum_frame) is None:
             return (
                 jsonify(
                     {
@@ -1567,9 +1569,11 @@ def generate_model():
                 ),
                 400,
             )
-        datum_px[camera] = {r: record[r]["px"] for r in CR.CLICK_ROLES}
+    frame_clicks = records[use_cams[0]].get(datum_frame)
     anchors = {
-        str(c): ANCHOR_FIDUCIALS if datum_px[c] is None else ANCHOR_CLICKS
+        str(c): ANCHOR_CLICKS
+        if entry["detections"][c][datum_index].status == NEEDS_CLICKS
+        else ANCHOR_FIDUCIALS
         for c in use_cams
     }
     persist_skipped: Optional[str] = None
@@ -1621,6 +1625,7 @@ def generate_model():
                     model_type=model_type,
                     fix_k2=fix_k2,
                     distortion_model=_MODEL,
+                    frame_clicks=frame_clicks,
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
@@ -1689,6 +1694,7 @@ def generate_model():
                     distortion_model=_MODEL,
                     model_type=model_type,
                     fix_k2=fix_k2,
+                    frame_clicks=frame_clicks,
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
                 )

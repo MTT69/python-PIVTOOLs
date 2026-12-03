@@ -23,7 +23,7 @@ from dot_board_render import render_board
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
-from pivtools_gui.calibration.detection.dots import OK
+from pivtools_gui.calibration.detection.dots import OK, REFUSED
 
 # A detected centre is the same mark as a truth centre within this distance; neighbouring marks are tens of pixels
 # apart on these renders.
@@ -356,20 +356,51 @@ def test_a_stored_click_that_now_lands_on_another_dot_refuses_the_view(custom_fr
     assert len(out[0].image_points) == 0
 
 
-def test_a_view_the_fiducials_label_keeps_its_detection():
+def _labelled_view():
     board = load_preset("lavision-qr7-560-21.2")
     r = render_board(board, size=(1600, 1200), bright=False, seed=1)
     dets = _views(board, r, [1])
     assert dets[0].status == OK
     request = CR.check_click_request(_request(r, (10, 7), (12, 7), (10, 5)), False)
-    record = {
-        **{
-            role: {**request[role], "index": [0, 0], "lattice": "A", "level": 0}
-            for role in CR.CLICK_ROLES
-        },
-        "origin_mm": None,
-    }
+    return board, dets, request
+
+
+def test_clicks_on_a_view_the_fiducials_label_keep_the_drawing_labels():
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    assert [record[r]["index"] for r in CR.CLICK_ROLES] == [[10, 7], [12, 7], [10, 5]]
     out = CR.apply_clicks(
         dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
     )
     assert out[0] is dets[0]
+
+
+def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_moves():
+    board, dets, request = _labelled_view()
+    record = CR.labelled_record(request, dets[0], board)
+    record["x_axis"]["index"] = [11, 7]
+    out = CR.apply_clicks(
+        dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
+    )
+    assert (out[0].status, out[0].reason) == (
+        REFUSED,
+        "the +X click now lands on a different dot; re-click",
+    )
+
+
+def test_mirrored_clicks_on_a_view_the_fiducials_label_are_refused():
+    board, dets, request = _labelled_view()
+    mirrored = {**request, "y_axis": dict(request["y_axis"])}
+    o, y = np.asarray(request["origin"]["px"]), np.asarray(request["y_axis"]["px"])
+    mirrored["y_axis"]["px"] = (2 * o - y).tolist()
+    with pytest.raises(CR.ClicksRefused, match="mirrored"):
+        CR.labelled_record(mirrored, dets[0], board)
+
+
+def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused():
+    board, dets, request = _labelled_view()
+    with pytest.raises(CR.ClicksRefused) as refused:
+        CR.view_record(
+            dets[0], lambda: pytest.fail("no image read"), board, request, False
+        )
+    assert str(refused.value) == CR.LABELLED_VIEW_NOT_FRAME

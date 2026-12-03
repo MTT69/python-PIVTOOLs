@@ -530,14 +530,99 @@ def test_a_datum_that_needs_clicks_is_labelled_by_them(client, scene):
     assert done["datum_anchor"] == {"1": "clicks"}
     assert done["num_views_used"] == len(FRAMES)
     assert done["rms"] < FIT_RMS_PX
-    # Clicked with +X along +i and +Y up the board, the datum's labels are the fiducials'
-    # frame moved by whole pitches: the pose's rotation matches.
+    # The datum's saved clicks are its world frame: +X along +i and +Y up the board, so the
+    # pose's rotation is the board frame's.
     from pivtools_gui.calibration import record as REC
 
     record = REC.load_mono(done["model_path"])
-    assert record.world_frame.mode == "fiducials"
+    assert record.world_frame.mode == "clicks"
     truth = scene["views"][1][0].truth
     assert S.rotation_angle_deg(record.camera_model.R, truth.R) < 0.05
+
+
+def test_clicks_saved_on_a_fiducial_labelled_datum_set_its_world_frame(client, scene):
+    """Clicks on a datum the fiducials label are snapped to its dots, keep the drawing's
+    labels, and override the drawing's frame."""
+    from pivtools_gui.calibration import record as REC
+
+    sid, detected = _detect(client, [1])
+    saved = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
+    )
+    view = saved.get_json()["views"]["1"]["1"]
+    assert view["status"] == OK, view
+    assert [view["record"][r]["index"] for r in ("origin", "x_axis", "y_axis")] == [
+        [0, 1],
+        [1, 1],
+        [0, 0],
+    ]
+    done = _generated(client, sid, False, no_figures=True)
+    assert done["status"] == "completed", done
+    assert done["datum_anchor"] == {"1": "fiducials"}
+    record = REC.load_mono(done["model_path"])
+    assert record.world_frame.mode == "clicks"
+    truth = scene["views"][1][0].truth
+    assert S.rotation_angle_deg(record.camera_model.R, truth.R) < 0.05
+
+
+def test_a_fiducial_labelled_datum_without_saved_clicks_keeps_the_drawing_frame(client):
+    from pivtools_gui.calibration import record as REC
+
+    sid, _ = _detect(client, [1])
+    done = _generated(client, sid, False, no_figures=True)
+    assert REC.load_mono(done["model_path"]).world_frame.mode == "fiducials"
+
+
+def test_clicks_on_a_fiducial_labelled_pose_that_is_not_the_datum_are_refused(
+    client, scene
+):
+    _sid, detected = _detect(client, [1])
+    body = _inputs_save(
+        client, detected["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
+    ).get_json()
+    view = body["views"]["1"]["2"]
+    assert view["status"] == REFUSED and view["record"] is None
+    assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
+
+
+def test_camera_2s_clicks_on_its_fiducial_labelled_datum_are_refused(client, scene):
+    """Only camera 1's datum sets a pair's world frame."""
+    _sid, detected = _detect(client, [1, 2])
+    body = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {2: {1: _clicks(scene, 2)}},
+        camera_pair="1,2",
+    ).get_json()
+    view = body["views"]["2"]["1"]
+    assert view["status"] == REFUSED
+    assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
+
+
+def test_a_saved_frame_click_that_now_lands_on_another_dot_refuses_the_datum(
+    client, scene, tmp_path
+):
+    from pivtools_gui.calibration.inputs_store import update_inputs
+
+    sid, detected = _detect(client, [1])
+    record = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
+    ).get_json()["views"]["1"]["1"]["record"]
+    record["y_axis"]["index"] = [0, 2]
+    update_inputs(
+        sv._sidecar_model_dir(tmp_path, [1]),
+        lambda prev: {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {1: {1: record}},
+        },
+    )
+    _sid, again = _detect(client, [1])
+    pose = again["poses"]["1"][0]
+    assert (pose["status"], pose["reason"]) == (
+        REFUSED,
+        "the +Y click now lands on a different dot; re-click",
+    )
 
 
 def test_a_datum_that_needs_clicks_without_them_is_refused(client):
@@ -777,6 +862,7 @@ def _save_clicks(client, scene, stamp, cams=(1, 2)):
 def test_inputs_save_persists_clicks_without_generate(client, scene):
     """Each click is stored with the label of its dot: origin index (0, 0) of its level's
     lattice, +X one pitch along +i, +Y one pitch up the board."""
+    client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
     r = _save_clicks(client, scene, done["detection_stamp"])
     assert r.status_code == 200 and r.get_json()["saved"], r.get_json()
@@ -903,6 +989,7 @@ def test_inputs_save_concurrent_cameras_both_persist(
     load the same previous file unless load + merge + write is one locked step."""
     from pivtools_gui.calibration import inputs_store as INP
 
+    client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
     stamp = done["detection_stamp"]
     real_load = INP.try_load_inputs
