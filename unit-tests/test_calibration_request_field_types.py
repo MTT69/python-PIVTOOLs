@@ -19,6 +19,7 @@ from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration.detection.dot_board import detector_board
 
@@ -39,7 +40,9 @@ class _FakeConfig:
 
     def get_calibration_source(self, idx):
         if int(idx) != 0:
-            raise ValueError(f"no calibration source {idx}")
+            raise CalibrationSourceError(
+                CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=1)
+            )
         return self._base
 
 
@@ -559,3 +562,24 @@ def test_a_request_naming_no_source_is_refused_by_name(backend, verb, path, rest
     answer = r.get_json()
     assert r.status_code in (200, 400), answer
     assert _SOURCE_REQUIRED in answer["error"], answer
+
+
+_OUT_OF_RANGE = CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=5, count=1)
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest", _SOURCE_READERS, ids=[f"{v} {p}" for v, p, _ in _SOURCE_READERS]
+)
+def test_a_source_index_past_the_source_list_is_refused_naming_the_source(
+    backend, verb, path, rest
+):
+    """A source index the config lists no source at is refused in the config's own words,
+    never answered as no model saved or as a model that cannot be used."""
+    request = {**rest, "source_path_idx": 5}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code in (200, 400, 404), answer
+    assert _OUT_OF_RANGE in answer["error"], answer

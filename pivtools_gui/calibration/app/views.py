@@ -509,18 +509,16 @@ def _source_refusal(source_idx: int) -> Optional[str]:
 
 
 def _settings_idx(source_idx: int) -> dict:
-    """Settings sidecar for a source index; the defaults template when absent.
+    """Settings sidecar for a source index; the defaults template when the source has
+    no settings file yet.
 
-    An unconfigured source list also yields the template — helpers that only
-    need a knob default (datum frame, camera number) must not fail before the
-    route's own source handling does. A sidecar that EXISTS but fails
-    validation still raises: silently reverting a corrupt file to the defaults
-    template would be exactly the stale-state class this store eliminates.
+    A source the config does not list raises (``CalibrationSourceError``): its settings
+    are not the template's, and a template board or view count would answer the request
+    as something else (no board chosen). A sidecar that EXISTS but fails validation
+    still raises: silently reverting a corrupt file to the defaults template would be
+    exactly the stale-state class this store eliminates.
     """
-    try:
-        source = _source_path(source_idx)
-    except ValueError:
-        return cs.default_settings()
+    source = _source_path(source_idx)
     settings = cs.try_load_settings(source)
     return settings if settings is not None else cs.default_settings()
 
@@ -1878,6 +1876,8 @@ def restore_detections():
         cfg, board, params, detector = _resolve_board(data.get)
     except RequestFieldRefused as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        raise
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
         # first-visit state. Without geometry there is no det_key to compare, so
@@ -1916,12 +1916,7 @@ def restore_detections():
         logger.warning("calibration restore_detections: %s", exc)
         return jsonify({"exists": False, "error": str(exc)}), 200
 
-    try:
-        source = _source_path(source_idx)
-    except ValueError as exc:
-        logger.warning("calibration restore_detections: %s", exc)
-        return jsonify({"exists": False}), 200
-
+    source = _source_path(source_idx)
     model_dir = (
         rec.stereo_model_dir_for_source(source, cameras[0], cameras[1], board)
         if stereo
@@ -2911,15 +2906,12 @@ def load_model():
     """Return a summary of a saved model (mono or stereo) for the summary panel.
 
     The method and the source index are checked first (a malformed one is refused by
-    name); a source that is not set answers ``exists: false`` (no model to show), and
-    only then is the board read from the source's settings.
+    name), then the source: one the config does not list is refused in its own words
+    (``CalibrationSourceError``, answered 400 by the app), never answered as no model
+    saved. Only then is the board read from the source's settings.
     """
     _request_method(request.args.get)
-    source_idx = _source_idx(request.args.get)
-    try:
-        source = _source_path(source_idx)
-    except ValueError:
-        return jsonify({"exists": False}), 200
+    source = _source_path(_source_idx(request.args.get))
     board = _request_board(request.args.get)[0]
     try:
         stereo = _request_stereo(request.args.get)
