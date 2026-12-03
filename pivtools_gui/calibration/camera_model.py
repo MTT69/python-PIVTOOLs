@@ -671,7 +671,16 @@ class ImpossibleIntrinsicsError(ValueError):
     """A pinhole solve returned intrinsics no camera can have, so no model is made."""
 
 
-def opencv_refusal(exc: cv2.error, solve: str) -> ValueError:
+class OpenCVRefusedError(ValueError):
+    """An OpenCV solve rejected the views it was given (:func:`opencv_refusal`).
+
+    A ``ValueError`` so the generate routes answer it as a refusal; its own type so a
+    caller that tries several solves can drop the one OpenCV refused without catching
+    every ``ValueError``.
+    """
+
+
+def opencv_refusal(exc: cv2.error, solve: str) -> OpenCVRefusedError:
     """The refusal for an OpenCV solve that rejected the views it was given.
 
     ``cv2.error`` is not a ``ValueError``, so unconverted it reaches a generate route as
@@ -683,7 +692,7 @@ def opencv_refusal(exc: cv2.error, solve: str) -> ValueError:
         solve: The solve and the camera(s) it was for, e.g.
             ``"camera 2 intrinsics (calibrateCamera)"``.
     """
-    return ValueError(f"{solve}: OpenCV could not solve it: {exc.err.strip()}")
+    return OpenCVRefusedError(f"{solve}: OpenCV could not solve it: {exc.err.strip()}")
 
 
 def require_physical_intrinsics(
