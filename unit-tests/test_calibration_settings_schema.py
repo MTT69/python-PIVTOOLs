@@ -480,7 +480,7 @@ def _assert_refused_file_body(response, path: Path) -> None:
     [
         "/backend/calibration/settings?source_path_idx=0",
         "/backend/calibration/figures?camera=1",
-        "/backend/calibration/stepped/inputs?camera=1",
+        "/backend/calibration/stepped/restore_sequence?method=planar&camera=1",
     ],
 )
 def test_a_refused_file_answers_every_calibration_route(tmp_path, client_for, url):

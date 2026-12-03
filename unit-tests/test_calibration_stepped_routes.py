@@ -1764,17 +1764,6 @@ def test_restore_on_the_stereo_method_restores_the_settings_pair(client):
     assert body["exists"] and body["cameras"] == [1, 2], body
 
 
-def test_the_saved_inputs_on_the_stereo_method_are_the_settings_pairs(client):
-    _detect(client, [1, 2])
-
-    body = client.get(
-        "/calibration/stepped/inputs",
-        query_string={"source_path_idx": 0, "method": "stereo"},
-    ).get_json()
-
-    assert body["exists"] and body["sequence"]["cameras"] == [1, 2], body
-
-
 def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, scene):
     client.unlabelled.add((2, 1))
     _sid, done = _detect(client, [1, 2])
@@ -1797,7 +1786,6 @@ def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, sc
     "method, route",
     [
         ("GET", "/calibration/stepped/restore_sequence"),
-        ("GET", "/calibration/stepped/inputs"),
         ("POST", "/calibration/stepped/inputs/save"),
     ],
 )
@@ -1844,7 +1832,6 @@ _STEPPED_CAMERA_ROUTES = [
     ("POST", "/calibration/stepped/detect_sequence", {}),
     ("POST", "/calibration/stepped/generate_model", {}),
     ("POST", "/calibration/stepped/inputs/save", {"saved": False}),
-    ("GET", "/calibration/stepped/inputs", {}),
     ("GET", "/calibration/stepped/restore_sequence", {}),
     ("GET", "/calibration/stepped/sequence_pose_detection", {}),
     ("POST", "/calibration/stepped/snap_fiducial", {}),
@@ -1895,3 +1882,82 @@ def test_a_stepped_mono_request_without_a_camera_number_is_refused_by_name(
     assert r.status_code == 400, answer
     assert answer["error"] == error
     assert {k: answer[k] for k in rest} == rest
+
+
+# ---------------------------------------------------------------------------
+# The source index is read as on the flat routes: source_path_idx, no alias
+# ---------------------------------------------------------------------------
+
+_STEPPED_SOURCE_ROUTES = [
+    ("POST", "/calibration/stepped/detect_sequence"),
+    ("POST", "/calibration/stepped/generate_model"),
+    ("POST", "/calibration/stepped/inputs/save"),
+    ("GET", "/calibration/stepped/restore_sequence"),
+]
+
+
+# A JSON body can carry any type; a query string carries text only.
+_NOT_A_SOURCE_INDEX = {"POST": [True, [0], 0.5, "abc", -1], "GET": [0.5, "abc", -1]}
+
+
+@pytest.mark.parametrize(
+    "verb, route, value",
+    [
+        pytest.param(verb, route, value, id=f"{route.rsplit('/', 1)[1]}-{value!r}")
+        for verb, route in _STEPPED_SOURCE_ROUTES
+        for value in _NOT_A_SOURCE_INDEX[verb]
+    ],
+)
+def test_a_stepped_source_path_idx_that_is_not_an_index_is_refused_by_name(
+    client, verb, route, value
+):
+    """Refused naming the field, never a 500 and never read as another source
+    (``true`` as source 1, 0.5 as source 0)."""
+    body = {
+        "method": "planar",
+        "camera": 1,
+        "source_path_idx": value,
+        "num_frames": len(FRAMES),
+        "start_frame_idx": 1,
+        "datum_frame_idx": 1,
+        "dt": 1.0,
+        "detection_stamp": "x",
+        "clicks": {"1": {"1": None}},
+    }
+    if route.endswith("generate_model"):
+        del body["clicks"]  # a generate takes no clicks of its own
+    if verb == "POST":
+        r = client.post(route, json=body)
+    else:
+        r = client.get(route, query_string=body)
+    answer = r.get_json()
+    assert r.status_code in (200, 400), answer
+    assert "source_path_idx" in answer["error"], answer
+
+
+class _OneSourceConfig(_FakeConfig):
+    """Source 0 only, as the real config refuses an index it has no source for."""
+
+    def get_calibration_source(self, idx):
+        if int(idx) != 0:
+            raise ValueError(f"no calibration source {idx}")
+        return self._source
+
+
+def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
+    client, tmp_path, monkeypatch
+):
+    """``source_idx`` is not a request field: the stepped routes read the source as the
+    flat routes do, from ``source_path_idx``, else the config's source."""
+    _detect(client, [1])
+    sv._sequence_cache.clear()
+    cfg = _OneSourceConfig(tmp_path)
+    monkeypatch.setattr(sv, "get_config", lambda: cfg)
+    monkeypatch.setattr(V, "get_config", lambda: cfg)
+
+    body = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"source_idx": 3, "method": "planar", "camera": 1},
+    ).get_json()
+
+    assert body["exists"] and body["cameras"] == [1], body

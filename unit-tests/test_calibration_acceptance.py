@@ -298,7 +298,11 @@ def _stepped_through_routes(
     read, depths = _image_reader(root, s)
     out = []
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr(SV, "get_config", lambda: _SourceConfig(source, s.num_cameras))
+        config = _SourceConfig(source, s.num_cameras)
+        mp.setattr(SV, "get_config", lambda: config)
+        # The stepped routes read the request's source and its settings as the flat
+        # routes do, through views.
+        mp.setattr(V, "get_config", lambda: config)
         mp.setattr(
             SV,
             "read_calibration_image",

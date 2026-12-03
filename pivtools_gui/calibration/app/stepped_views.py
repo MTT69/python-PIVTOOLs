@@ -47,7 +47,6 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 import numpy as np
 from flask import Blueprint, jsonify, request
 
-from pivtools_cli import calibration_cli as c2
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import get_config
 from pivtools_core.image_handling.calibration_loader import (
@@ -152,30 +151,29 @@ def _lookup(sequence_id: str):
     return entry, None
 
 
-def _cfg() -> dict:
-    return c2._cfg2(get_config())
+def _source_idx(data: Mapping[str, Any]) -> int:
+    """The request's source index, read as on the flat routes (``views._source_idx``):
+    ``source_path_idx``, else the config's ``calibration.source_idx``.
 
-
-def _source_idx(data: dict) -> int:
-    v = data.get("source_path_idx", data.get("source_idx"))
-    return int(v) if v not in (None, "") else int(_cfg().get("source_idx", 0))
-
-
-def _settings(data: dict) -> dict:
-    """Settings sidecar for the request's source; the defaults template when absent.
-
-    Only a missing/invalid SOURCE INDEX yields the template — a sidecar that
-    exists but fails validation raises (silently reverting a corrupt file to
-    defaults would be the stale-state class this store eliminates). Required
-    keys stay None in the template, so anything that truly needs them still
-    fails loudly downstream (``board_params`` raises on missing geometry).
+    Raises:
+        RequestFieldRefused: ``source_path_idx`` is not a whole number from 0.
     """
-    try:
-        source = get_config().get_calibration_source(_source_idx(data))
-    except ValueError:
-        return cs.default_settings()
-    settings = cs.try_load_settings(source)
-    return settings if settings is not None else cs.default_settings()
+    from .views import _source_idx as source_idx  # local: views imports this module
+
+    return source_idx(data.get)
+
+
+def _settings(data: Mapping[str, Any]) -> dict:
+    """Settings sidecar for the request's source, read as on the flat routes
+    (``views._settings_for``): the defaults template when the source is not set or has
+    no settings file. A sidecar that exists but fails validation raises, and so does a
+    malformed ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
+    the template, so anything that truly needs them still fails loudly downstream
+    (``board_params`` raises on missing geometry).
+    """
+    from .views import _settings_for  # local: views imports this module first
+
+    return _settings_for(data.get)
 
 
 def _request_stereo(data: dict) -> bool:
@@ -1073,41 +1071,6 @@ def detect_sequence_status(job_id: str):
     from .views import _job_status_response  # local: views imports this module first
 
     return _job_status_response(job_id)
-
-
-@calibration_stepped_bp.route("/calibration/stepped/inputs", methods=["GET"])
-def stepped_inputs():
-    """Whether a persisted detection sidecar exists for this source + camera set, and
-    its descriptor + saved clicks. Lets the GUI hydrate the operator's clicks and offer
-    a regenerate without re-detecting. Returns ``{"exists": False}`` when none.
-
-    Query: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the config's
-    active method; a ``stereo`` flag beside it must agree), and ``camera_pair`` for the
-    stereo method (else the settings rig's) or ``camera`` (:func:`_request_cameras`).
-    """
-    try:
-        source = get_config().get_calibration_source(_source_idx(request.args))
-    except ValueError:
-        return jsonify({"exists": False})
-    try:
-        cameras = _request_cameras(request.args)
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
-    except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
-    side = try_load_inputs(_sidecar_model_dir(source, cameras))
-    if side is None or not side.detections:
-        return jsonify({"exists": False})
-    coords = side.coords or {}
-    return jsonify(
-        {
-            "exists": True,
-            "det_key": side.det_key,
-            "sequence": coords.get("sequence") or {},
-            "clicks": _clicks_payload(side),
-            "n_detected": {str(c): len(v) for c, v in side.detections.items()},
-        }
-    )
 
 
 def _clicks_payload(side: Optional[InputsRecord]) -> dict:
