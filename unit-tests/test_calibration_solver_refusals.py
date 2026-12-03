@@ -318,6 +318,79 @@ def test_a_joint_seed_with_no_physical_candidate_names_each_ones_reason(monkeypa
     assert msg.count("impossible intrinsics") == 2, msg
 
 
+# The OpenCV solve behind each joint seed candidate.
+UNION_SOLVER = "calibrateCamera"
+COMMON_CORE_SOLVER = "calibrateCameraRO"
+
+
+@pytest.mark.parametrize(
+    "refused, kept, dropped",
+    [
+        (UNION_SOLVER, "calibrateCameraRO", "calibrateCamera(union"),
+        (COMMON_CORE_SOLVER, "calibrateCamera(union", "calibrateCameraRO"),
+    ],
+    ids=["union-refused", "common-core-refused"],
+)
+def test_a_seed_candidate_opencv_refuses_is_dropped_with_its_reason(
+    monkeypatch, refused, kept, dropped
+):
+    detections, gi, _ = _dataset(seed=0)
+    monkeypatch.setattr(cv2, refused, _raises_opencv_error)
+
+    result = run_joint(
+        detections,
+        gi,
+        SPACING,
+        datum_camera=1,
+        datum_view=0,
+        image_size_by_cam=_IMG_SIZES,
+    )
+
+    seed = result.info["bootstrap"][1]
+    assert seed.startswith(kept), seed
+    assert f"dropped {dropped}" in seed and OPENCV_ERROR.err.strip() in seed, seed
+
+
+def test_a_joint_seed_opencv_refuses_both_ways_names_each_ones_reason(monkeypatch):
+    detections, gi, _ = _dataset(seed=0)
+    monkeypatch.setattr(cv2, UNION_SOLVER, _raises_opencv_error)
+    monkeypatch.setattr(cv2, COMMON_CORE_SOLVER, _raises_opencv_error)
+    with pytest.raises(ValueError) as info:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+    msg = str(info.value)
+    assert "camera 1" in msg
+    assert "dropped calibrateCamera(union" in msg
+    assert "dropped calibrateCameraRO" in msg
+    assert msg.count(OPENCV_ERROR.err.strip()) == 2, msg
+
+
+def test_a_seed_ones_solve_does_not_refuse_is_not_dropped(monkeypatch):
+    """Only OpenCV's refusal of the views drops a candidate: any other ValueError in
+    the seed solve is raised as it is."""
+    detections, gi, _ = _dataset(seed=0)
+
+    def _contract(*_args, **_kwargs):
+        raise ValueError("a caller broke the solve's contract")
+
+    monkeypatch.setattr(cv2, UNION_SOLVER, _contract)
+    with pytest.raises(ValueError, match="broke the solve's contract"):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+
+
 # ---------------------------------------------------------------------------
 # An inputs.mat field of the wrong shape is damage the detection replaces
 # ---------------------------------------------------------------------------

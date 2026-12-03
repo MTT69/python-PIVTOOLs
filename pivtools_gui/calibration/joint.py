@@ -61,6 +61,7 @@ from .camera_model import (
     CameraModel,
     DistortionModel,
     ImpossibleIntrinsicsError,
+    OpenCVRefusedError,
     PolynomialModel,
     fit_intrinsics,
     fit_polynomial,
@@ -72,6 +73,9 @@ from .detection.base import DetectionResult
 log = logging.getLogger(__name__)
 
 ViewKey = Tuple[int, int]
+# A joint seed candidate whose solve raises one of these is dropped, not fatal: the views
+# gave that candidate impossible intrinsics, or OpenCV refused them for it.
+_SEED_DROPPED = (ImpossibleIntrinsicsError, OpenCVRefusedError)
 _MIN_COMMON_CORE = 6  # dots a camera must see in ALL its views to use calibrateCameraRO
 _MIN_VIEW_DOTS = 4  # dots a view must have to contribute a pose
 _MIN_RELEASE_RAYS = 2  # a dot is triangulable (released) only if seen by >= 2 rays
@@ -635,17 +639,21 @@ def _bootstrap_camera(
     from a flat board. So we compute both candidates and keep whichever reprojects better — the
     data picks the basin, not a lens-specific rule. The release itself happens later.
 
-    A candidate whose solve returns impossible intrinsics (``ImpossibleIntrinsicsError``) is
-    dropped and the choice is made among the others; the returned label names the kept seed
-    and each dropped candidate with its reason.
+    A candidate whose solve returns impossible intrinsics (``ImpossibleIntrinsicsError``) or
+    that OpenCV refuses (``OpenCVRefusedError``) is dropped and the choice is made among the
+    others; the returned label names the kept seed and each dropped candidate with its
+    reason. Any other error in a candidate's solve is raised as it is.
 
     Raises:
-        ImpossibleIntrinsicsError: Every candidate returned impossible intrinsics; the
-            message names each candidate and its reason.
-        ValueError: Too few usable views, or no surviving seed reprojects finitely.
+        ImpossibleIntrinsicsError: Every candidate returned impossible intrinsics.
+        OpenCVRefusedError: OpenCV refused every candidate.
+        ValueError: No candidate survived for mixed reasons, too few usable views, or no
+            surviving seed reprojects finitely. Each refusal of every candidate names
+            the candidate and its reason.
     """
     candidates = []  # (label, K, dist)
-    dropped = []  # (label, reason) of each candidate whose intrinsics are impossible
+    # (label, error) of each candidate dropped: impossible intrinsics or refused by OpenCV
+    dropped: List[Tuple[str, ValueError]] = []
 
     # Candidate A: union, plain calibrateCamera (most dots, best on normal lenses)
     objs, imgs = [], []
@@ -671,8 +679,8 @@ def _bootstrap_camera(
             use_release_object=False,
             camera=cam,
         )
-    except ImpossibleIntrinsicsError as exc:
-        dropped.append((label_a, str(exc)))
+    except _SEED_DROPPED as exc:
+        dropped.append((label_a, exc))
     else:
         candidates.append((label_a, Ka, da))
 
@@ -698,16 +706,17 @@ def _bootstrap_camera(
                 use_release_object=True,
                 camera=cam,
             )
-        except ImpossibleIntrinsicsError as exc:
-            dropped.append((label_b, str(exc)))
+        except _SEED_DROPPED as exc:
+            dropped.append((label_b, exc))
         else:
             candidates.append((label_b, Kb, db))
 
     dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
     if not candidates:
-        raise ImpossibleIntrinsicsError(
-            f"joint: camera {cam} has no physical intrinsic seed — {dropped_text}"
-        )
+        # One kind of refusal keeps its type, so a caller still tells them apart.
+        kinds = {type(why) for _, why in dropped}
+        refusal = kinds.pop() if len(kinds) == 1 else ValueError
+        raise refusal(f"joint: camera {cam} has no intrinsic seed — {dropped_text}")
     for lab, why in dropped:
         log.warning("joint: camera %s intrinsic seed %s dropped: %s", cam, lab, why)
 
