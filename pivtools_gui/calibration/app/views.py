@@ -283,17 +283,18 @@ _apply_lock = threading.Lock()
 _APPLY_ACTIVE_STATUSES = ("starting", "running")
 
 
-def _joint_inputs_dir(source_idx: int, board: str) -> Optional[Path]:
-    """Model dir holding this rig's sidecar ``inputs.mat``, or None if the source is unknown.
+def _joint_inputs_dir(source_idx: int, board: str) -> Path:
+    """Model dir holding this rig's sidecar ``inputs.mat``.
 
     The sidecar lives beside the solved joint model (``joint_{board}/model/``); the detections
     persist there so they survive a server restart and a model delete — detecting every view of
     every camera is the slow part of the live overlay.
+
+    Raises:
+        CalibrationSourceError: The config lists no source at ``source_idx`` (the app
+            answers it 400), never read as "no sidecar".
     """
-    try:
-        return rec.joint_model_dir_for_source(_source_path(source_idx), board)
-    except Exception:
-        return None
+    return rec.joint_model_dir_for_source(_source_path(source_idx), board)
 
 
 # The GUI offers exactly one model — the DaVis PinholeOpenCV (k1,k2,p1,p2).
@@ -4412,8 +4413,7 @@ def _joint_detect(
         # Fall back to the persistent sidecar (survives restarts + a model delete); promote it
         # into memory on a hit. det_key guards against serving detections from a different
         # n_views / format / board param.
-        idir = _joint_inputs_dir(source_idx, board)
-        rec_in = try_load_inputs(idir) if idir is not None else None
+        rec_in = try_load_inputs(_joint_inputs_dir(source_idx, board))
         # Reuse only when the sidecar loaded cleanly AND its detections were made with the same
         # params (det_key); absent / corrupt / stale-key all fall through to a fresh detect.
         if rec_in is not None and rec_in.detections and rec_in.det_key == det_key:
@@ -4476,26 +4476,20 @@ def _joint_detect(
     # (OSError) keeps the in-memory cache and says why; anything else (a corrupt sidecar, a
     # detection that cannot be serialised) raises.
     persist_skipped: Optional[str] = None
-    idir = _joint_inputs_dir(source_idx, board)
-    if idir is None:
-        persist_skipped = (
-            "sidecar not written: the calibration source is not configured"
+    try:
+        save_inputs(
+            _joint_inputs_dir(source_idx, board),
+            path_type="joint",
+            board_type=board,
+            detections=detections,
+            image_size_by_cam=image_size_by_cam,
+            det_key=det_key,
+            board_params=rec.geometry_meta(board, params),
+            replace_unreadable=refresh,
         )
-    else:
-        try:
-            save_inputs(
-                idir,
-                path_type="joint",
-                board_type=board,
-                detections=detections,
-                image_size_by_cam=image_size_by_cam,
-                det_key=det_key,
-                board_params=rec.geometry_meta(board, params),
-                replace_unreadable=refresh,
-            )
-        except OSError as exc:
-            logger.warning("joint detect: sidecar not written: %s", exc)
-            persist_skipped = f"sidecar not written: {exc}"
+    except OSError as exc:
+        logger.warning("joint detect: sidecar not written: %s", exc)
+        persist_skipped = f"sidecar not written: {exc}"
     payload = {
         "detections": detections,
         "image_size_by_cam": image_size_by_cam,
@@ -4836,20 +4830,18 @@ def joint_generate():
             # click flow, so persist the datum this request solves with. The CLI reads ONLY
             # the sidecar, and without this it re-anchored on view 0 -- a different
             # calibration from the same inputs (review 2026-08-26).
-            idir = _joint_inputs_dir(source_idx, board)
-            if idir is not None:
-                save_inputs(
-                    idir,
-                    path_type="joint",
-                    board_type=board,
-                    coords={
-                        **gg,
-                        "cameras": [int(c) for c in cameras],
-                        "datum_camera": int(datum_camera),
-                        "datum_view": int(datum_view),
-                        "board_release": board_release,
-                    },
-                )
+            save_inputs(
+                _joint_inputs_dir(source_idx, board),
+                path_type="joint",
+                board_type=board,
+                coords={
+                    **gg,
+                    "cameras": [int(c) for c in cameras],
+                    "datum_camera": int(datum_camera),
+                    "datum_view": int(datum_view),
+                    "board_release": board_release,
+                },
+            )
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
     except (

@@ -62,6 +62,7 @@ from test_calibration_sidecar_resolve import (  # noqa: E402
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
@@ -1524,3 +1525,34 @@ def _rewrite_inputs_version(model_dir, version: int) -> None:
     mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
     mat["schema_version"] = version
     savemat(str(path), mat, oned_as="row")
+
+
+class _UnlistedSourceConfig:
+    """A config that lists no calibration source at the index asked for."""
+
+    def get_calibration_source(self, idx):
+        raise CalibrationSourceError(
+            CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=1)
+        )
+
+
+def test_the_joint_sidecar_of_a_source_the_config_does_not_list_is_refused(
+    monkeypatch,
+):
+    """Locating the joint sidecar refuses a source the config does not list, as every
+    source read does; it is never read as "no sidecar", which would let a detect skip
+    its write or a ChArUco generate solve without storing its datum."""
+    monkeypatch.setattr(V, "get_config", lambda: _UnlistedSourceConfig())
+    with pytest.raises(CalibrationSourceError):
+        V._joint_inputs_dir(3, "dotboard")
+
+
+def test_a_fault_locating_the_joint_sidecar_is_raised_as_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+
+    def _fault(source, board):
+        raise RuntimeError("a fault in the model folder")
+
+    monkeypatch.setattr(V.rec, "joint_model_dir_for_source", _fault)
+    with pytest.raises(RuntimeError, match="a fault in the model folder"):
+        V._joint_inputs_dir(0, "dotboard")
