@@ -1784,6 +1784,70 @@ def test_an_image_format_no_reader_reads_fails_the_detect_once(client):
     assert "No reader registered for file type: .xyz" in done["error"]
 
 
+def _post_detect_counting(client, monkeypatch, fault):
+    """A detect whose frame counter raises ``fault``."""
+
+    def _count(camera, config, source_idx):
+        raise fault
+
+    monkeypatch.setattr(sv, "get_calibration_frame_count", _count)
+    return client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+            "start_frame_idx": 1,
+            "datum_frame_idx": 1,
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "fault, status",
+    [
+        *zip(_source_faults(), [400, REFUSED_FILE_STATUS], strict=True),
+        (
+            cs.CalibrationSettingsError("the source's settings name no image format"),
+            400,
+        ),
+    ],
+    ids=["source", "config", "settings"],
+)
+def test_a_config_fault_counting_the_frames_is_the_apps_answer(
+    client, monkeypatch, fault, status
+):
+    """Counting a camera's frames: a fault of the config or the source's settings is
+    answered by the app, never as frames that could not be counted."""
+    r = _post_detect_counting(client, monkeypatch, fault)
+
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == str(fault), answer
+
+
+def test_a_coding_fault_counting_the_frames_answers_500_with_its_type(
+    client, monkeypatch
+):
+    r = _post_detect_counting(client, monkeypatch, RuntimeError("counter broke"))
+
+    assert r.status_code == 500
+    assert r.get_json()["error"] == "RuntimeError: counter broke"
+
+
+def test_frames_the_counter_cannot_count_are_refused_naming_the_camera(
+    client, monkeypatch
+):
+    r = _post_detect_counting(
+        client, monkeypatch, FileNotFoundError("no camera path: /x/Cam1")
+    )
+
+    assert r.status_code == 400
+    assert r.get_json() == {
+        "error": "could not count camera 1's calibration frames: no camera path: /x/Cam1"
+    }
+
+
 # ---------------------------------------------------------------------------
 # Stereo is the request's method, as on the flat routes
 # ---------------------------------------------------------------------------
