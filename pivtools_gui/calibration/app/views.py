@@ -1369,9 +1369,10 @@ def _scale_factor_dt(record, path: Path) -> float:
 
     Raises:
         ValueError: The record stamps none (``record.DT_NOT_RECORDED``): every scale
-            factor written now stamps it, so such a record predates the stamp.
+            factor written now stamps it, so such a record predates the stamp. Or it
+            stamps one that is not a number (:data:`BOARD_META_DAMAGED`).
     """
-    dt = _meta_float(record.board_meta, "dt")
+    dt = _meta_float(record.board_meta, "dt", path)
     if dt is None:
         raise ValueError(rec.DT_NOT_RECORDED.format(path=path))
     return dt
@@ -1439,16 +1440,47 @@ def _figures_dir(get: Callable[[str], Any]) -> Path:
     return rec.mono_model_dir_for_source(source, camera, board).parent / "figures"
 
 
-def _meta_float(meta: dict, key: str) -> Optional[float]:
-    try:
-        return float(meta[key]) if meta and key in meta else None
-    except (TypeError, ValueError):
+BOARD_META_DAMAGED = (
+    "{path}: board_meta.{field} is {value!r}, not the number every writer stores: the "
+    "record is damaged; regenerate it"
+)
+
+
+def _meta_float(meta: dict, key: str, path: Path) -> Optional[float]:
+    """The number ``meta[key]`` of the record at ``path``; None when the record stores
+    none (made before the field was written: each caller says what that means).
+
+    Raises:
+        ValueError: It is stored but is not one number (:data:`BOARD_META_DAMAGED`).
+    """
+    if key not in meta:
         return None
+    value = meta[key]
+    if isinstance(value, (str, bytes, bool)) or np.size(value) != 1:
+        raise ValueError(BOARD_META_DAMAGED.format(path=path, field=key, value=value))
+    try:
+        return float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(
+            BOARD_META_DAMAGED.format(path=path, field=key, value=value)
+        ) from exc
 
 
-def _meta_int(meta: dict, key: str) -> Optional[int]:
-    v = _meta_float(meta, key)
-    return int(v) if v is not None else None
+def _meta_int(meta: dict, key: str, path: Path) -> Optional[int]:
+    """The whole number ``meta[key]`` of the record at ``path`` (:func:`_meta_float`).
+
+    Raises:
+        ValueError: It is stored but is not a whole number
+            (:data:`BOARD_META_DAMAGED`).
+    """
+    v = _meta_float(meta, key, path)
+    if v is None:
+        return None
+    if not v.is_integer():
+        raise ValueError(
+            BOARD_META_DAMAGED.format(path=path, field=key, value=meta[key])
+        )
+    return int(v)
 
 
 # ---------------------------------------------------------------------------
@@ -2969,6 +3001,8 @@ def load_model():
             stereo_method = _require_meta(r.board_meta, "stereo_method", str(mpath))
             datum = rec.datum_view(r.board_meta, mpath)
             geometry = _geometry_payload(r.board_meta, mpath)
+            spacing_mm = _meta_float(r.board_meta, "spacing_mm", mpath)
+            n_views = _meta_int(r.board_meta, "n_views", mpath)
         except ValueError as exc:
             return jsonify({"exists": False, "error": str(exc)}), 200
         common = {
@@ -2986,8 +3020,8 @@ def load_model():
             **_saved_frame_inputs(mdir),
             "image_width": int(r.model1.image_size[0]),
             "image_height": int(r.model1.image_size[1]),
-            "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
-            "n_views": _meta_int(r.board_meta, "n_views"),
+            "spacing_mm": spacing_mm,
+            "n_views": n_views,
             "geometry": geometry,
         }
         if isinstance(r.model1, Polynomial3DModel):
@@ -3057,6 +3091,8 @@ def load_model():
         scale_factor_dt = (
             _scale_factor_dt(r, mpath) if isinstance(cm, ScaleFactorModel) else None
         )
+        spacing_mm = _meta_float(r.board_meta, "spacing_mm", mpath)
+        n_views = _meta_int(r.board_meta, "n_views", mpath)
     except ValueError as exc:
         return jsonify({"exists": False, "error": str(exc)}), 200
     summary = {
@@ -3069,8 +3105,8 @@ def load_model():
         "world_frame_mode": r.world_frame.mode,
         "world_frame": _world_frame_payload(r.world_frame, datum),
         **_saved_frame_inputs(mdir),
-        "spacing_mm": _meta_float(r.board_meta, "spacing_mm"),
-        "n_views": _meta_int(r.board_meta, "n_views"),
+        "spacing_mm": spacing_mm,
+        "n_views": n_views,
         "geometry": geometry,
     }
     if isinstance(cm, ScaleFactorModel):
