@@ -427,8 +427,9 @@ STEREO_FLAG_DISAGREES = (
     "method decides whether a request acts on the stereo pair"
 )
 STEREO_FLAG_MALFORMED = "stereo must be true/false or 1/0, got {flag!r}"
-# The spellings of the flag a JSON body or a query string sends.
-_STEREO_FLAGS = {
+# The spellings of a true/false flag (``stereo``, ``joint``) a JSON body or a query
+# string sends.
+_FLAG_SPELLINGS = {
     True: True,
     False: False,
     "1": True,
@@ -459,11 +460,31 @@ def _request_stereo(get: Callable[[str], Any]) -> bool:
     if flag is None or flag == "":
         return stereo
     # 1 and 0 hash as True and False, so the int spellings resolve through the bool keys.
-    if not isinstance(flag, (bool, int, str)) or flag not in _STEREO_FLAGS:
+    if not isinstance(flag, (bool, int, str)) or flag not in _FLAG_SPELLINGS:
         raise StereoFlagRefused(STEREO_FLAG_MALFORMED.format(flag=flag))
-    if _STEREO_FLAGS[flag] != stereo:
+    if _FLAG_SPELLINGS[flag] != stereo:
         raise StereoFlagRefused(STEREO_FLAG_DISAGREES.format(flag=flag, method=method))
     return stereo
+
+
+JOINT_FLAG_MALFORMED = "joint must be true/false or 1/0, got {flag!r}"
+
+
+def _request_joint(get: Callable[[str], Any]) -> bool:
+    """Whether a figure request names the joint model: its ``joint`` flag, false when
+    the request sends none.
+
+    Raises:
+        RequestFieldRefused: The flag is not one of :data:`_FLAG_SPELLINGS`
+            (:data:`JOINT_FLAG_MALFORMED`): ``yes`` is not read as a mono model.
+    """
+    flag = get("joint")
+    if flag is None or flag == "":
+        return False
+    # 1 and 0 hash as True and False, so the int spellings resolve through the bool keys.
+    if not isinstance(flag, (bool, int, str)) or flag not in _FLAG_SPELLINGS:
+        raise RequestFieldRefused(JOINT_FLAG_MALFORMED.format(flag=flag))
+    return _FLAG_SPELLINGS[flag]
 
 
 def _stored_settings_for(get: Callable[[str], Any]) -> dict:
@@ -1392,7 +1413,8 @@ def _figures_dir(get: Callable[[str], Any]) -> Path:
 
     Raises:
         CameraRefused: A mono request names no camera number, or a stereo one no pair.
-        RequestFieldRefused: The source index or the method is malformed.
+        RequestFieldRefused: The source index, the method or the ``joint`` flag is
+            malformed.
         StereoFlagRefused: A ``stereo`` flag is malformed or disagrees with the method.
         CalibrationSourceError: The source is not set or out of range.
         CalibrationSettingsError: The source's settings choose no board.
@@ -1400,7 +1422,7 @@ def _figures_dir(get: Callable[[str], Any]) -> Path:
     """
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
-    if str(get("joint")) in ("1", "true", "True"):
+    if _request_joint(get):
         return rec.joint_model_dir_for_source(source, board).parent / "figures"
     if _request_stereo(get):
         cam1, cam2 = _require_camera_pair(get)

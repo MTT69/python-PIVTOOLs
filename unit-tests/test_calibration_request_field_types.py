@@ -701,3 +701,46 @@ def test_a_frame_request_serves_the_frame_it_names(backend):
     answer = r.get_json()
     assert r.status_code == 200, answer
     assert answer["current_idx"] == 2
+
+
+_JOINT_FLAG_MALFORMED = "joint must be true/false or 1/0, got {flag!r}"
+
+
+@pytest.mark.parametrize("flag", ["yes", "2", "maybe", "TRUE"])
+@pytest.mark.parametrize("path", ["/calibration/figures", "/calibration/figure"])
+def test_a_figure_request_joint_flag_that_is_not_a_flag_is_refused_by_name(
+    backend, path, flag
+):
+    """A ``joint`` flag that is neither true nor false is refused by name, never read as
+    a mono model's figures."""
+    r = backend.get("/backend" + path, query_string={**_PLANAR_FIGURE, "joint": flag})
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == _JOINT_FLAG_MALFORMED.format(flag=flag), answer
+
+
+@pytest.mark.parametrize(
+    "flag, model_dir",
+    [
+        ("1", "joint"),
+        ("true", "joint"),
+        ("0", "mono"),
+        ("false", "mono"),
+        (None, "mono"),
+    ],
+)
+def test_a_figure_request_joint_flag_chooses_the_joint_or_the_mono_model(
+    backend, tmp_path, flag, model_dir
+):
+    query = {k: v for k, v in _PLANAR_FIGURE.items() if k != "name"}
+    if flag is not None:
+        query["joint"] = flag
+    r = backend.get("/backend/calibration/figures", query_string=query)
+    answer = r.get_json()
+    assert r.status_code == 200, answer
+    expected = (
+        V.rec.joint_model_dir_for_source(tmp_path, "dotboard")
+        if model_dir == "joint"
+        else V.rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+    )
+    assert answer["dir"] == str(expected.parent / "figures"), answer
