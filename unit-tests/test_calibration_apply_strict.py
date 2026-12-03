@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import scipy.io
+from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board, dot_board
 from fixtures.vector_sets import (
     ENSEMBLE_FILE,
@@ -32,7 +33,6 @@ from fixtures.vector_sets import (
     write_stereo_vector_sets,
     write_vector_set,
 )
-from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -315,9 +315,7 @@ def route(tmp_path, monkeypatch):
     monkeypatch.setattr(
         V.c2runio, "build_applied_pointer", lambda source, board, stereo: {}
     )
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client()
+    return backend_client(V.calibration_bp)
 
 
 def _stub_units(monkeypatch, tmp_path, cams=(1,)):
@@ -757,10 +755,9 @@ def test_stereo_summary_angle_is_the_optical_axis_angle(route, tmp_path):
 def test_stereo_summary_without_camera_pair_reports_error(route, monkeypatch, tmp_path):
     cs.save_settings(tmp_path, {"board": dot_board()})
     monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
-    body = route.get(
-        "/calibration/model?source_path_idx=0&method=stereo&stereo=1"
-    ).get_json()
-    assert body["exists"] is False
+    r = route.get("/calibration/model?source_path_idx=0&method=stereo&stereo=1")
+    body = r.get_json()
+    assert r.status_code == 400, body
     assert "camera_pair is required" in body["error"]
 
 

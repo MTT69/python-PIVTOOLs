@@ -8,6 +8,7 @@ defaults template.
   global frame reads no calibration image.
 - A refused file reaches the app's refusal handler, not the route's "missing mono
   model" text.
+- A request field the routes cannot read is the app's 400, naming the field.
 
 Usage:
     pytest unit-tests/test_calibration_global_chain_settings.py -v
@@ -18,13 +19,14 @@ from __future__ import annotations
 import types
 
 import pytest
+from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board
-from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.config_schema import Issue
+from pivtools_gui.errors import CONFIG_REFUSED, REFUSED_SETTINGS_FILE_STATUS
 
 ROUTES = ("/calibration/global/compute", "/calibration/global/save")
 
@@ -35,16 +37,14 @@ class _Stop(Exception):
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    """The real global routes on the calibration blueprint; the source is ``tmp_path``."""
+    """The real global routes on the calibration blueprint, with the app's JSON error
+    handlers; the source is ``tmp_path``."""
     monkeypatch.setattr(
         V, "get_config", lambda: types.SimpleNamespace(vector_format="%05d.mat")
     )
     monkeypatch.setattr(V, "_cfg", lambda: {"active": "planar"})
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
-    app = Flask(__name__)
-    app.testing = True
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client()
+    return backend_client(V.calibration_bp)
 
 
 def _loaded_model_type(client, monkeypatch, route, method) -> dict:
@@ -125,17 +125,19 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
         raise refusal
 
     monkeypatch.setattr(V.c2runio, "apply_settings", refuse)
-    with pytest.raises(cs.CalibrationSettingsRefused) as info:
-        client.post(
-            ROUTES[0],
-            json={
-                "method": "planar",
-                "source_path_idx": 0,
-                "datum_camera": 1,
-                "datum_pixel": [1.0, 2.0],
-            },
-        )
-    assert info.value is refusal
+    r = client.post(
+        ROUTES[0],
+        json={
+            "method": "planar",
+            "source_path_idx": 0,
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+        },
+    )
+    body = r.get_json()
+    assert r.status_code == REFUSED_SETTINGS_FILE_STATUS, body
+    assert body["status"] == CONFIG_REFUSED and body["error"] == str(refusal)
+    assert body["settings_file"] == str(refusal.path)
 
 
 @pytest.mark.parametrize(
@@ -176,7 +178,7 @@ def test_a_source_path_idx_that_is_not_an_index_is_refused_in_its_own_words(
 ):
     """A malformed or missing index is the request's fault, named as the field: not
     a source the config does not name."""
-    body = client.post(
+    r = client.post(
         route,
         json={
             "method": "planar",
@@ -184,7 +186,9 @@ def test_a_source_path_idx_that_is_not_an_index_is_refused_in_its_own_words(
             "datum_camera": 1,
             "datum_pixel": [1.0, 2.0],
         },
-    ).get_json()
+    )
+    body = r.get_json()
+    assert r.status_code == 400, body
     assert body["error"].startswith("source_path_idx "), body
     assert "not configured" not in body["error"], body
 
@@ -216,5 +220,5 @@ def test_a_global_frame_naming_no_datum_camera_is_refused_by_name(
     if datum_camera is not _ABSENT:
         body["datum_camera"] = datum_camera
     r = client.post(route, json=body)
-    assert r.status_code == 200
-    assert r.get_json() == {"error": error}
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": error}

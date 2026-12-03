@@ -440,8 +440,9 @@ _STEREO_FLAGS = {
 }
 
 
-class StereoFlagRefused(ValueError):
-    """A request's ``stereo`` flag is malformed or disagrees with its method."""
+class StereoFlagRefused(RequestFieldRefused):
+    """A request's ``stereo`` flag is malformed or disagrees with its method: a request
+    field refusal, answered 400 by name where no route answers it."""
 
 
 def _request_stereo(get: Callable[[str], Any]) -> bool:
@@ -1855,8 +1856,11 @@ def restore_detections():
     keeps the response uncacheable by the browser, which matters for a read of a
     file that Re-detect rewrites.
 
-    Always HTTP 200, like ``stepped/restore_sequence``: this fires on every tab
-    open, and a 404 on first use would be noise, not information.
+    What is on disk is always answered HTTP 200, like ``stepped/restore_sequence``:
+    this fires on every tab open, and a 404 on first use would be noise, not
+    information. A request field the route cannot read (``RequestFieldRefused``) and a
+    source or settings value the app answers (``APP_ANSWERED_SETTINGS_ERRORS``) are
+    the caller's to fix, answered by the app (400, or the refused file's answer).
 
     - ``exists: false`` — nothing usable on disk: first use, unreadable sidecar, or
       a camera the stored set does not cover.
@@ -1874,9 +1878,7 @@ def restore_detections():
     data = request.get_json() or {}
     try:
         cfg, board, params, detector = _resolve_board(data.get)
-    except RequestFieldRefused as exc:
-        return jsonify({"exists": False, "error": str(exc)}), 200
-    except APP_ANSWERED_SETTINGS_ERRORS:
+    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
         raise
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
@@ -1886,30 +1888,19 @@ def restore_detections():
         return jsonify({"exists": False}), 200
 
     source_idx = _source_idx(data.get)
-    image_format = data.get("image_format")
-    try:
-        stereo = _request_stereo(data.get)
-    except StereoFlagRefused as exc:
-        return jsonify({"exists": False, "error": str(exc)}), 200
-    if stereo:
-        try:
-            cameras = list(_require_camera_pair(data.get))
-        except ValueError as exc:
-            # Same contract as the other "nothing to restore" answers: 200, with the reason.
-            logger.warning("calibration restore_detections: %s", exc)
-            return jsonify({"exists": False, "error": str(exc)}), 200
-    else:
-        try:
-            cameras = [_require_camera(data.get)]
-        except CameraRefused as exc:
-            logger.warning("calibration restore_detections: %s", exc)
-            return jsonify({"exists": False, "error": str(exc)}), 200
+    image_format = _request_text(data.get, "image_format")
+    stereo = _request_stereo(data.get)
+    cameras = (
+        list(_require_camera_pair(data.get)) if stereo else [_require_camera(data.get)]
+    )
     try:
         frame_total, frame_total_source = (
             _pair_frame_total(data.get, cameras, source_idx)
             if stereo
             else _frame_total(data.get, cameras[0], source_idx)
         )
+    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+        raise
     except ValueError as exc:
         # Without a view count there is no det_key to compare: nothing to restore,
         # but the reason is returned so the GUI can say why.
@@ -2908,20 +2899,15 @@ def load_model():
     The method and the source index are checked first (a malformed one is refused by
     name), then the source: one the config does not list is refused in its own words
     (``CalibrationSourceError``, answered 400 by the app), never answered as no model
-    saved. Only then is the board read from the source's settings.
+    saved. Only then is the board read from the source's settings. A request field the
+    route cannot read (the stereo flag, the camera or the pair) is refused by name
+    (``RequestFieldRefused``, answered 400 by the app).
     """
     _request_method(request.args.get)
     source = _source_path(_source_idx(request.args.get))
     board = _request_board(request.args.get)[0]
-    try:
-        stereo = _request_stereo(request.args.get)
-    except StereoFlagRefused as exc:
-        return jsonify({"exists": False, "error": str(exc)}), 400
-    if stereo:
-        try:
-            cam1, cam2 = _require_camera_pair(request.args.get)
-        except ValueError as exc:
-            return jsonify({"exists": False, "error": str(exc)}), 200
+    if _request_stereo(request.args.get):
+        cam1, cam2 = _require_camera_pair(request.args.get)
         mdir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
         try:
             mpath = rec.resolve_stereo_path(
@@ -3012,10 +2998,7 @@ def load_model():
                 }
             )
         return jsonify(common)
-    try:
-        camera = _require_camera(request.args.get)
-    except CameraRefused as exc:
-        return jsonify({"exists": False, "error": str(exc)}), 200
+    camera = _require_camera(request.args.get)
     mdir = rec.mono_model_dir_for_source(source, camera, board)
     try:
         mpath = rec.resolve_mono_path(mdir, _model_type_arg(request.args.get, board))
@@ -3138,7 +3121,8 @@ def _global_chain(data):
     loaded records, the computed per-camera (shift_x, shift_y) mm, and the datum
     physical point. Raises ``_GlobalChainError`` (with a user-facing message) on a
     missing datum, a missing model, or a broken chain, and ``RequestFieldRefused`` on a
-    method or datum camera that is missing or malformed.
+    method, source index or datum camera that is missing or malformed (answered 400 by
+    the app, not by the routes).
     """
     method = _request_method(data.get)
     datum_camera = _require_camera(data.get, "datum_camera")
@@ -3214,7 +3198,7 @@ def global_compute():
         _dirs, _records, shifts, datum_physical = _global_chain(
             request.get_json() or {}
         )
-    except (_GlobalChainError, RequestFieldRefused) as exc:
+    except _GlobalChainError as exc:
         return jsonify({"error": str(exc)}), 200
     return jsonify(_shifts_payload(shifts, datum_physical))
 
@@ -3231,7 +3215,7 @@ def global_save():
     """
     try:
         dirs, records, shifts, datum_physical = _global_chain(request.get_json() or {})
-    except (_GlobalChainError, RequestFieldRefused) as exc:
+    except _GlobalChainError as exc:
         return jsonify({"error": str(exc)}), 200
 
     for cam, (sx, sy) in shifts.items():

@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling reuse)
 
 import pivtools_cli.calibration_cli as c2
@@ -44,9 +44,7 @@ class _FakeConfig:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), tmp_path
+    return backend_client(V.calibration_bp), tmp_path
 
 
 _SCALE_FACTOR_BODY = {
@@ -340,9 +338,8 @@ def test_a_stereo_model_request_naming_a_pair_that_is_not_two_cameras_is_refused
         query_string={"method": "stereo", "camera_pair": pair, "source_path_idx": 0},
     )
 
-    assert r.status_code == 200
     body = r.get_json()
-    assert body["exists"] is False
+    assert r.status_code == 400, body
     assert body["error"] == V.CAMERA_PAIR_NOT_TWO.format(pair=pair.split(","))
 
 

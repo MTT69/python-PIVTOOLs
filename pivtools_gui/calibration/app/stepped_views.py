@@ -1185,16 +1185,9 @@ def stepped_inputs_save():
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
-    try:
-        source_idx = _source_idx(data)
-    except RequestFieldRefused as exc:
-        return jsonify({"saved": False, "error": str(exc)})
-    try:
-        source = get_config().get_calibration_source(source_idx)
-    except ValueError as exc:
-        return jsonify(
-            {"saved": False, "error": f"calibration source not configured ({exc})"}
-        )
+    # A source index the request cannot name, or one the config does not list, is the
+    # caller's to fix: answered 400 by the app, never as clicks not saved.
+    source = get_config().get_calibration_source(_source_idx(data))
     model_dir = _sidecar_model_dir(source, cameras)
     request_stamp = data.get("detection_stamp")
     side, unreadable = load_for_clicks(model_dir)

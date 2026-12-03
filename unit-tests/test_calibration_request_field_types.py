@@ -260,8 +260,8 @@ _NOTHING_SAVED_ROUTES = [
         "POST",
         "/calibration/restore_detections",
         {"method": "planar", "camera": 1},
-        200,
-        {"exists": False},
+        400,
+        {},
     ),
     # A stereo request naming no pair reads the pair from the source's settings: the
     # malformed index is the fault, not the missing pair.
@@ -583,3 +583,77 @@ def test_a_source_index_past_the_source_list_is_refused_naming_the_source(
     answer = r.get_json()
     assert r.status_code in (200, 400, 404), answer
     assert _OUT_OF_RANGE in answer["error"], answer
+
+
+# A request field refusal on a route that answered it 200 ("nothing saved", "not saved"):
+# each with the request and the sentence it is refused with.
+_FIELD_REFUSALS = [
+    (
+        "POST",
+        "/calibration/stepped/inputs/save",
+        {"method": "planar", "camera": 1, "clicks": {}},
+        lambda: _SOURCE_REQUIRED,
+    ),
+    (
+        "POST",
+        "/calibration/stepped/inputs/save",
+        {"method": "planar", "camera": 1, "clicks": {}, "source_path_idx": 5},
+        lambda: _OUT_OF_RANGE,
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT, "stereo": "maybe"},
+        lambda: V.STEREO_FLAG_MALFORMED.format(flag="maybe"),
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT_STEREO, "camera_pair": "1,2,3"},
+        lambda: V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"]),
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT, "frame_total": "abc"},
+        lambda: _WHOLE_FROM_1.format(field="frame_total", value="abc"),
+    ),
+    (
+        "GET",
+        "/calibration/model",
+        {"method": "stereo", "source_path_idx": 0, "camera_pair": "1,2,3"},
+        lambda: V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"]),
+    ),
+    (
+        "POST",
+        "/calibration/global/save",
+        {
+            "method": "planar",
+            "source_path_idx": "abc",
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+        },
+        lambda: V.WHOLE_NUMBER_REFUSED.format(
+            field="source_path_idx", minimum=0, value="abc"
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "verb, path, request_body, error",
+    _FIELD_REFUSALS,
+    ids=[f"{v} {p} {i}" for i, (v, p, _, _) in enumerate(_FIELD_REFUSALS)],
+)
+def test_a_request_field_refusal_answers_400_on_every_route(
+    backend, verb, path, request_body, error
+):
+    """A request field the backend cannot read is the caller's error, answered 400 by
+    name on every route: never a 200 "nothing saved" or "not saved" beside it."""
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request_body)
+    else:
+        r = backend.post("/backend" + path, json=request_body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error(), answer

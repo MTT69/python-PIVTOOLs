@@ -325,7 +325,8 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
         },
     )
     body = r.get_json()
-    assert body["saved"] is False and "source" in body["error"]
+    assert r.status_code == 400, body
+    assert body["error"] == "no calibration source 3"
 
 
 def test_restore_sequence_first_use_is_a_plain_absent(client):

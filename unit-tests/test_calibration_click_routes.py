@@ -15,8 +15,8 @@ from __future__ import annotations
 
 import pytest
 from dot_board_render import render_board
+from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import dot_board
-from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -81,9 +81,9 @@ def env(tmp_path, monkeypatch, renders):
         "get_calibration_frame_count",
         lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
     )
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+    return backend_client(V.calibration_bp), rec.mono_model_dir_for_source(
+        tmp_path, 1, "dotboard"
+    )
 
 
 def _px(r, index) -> list:
@@ -946,11 +946,11 @@ _CAMERA_ROUTES = [
     ("POST", "/calibration/detect_datum", 400, {"success": False}),
     ("POST", "/calibration/snap_fiducial", 400, {}),
     ("POST", "/calibration/clicks/save", 400, {"success": False}),
-    ("POST", "/calibration/restore_detections", 200, {"exists": False}),
+    ("POST", "/calibration/restore_detections", 400, {}),
     ("GET", "/calibration/frame", 400, {}),
     ("GET", "/calibration/figures", 400, {"exists": False, "figures": []}),
     ("GET", "/calibration/figure", 400, {}),
-    ("GET", "/calibration/model", 200, {"exists": False}),
+    ("GET", "/calibration/model", 400, {}),
 ]
 
 

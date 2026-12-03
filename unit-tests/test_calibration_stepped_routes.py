@@ -35,12 +35,13 @@ import time
 import numpy as np
 import pytest
 import stepped_scenes as S
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_calibration_stepped_mono import _needs_clicks
 
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards, click_save
@@ -184,10 +185,7 @@ def client(scene, tmp_path, monkeypatch):
         ),
     )
 
-    app = Flask(__name__)
-    app.register_blueprint(sv.calibration_stepped_bp)
-    app.config.update(TESTING=True)
-    c = app.test_client()
+    c = backend_client(sv.calibration_stepped_bp)
     c.unlabelled = unlabelled
     c.unreadable = unreadable
     c.damaged = damaged
@@ -1933,7 +1931,7 @@ def test_a_stepped_source_path_idx_that_is_not_an_index_is_refused_by_name(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    assert r.status_code in (200, 400), answer
+    assert r.status_code == 400, answer
     assert answer["error"].startswith("source_path_idx must be a whole number"), answer
 
 
@@ -1965,7 +1963,8 @@ def _source_request(route: str, source_path_idx: object) -> dict:
 def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     client, monkeypatch, tmp_path, verb, route
 ):
-    """A whole number the config has no source for is a source not configured."""
+    """A whole number the config has no source for is refused naming the source: the
+    click save leaves the config's sentence to the app (400), the others wrap it."""
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
@@ -1975,9 +1974,13 @@ def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    assert answer["error"] == (
-        "calibration source not configured (no calibration source 3)"
-    ), answer
+    if route.endswith("inputs/save"):
+        assert r.status_code == 400, answer
+        assert answer["error"] == "no calibration source 3", answer
+    else:
+        assert answer["error"] == (
+            "calibration source not configured (no calibration source 3)"
+        ), answer
 
 
 class _OneSourceConfig(_FakeConfig):
@@ -1985,7 +1988,7 @@ class _OneSourceConfig(_FakeConfig):
 
     def get_calibration_source(self, idx):
         if int(idx) != 0:
-            raise ValueError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
         return self._source
 
 
