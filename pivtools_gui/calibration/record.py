@@ -668,6 +668,40 @@ def geometry_meta(
     return g
 
 
+# A model summary names the view its world frame was set on; a record without it predates
+# the stamp (``stamp_datum_view``).
+DATUM_VIEW_NOT_RECORDED = (
+    "{path}: the model does not record the view its world frame was set on: it was made "
+    "by an older PIVTOOLs, please regenerate it"
+)
+
+
+def stamp_datum_view(
+    board_meta: Dict[str, Any], *, datum_frame: int, datum_camera: int
+) -> None:
+    """Stamp the view a record's world frame was set on (its datum) into the record's
+    geometry block, so the GUI draws the frame on that image whatever the form's datum is
+    now. ``datum_frame`` is the view's frame number as the GUI numbers it (from 1);
+    ``datum_camera`` is camera 1 of a stereo pair. Every record generate stamps it,
+    after the solve has stamped the geometry block (``geometry_meta``)."""
+    geometry = board_meta["geometry"]
+    geometry["datum_frame"] = int(datum_frame)
+    geometry["datum_camera"] = int(datum_camera)
+
+
+def datum_view(board_meta: Dict[str, Any], path: Path) -> Tuple[int, int]:
+    """``(datum_frame, datum_camera)`` a record's geometry block names
+    (:func:`stamp_datum_view`).
+
+    Raises:
+        ValueError: The record names no datum view (``DATUM_VIEW_NOT_RECORDED``).
+    """
+    geometry = board_meta.get("geometry") or {}
+    if geometry.get("datum_frame") is None or geometry.get("datum_camera") is None:
+        raise ValueError(DATUM_VIEW_NOT_RECORDED.format(path=path))
+    return int(geometry["datum_frame"]), int(geometry["datum_camera"])
+
+
 # ---------------------------------------------------------------------------
 # Save / load
 # ---------------------------------------------------------------------------

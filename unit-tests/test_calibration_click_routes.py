@@ -552,7 +552,9 @@ class _SolvedMono:
         import numpy as np
 
         model = SimpleNamespace(image_size=SIZE, rms=0.1, K=np.eye(3))
-        return SimpleNamespace(board_meta={}, camera_model=model)
+        return SimpleNamespace(
+            board_meta={"geometry": {"board_type": "dotboard"}}, camera_model=model
+        )
 
 
 class _SolvedStereo:
@@ -566,7 +568,7 @@ class _SolvedStereo:
 
         model = SimpleNamespace(image_size=SIZE, rms=0.1)
         return SimpleNamespace(
-            board_meta={},
+            board_meta={"geometry": {"board_type": "dotboard"}},
             model1=model,
             model2=model,
             R_stereo=np.eye(3),

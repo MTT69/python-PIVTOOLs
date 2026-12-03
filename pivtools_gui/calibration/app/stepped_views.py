@@ -1801,6 +1801,11 @@ def generate_model():
                     images2=i2,
                     figure_dir=fig_dir,
                 )
+                rec.stamp_datum_view(
+                    record.board_meta,
+                    datum_frame=int(entry["datum_frame_idx"]),
+                    datum_camera=cam1,
+                )
                 record.board_meta["dt"] = gen_dt
                 n_pairs = int(
                     _require_meta(record.board_meta, "n_stereo_views", "stepped solve")
@@ -1858,6 +1863,11 @@ def generate_model():
                     origin_mm=typed_origin_mm,
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
+                )
+                rec.stamp_datum_view(
+                    record.board_meta,
+                    datum_frame=int(entry["datum_frame_idx"]),
+                    datum_camera=camera,
                 )
                 record.board_meta["dt"] = gen_dt
                 path = rec.save_mono(record, model_dir)

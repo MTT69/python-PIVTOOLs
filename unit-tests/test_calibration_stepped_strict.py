@@ -100,6 +100,51 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
     assert body["stereo_config"] == done["stereo_config"]
 
 
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_the_stepped_model_names_the_view_its_world_frame_was_set_on(
+    client, scene, monkeypatch, stereo
+):
+    """A stepped sequence's datum is a frame of the sequence (frame 2 here, the second
+    pose); the summary's world frame names that frame and camera 1."""
+    cams = [1, 2] if stereo else [1]
+    r = client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": 0,
+            "cameras": cams,
+            "num_frames": len(FRAMES),
+            "start_frame_idx": 1,
+            "datum_frame_idx": 2,
+        },
+    )
+    assert r.status_code == 200, r.get_json()
+    sid, job = r.get_json()["sequence_id"], r.get_json()["job_id"]
+    done = _wait(client, f"/calibration/stepped/detect_sequence/status/{job}")
+    assert done["status"] == "completed", done
+    r = _generate_cams(client, sid, tuple(cams), stereo)
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "completed", done
+
+    monkeypatch.setattr(V, "get_config", sv.get_config)
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+    query = (
+        {"method": "stereo", "camera_pair": "1,2"}
+        if stereo
+        else {"method": "planar", "camera": 1}
+    )
+    body = (
+        app.test_client()
+        .get("/calibration/model", query_string={"source_path_idx": 0, **query})
+        .get_json()
+    )
+    assert body["exists"] is True, body
+    frame = body["world_frame"]
+    assert (frame["datum_frame"], frame["datum_camera"]) == (2, 1)
+
+
 def test_mono_generate_solves_the_requested_camera(client, scene):
     sid, _ = _detect(client, [1, 2])
 

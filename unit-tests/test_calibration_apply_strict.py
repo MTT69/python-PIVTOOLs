@@ -734,6 +734,7 @@ def test_stereo_summary_angle_is_the_optical_axis_angle(route, tmp_path):
             "stereo_method": "stereoCalibrate",
             "n_stereo_views": 3,
             "stereo_rms_px": 0.3,
+            "geometry": {"board_type": "dotboard", "datum_frame": 1, "datum_camera": 1},
         },
     )
     REC.save_stereo(record, REC.stereo_model_dir_for_source(tmp_path, 1, 2, "dotboard"))

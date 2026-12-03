@@ -960,7 +960,7 @@ def _stub_stereo_solve(monkeypatch, seen: list):
         model2=model,
         R_stereo=np.eye(3),
         T_stereo=np.zeros(3),
-        board_meta={},
+        board_meta={"geometry": {"board_type": "dotboard"}},
     )
 
     class _Cal:
@@ -1015,6 +1015,73 @@ def test_cli_stereo_reads_the_typed_origin_mm_of_a_datum_without_clicks(
     cli.detect_stereo_command(_detect_args())
 
     assert (seen[0]["clicks"], seen[0]["origin_mm"]) == (None, [7.0, -2.0])
+
+
+def _stub_mono_solve(monkeypatch, saved: list):
+    """Real detections and a real inputs.mat; only the solve and record save are stubbed."""
+    monkeypatch.setattr(
+        cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 3
+    )
+
+    class _Det:
+        def detect(self, _img):
+            return _stub_dots()
+
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
+    record = SimpleNamespace(
+        camera_model=SimpleNamespace(image_size=(8, 8), rms=0.1),
+        board_meta={"geometry": {"board_type": "dotboard"}},
+    )
+
+    class _Cal:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_mono(self, *a, **kwargs):
+            return record
+
+    monkeypatch.setattr(cli, "Calibrator", _Cal)
+
+    def _save(r, d):
+        saved.append(r)
+        return Path(d) / "stub.mat"
+
+    monkeypatch.setattr(cli.rec, "save_mono", _save)
+    monkeypatch.setattr(cli, "_model_rms_str", lambda _model: "rms stub")
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_the_cli_record_names_the_view_its_world_frame_was_set_on(
+    tmp_path, monkeypatch, stereo
+):
+    """The settings' datum frame 2 (the second view) and camera 1 are stamped into the
+    record's geometry, as the GUI's generate stamps them."""
+    src = _dotboard_stereo_source(tmp_path)
+    settings = cs.load_settings(src)
+    settings["image"]["n_views"] = 3
+    settings["rig"]["datum_frame"] = 2
+    cs.save_settings(src, settings)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    if stereo:
+        seen: list = []
+        _stub_stereo_solve(monkeypatch, seen)
+        monkeypatch.setattr(
+            cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 3
+        )
+        saved: list = []
+        monkeypatch.setattr(
+            cli.rec,
+            "save_stereo",
+            lambda r, d: saved.append(r) or Path(d) / "stub.mat",
+        )
+        cli.detect_stereo_command(_detect_args())
+    else:
+        saved = []
+        _stub_mono_solve(monkeypatch, saved)
+        cli.detect_mono_command(_detect_args(camera=1))
+
+    geometry = saved[0].board_meta["geometry"]
+    assert (geometry["datum_frame"], geometry["datum_camera"]) == (2, 1)
 
 
 def test_main_reports_inputs_read_error(monkeypatch, capsys):
