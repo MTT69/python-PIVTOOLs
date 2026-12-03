@@ -36,9 +36,8 @@ CLICKED_LEVEL = {"peak": 0, "trough": 1}  # level 0 is the one nearest the camer
 WHOLE_PITCH_TOL = 1e-9  # origin_mm / pitch must be an integer up to float rounding
 
 
-def _xy(clicks: dict, key: str) -> np.ndarray:
-    """A click field as two finite numbers, or ValueError naming the field."""
-    v = clicks[key]
+def click_xy(v: object, key: str) -> np.ndarray:
+    """A click field's value ``v`` as two finite numbers, or ValueError naming the field ``key``."""
     if not (
         isinstance(v, (list, tuple, np.ndarray))
         and len(v) == 2
@@ -61,7 +60,7 @@ def check_clicks(clicks: dict, board: dict) -> dict:
         raise ValueError(
             f"clicks lack {missing}; a click record needs {list(need)} (origin_mm optional)"
         )
-    out = {k: _xy(clicks, k) for k in CLICK_KEYS}
+    out = {k: click_xy(clicks[k], k) for k in CLICK_KEYS}
     along = clicks["y_axis_along"]
     if not isinstance(along, str) or along not in Y_AXIS_ALONG:
         raise ValueError(
@@ -72,7 +71,7 @@ def check_clicks(clicks: dict, board: dict) -> dict:
     if clicks.get("origin_mm") is not None:
         if not board.get("pitch_mm"):
             raise ValueError("origin_mm needs the board drawing's pitch_mm")
-        oi = _xy(clicks, "origin_mm") / float(board["pitch_mm"])
+        oi = click_xy(clicks["origin_mm"], "origin_mm") / float(board["pitch_mm"])
         if not np.allclose(oi, np.round(oi), atol=WHOLE_PITCH_TOL):
             raise ValueError(
                 f"origin_mm {clicks['origin_mm']} is not whole pitches of {board['pitch_mm']} mm; the "

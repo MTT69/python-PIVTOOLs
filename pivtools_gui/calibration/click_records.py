@@ -53,13 +53,16 @@ from .detection.dot_board import (
     DotBoardParams,
 )
 from .detection.dots import ANCHORED_BY_CLICKS, NEEDS_CLICKS, OK, REFUSED
+from .detection.dots.clicks import CLICK_KEYS, CLICKED_LEVEL, click_xy
 from .detection.dots.fiducials import is_number
 
-CLICK_ROLES = ("origin", "x_axis", "y_axis")
+# The three clicks, named as the dot detector names them.
+CLICK_ROLES = CLICK_KEYS
 ROLE_NAMES = {"origin": "origin", "x_axis": "+X", "y_axis": "+Y"}
 LABEL_FIELDS = ("index", "lattice", "level")
-# The two levels of a stepped board, by the detector's name for the one the origin is on.
-CLICKED_LEVEL_NAMES = ("peak", "trough")
+# The two levels of a stepped board by the detector's name for the one the origin is on,
+# indexed by the level number (0 nearer the camera).
+CLICKED_LEVEL_NAMES = tuple(sorted(CLICKED_LEVEL, key=CLICKED_LEVEL.__getitem__))
 # The detector reads the y click along the drawing's -j: +Y of the board frame runs up the
 # drawing, against its second index.
 WORLD_Y_ALONG = "-j"
@@ -118,13 +121,8 @@ class ClicksRefused(ValueError):
 
 
 def _px(value: Any, field: str) -> list:
-    if not (
-        isinstance(value, (list, tuple))
-        and len(value) == 2
-        and all(is_number(v) for v in value)
-    ):
-        raise ValueError(f"clicks {field} must be two finite numbers, got {value!r}")
-    return [float(value[0]), float(value[1])]
+    """A click field as two floats, by the dot detector's own rule (``click_xy``)."""
+    return click_xy(value, field).tolist()
 
 
 def check_origin_mm(value: Any) -> Optional[list]:
