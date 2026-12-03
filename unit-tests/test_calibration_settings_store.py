@@ -280,6 +280,24 @@ def test_seed_scale_factor_px_per_mm(tmp_path):
     assert seeded["rig"]["dt"] == pytest.approx(0.0057)
 
 
+@pytest.mark.parametrize("x_dir, y_dir", [("left", "down"), ("up", "left")])
+def test_seed_scale_factor_axes_from_the_model(tmp_path, x_dir, y_dir):
+    """After a Reset the form shows the image directions the saved model maps, not the
+    template's right/up."""
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=13.65,
+        dt=0.0057,
+        x_dir=x_dir,
+        y_dir=y_dir,
+    )
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "scale_factor"))
+    block = seed_settings(src)["methods"]["scale_factor"]
+    assert (block["x_dir"], block["y_dir"]) == (x_dir, y_dir)
+
+
 def test_seed_camera_pair_from_stereo_dir_even_if_record_unreadable(tmp_path):
     src = _source(tmp_path)
     model_dir = cs.root_for_source(src) / "stereo_charuco_cam2_cam3" / "model"
