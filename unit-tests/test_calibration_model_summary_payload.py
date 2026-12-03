@@ -18,7 +18,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling reuse)
 
 import pivtools_cli.calibration_cli as c2
@@ -44,9 +44,7 @@ class _FakeConfig:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), tmp_path
+    return backend_client(V.calibration_bp), tmp_path
 
 
 _SCALE_FACTOR_BODY = {
@@ -340,9 +338,8 @@ def test_a_stereo_model_request_naming_a_pair_that_is_not_two_cameras_is_refused
         query_string={"method": "stereo", "camera_pair": pair, "source_path_idx": 0},
     )
 
-    assert r.status_code == 200
     body = r.get_json()
-    assert body["exists"] is False
+    assert r.status_code == 400, body
     assert body["error"] == V.CAMERA_PAIR_NOT_TWO.format(pair=pair.split(","))
 
 
@@ -363,3 +360,92 @@ def test_the_cli_image_less_scale_factor_needs_no_image_settings(tmp_path, monke
 
     record = rec.load_mono(path, "scale_factor")
     assert float(record.board_meta["dt"]) == pytest.approx(0.25)
+
+
+# ---------------------------------------------------------------------------
+# A number the record stores: missing is an older record, malformed is a damaged one
+# ---------------------------------------------------------------------------
+
+
+def _scale_factor_with(base: Path, **meta) -> Path:
+    """A camera 1 scale factor record whose board_meta carries ``meta`` (None deletes)."""
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(10.0, 20.0),
+        px_per_mm=2.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
+        frame_idx=1,
+    )
+    for key, value in meta.items():
+        if value is None:
+            del record.board_meta[key]
+        else:
+            record.board_meta[key] = value
+    return rec.save_mono(record, _scale_factor_dir(base, 1))
+
+
+def test_a_scale_factor_that_records_no_dt_was_made_by_an_older_pivtools(env):
+    client, base = env
+    path = _scale_factor_with(base, dt=None)
+    m = _scale_factor_model(client, 1)
+    assert m == {"exists": False, "error": rec.DT_NOT_RECORDED.format(path=path)}
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("dt", "abc"),
+        ("dt", np.array([0.5, 0.5])),
+        ("spacing_mm", "abc"),
+        ("n_views", "abc"),
+        ("n_views", 2.5),
+    ],
+    ids=["dt-text", "dt-two-values", "spacing-text", "n_views-text", "n_views-half"],
+)
+def test_a_number_the_record_stores_malformed_is_refused_as_damage_naming_it(
+    env, field, value
+):
+    """A stored number that is not one is damage, named with its field and the file:
+    never a model summary with the number missing, never a 500."""
+    client, base = env
+    path = _scale_factor_with(base, **{field: value})
+    stored = rec.load_mono(path, "scale_factor").board_meta[field]
+    m = _scale_factor_model(client, 1)
+    assert m == {
+        "exists": False,
+        "error": V.BOARD_META_DAMAGED.format(path=path, field=field, value=stored),
+    }
+
+
+def test_a_stereo_record_whose_board_spacing_is_malformed_is_refused_as_damage(
+    tmp_path, monkeypatch
+):
+    from test_calibration_stereo_pair_order import BOARD, _save_reversed
+    from test_calibration_stereo_pair_order import _FakeConfig as _StereoConfig
+
+    record = _save_reversed(tmp_path)
+    record.board_meta["spacing_mm"] = "abc"
+    path = rec.save_stereo(
+        record, rec.stereo_model_dir_for_source(tmp_path, 2, 1, BOARD)
+    )
+    monkeypatch.setattr(V, "get_config", lambda: _StereoConfig(tmp_path))
+    m = (
+        backend_client(V.calibration_bp)
+        .get(
+            "/calibration/model",
+            query_string={
+                "source_path_idx": 0,
+                "method": "stereo",
+                "camera_pair": "1,2",
+            },
+        )
+        .get_json()
+    )
+    assert m == {
+        "exists": False,
+        "error": V.BOARD_META_DAMAGED.format(
+            path=path, field="spacing_mm", value="abc"
+        ),
+    }

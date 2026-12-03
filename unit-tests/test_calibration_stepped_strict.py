@@ -24,6 +24,7 @@ import pytest
 from flask import Flask
 from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E402  (sibling-test reuse)
     FRAMES,
+    _cameras_named,
     _clicks,
     _detect,
     _generate,
@@ -112,7 +113,7 @@ def test_the_stepped_model_names_the_view_its_world_frame_was_set_on(
         "/calibration/stepped/detect_sequence",
         json={
             "source_path_idx": 0,
-            "cameras": cams,
+            **_cameras_named(cams),
             "num_frames": len(FRAMES),
             "start_frame_idx": 1,
             "datum_frame_idx": 2,
@@ -198,7 +199,8 @@ def test_stereo_generate_requires_the_pair_count_in_the_record(
 def _post_detect(client, **extra):
     body = {
         "source_path_idx": 0,
-        "cameras": [1, 2],
+        "method": "stereo",
+        "camera_pair": [1, 2],
         "start_frame_idx": 1,
         "datum_frame_idx": 1,
         **extra,
@@ -325,7 +327,8 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
         },
     )
     body = r.get_json()
-    assert body["saved"] is False and "source" in body["error"]
+    assert r.status_code == 400, body
+    assert body["error"] == "no calibration source 3"
 
 
 def test_restore_sequence_first_use_is_a_plain_absent(client):

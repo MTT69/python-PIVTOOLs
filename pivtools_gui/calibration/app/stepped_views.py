@@ -193,24 +193,19 @@ def _request_stereo(data: dict) -> bool:
 
 
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
-    """Resolve the camera list: explicit ``cameras`` (``views._request_camera_list``),
-    else the stereo pair when the request acts on it (:func:`_request_stereo`), else the
-    mono camera.
+    """Resolve the camera list: the stereo pair when the request acts on it
+    (:func:`_request_stereo`), else the mono camera.
 
     The stereo pair comes from the request or a real sidecar only
     (``views._require_camera_pair``); the mono camera is the request's ``camera``
     (``views._require_camera``), never a default: every tab names the camera it shows.
 
     Raises:
-        CameraRefused: The request names no camera (pair), or one that is not a camera,
-            or a ``cameras`` that is not a non-empty list of camera numbers.
+        CameraRefused: The request names no camera (pair), or one that is not a camera.
     """
     # local: views imports this module first
-    from .views import _request_camera_list, _require_camera, _require_camera_pair
+    from .views import _require_camera, _require_camera_pair
 
-    cams = data.get("cameras")
-    if cams is not None:
-        return _request_camera_list(cams)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -450,6 +445,19 @@ def _fit_selection(
         else:
             out.append(det.status == OK)
     return out
+
+
+def _config_faults() -> Tuple[type, ...]:
+    """What a calibration image read raises that is the config's to fix, not the
+    frame's: ``views.APP_ANSWERED_CONFIG_ERRORS``, each answered by the app.
+
+    A job's read adds ``CalibrationSettingsMissing`` (a source with no settings.yaml
+    and a sequence naming no image format): the job fails naming the file. A
+    request's read keeps it as the frame's reason, the app having no answer for it.
+    """
+    from .views import APP_ANSWERED_CONFIG_ERRORS  # local: as the module's others
+
+    return APP_ANSWERED_CONFIG_ERRORS
 
 
 def _load_one(
@@ -787,12 +795,8 @@ def _reread_images(entry: dict) -> None:
                         entry["image_type"],
                     )
                 )
-            except (
-                cs.CalibrationSettingsRefused,
-                cs.CalibrationSettingsMissing,
-                cs.CalibrationSettingsError,
-            ):
-                raise  # the source's settings, not an unreadable frame
+            except (*_config_faults(), cs.CalibrationSettingsMissing):
+                raise  # the config's or the source's settings, not the frame
             except (OSError, ValueError) as exc:
                 logger.warning(
                     "stepped figure image reload cam%s frame%s failed: %s",
@@ -831,8 +835,8 @@ def detect_sequence():
     """Detect a stepped-board pose sequence for one or two cameras and cache it.
 
     Request JSON: ``source_path_idx``, ``method`` (``planar`` or ``stereo``, else the
-    config's active method; a ``stereo`` flag beside it must agree), (``cameras`` |
-    ``camera_pair`` for the stereo method | ``camera``), ``num_frames``,
+    config's active method; a ``stereo`` flag beside it must agree), (``camera_pair``
+    for the stereo method | ``camera``), ``num_frames``,
     ``start_frame_idx``, ``datum_frame_idx``, ``image_format``, ``image_type``. The
     board is the source settings' ``board`` block; a request carrying ``board_params``
     is refused.
@@ -959,12 +963,8 @@ def detect_sequence():
                         img = _load_one(
                             camera, frame, source_idx, image_format, image_type
                         )
-                    except (
-                        cs.CalibrationSettingsRefused,
-                        cs.CalibrationSettingsMissing,
-                        cs.CalibrationSettingsError,
-                    ):
-                        raise  # the source's settings, not an unreadable frame
+                    except (*_config_faults(), cs.CalibrationSettingsMissing):
+                        raise  # the config's or the source's settings, not the frame
                     except (OSError, ValueError) as exc:
                         logger.warning(
                             "stepped detect cam%s frame%s: image not read: %s",
@@ -1185,16 +1185,9 @@ def stepped_inputs_save():
         raise  # answered as the refused file: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
-    try:
-        source_idx = _source_idx(data)
-    except RequestFieldRefused as exc:
-        return jsonify({"saved": False, "error": str(exc)})
-    try:
-        source = get_config().get_calibration_source(source_idx)
-    except ValueError as exc:
-        return jsonify(
-            {"saved": False, "error": f"calibration source not configured ({exc})"}
-        )
+    # A source index the request cannot name, or one the config does not list, is the
+    # caller's to fix: answered 400 by the app, never as clicks not saved.
+    source = get_config().get_calibration_source(_source_idx(data))
     model_dir = _sidecar_model_dir(source, cameras)
     request_stamp = data.get("detection_stamp")
     side, unreadable = load_for_clicks(model_dir)
@@ -1241,6 +1234,8 @@ def stepped_inputs_save():
                         seq.get("image_format"),
                         seq.get("image_type"),
                     )
+                except _config_faults():
+                    raise  # the config's to fix, answered by the app: not the frame
                 except (OSError, ValueError) as exc:
                     raise CR.ClicksRefused(
                         f"the image could not be read: {exc}"
@@ -1602,12 +1597,8 @@ def _labelled_poses(
                 entry.get("image_format"),
                 entry.get("image_type"),
             )
-        except (
-            cs.CalibrationSettingsRefused,
-            cs.CalibrationSettingsMissing,
-            cs.CalibrationSettingsError,
-        ):
-            raise  # the source's settings, not an unreadable frame
+        except (*_config_faults(), cs.CalibrationSettingsMissing):
+            raise  # the config's or the source's settings, not the frame
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 

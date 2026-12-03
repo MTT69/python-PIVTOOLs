@@ -324,7 +324,7 @@ def _stepped_through_routes(
                 json={
                     "source_path_idx": 0,
                     "method": "planar",
-                    "cameras": [s.camera],
+                    "camera": s.camera,
                     "num_frames": 1,
                     "start_frame_idx": f,
                     "datum_frame_idx": f,

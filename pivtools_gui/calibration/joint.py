@@ -63,6 +63,7 @@ from .camera_model import (
     ImpossibleIntrinsicsError,
     OpenCVRefusedError,
     PolynomialModel,
+    PoseNotFoundError,
     fit_intrinsics,
     fit_polynomial,
     fit_pose,
@@ -76,6 +77,9 @@ ViewKey = Tuple[int, int]
 # A joint seed candidate whose solve raises one of these is dropped, not fatal: the views
 # gave that candidate impossible intrinsics, or OpenCV refused them for it.
 _SEED_DROPPED = (ImpossibleIntrinsicsError, OpenCVRefusedError)
+# A seed candidate whose views cannot be posed while it is scored is dropped the same
+# way: no solvePnP method found a pose with its intrinsics, or OpenCV refused the pose.
+_POSE_REFUSED = (PoseNotFoundError, OpenCVRefusedError)
 _MIN_COMMON_CORE = 6  # dots a camera must see in ALL its views to use calibrateCameraRO
 _MIN_VIEW_DOTS = 4  # dots a view must have to contribute a pose
 _MIN_RELEASE_RAYS = 2  # a dot is triangulable (released) only if seen by >= 2 rays
@@ -598,6 +602,10 @@ def _seed_reproj(
     Poses are solved per view against the nominal board; the bow biases every candidate
     equally, so the comparison reflects intrinsic/focal quality — the thing that decides
     which seed lands the downstream bundle in the right basin.
+
+    Raises:
+        PoseNotFoundError: No solvePnP method posed one of the views.
+        OpenCVRefusedError: OpenCV refused the pose of one of the views.
     """
     sq, n = 0.0, 0
     for v in views:
@@ -606,10 +614,7 @@ def _seed_reproj(
             continue
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
-        try:
-            R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam)
-        except ValueError:
-            return np.inf
+        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam)
         proj, _ = cv2.projectPoints(
             obj, cv2.Rodrigues(R)[0], np.asarray(t).reshape(3), K, dist
         )
@@ -641,15 +646,17 @@ def _bootstrap_camera(
 
     A candidate whose solve returns impossible intrinsics (``ImpossibleIntrinsicsError``) or
     that OpenCV refuses (``OpenCVRefusedError``) is dropped and the choice is made among the
-    others; the returned label names the kept seed and each dropped candidate with its
-    reason. Any other error in a candidate's solve is raised as it is.
+    others, and so is one whose views cannot be posed while it is scored (``_POSE_REFUSED``);
+    the returned label names the kept seed and each dropped candidate with its reason, and
+    each drop is logged with its traceback (OpenCV's own file and line, chained). Any other
+    error in a candidate's solve or scoring is raised as it is.
 
     Raises:
         ImpossibleIntrinsicsError: Every candidate returned impossible intrinsics.
         OpenCVRefusedError: OpenCV refused every candidate.
         ValueError: No candidate survived for mixed reasons, too few usable views, or no
-            surviving seed reprojects finitely. Each refusal of every candidate names
-            the candidate and its reason.
+            seed could be posed or reprojects finitely. Each refusal of every candidate
+            names the candidate and its reason.
     """
     candidates = []  # (label, K, dist)
     # (label, error) of each candidate dropped: impossible intrinsics or refused by OpenCV
@@ -711,31 +718,42 @@ def _bootstrap_camera(
         else:
             candidates.append((label_b, Kb, db))
 
-    dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
     if not candidates:
+        dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
         # One kind of refusal keeps its type, so a caller still tells them apart.
         kinds = {type(why) for _, why in dropped}
         refusal = kinds.pop() if len(kinds) == 1 else ValueError
         raise refusal(f"joint: camera {cam} has no intrinsic seed — {dropped_text}")
     for lab, why in dropped:
-        log.warning("joint: camera %s intrinsic seed %s dropped: %s", cam, lab, why)
+        _log_dropped_seed(cam, lab, why)
 
-    scored = [
-        (
-            lab,
-            K,
-            dist,
-            _seed_reproj(cam, views, det_of, global_of, row_of, nominal, K, dist),
-        )
-        for (lab, K, dist) in candidates
-    ]
+    scored = []  # (label, K, dist, reprojection RMS px) of each candidate posed
+    for lab, K, dist in candidates:
+        try:
+            rms = _seed_reproj(cam, views, det_of, global_of, row_of, nominal, K, dist)
+        except _POSE_REFUSED as exc:
+            dropped.append((lab, exc))
+            _log_dropped_seed(cam, lab, exc)
+        else:
+            scored.append((lab, K, dist, rms))
+    dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
     scored.sort(key=lambda s: s[3])
-    lab, K, dist, r = scored[0]
-    if not np.isfinite(r):
+    if not scored or not np.isfinite(scored[0][3]):
+        reasons = f" — {dropped_text}" if dropped else ""
         raise ValueError(
-            f"joint: camera {cam} — no intrinsic seed produced a finite reprojection"
+            f"joint: camera {cam} — no intrinsic seed produced a finite "
+            f"reprojection{reasons}"
         )
+    lab, K, dist, _rms = scored[0]
     return K, dist, f"{lab}; {dropped_text}" if dropped else lab
+
+
+def _log_dropped_seed(cam: int, label: str, why: ValueError) -> None:
+    """Log a dropped seed candidate with its traceback: the user's sentence carries
+    OpenCV's description only, the log keeps its chained exception (file and line)."""
+    log.warning(
+        "joint: camera %s intrinsic seed %s dropped: %s", cam, label, why, exc_info=why
+    )
 
 
 # ---------------------------------------------------------------------------

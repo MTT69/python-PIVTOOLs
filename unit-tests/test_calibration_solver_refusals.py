@@ -38,11 +38,15 @@ from test_calibration_joint import _IMG_SIZES, SPACING, _dataset
 from test_charuco_record_opencv_stamp import _save_joint, _save_mono, _save_stereo
 
 from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration import joint as J
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import (
     ImpossibleIntrinsicsError,
+    OpenCVRefusedError,
+    PoseNotFoundError,
     fit_intrinsics,
     fit_pose,
+    opencv_refusal,
 )
 from pivtools_gui.calibration.joint import run_joint
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -145,7 +149,7 @@ def _raises_opencv_error(*_args, **_kwargs):
 
 def test_a_pose_no_solvepnp_method_finds_is_refused_naming_the_camera(monkeypatch):
     monkeypatch.setattr(cv2, "solvePnP", lambda *a, **k: (False, None, None))
-    with pytest.raises(ValueError, match="camera 4"):
+    with pytest.raises(PoseNotFoundError, match="camera 4"):
         fit_pose(THREE_POINTS_OBJ, THREE_POINTS_IMG, K_ANY, np.zeros(5), camera=4)
 
 
@@ -369,6 +373,131 @@ def test_a_joint_seed_opencv_refuses_both_ways_names_each_ones_reason(monkeypatc
     assert "dropped calibrateCamera(union" in msg
     assert "dropped calibrateCameraRO" in msg
     assert msg.count(OPENCV_ERROR.err.strip()) == 2, msg
+
+
+def test_a_dropped_seed_candidate_is_logged_with_opencvs_own_traceback(
+    monkeypatch, caplog
+):
+    """The log keeps what the user's sentence leaves out: OpenCV's exception, chained
+    with its C++ file and line, under the refusal that dropped the candidate."""
+    detections, gi, _ = _dataset(seed=0)
+    monkeypatch.setattr(cv2, UNION_SOLVER, _raises_opencv_error)
+    with caplog.at_level("WARNING", logger=J.log.name):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+    dropped = [r for r in caplog.records if "intrinsic seed" in r.getMessage()]
+    assert dropped, caplog.text
+    refusal = dropped[0].exc_info[1]
+    assert isinstance(refusal, OpenCVRefusedError)
+    assert refusal.__cause__ is OPENCV_ERROR
+    assert OPENCV_ERROR.file in caplog.text and str(OPENCV_ERROR.line) in caplog.text
+
+
+def _pose_refused_on(calls_refused, refusal):
+    """A ``fit_pose`` stand-in that raises ``refusal()`` on the calls numbered in
+    ``calls_refused`` (from 1) and solves every other pose with the real one."""
+    calls = {"n": 0}
+
+    def _fit_pose(*args, **kwargs):
+        calls["n"] += 1
+        if calls_refused is None or calls["n"] in calls_refused:
+            raise refusal()
+        return fit_pose(*args, **kwargs)
+
+    return _fit_pose
+
+
+def _no_pose():
+    return PoseNotFoundError("camera 1 pose: solvePnP found no pose (test)")
+
+
+def _opencv_pose_refusal():
+    exc = opencv_refusal(OPENCV_ERROR, "camera 1 pose (solvePnP, solvePnPRefineLM)")
+    exc.__cause__ = OPENCV_ERROR
+    return exc
+
+
+# Camera 1's union candidate is scored first: its first view's pose is the run's first.
+FIRST_POSE_OF_THE_UNION_CANDIDATE = 1
+
+
+@pytest.mark.parametrize(
+    "refusal, reason",
+    [
+        (_no_pose, "found no pose (test)"),
+        (_opencv_pose_refusal, OPENCV_ERROR.err.strip()),
+    ],
+    ids=["no-pose", "opencv-refused"],
+)
+def test_a_seed_candidate_whose_pose_is_refused_while_scored_is_dropped_with_its_reason(
+    monkeypatch, refusal, reason
+):
+    """A candidate whose views cannot be posed is dropped with the pose's reason, and the
+    other candidate is kept: the same one that won when the refused candidate scored
+    an infinite reprojection."""
+    detections, gi, _ = _dataset(seed=0)
+    monkeypatch.setattr(
+        J, "fit_pose", _pose_refused_on({FIRST_POSE_OF_THE_UNION_CANDIDATE}, refusal)
+    )
+
+    result = run_joint(
+        detections,
+        gi,
+        SPACING,
+        datum_camera=1,
+        datum_view=0,
+        image_size_by_cam=_IMG_SIZES,
+    )
+
+    seed = result.info["bootstrap"][1]
+    assert seed.startswith("calibrateCameraRO"), seed
+    assert "dropped calibrateCamera(union" in seed and reason in seed, seed
+
+
+def test_a_seed_with_no_candidate_posed_names_each_ones_reason(monkeypatch):
+    detections, gi, _ = _dataset(seed=0)
+    monkeypatch.setattr(J, "fit_pose", _pose_refused_on(None, _no_pose))
+    with pytest.raises(ValueError) as info:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+    msg = str(info.value)
+    assert (
+        "camera 1" in msg and "no intrinsic seed produced a finite reprojection" in msg
+    )
+    assert "dropped calibrateCamera(union" in msg and "dropped calibrateCameraRO" in msg
+    assert msg.count("found no pose (test)") == 2, msg
+
+
+def test_a_pose_fault_while_a_seed_is_scored_is_raised_as_it_is(monkeypatch):
+    """Only a pose the views cannot give drops a candidate: any other error is raised,
+    never scored as an infinite reprojection."""
+    detections, gi, _ = _dataset(seed=0)
+
+    def _contract():
+        return ValueError("a caller broke the pose solve's contract")
+
+    monkeypatch.setattr(J, "fit_pose", _pose_refused_on(None, _contract))
+    with pytest.raises(ValueError, match="broke the pose solve's contract"):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
 
 
 def test_a_seed_ones_solve_does_not_refuse_is_not_dropped(monkeypatch):

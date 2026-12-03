@@ -19,6 +19,7 @@ from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration.detection.dot_board import detector_board
 
@@ -39,7 +40,9 @@ class _FakeConfig:
 
     def get_calibration_source(self, idx):
         if int(idx) != 0:
-            raise ValueError(f"no calibration source {idx}")
+            raise CalibrationSourceError(
+                CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=1)
+            )
         return self._base
 
 
@@ -201,7 +204,7 @@ def test_the_valid_request_each_case_starts_from_passes_every_field(client, name
 # Routes that read the source index with no refusal of their own around it: a malformed
 # one reaches the app's error handlers, which answer a field refusal as bad input.
 _UNGUARDED_SOURCE_READS = [
-    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/frame", {"camera": 1, "idx": 1}),
     ("GET", "/calibration/joint/model", {}),
     ("POST", "/calibration/validate", {"camera": 1}),
     ("POST", "/calibration/snap_fiducial", {"camera": 1, "click_x": 1, "click_y": 1}),
@@ -257,8 +260,8 @@ _NOTHING_SAVED_ROUTES = [
         "POST",
         "/calibration/restore_detections",
         {"method": "planar", "camera": 1},
-        200,
-        {"exists": False},
+        400,
+        {},
     ),
     # A stereo request naming no pair reads the pair from the source's settings: the
     # malformed index is the fault, not the missing pair.
@@ -331,7 +334,6 @@ def test_a_snap_click_that_is_not_a_pixel_position_is_refused_by_name(
 
 _WHOLE_REQUIRED = "{field} is required: a whole number from 1"
 _WHOLE_FROM_1 = "{field} must be a whole number from 1, got {value!r}"
-_CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
 _SEQUENCE = {
     "method": "planar",
     "camera": 1,
@@ -356,10 +358,6 @@ _SEQUENCE_CASES = [
         ]
     ),
     *(("num_frames", v, _WHOLE_FROM_1) for v in ("abc", True, 1.5, 0, [2])),
-    *(
-        ("cameras", v, _CAMERAS_REFUSED)
-        for v in ("abc", 5, [], [0], ["x"], [True], [1.5], {"a": 1})
-    ),
 ]
 
 
@@ -402,17 +400,40 @@ def test_the_valid_sequence_request_each_case_starts_from_reaches_the_job(
     assert r.get_json()["error"] == "_JobReached: ", r.get_json()
 
 
+@pytest.mark.parametrize("cameras", ["abc", [2], [1, 2]])
+def test_a_stepped_sequence_picks_its_cameras_by_method_not_by_a_camera_list(
+    stepped_backend, monkeypatch, cameras
+):
+    """The method and its camera (or pair) decide the cameras: a ``cameras`` list,
+    which no tab sends, is not read."""
+    from pivtools_gui.calibration.app import stepped_views as S
+
+    counted = []
+
+    def _count(cam, cfg, src):
+        counted.append(cam)
+        return FrameCount(N_VIEWS, "files")
+
+    monkeypatch.setattr(S, "get_calibration_frame_count", _count)
+    r = stepped_backend.post(
+        "/backend/calibration/stepped/detect_sequence",
+        json={**_SEQUENCE, "cameras": cameras},
+    )
+    assert r.get_json()["error"] == "_JobReached: ", r.get_json()
+    assert set(counted) == {_SEQUENCE["camera"]}
+
+
 @pytest.mark.parametrize(
     "field, value, error",
     _SEQUENCE_CASES,
     ids=[f"{f}-{'absent' if v is _ABSENT else repr(v)}" for f, v, _ in _SEQUENCE_CASES],
 )
-def test_a_stepped_sequence_frame_or_camera_field_of_the_wrong_type_is_refused_by_name(
+def test_a_stepped_sequence_frame_field_of_the_wrong_type_is_refused_by_name(
     stepped_backend, field, value, error
 ):
     """The tab sends the first pose and the datum pose it shows: a frame number that is
     missing, or that is not a whole frame number from 1, is refused by name, never read
-    as frame 1; so is a camera list that is not camera numbers."""
+    as frame 1."""
     body = dict(_SEQUENCE)
     if value is _ABSENT:
         del body[field]
@@ -515,7 +536,7 @@ _SOURCE_REQUIRED = (
 )
 # Each route that reads the calibration source, with a request naming everything but it.
 _SOURCE_READERS = [
-    ("GET", "/calibration/frame", {"camera": 1}),
+    ("GET", "/calibration/frame", {"camera": 1, "idx": 1}),
     ("GET", "/calibration/model", {"method": "planar", "camera": 1}),
     ("GET", "/calibration/figures", {"method": "planar", "camera": 1}),
     ("GET", "/calibration/settings", {}),
@@ -532,7 +553,12 @@ _SOURCE_READERS = [
     (
         "POST",
         "/calibration/global/save",
-        {"method": "planar", "datum_camera": 1, "datum_pixel": [1.0, 2.0]},
+        {
+            "method": "planar",
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+            "datum_physical": [0.0, 0.0],
+        },
     ),
     ("POST", "/calibration/stepped/detect_sequence", {**_SEQUENCE}),
     ("GET", "/calibration/stepped/restore_sequence", {"method": "planar", "camera": 1}),
@@ -559,3 +585,198 @@ def test_a_request_naming_no_source_is_refused_by_name(backend, verb, path, rest
     answer = r.get_json()
     assert r.status_code in (200, 400), answer
     assert _SOURCE_REQUIRED in answer["error"], answer
+
+
+_OUT_OF_RANGE = CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=5, count=1)
+
+
+@pytest.mark.parametrize(
+    "verb, path, rest", _SOURCE_READERS, ids=[f"{v} {p}" for v, p, _ in _SOURCE_READERS]
+)
+def test_a_source_index_past_the_source_list_is_refused_naming_the_source(
+    backend, verb, path, rest
+):
+    """A source index the config lists no source at is refused in the config's own words,
+    never answered as no model saved or as a model that cannot be used."""
+    request = {**rest, "source_path_idx": 5}
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request)
+    else:
+        r = backend.post("/backend" + path, json=request)
+    answer = r.get_json()
+    assert r.status_code in (200, 400, 404), answer
+    assert _OUT_OF_RANGE in answer["error"], answer
+
+
+# A request field refusal on a route that answered it 200 ("nothing saved", "not saved"):
+# each with the request and the sentence it is refused with.
+_FIELD_REFUSALS = [
+    (
+        "POST",
+        "/calibration/stepped/inputs/save",
+        {"method": "planar", "camera": 1, "clicks": {}},
+        lambda: _SOURCE_REQUIRED,
+    ),
+    (
+        "POST",
+        "/calibration/stepped/inputs/save",
+        {"method": "planar", "camera": 1, "clicks": {}, "source_path_idx": 5},
+        lambda: _OUT_OF_RANGE,
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT, "stereo": "maybe"},
+        lambda: V.STEREO_FLAG_MALFORMED.format(flag="maybe"),
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT_STEREO, "camera_pair": "1,2,3"},
+        lambda: V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"]),
+    ),
+    (
+        "POST",
+        "/calibration/restore_detections",
+        {**_DETECT, "frame_total": "abc"},
+        lambda: _WHOLE_FROM_1.format(field="frame_total", value="abc"),
+    ),
+    (
+        "GET",
+        "/calibration/model",
+        {"method": "stereo", "source_path_idx": 0, "camera_pair": "1,2,3"},
+        lambda: V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"]),
+    ),
+    (
+        "POST",
+        "/calibration/global/save",
+        {
+            "method": "planar",
+            "source_path_idx": "abc",
+            "datum_camera": 1,
+            "datum_pixel": [1.0, 2.0],
+            "datum_physical": [0.0, 0.0],
+        },
+        lambda: V.WHOLE_NUMBER_REFUSED.format(
+            field="source_path_idx", minimum=0, value="abc"
+        ),
+    ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": "planar", "origin_mm": None},
+        lambda: _SOURCE_REQUIRED,
+    ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": "planar", "source_path_idx": 5, "origin_mm": None},
+        lambda: _OUT_OF_RANGE,
+    ),
+    (
+        "POST",
+        "/calibration/joint/inputs/save",
+        {"method": 3, "source_path_idx": 0, "origin_mm": None},
+        lambda: V.TEXT_REFUSED.format(field="method", value=3),
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "verb, path, request_body, error",
+    _FIELD_REFUSALS,
+    ids=[f"{v} {p} {i}" for i, (v, p, _, _) in enumerate(_FIELD_REFUSALS)],
+)
+def test_a_request_field_refusal_answers_400_on_every_route(
+    backend, verb, path, request_body, error
+):
+    """A request field the backend cannot read is the caller's error, answered 400 by
+    name on every route: never a 200 "nothing saved" or "not saved" beside it."""
+    if verb == "GET":
+        r = backend.get("/backend" + path, query_string=request_body)
+    else:
+        r = backend.post("/backend" + path, json=request_body)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error(), answer
+
+
+@pytest.mark.parametrize(
+    "value, error",
+    [
+        (_ABSENT, _WHOLE_REQUIRED),
+        ("", _WHOLE_REQUIRED),
+        ("abc", _WHOLE_FROM_1),
+        ("1.5", _WHOLE_FROM_1),
+        ("0", _WHOLE_FROM_1),
+        ("-2", _WHOLE_FROM_1),
+    ],
+    ids=["absent", "blank", "text", "fraction", "zero", "negative"],
+)
+def test_a_frame_request_naming_no_frame_is_refused_by_name(
+    backend, monkeypatch, value, error
+):
+    """The viewer fetches the frame it shows: a frame number that is missing or not a
+    whole number from 1 is refused by name, never served as frame 1 or read before
+    the first frame."""
+    monkeypatch.setattr(V, "_load_one", lambda *a, **k: pytest.fail("a frame was read"))
+    query = {"camera": 1, "source_path_idx": 0}
+    if value is not _ABSENT:
+        query["idx"] = value
+    r = backend.get("/backend/calibration/frame", query_string=query)
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == error.format(field="idx", value=value), answer
+
+
+def test_a_frame_request_serves_the_frame_it_names(backend):
+    r = backend.get(
+        "/backend/calibration/frame",
+        query_string={"camera": 1, "source_path_idx": 0, "idx": "2"},
+    )
+    answer = r.get_json()
+    assert r.status_code == 200, answer
+    assert answer["current_idx"] == 2
+
+
+_JOINT_FLAG_MALFORMED = "joint must be true/false or 1/0, got {flag!r}"
+
+
+@pytest.mark.parametrize("flag", ["yes", "2", "maybe", "TRUE"])
+@pytest.mark.parametrize("path", ["/calibration/figures", "/calibration/figure"])
+def test_a_figure_request_joint_flag_that_is_not_a_flag_is_refused_by_name(
+    backend, path, flag
+):
+    """A ``joint`` flag that is neither true nor false is refused by name, never read as
+    a mono model's figures."""
+    r = backend.get("/backend" + path, query_string={**_PLANAR_FIGURE, "joint": flag})
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == _JOINT_FLAG_MALFORMED.format(flag=flag), answer
+
+
+@pytest.mark.parametrize(
+    "flag, model_dir",
+    [
+        ("1", "joint"),
+        ("true", "joint"),
+        ("0", "mono"),
+        ("false", "mono"),
+        (None, "mono"),
+    ],
+)
+def test_a_figure_request_joint_flag_chooses_the_joint_or_the_mono_model(
+    backend, tmp_path, flag, model_dir
+):
+    query = {k: v for k, v in _PLANAR_FIGURE.items() if k != "name"}
+    if flag is not None:
+        query["joint"] = flag
+    r = backend.get("/backend/calibration/figures", query_string=query)
+    answer = r.get_json()
+    assert r.status_code == 200, answer
+    expected = (
+        V.rec.joint_model_dir_for_source(tmp_path, "dotboard")
+        if model_dir == "joint"
+        else V.rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+    )
+    assert answer["dir"] == str(expected.parent / "figures"), answer

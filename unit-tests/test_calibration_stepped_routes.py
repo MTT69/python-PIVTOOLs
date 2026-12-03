@@ -35,12 +35,14 @@ import time
 import numpy as np
 import pytest
 import stepped_scenes as S
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_calibration_stepped_mono import _needs_clicks
 
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CalibrationSourceError
+from pivtools_core.config_schema import ConfigRefused, Issue
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards, click_save
@@ -50,6 +52,7 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
+from pivtools_gui.errors import REFUSED_FILE_STATUS
 
 # A fit on the renders (1 % noise, 1 px blur) reprojects well inside this.
 FIT_RMS_PX = 0.5
@@ -184,10 +187,7 @@ def client(scene, tmp_path, monkeypatch):
         ),
     )
 
-    app = Flask(__name__)
-    app.register_blueprint(sv.calibration_stepped_bp)
-    app.config.update(TESTING=True)
-    c = app.test_client()
+    c = backend_client(sv.calibration_stepped_bp)
     c.unlabelled = unlabelled
     c.unreadable = unreadable
     c.damaged = damaged
@@ -210,13 +210,22 @@ def _wait(client, url, timeout=120.0):
     raise AssertionError(f"job at {url} did not finish within {timeout}s")
 
 
+def _cameras_named(cameras) -> dict:
+    """The request fields naming ``cameras``: the stereo method and its pair for two
+    cameras, else the planar method and its camera."""
+    if len(cameras) == 2:
+        return {"method": "stereo", "camera_pair": list(cameras)}
+    (camera,) = cameras
+    return {"method": "planar", "camera": camera}
+
+
 def _start_detect(client, cameras):
     """Start a detect job and return its final status payload (completed or failed)."""
     r = client.post(
         "/calibration/stepped/detect_sequence",
         json={
             "source_path_idx": 0,
-            "cameras": cameras,
+            **_cameras_named(cameras),
             "num_frames": len(FRAMES),
             "start_frame_idx": 1,
             "datum_frame_idx": 1,
@@ -394,7 +403,7 @@ def test_a_detector_error_fails_the_job_by_name(client, monkeypatch):
 def test_detect_refuses_board_params_in_the_request(client):
     r = client.post(
         "/calibration/stepped/detect_sequence",
-        json={"cameras": [1], "board_params": {"dot_spacing_mm": 15.0}},
+        json={"camera": 1, "board_params": {"dot_spacing_mm": 15.0}},
     )
     assert r.status_code == 400
     assert "settings.yaml" in r.get_json()["error"]
@@ -983,6 +992,80 @@ def test_clearing_a_pose_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
         frame=2,
         reason="the image could not be read: calib00002.tif: no such file",
     )
+
+
+def _source_faults():
+    """A source the config does not list, and a config.yaml the schema refuses: faults
+    the user fixes in the config, raised from an image read."""
+    return [
+        CalibrationSourceError("no calibration source 0"),
+        ConfigRefused([Issue("calibration.calibration_sources", "must be a list")]),
+    ]
+
+
+def _read_raising(client_read, frame_fault):
+    """``read_calibration_image`` raising ``frame_fault`` for camera 1's frame 2 and
+    reading every other frame as ``client_read`` does."""
+
+    def _read(frame, camera, *args, **kwargs):
+        if (int(camera), int(frame)) == (1, 2):
+            raise frame_fault
+        return client_read(frame, camera, *args, **kwargs)
+
+    return _read
+
+
+@pytest.mark.parametrize("fault", _source_faults(), ids=["source", "config"])
+def test_a_config_fault_reading_a_clicked_poses_image_is_not_an_unreadable_frame(
+    client, scene, monkeypatch, fault
+):
+    """A generate labelling a clicked pose from the source's image: a source or config
+    fault is the app's answer, never "the image could not be read", which tells the user
+    to click again."""
+    client.unlabelled.add((1, 1))
+    _sid, first = _detect(client, [1])
+    clicks = {1: {2: _clicks(scene, 1, pose=1)}}
+    saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
+    assert saved["saved"], saved
+    sv._sequence_cache.clear()
+    restored = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    ).get_json()
+    monkeypatch.setattr(
+        sv, "read_calibration_image", _read_raising(sv.read_calibration_image, fault)
+    )
+
+    failed = _generated(client, restored["sequence_id"], False, no_figures=True)
+
+    assert failed["status"] == "failed", failed
+    assert failed["error"] == f"{type(fault).__name__}: {fault}", failed
+
+
+@pytest.mark.parametrize(
+    "fault, status",
+    list(zip(_source_faults(), [400, REFUSED_FILE_STATUS], strict=True)),
+    ids=["source", "config"],
+)
+def test_a_config_fault_reading_a_cleared_poses_image_is_not_an_unreadable_frame(
+    client, scene, monkeypatch, fault, status
+):
+    """Clearing a pose detects it again from the source's image: a source or config
+    fault is answered by the app, never as the pose's image not read."""
+    client.unlabelled.add((1, 1))
+    _sid, first = _detect(client, [1])
+    clicks = {1: {2: _clicks(scene, 1, pose=1)}}
+    saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
+    assert saved["saved"], saved
+    monkeypatch.setattr(
+        sv, "read_calibration_image", _read_raising(sv.read_calibration_image, fault)
+    )
+
+    r = _inputs_save(client, saved["detection_stamp"], {1: {2: None}})
+
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == str(fault), answer
 
 
 # ---------------------------------------------------------------------------
@@ -1685,7 +1768,8 @@ def test_an_image_format_no_reader_reads_fails_the_detect_once(client):
         "/calibration/stepped/detect_sequence",
         json={
             "source_path_idx": 0,
-            "cameras": [1],
+            "method": "planar",
+            "camera": 1,
             "num_frames": len(FRAMES),
             "start_frame_idx": 1,
             "datum_frame_idx": 1,
@@ -1933,7 +2017,7 @@ def test_a_stepped_source_path_idx_that_is_not_an_index_is_refused_by_name(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    assert r.status_code in (200, 400), answer
+    assert r.status_code == 400, answer
     assert answer["error"].startswith("source_path_idx must be a whole number"), answer
 
 
@@ -1965,7 +2049,8 @@ def _source_request(route: str, source_path_idx: object) -> dict:
 def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     client, monkeypatch, tmp_path, verb, route
 ):
-    """A whole number the config has no source for is a source not configured."""
+    """A whole number the config has no source for is refused naming the source: the
+    click save leaves the config's sentence to the app (400), the others wrap it."""
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
@@ -1975,9 +2060,13 @@ def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    assert answer["error"] == (
-        "calibration source not configured (no calibration source 3)"
-    ), answer
+    if route.endswith("inputs/save"):
+        assert r.status_code == 400, answer
+        assert answer["error"] == "no calibration source 3", answer
+    else:
+        assert answer["error"] == (
+            "calibration source not configured (no calibration source 3)"
+        ), answer
 
 
 class _OneSourceConfig(_FakeConfig):
@@ -1985,7 +2074,7 @@ class _OneSourceConfig(_FakeConfig):
 
     def get_calibration_source(self, idx):
         if int(idx) != 0:
-            raise ValueError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
         return self._source
 
 

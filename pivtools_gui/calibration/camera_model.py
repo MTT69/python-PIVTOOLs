@@ -680,6 +680,15 @@ class OpenCVRefusedError(ValueError):
     """
 
 
+class PoseNotFoundError(ValueError):
+    """No solvePnP method found a pose of the board in a view (:func:`fit_pose`).
+
+    A ``ValueError`` so the generate routes answer it as a refusal; its own type so a
+    caller that poses many candidate intrinsics can drop the one whose views cannot be
+    posed without catching every ``ValueError``.
+    """
+
+
 def opencv_refusal(exc: cv2.error, solve: str) -> OpenCVRefusedError:
     """The refusal for an OpenCV solve that rejected the views it was given.
 
@@ -890,8 +899,8 @@ def fit_pose(
     Levenberg-Marquardt. ``camera`` is the camera posed, named if the solve is refused.
 
     Raises:
-        ValueError: No solvePnP method found a pose, or OpenCV rejected the points
-            (:func:`opencv_refusal`).
+        PoseNotFoundError: No solvePnP method found a pose.
+        OpenCVRefusedError: OpenCV rejected the points (:func:`opencv_refusal`).
     """
     obj = np.asarray(object_points, dtype=np.float64).reshape(-1, 1, 3)
     img = np.asarray(image_points, dtype=np.float64).reshape(-1, 1, 2)
@@ -914,7 +923,7 @@ def fit_pose(
                 obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
             )
         if not ok:
-            raise ValueError(
+            raise PoseNotFoundError(
                 f"camera {camera} pose: solvePnP found no pose of the board in the "
                 f"view ({len(obj)} points) by any method"
             )

@@ -15,18 +15,20 @@ from __future__ import annotations
 
 import pytest
 from dot_board_render import render_board
+from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import dot_board
-from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
+from pivtools_core.config_schema import ConfigRefused, Issue
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration import board_setup, click_save
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.dot_board import detector_board
+from pivtools_gui.errors import REFUSED_FILE_STATUS
 
 FMT = "cal_%03d.tif"
 PITCH_MM = 10.0
@@ -81,9 +83,9 @@ def env(tmp_path, monkeypatch, renders):
         "get_calibration_frame_count",
         lambda cam, cfg, src: FrameCount(N_VIEWS, "files"),
     )
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), rec.mono_model_dir_for_source(tmp_path, 1, "dotboard")
+    return backend_client(V.calibration_bp), rec.mono_model_dir_for_source(
+        tmp_path, 1, "dotboard"
+    )
 
 
 def _px(r, index) -> list:
@@ -673,7 +675,7 @@ def test_the_frame_route_on_a_source_index_out_of_range_names_the_source(
     client, _ = env
     monkeypatch.setattr(V, "get_config", lambda: _OneSourceConfig(tmp_path))
     r = client.get(
-        "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1}
+        "/calibration/frame", query_string={"source_path_idx": 3, "camera": 1, "idx": 1}
     )
     assert r.status_code == 404
     assert r.get_json()["error"] == (
@@ -692,7 +694,7 @@ def test_an_indexing_fault_in_the_frame_route_is_not_answered_as_a_missing_image
 
     monkeypatch.setattr(V, "_load_one", _bug)
     r = client.get(
-        "/calibration/frame", query_string={"source_path_idx": 0, "camera": 1}
+        "/calibration/frame", query_string={"source_path_idx": 0, "camera": 1, "idx": 1}
     )
     assert r.status_code == 500
 
@@ -743,6 +745,72 @@ def test_detect_datum_answers_an_image_the_disk_refuses_and_raises_an_indexing_f
 
     monkeypatch.setattr(V, "_load_one", _bug)
     assert client.post("/calibration/detect_datum", json=body).status_code == 500
+
+
+# Each route reading a calibration image: a request reaching the read, and the read it
+# answers through.
+_IMAGE_READ_ROUTES = [
+    (
+        "POST",
+        "/calibration/detect_datum",
+        {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT},
+    ),
+    ("GET", "/calibration/frame", {"source_path_idx": 0, "camera": 1, "idx": 1}),
+    (
+        "POST",
+        "/calibration/detect_views",
+        {
+            "source_path_idx": 0,
+            "camera": 1,
+            "image_format": FMT,
+            "frame_total": N_VIEWS,
+        },
+    ),
+    (
+        "POST",
+        "/calibration/clicks/save",
+        {
+            "source_path_idx": 0,
+            "image_format": FMT,
+            "camera": 1,
+            "clicks": {"1": {"1": None}},
+        },
+    ),
+]
+# A source the config does not list, and a config.yaml the schema refuses, with the
+# status the app answers each with.
+_CONFIG_FAULTS = [
+    (CalibrationSourceError("no calibration source 0"), 400),
+    (
+        ConfigRefused([Issue("calibration.calibration_sources", "must be a list")]),
+        REFUSED_FILE_STATUS,
+    ),
+]
+
+
+@pytest.mark.parametrize("fault, status", _CONFIG_FAULTS, ids=["source", "config"])
+@pytest.mark.parametrize(
+    "method, route, body", _IMAGE_READ_ROUTES, ids=[r for _, r, _ in _IMAGE_READ_ROUTES]
+)
+def test_a_config_fault_in_an_image_read_is_the_apps_answer_not_an_unread_image(
+    env, monkeypatch, method, route, body, fault, status
+):
+    """A source the config does not list or a config.yaml the schema refuses is the
+    config's to fix: answered by the app as that, never as the frame not read (a pose
+    refused, a frame skipped), which sends the user to the image or the clicks."""
+    client, _ = env
+
+    def _faulted(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise fault
+
+    monkeypatch.setattr(V, "_load_one", _faulted)
+    if method == "GET":
+        r = client.get(route, query_string=body)
+    else:
+        r = client.post(route, json=body)
+    answer = r.get_json()
+    assert r.status_code == status, answer
+    assert answer["error"] == str(fault), answer
 
 
 # ---------------------------------------------------------------------------
@@ -946,11 +1014,11 @@ _CAMERA_ROUTES = [
     ("POST", "/calibration/detect_datum", 400, {"success": False}),
     ("POST", "/calibration/snap_fiducial", 400, {}),
     ("POST", "/calibration/clicks/save", 400, {"success": False}),
-    ("POST", "/calibration/restore_detections", 200, {"exists": False}),
+    ("POST", "/calibration/restore_detections", 400, {}),
     ("GET", "/calibration/frame", 400, {}),
     ("GET", "/calibration/figures", 400, {"exists": False, "figures": []}),
     ("GET", "/calibration/figure", 400, {}),
-    ("GET", "/calibration/model", 200, {"exists": False}),
+    ("GET", "/calibration/model", 400, {}),
 ]
 
 
