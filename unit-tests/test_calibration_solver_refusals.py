@@ -12,6 +12,8 @@ Drives the real Flask handlers over the synthetic rigs of the generate suite:
 - A scale-factor request whose fields have the wrong type is refused by field name.
 - The joint intrinsic seed drops a candidate whose solve is impossible and keeps the
   other, recording why; only when no candidate survives is the solve refused, naming each.
+- An ``inputs.mat`` whose field has the wrong shape is damage, named with its file and
+  field (never a server fault), and a fresh detection replaces it.
 """
 
 from __future__ import annotations
@@ -32,6 +34,7 @@ from test_calibration_generate_strict import (
 )
 from test_calibration_joint import _IMG_SIZES, SPACING, _dataset
 
+from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import (
     ImpossibleIntrinsicsError,
@@ -308,3 +311,59 @@ def test_a_joint_seed_with_no_physical_candidate_names_each_ones_reason(monkeypa
     assert "camera 1" in msg
     assert "calibrateCamera(union" in msg and "calibrateCameraRO" in msg
     assert msg.count("impossible intrinsics") == 2, msg
+
+
+# ---------------------------------------------------------------------------
+# An inputs.mat field of the wrong shape is damage the detection replaces
+# ---------------------------------------------------------------------------
+
+# Fields of inputs.mat the reader coerces to an integer.
+INTEGER_FIELDS = ("schema_version", "det_count")
+
+
+def _rewrite_inputs_field(model_dir, field: str, value) -> None:
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat[field] = value
+    savemat(str(path), mat, oned_as="row")
+
+
+@pytest.mark.parametrize("field", INTEGER_FIELDS)
+def test_an_inputs_field_of_the_wrong_shape_is_damage_named_by_file_and_field(
+    tmp_path, field
+):
+    INP.save_inputs(tmp_path, path_type="mono", board_type="dotboard")
+    _rewrite_inputs_field(tmp_path, field, np.array([1, 2]))
+
+    with pytest.raises(INP.InputsCorrupt) as info:
+        INP.try_load_inputs(tmp_path)
+
+    msg = str(info.value)
+    assert str(INP.inputs_path(tmp_path)) in msg and repr(field) in msg, msg
+
+
+@pytest.mark.parametrize("field", INTEGER_FIELDS)
+def test_a_joint_sidecar_with_a_malformed_field_is_refused_until_a_detect_replaces_it(
+    tmp_path, monkeypatch, field
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    detected = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert detected["success"], detected
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    _rewrite_inputs_field(joint_dir, field, np.array([1, 2]))
+
+    r = client.post("/calibration/joint/resolve_grid", json=body)
+    assert r.status_code == 200
+    overlay = r.get_json()
+    assert overlay["success"] is False, overlay
+    assert repr(field) in overlay["error"], overlay
+
+    detected = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert detected["success"], detected
+    assert INP.load_inputs(joint_dir).detections
