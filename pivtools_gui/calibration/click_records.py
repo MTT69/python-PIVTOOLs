@@ -92,7 +92,6 @@ TYPED_ORIGIN_BESIDE_CLICKS = (
 # A stereo pair matches the two cameras' dots by their labels. A view labelled by its
 # clicks alone is numbered from its own clicked origin, which nothing yet ties to the
 # drawing or to the other camera's clicked origin.
-ANCHORED_BY = "anchored_by"
 STEREO_LABELLING_REFUSED = (
     "a stereo pair matches the two cameras dot for dot by their labels, and {problems}"
 )
@@ -490,18 +489,17 @@ def labelled_by_clicks(detection: DetectionResult) -> bool:
     its clicked origin; False when they are the board's own (fiducials, clicks that agree
     with them, or ChArUco corner ids).
 
-    A dot-board detection names what labelled it (``diagnostics["anchored_by"]``); one
+    A dot-board detection names what labelled it (``DetectionResult.anchored_by``); one
     that does not raises ``ValueError``.
     """
     if detection.board_type == CharucoBoardDetector.board_type:
         return False
-    anchored_by = detection.diagnostics.get(ANCHORED_BY)
-    if not isinstance(anchored_by, str):
+    if not isinstance(detection.anchored_by, str):
         raise ValueError(
-            "a dot-board view's detection does not say what labelled its dots "
-            f"(its {ANCHORED_BY!r}); detect the view again"
+            "a dot-board view's detection does not say what labelled its dots (its "
+            "anchored_by); detect the view again"
         )
-    return anchored_by == ANCHORED_BY_CLICKS
+    return detection.anchored_by == ANCHORED_BY_CLICKS
 
 
 def _places(names: Sequence[str]) -> str:

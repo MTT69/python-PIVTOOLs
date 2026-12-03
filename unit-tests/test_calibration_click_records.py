@@ -465,7 +465,7 @@ def _labelled_by(anchored_by, board_type="dotboard"):
         board_type=board_type,
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
-        diagnostics={} if anchored_by is None else {"anchored_by": anchored_by},
+        anchored_by=anchored_by,
     )
 
 
@@ -551,6 +551,20 @@ def test_stereo_accepts_views_both_cameras_label_with_the_drawings_labels(anchor
 def test_stereo_accepts_charuco_views_whose_corner_ids_are_the_boards():
     pairs = [("view 1", _labelled_by(None, "charuco"), _labelled_by(None, "charuco"))]
     assert CR.check_stereo_labelling(pairs, 1, 2) is None
+
+
+def test_what_labelled_a_view_is_its_detections_field_not_its_diagnostics():
+    """Diagnostics are debug metadata: a view naming its labeller only there is refused."""
+    in_diagnostics = DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        diagnostics={"anchored_by": FIDUCIALS},
+    )
+    pairs = [("view 1", _labelled_by(FIDUCIALS), in_diagnostics)]
+    with pytest.raises(ValueError, match="does not say what labelled its dots"):
+        CR.check_stereo_labelling(pairs, 1, 2)
 
 
 def test_a_dot_board_view_that_does_not_say_what_labelled_it_is_refused():

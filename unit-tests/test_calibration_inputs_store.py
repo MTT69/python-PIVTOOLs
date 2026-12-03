@@ -209,6 +209,7 @@ def _labelled_dot_detection() -> DetectionResult:
         lattice=np.array(["A", "B", "A"]),
         level=np.array([0, 1, 0]),
         anchored=True,
+        anchored_by="rings",
     )
 
 
@@ -232,6 +233,7 @@ def test_a_dot_detections_status_reason_and_labels_round_trip(tmp_path):
     save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
     ok, clicks = load_inputs(tmp_path).detections[1]
     assert (ok.status, ok.reason, ok.anchored) == ("ok", "", True)
+    assert (ok.anchored_by, clicks.anchored_by) == ("rings", None)
     assert ok.lattice.tolist() == ["A", "B", "A"]
     assert ok.level.tolist() == [0, 1, 0]
     assert (clicks.success, clicks.status, clicks.anchored) == (
@@ -253,6 +255,7 @@ def test_a_detector_without_labels_reads_back_without_them(tmp_path):
     good, failed = load_inputs(tmp_path).detections[1]
     assert (good.status, failed.status) == ("ok", "refused")
     assert good.lattice is None and good.level is None and good.anchored is None
+    assert good.anchored_by is None
 
 
 @pytest.mark.parametrize("field", ["status", "reason", "labels_json"])
@@ -320,8 +323,9 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
     assert str(info.value).endswith("please update PIVTOOLs")
 
 
-def test_the_inputs_schema_is_version_2():
-    assert INP.SCHEMA_VERSION == 2
+def test_the_inputs_schema_is_version_3():
+    """3: each stored detection's labels name what labelled its dots (anchored_by)."""
+    assert INP.SCHEMA_VERSION == 3
 
 
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.

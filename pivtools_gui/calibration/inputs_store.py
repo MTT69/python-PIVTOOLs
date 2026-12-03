@@ -70,9 +70,10 @@ from .record import (
     _scalar,
 )
 
-SCHEMA_VERSION = 2
-"""The ``inputs.mat`` format this build reads and writes (2: each click stored with the
-label of the dot it snapped to). A file of another version is refused on read."""
+SCHEMA_VERSION = 3
+"""The ``inputs.mat`` format this build reads and writes (3: each stored detection's
+labels name what labelled its dots, ``anchored_by``; 2: each click stored with the label
+of the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
 
 # The refusal of an inputs.mat made by an older PIVTOOLs. Its remedy is a fresh detection,
@@ -333,10 +334,14 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
                 "lattice": None if d.lattice is None else d.lattice.tolist(),
                 "level": None if d.level is None else d.level.tolist(),
                 "anchored": d.anchored,
+                "anchored_by": d.anchored_by,
             }
         ),
     }
 
+
+# The keys of a stored detection's ``labels_json``.
+_LABEL_FIELDS = ("lattice", "level", "anchored", "anchored_by")
 
 # Fields of a stored detection that every writer since views carried a status emits.
 _DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
@@ -354,11 +359,18 @@ def _stored_field(obj, name: str) -> Any:
 
 
 def _labels_from(json_str: str) -> Dict[str, Any]:
-    """Inverse of the ``labels_json`` field: lattice and level arrays (or None), anchored."""
+    """Inverse of the ``labels_json`` field: lattice and level arrays (or None),
+    anchored and anchored_by."""
     labels = _loads_field(json_str, "labels_json")
-    if not isinstance(labels, dict) or set(labels) != {"lattice", "level", "anchored"}:
+    if not isinstance(labels, dict) or set(labels) != set(_LABEL_FIELDS):
         raise ValueError(
-            "field 'labels_json' must be an object with lattice, level and anchored"
+            "field 'labels_json' must be an object with lattice, level, anchored and "
+            "anchored_by"
+        )
+    anchored_by = labels["anchored_by"]
+    if anchored_by is not None and not isinstance(anchored_by, str):
+        raise ValueError(
+            f"field 'labels_json' anchored_by must be a string or null, got {anchored_by!r}"
         )
     return {
         "lattice": (
@@ -372,6 +384,7 @@ def _labels_from(json_str: str) -> Dict[str, Any]:
             else np.asarray(labels["level"], dtype=np.int64).reshape(-1)
         ),
         "anchored": labels["anchored"],
+        "anchored_by": anchored_by,
     }
 
 

@@ -206,6 +206,8 @@ class DotBoardDetector:
             lattice=det.lattice,
             level=det.level,
             anchored=det.anchored,
+            # Set by the detector once the labels are fixed; absent, none were.
+            anchored_by=det.info.get("anchored_by"),
         )
 
     def _refused(self, reason: str) -> DetectionResult:

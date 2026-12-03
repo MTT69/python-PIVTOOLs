@@ -332,7 +332,7 @@ def test_stereo_regenerates_from_the_saved_clicks_and_detections(env):
 
 def _clicked(det):
     """``det`` as its clicks alone would have labelled it."""
-    return dataclasses.replace(det, diagnostics={CR.ANCHORED_BY: CR.ANCHORED_BY_CLICKS})
+    return dataclasses.replace(det, anchored_by=CR.ANCHORED_BY_CLICKS)
 
 
 def _label_by_clicks(monkeypatch, *views) -> None:
@@ -1267,12 +1267,12 @@ def test_a_joint_detect_on_a_current_sidecar_reports_no_ignored_clicks(
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 6
+# DETECTOR_VERSION 7
 # ---------------------------------------------------------------------------
 
 
 def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
-    assert dots.DETECTOR_VERSION == 6
+    assert dots.DETECTOR_VERSION == 7
     assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
 
 

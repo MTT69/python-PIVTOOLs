@@ -74,7 +74,7 @@ def _detection(tilt_deg: float):
         lattice=lattice,
         level=level,
         # labelled with the drawing's labels, as a view the fiducials label is
-        diagnostics={"anchored_by": "rings"},
+        anchored_by="rings",
     )
     return det, (w, h)
 
