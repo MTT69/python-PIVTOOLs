@@ -261,7 +261,7 @@ def test_a_scale_factor_request_field_of_the_wrong_type_is_refused_by_name(
         json={**SCALE_FACTOR_REQUEST, field: value},
     )
 
-    assert r.status_code == 200
+    assert r.status_code == 400
     body = r.get_json()
     assert body["success"] is False and field in body["error"], body
 

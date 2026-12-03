@@ -10,7 +10,7 @@ the routes return ``success: false``.
 from __future__ import annotations
 
 import pytest
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_calibration_self_cal import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     _FakeResult,
     _stereo_record,
@@ -46,9 +46,7 @@ def client(tmp_path, monkeypatch):
         raise AssertionError("an invalid request must not start a job")
 
     monkeypatch.setattr(V.job_manager, "create_job", _no_job)
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), record
+    return backend_client(V.calibration_bp), record
 
 
 @pytest.mark.parametrize(
@@ -57,9 +55,13 @@ def client(tmp_path, monkeypatch):
 )
 def test_run_rejects_non_positive_counts(client, field, value):
     c, _record = client
-    out = c.post("/calibration/self_cal/run", json={field: value}).get_json()
+    r = c.post("/calibration/self_cal/run", json={field: value})
+    out = r.get_json()
+    assert r.status_code == 400, out
     assert out["success"] is False
-    assert out["error"] == f"{field} must be a positive integer (got {value!r})"
+    assert out["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field=field, minimum=1, value=value
+    )
 
 
 def _block(**overrides) -> dict:

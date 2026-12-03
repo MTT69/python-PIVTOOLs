@@ -14,7 +14,7 @@ import argparse
 
 import numpy as np
 import pytest
-from flask import Flask
+from fixtures.backend_app import backend_client
 
 import pivtools_cli.calibration_cli as c2
 import pivtools_core.calibration_settings as cs
@@ -37,9 +37,7 @@ class _FakeConfig:
 @pytest.fixture
 def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), tmp_path
+    return backend_client(V.calibration_bp), tmp_path
 
 
 def _never_read_image(*args, **kwargs):

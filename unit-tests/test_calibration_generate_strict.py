@@ -704,8 +704,10 @@ def test_generate_stereo_without_camera_pair_is_an_error(env, monkeypatch):
     client, _base, _params = env
     monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
 
-    body = _gen(client, method="stereo").get_json()
+    r = _gen(_json_app_client(), method="stereo")
+    body = r.get_json()
 
+    assert r.status_code == 400, body
     assert body["success"] is False
     assert "camera_pair is required" in body["error"]
 
@@ -1203,10 +1205,9 @@ def test_joint_inputs_of_a_source_with_nothing_saved_are_null(tmp_path, monkeypa
     "body, message",
     [
         ({}, "the request names neither global_grid nor origin_mm to save"),
-        ({"origin_mm": [1.0]}, "origin_mm must be two finite numbers"),
         ({"global_grid": None}, "global_grid must be an object"),
     ],
-    ids=["nothing", "malformed-origin", "null-coords"],
+    ids=["nothing", "null-coords"],
 )
 def test_a_joint_inputs_save_naming_nothing_or_a_malformed_value_is_refused(
     tmp_path, monkeypatch, body, message
@@ -1214,6 +1215,22 @@ def test_a_joint_inputs_save_naming_nothing_or_a_malformed_value_is_refused(
     client, _body = _joint_route(tmp_path, monkeypatch)
     out = _joint_save(client, **body)
     assert out["success"] is False and message in out["error"], out
+    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
+
+
+def test_a_joint_inputs_save_with_a_malformed_origin_is_refused_by_name(
+    tmp_path, monkeypatch
+):
+    """A typed origin that is not two numbers is the request's to fix: 400 by name, and
+    nothing is written."""
+    client, _body = _joint_route(tmp_path, monkeypatch)
+    r = _json_app_client().post(
+        "/calibration/joint/inputs/save",
+        json={"method": "planar", "source_path_idx": 0, "origin_mm": [1.0]},
+    )
+    out = r.get_json()
+    assert r.status_code == 400, out
+    assert "origin_mm must be two finite numbers" in out["error"], out
     assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
 
 
@@ -1474,7 +1491,7 @@ def test_a_scale_factor_request_without_px_per_mm_is_refused_by_name(env):
         },
     )
 
-    assert r.status_code == 200
+    assert r.status_code == 400
     assert r.get_json() == {"success": False, "error": V.PX_PER_MM_REQUIRED}
 
 

@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Optional
 
 import pytest
-from flask import Flask
+from flask import Flask, request
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_gui.calibration import runio
@@ -94,7 +94,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(V, "_cfg", lambda: {"active": "scale_factor"})
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
 
-    def _units(data, full_cfg, source, board, stereo, stored):
+    def _units(requested, full_cfg, source, board, stereo, stored):
+        # The unit names are the test's own body key, read off the request.
         return [
             {
                 "stereo": False,
@@ -105,7 +106,7 @@ def env(tmp_path, monkeypatch):
                 "cameras": (1,),
                 "frame_warnings": (),
             }
-            for name in data["outs"]
+            for name in request.get_json()["outs"]
         ]
 
     monkeypatch.setattr(V, "_apply_units", _units)
