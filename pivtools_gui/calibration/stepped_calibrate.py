@@ -117,8 +117,8 @@ def fit_pinhole(
     fx == fy enforced (DaVis convention, square pixels): ``CALIB_FIX_ASPECT_RATIO`` in
     both stages, matching the planar, stereo and joint paths.
 
-    ``camera`` is named if the solve is refused: non-finite or non-positive fx, fy, cx
-    or cy, or non-finite distortion, raise ``ImpossibleIntrinsicsError``
+    ``camera`` is named if the solve is refused: non-finite or non-positive fx or fy, or
+    a non-finite cx, cy or distortion term, raise ``ImpossibleIntrinsicsError``
     (:func:`~.camera_model.require_physical_intrinsics`).
 
     Returns (rms, K, dist, rvecs, tvecs).

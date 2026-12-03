@@ -432,32 +432,8 @@ def test_a_mono_pinhole_fits_from_one_view_or_more(n_views):
     assert pinned is (n_views < cs.FEW_VIEW_LIMIT)
 
 
-def test_a_one_view_stereo_fit_with_an_impossible_principal_point_is_refused():
-    """One flat view leaves the principal point unconstrained. On this rig camera 2's
-    lands at negative x, outside the image, so the pair is refused naming camera 2 and
-    cx rather than saved with a wrong rig."""
-    det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
-    imgs = [np.zeros((H, W), np.uint8)]
-    sc = StereoCalibrator(
-        ParamsOnlyDetector(custom_dot_params(_DOT_SPACING_MM)),
-        "dotboard",
-        few_view_fix_k2=True,
-    )
-    with pytest.raises(ImpossibleIntrinsicsError, match="camera 2 .*cx=-"):
-        sc.run_stereo(
-            imgs,
-            imgs,
-            1,
-            2,
-            clicks=WF.label_clicks(det1[0], _picks(gi_full, datum_px[1])),
-            spacing_mm=_DOT_SPACING_MM,
-            det1=det1[:1],
-            det2=det2[:1],
-        )
-
-
-@pytest.mark.parametrize("n_views", [2, 3])
-def test_a_stereo_pinhole_fits_both_cameras_from_two_views_or_more(n_views):
+@pytest.mark.parametrize("n_views", [1, 2, 3])
+def test_a_stereo_pinhole_fits_both_cameras_from_one_view_or_more(n_views):
     """Camera 1 takes the same few-view fits as camera 2: the two are symmetric."""
     det1, det2, (W, H), _, gi_full, datum_px = _clipped_dotboard_pair(n_views=3)
     imgs = [np.zeros((H, W), np.uint8)] * n_views
@@ -492,7 +468,7 @@ _GOOD_K = np.array([[2000.0, 0.0, 800.0], [0.0, 2000.0, 600.0], [0.0, 0.0, 1.0]]
         ((0, 0), np.nan, "fx"),
         ((0, 0), -2000.0, "fx"),
         ((1, 1), 0.0, "fy"),
-        ((0, 2), -1.0, "cx"),
+        ((0, 2), np.nan, "cx"),
         ((1, 2), np.inf, "cy"),
     ],
 )
@@ -507,6 +483,16 @@ def test_non_finite_distortion_is_refused_by_name():
     dist = np.array([0.1, np.nan, 0.0, 0.0, 0.0])
     with pytest.raises(ImpossibleIntrinsicsError, match="camera 1 .*distortion"):
         require_physical_intrinsics(_GOOD_K, dist, camera=1)
+
+
+@pytest.mark.parametrize("where", [(0, 2), (1, 2)])
+@pytest.mark.parametrize("value", [-440.0, 0.0])
+def test_a_principal_point_outside_the_image_passes(where, value):
+    """A principal point off the image is physically possible (a Scheimpflug stereo
+    camera fitted without the tilt model, a shifted lens), so only finiteness is asked."""
+    K = _GOOD_K.copy()
+    K[where] = value
+    require_physical_intrinsics(K, np.zeros(5), camera=1)
 
 
 def test_physical_intrinsics_pass():
