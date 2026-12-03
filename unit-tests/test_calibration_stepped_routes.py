@@ -226,23 +226,35 @@ def _detect(client, cameras):
     return sid, done
 
 
-def _clicks(scene, camera, pose=0):
-    """A pose's world-frame clicks from the render's truth: origin A(0, 1), +X A(1, 1) and
-    +Y A(0, 0), one pitch UP the board (DaVis's +Y), and the origin's level."""
+def _clicks(scene, camera, pose=0, at=(0, 1), up=-1):
+    """A pose's world-frame clicks from the render's truth: origin A``at``, +X one index
+    along +i and +Y one index along j by ``up`` (-1 on the front face: one pitch UP the
+    board, DaVis's +Y), and the origin's level."""
     t = scene["views"][camera][pose].truth
     px = {
         tuple(ij): p
         for ij, p, lat in zip(t.index.tolist(), t.px, t.lattice, strict=True)
         if lat == "A"
     }
-    assert {(0, 1), (1, 1), (0, 0)} <= set(px), "the render must show A(0, 0)..A(1, 1)"
-    origin = (t.lattice == "A") & (t.index[:, 0] == 0) & (t.index[:, 1] == 1)
+    i, j = at
+    assert {(i, j), (i + 1, j), (i, j + up)} <= set(px), f"the render must show A{at}"
+    origin = (t.lattice == "A") & (t.index[:, 0] == i) & (t.index[:, 1] == j)
     return {
-        "origin": {"px": px[(0, 1)].tolist(), "level": int(t.level[origin][0])},
-        "x_axis": {"px": px[(1, 1)].tolist()},
-        "y_axis": {"px": px[(0, 0)].tolist()},
+        "origin": {"px": px[(i, j)].tolist(), "level": int(t.level[origin][0])},
+        "x_axis": {"px": px[(i + 1, j)].tolist()},
+        "y_axis": {"px": px[(i, j + up)].tolist()},
         "origin_mm": None,
     }
+
+
+def _clickable(view, up: int) -> tuple:
+    """The first A index whose +i and j + ``up`` neighbours the render also shows."""
+    seen = {
+        tuple(ij)
+        for ij, lat in zip(view.truth.index.tolist(), view.truth.lattice, strict=True)
+        if lat == "A"
+    }
+    return min(ij for ij in seen if {(ij[0] + 1, ij[1]), (ij[0], ij[1] + up)} <= seen)
 
 
 def _inputs_save(client, stamp, clicks, **where):
@@ -591,6 +603,71 @@ def test_a_typed_origin_mm_places_a_fiducial_labelled_datums_drawing_frame(clien
     frame = REC.load_mono(done["model_path"]).world_frame
     assert frame.mode == "fiducials"
     assert frame.origin_mm.tolist() == [7.0, -2.0]
+
+
+def test_a_stepped_generate_requests_origin_mm_is_stored_and_places_the_frame(
+    client, tmp_path
+):
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.inputs_store import load_inputs
+
+    sid, _ = _detect(client, [1])
+    done = _generated(client, sid, False, no_figures=True, origin_mm=[7.0, -2.0])
+    assert REC.load_mono(done["model_path"]).world_frame.origin_mm.tolist() == [
+        7.0,
+        -2.0,
+    ]
+    assert load_inputs(sv._sidecar_model_dir(tmp_path, [1])).origin_mm == [7.0, -2.0]
+
+
+def test_a_stepped_generate_requests_origin_mm_beside_datum_clicks_is_refused(
+    client, scene
+):
+    sid, detected = _detect(client, [1])
+    stamp = detected["detection_stamp"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    r = _generate(client, sid, False, origin_mm=[7.0, -2.0])
+    assert r.status_code == 400
+    assert r.get_json()["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
+
+
+@pytest.fixture(scope="module")
+def back_views():
+    """Camera 1's poses rendered on the board's back face."""
+    return S.views("back", S.BACK_TILTS, 30)
+
+
+def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
+    client, scene, back_views, monkeypatch
+):
+    """The drawing's own frame would put +Z away from a camera on the back face, so the
+    datum needs clicks; once saved, the fit is framed by them."""
+    from pivtools_gui.calibration import record as REC
+
+    monkeypatch.setitem(scene["views"], 1, back_views)
+    monkeypatch.setitem(
+        scene,
+        "where",
+        {
+            id(v.image): (cam, k)
+            for cam, vs in scene["views"].items()
+            for k, v in enumerate(vs)
+        },
+    )
+    sid, detected = _detect(client, [1])
+    assert detected["poses"]["1"][0]["status"] == OK, detected["poses"]["1"][0]
+    unclicked = _generated(client, sid, False, no_figures=True)
+    assert "back face" in str(unclicked.get("error")), unclicked
+
+    # On the back face a right-handed set runs +Y along the drawing's +j (along -j the
+    # clicks make a mirrored frame, refused).
+    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
+    saved = _inputs_save(
+        client, detected["detection_stamp"], {1: {1: clicks}}
+    ).get_json()
+    assert saved["saved"] and saved["views"]["1"]["1"]["status"] == OK, saved
+    done = _generated(client, sid, False, no_figures=True)
+    assert REC.load_mono(done["model_path"]).world_frame.mode == "clicks"
 
 
 def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
