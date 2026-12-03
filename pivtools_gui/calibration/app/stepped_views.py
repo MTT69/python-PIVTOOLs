@@ -875,9 +875,9 @@ def detect_sequence():
             counts[camera] = get_calibration_frame_count(
                 camera, get_config(), source_idx
             ).n
-        except cs.CalibrationSettingsRefused:
-            raise  # answered as the refused file: see the module docstring
-        except Exception as exc:
+        except _config_faults():
+            raise  # the config's or the settings' to fix, answered by the app
+        except (OSError, ValueError) as exc:
             return (
                 jsonify(
                     {
