@@ -40,8 +40,8 @@ config:
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-12-09T15:37:43.176703+00:00'
-stopped_at: '2026-12-09T15:37:43.306742+00:00'
+started_at: '2026-12-09T16:42:23.093244+00:00'
+stopped_at: '2026-12-09T16:42:23.221533+00:00'
 trigger: daq
 simulated: true
 dark: null

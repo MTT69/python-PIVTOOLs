@@ -40,8 +40,8 @@ config:
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-12-09T15:37:41.555555+00:00'
-stopped_at: '2026-12-09T15:37:42.728714+00:00'
+started_at: '2026-12-09T16:42:21.453260+00:00'
+stopped_at: '2026-12-09T16:42:22.630751+00:00'
 trigger: daq
 simulated: true
 dark: null

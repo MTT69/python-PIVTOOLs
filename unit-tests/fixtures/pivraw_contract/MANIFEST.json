@@ -1,5 +1,5 @@
 {
- "writer_commit": "86fdcef",
+ "writer_commit": "aa999c3",
  "format_version": 2,
  "idx_record": "<qQq",
  "idx_fields": [
@@ -90,7 +90,7 @@
   "df_crop_dark/dark/Camera1.pivraw": 16384,
   "df_crop_dark/dark/Camera1.pivraw.idx": 48,
   "df_crop_dark/dark/Camera1.pivraw.json": 728,
-  "df_crop_dark/dark/run.yaml": 802,
+  "df_crop_dark/dark/run.yaml": 854,
   "df_crop_dark/run.yaml": 871,
   "df_lost_first_frame/Camera1.pivraw": 16384,
   "df_lost_first_frame/Camera1.pivraw.idx": 96,
@@ -119,5 +119,5 @@
   "tr_lost_frame/Camera1.pivraw.json": 739,
   "tr_lost_frame/run.yaml": 788
  },
- "total_bytes": 421557
+ "total_bytes": 421609
 }
