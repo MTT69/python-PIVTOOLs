@@ -20,7 +20,12 @@ Locks in:
   * Pairs honour ``frame_b_idx`` and ``out=``; a double-frame run refuses any
     pair but its recorded ``(2k-1, 2k)``.
   * read_pair / _read_batch through a Config, count validation and source
-    diagnosis know the type. Calibration refuses it
+    diagnosis know the type.
+  * ROI reduction: a run that saved only a rectangle of each frame reads as
+    it is. Its frames equal the simulator's full frame cut at the region by
+    numpy here (never the recorder's crop code), turned by each view
+    rotation; the shape from the sidecar and the config is the saved one; the
+    in-run dark, cut to the same rectangle, is subtracted. Calibration refuses it
     (``test_calibration_frame_match.py``, T9).
 
 The cases with drops, offsets or a lost first frame are read frame by frame
@@ -73,6 +78,7 @@ from pivtools_core.image_handling.readers.pivraw_reader import (  # noqa: E402
     clear_header_cache,
     get_pivraw_frame_count,
     get_pivraw_image_shape,
+    pivraw_dark_note,
     read_pivraw_header,
     read_pivraw_pair,
     read_pivraw_single,
@@ -671,6 +677,168 @@ def test_count_validation_names_extension_mismatch(tmp_path):
     assert result["error"] == (
         f"Image type is PIVRAW but the pattern names a .png file: {tmp_path / 'Camera1.png'}"
     )
+
+
+# ---------------------------------------------------------------------------
+# ROI reduction: a cropped run reads as it is (acquisition ticket T6)
+# ---------------------------------------------------------------------------
+
+# The cases recorded with ROI reduction: the recorder saved only a rectangle
+# of each frame and cut the in-run dark to it. expected.json ``roi_reduction``
+# states each camera's full frame and region; the truth is the simulator's
+# full frame decoded by the acquisition package without its crop code
+# (``__full_frame``, with the dark ``__full_frame_dark_subtracted``), and is
+# sliced here.
+CROP_CASES = sorted(case for case, spec in CASES.items() if "roi_reduction" in spec)
+_CROP_CAMERAS = [
+    (case, int(cam)) for case in CROP_CASES for cam in CASES[case]["roi_reduction"]
+]
+_CROP_PRESET = {"double_frame": "skip_frames", "time_resolved": "time_resolved"}
+# np.rot90 ``k`` of each view rotation in the app's meaning (cw90 = 90 degrees
+# right), proven on a hand-written frame in test_pivraw_dark_rotation.py.
+_ROT90_K = {"none": 0, "cw90": -1, "ccw90": 1, "180": 2}
+
+
+def _crop_truth(case: str, camera: int) -> np.ndarray:
+    """uint16 ``(n_frames, y1 - y0, x1 - x0)``: the full-frame truth cut at the region."""
+    region = CASES[case]["roi_reduction"][str(camera)]["region"]
+    key = "full_frame_dark_subtracted" if "dark" in CASES[case] else "full_frame"
+    with np.load(CONTRACT_DIR / "expected_arrays.npz") as arrays:
+        full = arrays[f"{case}__Camera{camera}__{key}"]
+    rows, cols = CASES[case]["roi_reduction"][str(camera)]["decoded_frame_shape"]
+    assert full.shape[1:] == (rows, cols)
+    return full[:, region["y0"] : region["y1"], region["x0"] : region["x1"]]
+
+
+def _set_view_rotation(run: Path, rotation: str) -> None:
+    """Every slot of run.yaml turned to ``rotation``; the rest of each slot entry
+    (serial, save_region) is kept as the recorder wrote it."""
+    path = run / "run.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    for slot in data["config"]["cameras"]["slots"]:
+        slot["view_rotation"] = rotation
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+
+
+def test_the_contract_has_the_cropped_cases():
+    """A Mono12p double-frame run with an in-run dark and a BayerRG8 run, each
+    saving a non-square rectangle whose four margins differ."""
+    assert CROP_CASES == ["df_crop_dark", "tr_bayer_crop"]
+    assert "dark" in CASES["df_crop_dark"] and "dark" not in CASES["tr_bayer_crop"]
+    for case, camera in _CROP_CAMERAS:
+        r = CASES[case]["roi_reduction"][str(camera)]["region"]
+        rows, cols = CASES[case]["roi_reduction"][str(camera)]["decoded_frame_shape"]
+        margins = (r["x0"], cols - r["x1"], r["y0"], rows - r["y1"])
+        assert len(set(margins)) == 4 and min(margins) > 0
+        assert r["x1"] - r["x0"] != r["y1"] - r["y0"]
+
+
+@pytest.mark.parametrize("case, camera", _CROP_CAMERAS)
+def test_cropped_run_states_the_saved_size_in_its_sidecar(case, camera):
+    """The header holds the saved rectangle, not the sensor: BayerRG8 on the
+    wire is twice the superpixel region."""
+    facts = CASES[case]["roi_reduction"][str(camera)]
+    r = facts["region"]
+    header = read_pivraw_header(CONTRACT_DIR / case / f"Camera{camera}.pivraw")
+    per = 2 if header.pixel_format == "BayerRG8" else 1
+    assert (header.width, header.height) == (
+        (r["x1"] - r["x0"]) * per,
+        (r["y1"] - r["y0"]) * per,
+    )
+    assert (header.width, header.height) != (
+        facts["wire_frame"]["width"],
+        facts["wire_frame"]["height"],
+    )
+    assert header.image_shape == (r["y1"] - r["y0"], r["x1"] - r["x0"])
+
+
+@pytest.mark.parametrize("rotation", list(_ROT90_K))
+@pytest.mark.parametrize("case, camera", _CROP_CAMERAS)
+def test_cropped_run_reads_the_slice_of_the_full_frame(
+    tmp_path, monkeypatch, case, camera, rotation
+):
+    """Each frame equals the full-frame truth cut at the region, then turned by
+    the run's view rotation; the shape from the sidecar alone (the PIV
+    config's image shape included) is that saved, turned shape.
+
+    "none" reads the committed run.yaml untouched, so the region and the
+    roi_reduction switch in its config are proven tolerated as written.
+    """
+    run = copy_case(tmp_path, case)
+    if rotation != "none":
+        _set_view_rotation(run, rotation)
+    raw = run / f"Camera{camera}.pivraw"
+    expected = np.rot90(_crop_truth(case, camera), _ROT90_K[rotation], axes=(1, 2))
+    n_frames = CASES[case]["cameras"][str(camera)]["n_frames"]
+    assert expected.shape[0] == n_frames == 2
+
+    cfg = Config(
+        path=str(
+            write_piv_config(
+                tmp_path,
+                run,
+                len(CASES[case]["cameras"]),
+                n_frames,
+                _CROP_PRESET[CASES[case]["mode"]],
+            )
+        )
+    )
+
+    def _no_decode(*_a, **_k):
+        raise AssertionError("shape detection decoded pixels")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pivraw_reader, "_sensor_pixels", _no_decode)
+        patch.setattr(pivraw_reader, "_decode_into", _no_decode)
+        assert get_pivraw_image_shape(raw) == expected.shape[1:]
+        assert cfg.image_shape_for(camera) == expected.shape[1:]
+
+    for k in range(n_frames):
+        got = read_pivraw_single(raw, k + 1)
+        assert got.dtype == np.float32
+        np.testing.assert_array_equal(got, expected[k].astype(np.float32))
+    np.testing.assert_array_equal(
+        read_pivraw_pair(raw, 1), expected[:2].astype(np.float32)
+    )
+    np.testing.assert_array_equal(
+        read_pair(1, run, camera, cfg), expected[:2].astype(np.float32)
+    )
+
+
+def test_cropped_run_subtracts_its_cut_in_run_dark(tmp_path):
+    """The in-run dark has the run's saved size and is subtracted: frames equal
+    the cut of the full frame minus the full dark, differ from the cut of the
+    raw full frame, and validation passes with no "no dark" warning."""
+    case = "df_crop_dark"
+    run = copy_case(tmp_path, case)
+    raw = run / "Camera1.pivraw"
+    dark = read_pivraw_header(run / "dark" / "Camera1.pivraw")
+    header = read_pivraw_header(raw)
+    assert (dark.width, dark.height, dark.bytes_per_frame) == (
+        header.width,
+        header.height,
+        header.bytes_per_frame,
+    )
+    assert pivraw_dark_note(raw) is None
+    region = CASES[case]["roi_reduction"]["1"]["region"]
+    with np.load(CONTRACT_DIR / "expected_arrays.npz") as arrays:
+        raw_cut = arrays[f"{case}__Camera1__full_frame"][
+            :, region["y0"] : region["y1"], region["x0"] : region["x1"]
+        ]
+    truth = _crop_truth(case, 1)
+    assert not np.array_equal(truth, raw_cut), "the dark changes nothing here"
+    for k in range(2):
+        np.testing.assert_array_equal(
+            read_pivraw_single(raw, k + 1), truth[k].astype(np.float32)
+        )
+
+    config_path = write_piv_config(tmp_path, run, 1, 2)
+    data = yaml.safe_load(config_path.read_text())
+    data["paths"]["base_paths"] = [str(tmp_path / "out")]
+    config_path.write_text(yaml.dump(data))
+    ok, error, warnings = validate_config(Config(path=str(config_path)))
+    assert ok, error
+    assert not any("No dark was subtracted" in w for w in warnings), warnings
 
 
 # ---------------------------------------------------------------------------

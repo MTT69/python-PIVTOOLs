@@ -82,8 +82,10 @@ def _dark_subtracted(case: str, camera: int) -> np.ndarray:
         return arrays[f"{case}__Camera{camera}__dark_subtracted"]
 
 
-def test_the_contract_has_both_dark_cases():
-    assert sorted(DARK_CASES) == ["df_2cam_dark", "tr_bayer_dark"]
+def test_the_contract_has_its_dark_cases():
+    """The two P3 cases, and the cropped run whose in-run dark the recorder cut
+    to the run's rectangle (ROI reduction, test_pivraw_reader.py)."""
+    assert sorted(DARK_CASES) == ["df_2cam_dark", "df_crop_dark", "tr_bayer_dark"]
 
 
 @pytest.mark.parametrize(

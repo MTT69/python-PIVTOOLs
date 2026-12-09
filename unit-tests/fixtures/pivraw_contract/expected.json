@@ -1,5 +1,5 @@
 {
- "writer_commit": "53f15f5",
+ "writer_commit": "86fdcef",
  "format_version": 2,
  "period_s": 0.04,
  "camera_clock_offset_ns": {
@@ -636,6 +636,144 @@
       null,
       null
      ]
+    }
+   }
+  },
+  "df_crop_dark": {
+   "mode": "double_frame",
+   "n_triggers_fired": 1,
+   "outcome": "pairs",
+   "cameras": {
+    "1": {
+     "n_frames": 2,
+     "first_frame_id": 1000,
+     "missing_indices": [],
+     "dropped_pairs": 0,
+     "pixel_format": "Mono12p",
+     "decoded_shape": [
+      64,
+      66
+     ],
+     "idx_frame_ids": [
+      1000,
+      1001
+     ],
+     "true_trigger": [
+      1,
+      1
+     ],
+     "true_ab": [
+      "A",
+      "B"
+     ]
+    }
+   },
+   "pairs": [
+    {
+     "pair": 1,
+     "run_triggers": [
+      0,
+      0
+     ],
+     "file_frames": {
+      "1": [
+       1,
+       2
+      ]
+     }
+    }
+   ],
+   "dark": {
+    "run_yaml": {
+     "id": "dark_20261117_120000",
+     "path": "dark"
+    },
+    "dark_frame_of_file_frame": {
+     "1": [
+      "A",
+      "B"
+     ]
+    }
+   },
+   "roi_reduction": {
+    "1": {
+     "wire_frame": {
+      "width": 72,
+      "height": 68
+     },
+     "decoded_frame_shape": [
+      68,
+      72
+     ],
+     "region": {
+      "x0": 2,
+      "y0": 1,
+      "x1": 68,
+      "y1": 65
+     }
+    }
+   }
+  },
+  "tr_bayer_crop": {
+   "mode": "time_resolved",
+   "n_triggers_fired": 2,
+   "outcome": "pairs",
+   "cameras": {
+    "1": {
+     "n_frames": 2,
+     "first_frame_id": 1000,
+     "missing_indices": [],
+     "dropped_pairs": 0,
+     "pixel_format": "BayerRG8",
+     "decoded_shape": [
+      64,
+      65
+     ],
+     "idx_frame_ids": [
+      1000,
+      1001
+     ],
+     "true_trigger": [
+      1,
+      2
+     ],
+     "true_ab": [
+      null,
+      null
+     ]
+    }
+   },
+   "pairs": [
+    {
+     "pair": 1,
+     "run_triggers": [
+      0,
+      1
+     ],
+     "file_frames": {
+      "1": [
+       1,
+       2
+      ]
+     }
+    }
+   ],
+   "roi_reduction": {
+    "1": {
+     "wire_frame": {
+      "width": 146,
+      "height": 134
+     },
+     "decoded_frame_shape": [
+      67,
+      73
+     ],
+     "region": {
+      "x0": 3,
+      "y0": 1,
+      "x1": 68,
+      "y1": 65
+     }
     }
    }
   },

@@ -8,9 +8,11 @@ config:
     - slot: 1
       serial: SIM1
       view_rotation: none
+      save_region: null
     - slot: 2
       serial: SIM2
       view_rotation: none
+      save_region: null
   timing:
     light: led
     trigger: software
@@ -30,6 +32,7 @@ config:
     run_name: dark_20261117_120000
     n: 1
     mode: stream
+    roi_reduction: false
   mics:
     chosen: []
     labels: []
@@ -37,8 +40,8 @@ config:
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-12-01T14:26:21.780959+00:00'
-stopped_at: '2026-12-01T14:26:21.788707+00:00'
+started_at: '2026-12-09T15:37:42.735227+00:00'
+stopped_at: '2026-12-09T15:37:42.741194+00:00'
 trigger: software
 simulated: true
 dark: null
