@@ -664,26 +664,34 @@ class VectorStatisticsProcessor:
             if progress_callback:
                 progress_callback(tail_start)
 
-            # Phase 3: Save figures (if requested)
-            if save_figures:
-                self._save_figures(
-                    valid_runs,
-                    mean_results,
-                    coords_x_list,
-                    coords_y_list,
-                    active_stats,
-                    corr_quality_results=corr_quality_results,
-                )
-
-            if progress_callback:
-                progress_callback(95)
-
-            # Phase 4: Save results to mat file
+            # Phase 3: Save results to mat file. Written before the figures, so a
+            # figure the plot refuses (a field with nothing to draw) fails the run
+            # by name with every statistic already on disk.
             output_file = self._save_results(
                 valid_runs, mean_results, coords_x_list, coords_y_list
             )
             if corr_quality_results:
                 self._save_corr_quality_timeseries(corr_quality_results)
+
+            if progress_callback:
+                progress_callback(95)
+
+            # Phase 4: Save figures (if requested)
+            if save_figures:
+                try:
+                    self._save_figures(
+                        valid_runs,
+                        mean_results,
+                        coords_x_list,
+                        coords_y_list,
+                        active_stats,
+                        corr_quality_results=corr_quality_results,
+                    )
+                except ValueError as err:  # the plot's refusal, e.g. nothing to draw
+                    raise ValueError(
+                        f"the statistics were saved to {output_file}, but a figure "
+                        f"was refused: {err}"
+                    ) from err
 
             if progress_callback:
                 progress_callback(100)
