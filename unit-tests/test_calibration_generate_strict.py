@@ -39,6 +39,7 @@ import time
 
 import numpy as np
 import pytest
+from fixtures import joint_views as J
 from fixtures.calibration_boards import charuco_board, dot_board
 from fixtures.frames import corner_clicks
 from flask import Flask
@@ -1040,6 +1041,52 @@ def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_rea
     msg = str(info.value)
     assert "no usable view of the calibration target" in msg
     assert "camera 1: view 1 refused: no lattice of marks was found" in msg
+
+
+def _detect_by_camera(monkeypatch, outcome_by_camera):
+    """Detection stubbed per camera: every view of camera ``c`` gets ``outcome_by_camera[c]``."""
+    monkeypatch.setattr(
+        V,
+        "_detect_parallel",
+        lambda board, p, imgs, spacing_mm=None, on_done=None: [
+            outcome_by_camera[int(img[0, 1])] for img in imgs
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome_by_camera",
+    [
+        # A custom board has no fiducials, so every image of every camera is labelled by clicks.
+        {1: J.needs_clicks(), 2: J.needs_clicks()},
+        # A camera whose board shows no fiducials is labelled through ties to another camera.
+        {1: _detection(TILTS[0])[0], 2: J.needs_clicks()},
+    ],
+    ids=["custom_board", "camera_labelled_only_through_ties"],
+)
+def test_joint_detect_keeps_a_camera_whose_images_need_clicks(
+    tmp_path, monkeypatch, outcome_by_camera
+):
+    board, params, _, *rest = _joint_env(tmp_path, monkeypatch)
+    _detect_by_camera(monkeypatch, outcome_by_camera)
+
+    dets, _, _ = V._joint_detect(board, params, [1, 2], *rest)
+
+    assert [d.status for d in dets[2]] == [dots.NEEDS_CLICKS] * 2
+
+
+def test_joint_detect_refuses_only_the_camera_that_detected_nothing(
+    tmp_path, monkeypatch
+):
+    board, params, _, *rest = _joint_env(tmp_path, monkeypatch)
+    _detect_by_camera(monkeypatch, {1: J.needs_clicks(), 2: J.refused()})
+
+    with pytest.raises(ValueError) as info:
+        V._joint_detect(board, params, [1, 2], *rest)
+
+    msg = str(info.value)
+    assert "no usable view of the calibration target — camera 2: view 1 refused" in msg
+    assert "camera 1" not in msg
 
 
 def _wait_joint(client, job_id: str) -> dict:

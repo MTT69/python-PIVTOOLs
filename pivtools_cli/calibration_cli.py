@@ -102,6 +102,7 @@ from pivtools_gui.calibration.inputs_store import (
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
     clicked_detector,
+    detected_nothing,
     run_joint_from_inputs,
     view_outcome_text,
 )
@@ -984,8 +985,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
         print(f"[calibration] joint cam{cam}: {nok}/{len(dets)} views detected")
 
     # Individual failed views are tolerated — they are dropped (never anchored on dotboard, skipped
-    # on ChArUco) and the solve uses the views that detected. Only a camera with NO successful view
-    # is fatal (almost always a wrong path/format); report the dropped frames so they are not silent.
+    # on ChArUco) and the solve uses the views that detected. Only a camera with no image the board
+    # labels or clicks can label is fatal (almost always a wrong path/format); report the dropped
+    # frames so they are not silent.
     failed = [
         f"camera {cam} view {v + 1} {d.status}: {d.reason}"
         for cam in cameras
@@ -997,7 +999,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
             f"[calibration] joint: dropping {len(failed)} view(s) that are not usable: "
             + "; ".join(failed)
         )
-    blank = [cam for cam in cameras if not any(d.success for d in detections[cam])]
+    blank = [cam for cam in cameras if detected_nothing(detections[cam])]
     if blank:
         raise SystemExit(
             "detect-joint: no usable view of the calibration target — "
