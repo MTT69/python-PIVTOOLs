@@ -115,7 +115,9 @@ _DRAWING = {
     "ylim_max": "2",
     "title": "a title",
 }
-_WALL_UNITS = {"u_tau": "0.2", "nu": "1.5e-5"}
+# The wall-units view's scales, which the GUI sends on calibrated data only: on
+# uncalibrated data they are refused (pixel displacements have no wall scaling).
+_WALL_UNITS = {"u_tau": "0.2", "nu": "1.5e-5", "is_uncalibrated": "0"}
 GUI_REQUESTS: Dict[str, Dict[str, str]] = {
     "/plot_vector": {
         **_LOCATION,
@@ -164,6 +166,8 @@ def _unread_refusal(res) -> Optional[str]:
 
 @pytest.mark.parametrize("route", sorted(GUI_REQUESTS))
 def test_every_field_the_gui_sends_is_one_the_route_reads(rig, route):
+    """And the request as a whole is not refused: with no result written, each route
+    answers that the data is missing, never that the request is wrong."""
     client, base = rig
     query = {**GUI_REQUESTS[route]}
     if route != "/get_uncalibrated_image":
@@ -172,6 +176,7 @@ def test_every_field_the_gui_sends_is_one_the_route_reads(rig, route):
     res = client.get(route, query_string=query)
 
     assert _unread_refusal(res) is None, res.get_data(as_text=True)
+    assert res.status_code != 400, res.get_data(as_text=True)
 
 
 # (route, a field it does not read, a value): the misspelled base path index the Run PIV
@@ -194,6 +199,11 @@ UNREAD_FIELDS = [(route, "basepath_idx", "1") for route in sorted(GUI_REQUESTS)]
     ("/check_available_data", "type_name", "ensemble"),
     ("/get_vector_at_position", "cmap", "viridis"),
     ("/get_vector_at_position", "u_tau", "0.2"),
+    # The marginless image had no caller and is gone with its field.
+    ("/plot_vector", "raw", "1"),
+    ("/plot_stats", "raw", "1"),
+    ("/plot_ensemble", "raw", "1"),
+    ("/get_uncalibrated_image", "raw", "1"),
 ]
 
 
