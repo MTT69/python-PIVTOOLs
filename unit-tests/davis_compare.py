@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Tuple
 
+import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
@@ -259,3 +260,69 @@ def davis_clicks(world: np.ndarray, pitch: float) -> dict:
         "y_axis": {"px": world[at[(o[0], o[1] + 1)], :2].tolist()},
         "origin_mm": world[at[o], 2:4].tolist(),
     }
+
+
+@dataclass(frozen=True)
+class DavisPinholePose:
+    """One camera's pose at one view of a DaVis pinhole calibration: world -> camera,
+    ``x_cam = R @ x + T``, the world being that view's board frame (mm)."""
+
+    R: np.ndarray
+    T: np.ndarray
+    focal_px: float
+
+    @property
+    def centre(self) -> np.ndarray:
+        """The camera centre in the view's board frame (mm)."""
+        return -self.R.T @ self.T
+
+
+def _axis_rotation(axis: int, angle: float) -> np.ndarray:
+    """The right-handed rotation by ``angle`` (rad) about coordinate axis ``axis``."""
+    rvec = np.zeros(3)
+    rvec[axis] = angle
+    return cv2.Rodrigues(rvec)[0]
+
+
+def davis_pinhole_poses(
+    calibration_xml: Path,
+) -> Dict[int, Dict[int, DavisPinholePose]]:
+    """``{view (1-based): {camera: pose}}`` of a DaVis ``PinholeOpenCV`` ``Calibration.xml``.
+
+    Each ``<CoordinateSystem>`` of ``<CoordinateSystemsForEachView>`` is one view, in order,
+    holding one ``<CoordinateMapper>`` per camera. ``RotationAngles`` (Rx, Ry, Rz, rad) compose
+    as ``R = Rz @ Ry @ Rx`` and ``TranslationMm`` is ``T`` in ``x_cam = R @ x + T``: read this
+    way, a bundled rig's camera-to-camera pose is the same in every view (to 1e-9 mm on
+    Bailey's six-view calibration), which no other order or sign gives.
+    ``FocalLengthPixel`` is in mm despite its name; over ``SensorPixelSizeMm`` it is pixels.
+    """
+    root = ET.parse(calibration_xml).getroot()
+    out: Dict[int, Dict[int, DavisPinholePose]] = {}
+    systems = root.find("CoordinateSystemsForEachView").findall("CoordinateSystem")
+    for view, system in enumerate(systems, start=1):
+        for mapper in system.findall("CoordinateMapper"):
+            p = mapper.find("PinholeParameters")
+            internal = p.find("InternalCameraParameters")
+            external = p.find("ExternalCameraParameters")
+            ang = [
+                float(external.find("RotationAngles").get(k))
+                for k in ("Rx", "Ry", "Rz")
+            ]
+            R = (
+                _axis_rotation(2, ang[2])
+                @ _axis_rotation(1, ang[1])
+                @ _axis_rotation(0, ang[0])
+            )
+            T = np.array(
+                [
+                    float(external.find("TranslationMm").get(k))
+                    for k in ("Tx", "Ty", "Tz")
+                ]
+            )
+            focal = float(internal.find("FocalLengthPixel").get("x")) / float(
+                internal.find("SensorPixelSizeMm").get("Value")
+            )
+            out.setdefault(view, {})[int(mapper.get("CameraIdentifier"))] = (
+                DavisPinholePose(R, T, focal)
+            )
+    return out
