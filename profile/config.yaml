@@ -1,8 +1,8 @@
 paths:
   base_paths:
-  - C:\Users\mtt1e23\OneDrive - University of Southampton\Documents\#current_processing\4000_images_channel\planar_timing_instantaneous
+  - C:/data/piv_project/4000_images_channel/planar_timing_instantaneous
   source_paths:
-  - C:\Users\mtt1e23\OneDrive - University of Southampton\Documents\#current_processing\4000_images_channel\planar_images
+  - C:/data/piv_project/4000_images_channel/planar_images
   active_paths:
   - 0
   camera_numbers:

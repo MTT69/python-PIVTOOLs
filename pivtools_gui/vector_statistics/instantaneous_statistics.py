@@ -58,10 +58,10 @@ from pivtools_gui.vector_statistics.correlation_quality import (
 # ===================== CONFIGURATION =====================
 
 # SOURCE_DIR: Root directory containing calibrated vector data
-SOURCE_DIR = "/Users/morgan/Library/CloudStorage/OneDrive-UniversityofSouthampton/Documents/#current_processing"
+SOURCE_DIR = "/path/to/data"
 
 # BASE_DIR: Output directory for statistics
-BASE_DIR = "/Users/morgan/Library/CloudStorage/OneDrive-UniversityofSouthampton/Documents/#current_processing"
+BASE_DIR = "/path/to/data"
 
 # Processing parameters
 CAMERA_NUMS = [1]
