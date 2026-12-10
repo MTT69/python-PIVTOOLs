@@ -23,14 +23,20 @@ import copy
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple, TypedDict
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypedDict
 
 import numpy as np
 from loguru import logger
 from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
-from pivtools_core.coordinate_utils import extract_coordinates
+from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
+    GridPermutation,
+    extract_coordinates,
+    grid_permutation_record,
+    read_grid_permutation,
+)
 from pivtools_core.vector_loading import is_run_valid
 
 # =============================================================================
@@ -42,6 +48,32 @@ COORDINATES_FILENAME = "coordinates.mat"
 # The frame .mat key holding the transformations applied to it since its backup.
 PENDING_KEY = "pending_transformations"
 LOADMAT_OPTIONS = {"struct_as_record": False, "squeeze_me": True}
+
+# A calibrated mono run's coordinates.mat records how its grid is ordered relative to
+# the camera's pixels (coordinate_utils.GRID_PERMUTATION_VARIABLE), so fields kept in
+# pixel order (the correlation-quality maps) are placed on the right vectors. A flip
+# or rotation reorders the grid again and is composed into that record; the copy from
+# before a frame's first transform is kept beside ``coordinates_original`` so clearing
+# the transform restores it.
+GRID_PERMUTATION_BACKUP = f"{GRID_PERMUTATION_VARIABLE}_original"
+_GRID_RECORD_KEYS = (GRID_PERMUTATION_VARIABLE, GRID_PERMUTATION_BACKUP)
+
+# The reordering each flip and rotation applies to every grid field in
+# apply_transformation_to_piv_result. np.flipud flips the rows and np.fliplr the
+# columns. A clockwise np.rot90 transposes then flips the columns, an anticlockwise
+# one transposes then flips the rows, and a half turn flips both. The other
+# transformations move no vector between nodes.
+GRID_TRANSFORMS: Dict[str, GridPermutation] = {
+    "flip_ud": GridPermutation(transpose=False, flip_rows=True, flip_cols=False),
+    "flip_lr": GridPermutation(transpose=False, flip_rows=False, flip_cols=True),
+    "rotate_90_cw": GridPermutation(transpose=True, flip_rows=False, flip_cols=True),
+    "rotate_90_ccw": GridPermutation(transpose=True, flip_rows=True, flip_cols=False),
+    "rotate_180": GridPermutation(transpose=False, flip_rows=True, flip_cols=True),
+}
+GRID_RECORD_PASS_MISSING = (
+    "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
+    "transformed. Re-apply the calibration."
+)
 
 
 # =============================================================================
@@ -354,10 +386,92 @@ def coords_mat_to_saveable(coords_mat: dict) -> dict:
 
         if key in ("coordinates", "coordinates_original"):
             result[key] = coords_to_structured_array(value)
+        elif key in _GRID_RECORD_KEYS:
+            result[key] = _grid_record_to_saveable(coords_mat, key)
         else:
             result[key] = value
 
     return result
+
+
+def _grid_record_to_saveable(coords_mat: dict, key: str) -> np.ndarray:
+    """The record held under ``key`` (``{pass: GridPermutation}``, as
+    :func:`load_coords_for_transform` reads it) as saved, one element per pass."""
+    n_passes = coords_to_structured_array(coords_mat["coordinates"]).shape[0]
+    return grid_permutation_record(coords_mat[key], n_passes)
+
+
+def transformed_coords_to_saveable(coords_mat: dict) -> dict:
+    """The transformed coordinates and the grid layout record, ready to save.
+
+    Any backup copies are left out: this writes a tree transformed as a whole, which
+    keeps no pre-transform state.
+    """
+    result = {"coordinates": coords_to_structured_array(coords_mat["coordinates"])}
+    if GRID_PERMUTATION_VARIABLE in coords_mat:
+        result[GRID_PERMUTATION_VARIABLE] = _grid_record_to_saveable(
+            coords_mat, GRID_PERMUTATION_VARIABLE
+        )
+    return result
+
+
+def load_coords_for_transform(coords_file: Path) -> dict:
+    """coordinates.mat as :func:`load_mat_for_transform` reads it, with the grid
+    layout record and its pre-transform copy (when present) read as
+    ``{pass: GridPermutation}`` (``coordinate_utils.read_grid_permutation``)."""
+    coords_mat = load_mat_for_transform(coords_file)
+    for key in _GRID_RECORD_KEYS:
+        if key in coords_mat:
+            coords_mat[key] = read_grid_permutation(coords_file, variable=key)
+    return coords_mat
+
+
+def coordinate_runs_with_data(coords: Any) -> List[int]:
+    """0-based indices of the runs whose coordinates hold a grid (the ones a
+    transformation of the coordinates changes)."""
+    n = coords.size if isinstance(coords, np.ndarray) and coords.dtype == object else 1
+    return [i for i in range(n) if extract_coordinates(coords, i + 1)[0].size > 0]
+
+
+def transformed_grid_permutations(
+    perms: Mapping[int, GridPermutation],
+    runs: Iterable[int],
+    transformations: List[str],
+    source: Path = Path(COORDINATES_FILENAME),
+) -> Dict[int, GridPermutation]:
+    """``perms`` with ``transformations`` composed into the passes in ``runs``.
+
+    Each flip and rotation (:data:`GRID_TRANSFORMS`) follows the pass's recorded
+    reordering; the other transformations move no vector between nodes and leave it.
+
+    Raises:
+        ValueError: a pass in ``runs`` has no recorded reordering
+            (:data:`GRID_RECORD_PASS_MISSING`, naming ``source``).
+    """
+    out = dict(perms)
+    for i in runs:
+        if i not in out:
+            raise ValueError(GRID_RECORD_PASS_MISSING.format(path=source, pass_idx=i))
+        for transformation in transformations:
+            base_name, _ = parse_parametric_transform(transformation)
+            if base_name in GRID_TRANSFORMS:
+                out[i] = out[i].then(GRID_TRANSFORMS[base_name])
+    return out
+
+
+def compose_into_grid_record(
+    coords_mat: dict,
+    coords_file: Path,
+    runs: Iterable[int],
+    transformations: List[str],
+) -> None:
+    """Compose ``transformations`` into the grid layout record of ``coords_mat``
+    (read by :func:`load_coords_for_transform`) for the passes in ``runs``, the ones
+    whose coordinates were transformed. A file with no record is left without one."""
+    if GRID_PERMUTATION_VARIABLE in coords_mat:
+        coords_mat[GRID_PERMUTATION_VARIABLE] = transformed_grid_permutations(
+            coords_mat[GRID_PERMUTATION_VARIABLE], runs, transformations, coords_file
+        )
 
 
 # Valid transformation names
@@ -717,10 +831,15 @@ def backup_original_data(
         logger.debug(f"Creating backup: {result_key} -> {backup_key}")
         mat[backup_key] = copy.deepcopy(mat[result_key])
 
-    # Backup coordinates if provided and not already backed up
+    # Backup coordinates if provided and not already backed up, with the grid layout
+    # record they are ordered by (``coords_mat`` read by load_coords_for_transform).
     if coords_mat is not None and "coordinates_original" not in coords_mat:
         logger.debug("Creating backup: coordinates -> coordinates_original")
         coords_mat["coordinates_original"] = copy.deepcopy(coords_mat["coordinates"])
+        if GRID_PERMUTATION_VARIABLE in coords_mat:
+            coords_mat[GRID_PERMUTATION_BACKUP] = dict(
+                coords_mat[GRID_PERMUTATION_VARIABLE]
+            )
 
     return mat, coords_mat
 
@@ -737,10 +856,27 @@ def restore_original_data(
 
     Returns:
         Tuple of (updated_mat, updated_coords_mat) with original data restored
+
+    Raises:
+        ValueError: the coordinates carry a grid layout record but no copy of it from
+            before the transform, so the restored coordinates would keep a record
+            turned with them; nothing is changed.
     """
     # Determine which result key is present
     result_key = _get_result_key(mat)
     backup_key = f"{result_key}_original"
+
+    if (
+        coords_mat is not None
+        and "coordinates_original" in coords_mat
+        and GRID_PERMUTATION_VARIABLE in coords_mat
+        and GRID_PERMUTATION_BACKUP not in coords_mat
+    ):
+        raise ValueError(
+            f"the coordinates have a copy from before the transform but their grid "
+            f"layout record ({GRID_PERMUTATION_VARIABLE}) has none, so the transform "
+            "cannot be cleared. Re-apply the calibration."
+        )
 
     # Restore result from backup
     if backup_key in mat:
@@ -755,6 +891,10 @@ def restore_original_data(
         logger.debug("Restoring: coordinates_original -> coordinates")
         coords_mat["coordinates"] = coords_mat["coordinates_original"]
         del coords_mat["coordinates_original"]
+        if GRID_PERMUTATION_BACKUP in coords_mat:
+            coords_mat[GRID_PERMUTATION_VARIABLE] = coords_mat.pop(
+                GRID_PERMUTATION_BACKUP
+            )
 
     return mat, coords_mat
 
@@ -800,9 +940,12 @@ def process_frame_worker(
 
         # Load coordinates if they exist
         coords = None
+        coords_mat = None
         if coords_file and coords_file.exists():
-            coords_mat = load_mat_for_transform(coords_file)
+            coords_mat = load_coords_for_transform(coords_file)
             coords = coords_mat.get("coordinates")
+        # The runs whose coordinates were transformed, whose grid record follows.
+        coord_runs: List[int] = []
 
         # Apply transformations to all non-empty runs
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
@@ -820,6 +963,8 @@ def process_frame_worker(
                                 apply_transformation_to_coordinates(
                                     coords, run_idx + 1, trans
                                 )
+                        if coords is not None:
+                            coord_runs.append(run_idx)
                 except Exception as e:
                     logger.warning(
                         f"Error checking run {run_idx + 1} in frame {frame}: {e}, skipping"
@@ -830,14 +975,20 @@ def process_frame_worker(
                 apply_transformation_to_piv_result(piv_result, trans)
                 if coords is not None:
                     apply_transformation_to_coordinates(coords, 1, trans)
+            if coords is not None:
+                coord_runs.append(0)
 
         # Save back the mat file (convert structs to proper format)
         save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
 
         # Save coordinates if they were loaded
         if coords is not None:
-            coords_struct = coords_to_structured_array(coords)
-            save_mat_from_transform(coords_file, {"coordinates": coords_struct})
+            compose_into_grid_record(
+                coords_mat, coords_file, coord_runs, transformations
+            )
+            save_mat_from_transform(
+                coords_file, transformed_coords_to_saveable(coords_mat)
+            )
 
         return True
 

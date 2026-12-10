@@ -27,10 +27,12 @@ from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 from .transform_operations import (
     apply_transformation_to_coordinates,
     apply_transformation_to_piv_result,
-    coords_to_structured_array,
-    load_mat_for_transform,
+    compose_into_grid_record,
+    coordinate_runs_with_data,
+    load_coords_for_transform,
     save_mat_from_transform,
     simplify_transformations,
+    transformed_coords_to_saveable,
 )
 
 # ===================== CONFIGURATION =====================
@@ -226,9 +228,10 @@ class TransformProcessor:
             coords_file = data_dir / "coordinates.mat"
             if coords_file.exists():
                 logger.info("Transforming coordinates...")
-                coords_mat = load_mat_for_transform(coords_file)
+                coords_mat = load_coords_for_transform(coords_file)
                 coords = coords_mat.get("coordinates")
                 if coords is not None:
+                    coord_runs = coordinate_runs_with_data(coords)
                     for trans in transforms:
                         if isinstance(coords, np.ndarray) and coords.dtype == object:
                             for run_idx in range(coords.size):
@@ -237,8 +240,12 @@ class TransformProcessor:
                                 )
                         else:
                             apply_transformation_to_coordinates(coords, 1, trans)
-                    coords_struct = coords_to_structured_array(coords)
-                    save_mat_from_transform(coords_file, {"coordinates": coords_struct})
+                    compose_into_grid_record(
+                        coords_mat, coords_file, coord_runs, transforms
+                    )
+                    save_mat_from_transform(
+                        coords_file, transformed_coords_to_saveable(coords_mat)
+                    )
                     logger.info("Coordinates transformed.")
 
             # Transform vector files in parallel

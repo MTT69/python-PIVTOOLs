@@ -30,13 +30,16 @@ from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
     COORDINATES_FILENAME,
+    GRID_PERMUTATION_BACKUP,
     VALID_TRANSFORMATIONS,
     apply_transformation_to_coordinates,
     apply_transformation_to_piv_result,
     backup_original_data,
+    compose_into_grid_record,
+    coordinate_runs_with_data,
     coords_mat_to_saveable,
-    coords_to_structured_array,
     has_original_backup,
+    load_coords_for_transform,
     load_mat_for_transform,
     mat_dict_to_saveable,
     process_frame_worker,
@@ -44,6 +47,7 @@ from .transform_operations import (
     restore_original_data,
     save_mat_from_transform,
     simplify_transformations,
+    transformed_coords_to_saveable,
     validate_transformations,
 )
 
@@ -231,7 +235,7 @@ class VectorTransformProcessor:
             coords_mat = None
             coords = None
             if coords_file.exists():
-                coords_mat = load_mat_for_transform(coords_file)
+                coords_mat = load_coords_for_transform(coords_file)
                 coords = coords_mat["coordinates"]
 
             # Create backups on first transformation
@@ -240,6 +244,8 @@ class VectorTransformProcessor:
             # Simplify the transformation list (e.g., rotate_90_cw + rotate_90_ccw = [])
             mat["pending_transformations"] = simplify_transformations([*pending, trans])
 
+            # The runs whose coordinates were transformed, whose grid record follows.
+            coord_runs: List[int] = []
             # Apply transformation to all non-empty runs in piv_result
             if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
                 num_runs = piv_result.size
@@ -255,6 +261,7 @@ class VectorTransformProcessor:
                                 apply_transformation_to_coordinates(
                                     coords, run_idx + 1, trans
                                 )
+                                coord_runs.append(run_idx)
                     except Exception as e:
                         logger.warning(f"Error transforming run {run_idx + 1}: {e}")
             else:
@@ -262,6 +269,9 @@ class VectorTransformProcessor:
                 apply_transformation_to_piv_result(piv_result, trans)
                 if coords is not None:
                     apply_transformation_to_coordinates(coords, 1, trans)
+                    coord_runs.append(0)
+            if coords_mat is not None:
+                compose_into_grid_record(coords_mat, coords_file, coord_runs, [trans])
 
             # config.yaml first (the CLI reads the list from there): save()
             # refuses before writing, so a refused list writes no vector file.
@@ -330,7 +340,7 @@ class VectorTransformProcessor:
             coords_file = data_dir / COORDINATES_FILENAME
             coords_mat = None
             if coords_file.exists():
-                coords_mat = load_mat_for_transform(coords_file)
+                coords_mat = load_coords_for_transform(coords_file)
 
             # Restore from backups
             mat, coords_mat = restore_original_data(mat, coords_mat)
@@ -411,9 +421,10 @@ class VectorTransformProcessor:
 
         source_coords_file = source_data_dir / COORDINATES_FILENAME
         if source_coords_file.exists():
-            coords_mat = load_mat_for_transform(source_coords_file)
+            coords_mat = load_coords_for_transform(source_coords_file)
             if "coordinates_original" in coords_mat:
                 del coords_mat["coordinates_original"]
+                coords_mat.pop(GRID_PERMUTATION_BACKUP, None)
                 save_mat_from_transform(
                     source_coords_file, coords_mat_to_saveable(coords_mat)
                 )
@@ -579,8 +590,9 @@ class VectorTransformProcessor:
 
                 if coords_file.exists() and data_dir != source_data_dir:
                     logger.info(f"Transforming coordinates for camera {cam}")
-                    coords_mat = load_mat_for_transform(coords_file)
+                    coords_mat = load_coords_for_transform(coords_file)
                     coords = coords_mat["coordinates"]
+                    coord_runs = coordinate_runs_with_data(coords)
 
                     # Apply transformations to all runs in coordinates
                     if isinstance(coords, np.ndarray) and coords.dtype == object:
@@ -594,8 +606,12 @@ class VectorTransformProcessor:
                         for trans in transformations:
                             apply_transformation_to_coordinates(coords, 1, trans)
 
-                    coords_struct = coords_to_structured_array(coords)
-                    save_mat_from_transform(coords_file, {"coordinates": coords_struct})
+                    compose_into_grid_record(
+                        coords_mat, coords_file, coord_runs, transformations
+                    )
+                    save_mat_from_transform(
+                        coords_file, transformed_coords_to_saveable(coords_mat)
+                    )
 
                 # Process frames in parallel
                 num_workers = get_max_workers(len(vector_files))
