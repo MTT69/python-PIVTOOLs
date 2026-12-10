@@ -227,7 +227,7 @@ def _random_rgb8(seed: int = 0, side: int = 512) -> np.ndarray:
 
 def test_rgb8_luma_is_bt601_and_differs_from_pillow_by_rounding_only(tmp_path):
     """Colour PNG and JPEG moved from Pillow's convert("L") to the TIFF path's
-    cv2 RGB2GRAY (decision of 17 Nov 2026). Both apply the BT.601 weights with
+    cv2 RGB2GRAY. Both apply the BT.601 weights with
     fixed-point rounding: each is within half a count of the exact luma, so they
     differ by at most 1 count. Measured with Pillow 11.3.0 and OpenCV 4.12 on
     this image: 301 of 262144 pixels differ, all by exactly 1.

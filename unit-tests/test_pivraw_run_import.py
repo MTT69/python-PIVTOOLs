@@ -78,7 +78,7 @@ def test_double_frame_run_imports_to_a_config_that_validates(tmp_path):
 
 def test_one_camera_time_resolved_run_points_at_cam1(tmp_path):
     """The app always writes calibration/Cam1/; PIVTOOLs reads a one-camera
-    source at its root, so the source is calibration/Cam1 (Morgan, 17 Nov).
+    source at its root, so the source is calibration/Cam1.
     Time-resolved: rig.dt = frame_stride x dt_s = 1 x 0.04 s."""
     project, run = _project_run(tmp_path, "tr_bayer_clean")
     config_path = tmp_path / "config.yaml"

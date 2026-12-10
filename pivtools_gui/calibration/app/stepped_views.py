@@ -192,6 +192,28 @@ def _request_stereo(data: dict) -> bool:
     return request_stereo(data.get)
 
 
+# What a stepped request names its cameras and its source by. A ``cameras`` list or a
+# ``source_idx`` is refused by name, never dropped while the route acts on others.
+STEPPED_CAMERAS_NOT_READ = (
+    "a stepped request names its camera by camera, or its stereo pair by camera_pair"
+)
+STEPPED_SOURCE_IDX_NOT_READ = (
+    "a request names its calibration source by source_path_idx"
+)
+
+
+def _refuse_unread_stepped_fields(data: Mapping[str, Any]) -> None:
+    """Refuse the fields no stepped route reads: ``cameras`` and ``source_idx``.
+
+    Raises:
+        RequestFieldRefused: The request sends either (``views.FIELD_NOT_READ``).
+    """
+    from .views import _refuse_unread  # local: views imports this module first
+
+    _refuse_unread(data.get, "cameras", STEPPED_CAMERAS_NOT_READ)
+    _refuse_unread(data.get, "source_idx", STEPPED_SOURCE_IDX_NOT_READ)
+
+
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     """Resolve the camera list: the stereo pair when the request acts on it
     (:func:`_request_stereo`), else the mono camera.
@@ -202,10 +224,13 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
 
     Raises:
         CameraRefused: The request names no camera (pair), or one that is not a camera.
+        RequestFieldRefused: The request sends ``cameras`` or ``source_idx``
+            (:func:`_refuse_unread_stepped_fields`).
     """
     # local: views imports this module first
     from .views import _require_camera, _require_camera_pair
 
+    _refuse_unread_stepped_fields(data)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -399,7 +424,6 @@ def _n_fit_views(
             int(c),
             entry["detections"][c],
             clicks.get(c, {}),
-            entry["params"].board,
         )
         for c in entry["cameras"]
     }
@@ -410,20 +434,18 @@ def _n_fit_labelled(
     camera: int,
     detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> int:
     """How many of ``detections`` (one camera's poses, in ``seq``'s frame order) a
     generate fits, given the camera's saved click ``records``: the poses
     :func:`_fit_selection` selects, read from the sidecar alone (no image)."""
     frames = [int(f) for f in seq["frame_indices"]]
-    return sum(_fit_selection(detections, frames, records, board))
+    return sum(_fit_selection(detections, frames, records))
 
 
 def _fit_selection(
     detections: Sequence[DetectionResult],
     frames: Sequence[int],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> List[bool]:
     """Per pose (``detections[n]`` is frame ``frames[n]``), whether a generate fits it,
     from its stored detection and saved click record alone (no image).
@@ -441,7 +463,7 @@ def _fit_selection(
         if det.status == NEEDS_CLICKS:
             out.append(record is not None)
         elif det.status == OK and record is not None:
-            out.append(CR.check_labelled_record(det, record, board).status == OK)
+            out.append(CR.check_labelled_record(det, record).status == OK)
         else:
             out.append(det.status == OK)
     return out
@@ -1112,7 +1134,11 @@ def _not_saved(outcome: ClickSave) -> dict:
 
 def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
     """``{camera: {frame: checked request | None}}`` from a body's ``clicks``; ValueError
-    naming the first malformed camera, frame or field."""
+    naming the first malformed camera, frame or field (a key that is not a whole number
+    from 1 as ``views.CLICKS_CAMERA_KEY`` or ``views.CLICKS_FRAME_KEY``)."""
+    # local: views imports this module first
+    from .views import CLICKS_CAMERA_KEY, CLICKS_FRAME_KEY, _whole_number
+
     if not isinstance(raw, dict):
         raise ValueError(
             'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
@@ -1120,13 +1146,13 @@ def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
         )
     out: Dict[int, Dict[int, Optional[dict]]] = {}
     for cam_key, views in raw.items():
-        camera = int(cam_key)
+        camera = _whole_number(cam_key, CLICKS_CAMERA_KEY, 1)
         if camera not in cameras:
             raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
         if not isinstance(views, dict):
             raise ValueError(f"clicks of camera {camera} must map frames to requests")
         for frame_key, req in views.items():
-            frame = int(frame_key)
+            frame = _whole_number(frame_key, CLICKS_FRAME_KEY.format(camera=camera), 1)
             if frame not in frames:
                 raise ValueError(
                     f"clicks of camera {camera}: frame {frame} is not in the detected "
@@ -1214,7 +1240,6 @@ def stepped_inputs_save():
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
         params = board_params(_settings(data), "stepped")
-        board = params.board
         detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
@@ -1262,7 +1287,7 @@ def stepped_inputs_save():
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
             frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
             try:
-                det, record = CR.view_record(stored, _image, board, req, frame_view)
+                det, record = CR.view_record(stored, _image, params, req, frame_view)
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
@@ -1279,7 +1304,7 @@ def stepped_inputs_save():
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
         count_fit=lambda camera, dets, records: _n_fit_labelled(
-            seq, camera, dets, records, board
+            seq, camera, dets, records
         ),
     )
     written = outcome.written
@@ -1418,6 +1443,7 @@ def sequence_pose_detection():
 
     sequence_id = request.args.get("sequence_id")
     try:
+        _refuse_unread_stepped_fields(request.args)
         camera = _require_camera(request.args.get)
         frame_idx = _required_whole_number(request.args.get, "frame_idx", 1)
     except RequestFieldRefused as exc:
@@ -1456,6 +1482,7 @@ def snap_fiducial():
 
     data = request.get_json() or {}
     try:
+        _refuse_unread_stepped_fields(data)
         sequence_id = _request_text(data.get, "sequence_id")
         cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
@@ -1612,7 +1639,7 @@ def _labelled_poses(
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 
-    selected = _fit_selection(detections, frames, records, board)
+    selected = _fit_selection(detections, frames, records)
     labelled = CR.apply_clicks(detections, frames, records, _image, board)
     for frame, chosen, det in zip(frames, selected, labelled, strict=True):
         if chosen and det.status != OK:

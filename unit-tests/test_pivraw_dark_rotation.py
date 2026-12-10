@@ -3,8 +3,7 @@
 test_pivraw_dark_rotation.py
 
 The ``.pivraw`` reader applies the run's in-run dark and its view rotation, so
-a ``.pivraw`` image reaches PIVTOOLs the way a DaVis image does (ticket P3,
-Morgan's rules of 2026-11-17).
+a ``.pivraw`` image reaches PIVTOOLs the way a DaVis image does.
 
 Locks in:
   * Every frame of the contract dark cases equals the acquisition package's

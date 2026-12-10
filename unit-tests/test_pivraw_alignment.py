@@ -3,7 +3,7 @@
 Ground truth is the recorder's own record of each contract fixture
 (``pivraw_contract/expected.json``): the pairs and the 1-based file frames per
 camera, or the reason the run must be refused. A run with any drop is refused
-(``dropped``, Morgan 2026-11-17). The same
+(``dropped``). The same
 outcomes pin the acquisition app's ``export.align_run`` (A1), so the two
 aligners agree case by case. Edited copies of the fixtures cover the cases the
 recorder cannot be made to write (a software tick, a flipped camera clock).
@@ -99,7 +99,7 @@ def test_refusal_message_names_camera_and_reason(case, words):
 
 
 # ---------------------------------------------------------------------------
-# A run with any drop is refused (Morgan 2026-11-17: pairs are never dropped;
+# A run with any drop is refused (pairs are never dropped;
 # a run that lost one is recorded again)
 # ---------------------------------------------------------------------------
 

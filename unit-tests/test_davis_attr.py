@@ -78,7 +78,7 @@ def test_real_fixtures_hold_every_real_record_type_and_a_trailing_block():
 
 def test_hand_assembled_bytes_parse_to_the_expected_values():
     """§6 item 2: bytes written here, not by the encoder, including the uint16
-    type seen only through lvpyio (accepted on that evidence, 17 Nov)."""
+    type seen only through lvpyio (accepted on that evidence)."""
     records = (
         _record(1, b"CCDExposureTime", "13761 µs".encode("utf-8"))
         + _record(2, b"U16", struct.pack("<2H", 1, 65535))

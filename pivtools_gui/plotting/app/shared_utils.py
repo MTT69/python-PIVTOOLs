@@ -5,6 +5,7 @@ Contains common functions used across plotting and interactive endpoints.
 """
 
 import base64
+import math
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -25,8 +26,11 @@ from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     PEAK_STACK_INDEX_VAR,
     PEAK_STACK_VAR,
+    ResultFileError,
     find_non_empty_run,
+    load_result_mat,
 )
+from pivtools_gui.request_fields import RequestFieldRefused
 
 from ...utils import camera_number
 from ..plot_maker import make_scalar_settings
@@ -480,9 +484,156 @@ def create_and_return_plot(
     return b64_img, W, H, {"axes_bbox": axes_bbox}
 
 
+def base_path_at(cfg: Any, base_idx: int) -> str:
+    """The config's base path at 0-based ``base_idx``: the folder a request names by
+    position when it sends no ``base_path``.
+
+    Raises:
+        RequestFieldRefused: ``base_idx`` names no base path of the config (a negative
+            index included, never read from the end of the list); the message gives
+            the index and how many base paths the config lists.
+    """
+    count = len(cfg.base_paths)
+    if not 0 <= base_idx < count:
+        raise RequestFieldRefused(
+            f"base_path_idx {base_idx} is out of range: the config lists {count} "
+            "base path(s)"
+        )
+    return cfg.base_paths[base_idx]
+
+
+# Spellings of a query flag. Anything else is refused, never read as false.
+FLAG_TRUE = ("1", "true", "True", "TRUE")
+FLAG_FALSE = ("0", "false", "False", "FALSE")
+
+# Kinematic viscosity (m^2/s) of the wall-units view when the request sends u_tau but
+# no nu: air at about 15 C, the wind-tunnel case the view was written for.
+DEFAULT_KINEMATIC_VISCOSITY = 1.5e-5
+
+
+def query_whole_number(
+    req, name: str, default: Optional[int], minimum: Optional[int] = None
+) -> Optional[int]:
+    """Query field ``name`` as a whole number, or ``default`` when the request has none.
+
+    Werkzeug's ``args.get(name, type=int)`` returns the default when the value does
+    not convert, so a garbled frame would be read as frame 1; this refuses it instead.
+
+    Raises:
+        RequestFieldRefused: The value is not a whole number, or is below ``minimum``;
+            the message names the field and quotes the value.
+    """
+    raw = req.args.get(name)
+    if raw is None:
+        return default
+    floor = "" if minimum is None else f" from {minimum}"
+    refused = RequestFieldRefused(
+        f"'{name}' must be a whole number{floor} (got {raw!r})"
+    )
+    try:
+        value = int(raw)
+    except ValueError:
+        raise refused from None
+    if minimum is not None and value < minimum:
+        raise refused
+    return value
+
+
+def query_finite_number(
+    req, name: str, default: Optional[float], positive: bool = False
+) -> Optional[float]:
+    """Query field ``name`` as a finite number (above 0 when ``positive``), or
+    ``default`` when the request has none.
+
+    Raises:
+        RequestFieldRefused: The value is not a finite number, or not above 0 when it
+            must be; the message names the field and quotes the value.
+    """
+    raw = req.args.get(name)
+    if raw is None:
+        return default
+    kind = "a finite number above 0" if positive else "a finite number"
+    refused = RequestFieldRefused(f"'{name}' must be {kind} (got {raw!r})")
+    try:
+        value = float(raw)
+    except ValueError:
+        raise refused from None
+    if not math.isfinite(value) or (positive and value <= 0):
+        raise refused
+    return value
+
+
+def query_flag(req, name: str) -> bool:
+    """Query flag ``name``: one of :data:`FLAG_TRUE` or :data:`FLAG_FALSE`, false when
+    the request has none.
+
+    Raises:
+        RequestFieldRefused: Any other spelling; the message names the field and
+            quotes the value.
+    """
+    raw = req.args.get(name)
+    if raw is None or raw in FLAG_FALSE:
+        return False
+    if raw in FLAG_TRUE:
+        return True
+    raise RequestFieldRefused(f"'{name}' must be 1 or 0, true or false (got {raw!r})")
+
+
+def query_camera(req) -> int:
+    """Query field ``camera`` as a camera number (``2`` or ``Cam2``), 1 when absent.
+
+    Raises:
+        RequestFieldRefused: It names no camera; the message quotes the value.
+    """
+    raw = req.args.get("camera", default="1")
+    try:
+        return camera_number(raw)
+    except ValueError:
+        raise RequestFieldRefused(
+            f"'camera' must be a camera number (got {raw!r})"
+        ) from None
+
+
+def query_camera_pair(req, name: str) -> Tuple[int, int]:
+    """Required query field ``name`` as a camera pair sent as ``"cam1,cam2"``.
+
+    Raises:
+        RequestFieldRefused: It is absent, or not two whole numbers; the message names
+            the field and quotes the value.
+    """
+    raw = req.args.get(name)
+    try:
+        first, second = (int(p) for p in (raw or "").split(","))
+    except ValueError:
+        raise RequestFieldRefused(
+            f"'{name}' must be two camera numbers 'cam1,cam2' (got {raw!r})"
+        ) from None
+    return first, second
+
+
+def query_choice(req, name: str, choices: Tuple[str, ...]) -> str:
+    """Query field ``name`` as one of ``choices``; the first when the request has none.
+
+    Raises:
+        RequestFieldRefused: Any other value; the message names the field, quotes the
+            value and lists the choices.
+    """
+    raw = req.args.get(name)
+    if raw is None:
+        return choices[0]
+    if raw not in choices:
+        raise RequestFieldRefused(f"'{name}' must be one of {choices} (got {raw!r})")
+    return raw
+
+
 def parse_plot_params(req) -> Dict:
     """
     Parse plot parameters from request.
+
+    Every numeric field and flag is parsed explicitly: a value that does not parse is
+    refused by name, never read as the field's default. An absent field takes its
+    default (camera 1, frame 1, pass 1, flags false, no colour or axis limits,
+    :data:`DEFAULT_KINEMATIC_VISCOSITY`).
 
     Args:
         req: Flask request object
@@ -491,62 +642,46 @@ def parse_plot_params(req) -> Dict:
         Dict with normalized parameter fields
 
     Raises:
-        ValueError: If required parameters are invalid
+        RequestFieldRefused: A field does not parse or is out of its range (frame and
+            run from 1, limits finite, u_tau and nu above 0, base_path_idx naming a
+            base path, camera_pair two camera numbers on stereo data).
+        ValueError: The frame is outside the config's frame pairs (calibrated
+            per-camera data).
     """
     base_path = req.args.get("base_path", default=None, type=str)
-    base_idx = req.args.get("base_path_idx", default=0, type=int)
+    base_idx = query_whole_number(req, "base_path_idx", 0)
     cfg = get_config()
 
     if not base_path:
-        try:
-            base_path = cfg.base_paths[base_idx]
-        except Exception as err:
-            raise ValueError(
-                "Invalid base_path and base_path_idx fallback failed"
-            ) from err
+        base_path = base_path_at(cfg, base_idx)
 
-    camera = camera_number(req.args.get("camera", default=1))
-    merged_raw = req.args.get("merged", default="0", type=str)
-    use_merged = merged_raw in ("1", "true", "True", "TRUE")
-    is_uncal_raw = req.args.get("is_uncalibrated", default="0", type=str)
-    use_uncalibrated = is_uncal_raw in ("1", "true", "True", "TRUE")
-    is_stereo_raw = req.args.get("is_stereo", default="0", type=str)
-    use_stereo = is_stereo_raw in ("1", "true", "True", "TRUE")
-    # Camera pair for stereo (comma-separated, e.g., "1,2")
-    camera_pair_raw = req.args.get("camera_pair", default=None, type=str)
+    camera = query_camera(req)
+    use_merged = query_flag(req, "merged")
+    use_uncalibrated = query_flag(req, "is_uncalibrated")
+    use_stereo = query_flag(req, "is_stereo")
+    # Stereo data names its camera pair; without one get_data_paths refuses the request.
     stereo_camera_pair = None
-    if camera_pair_raw and use_stereo:
-        try:
-            parts = camera_pair_raw.split(",")
-            stereo_camera_pair = (int(parts[0]), int(parts[1]))
-        except (ValueError, IndexError):
-            # Fall back to config stereo pairs
-            if cfg.is_stereo_setup and cfg.stereo_pairs:
-                stereo_camera_pair = cfg.stereo_pairs[0]
+    if use_stereo and req.args.get("camera_pair") is not None:
+        stereo_camera_pair = query_camera_pair(req, "camera_pair")
     type_name = req.args.get("type_name", default="instantaneous", type=str)
-    frame = req.args.get("frame", default=1, type=int)
-    run = req.args.get("run", default=1, type=int)
+    frame = query_whole_number(req, "frame", 1, minimum=1)
+    run = query_whole_number(req, "run", 1, minimum=1)
     endpoint = req.args.get("endpoint", default="", type=str)
     var = req.args.get("var", default="ux", type=str)
-    lower_limit = req.args.get("lower_limit", type=float)
-    upper_limit = req.args.get("upper_limit", type=float)
+    lower_limit = query_finite_number(req, "lower_limit", None)
+    upper_limit = query_finite_number(req, "upper_limit", None)
     cmap = req.args.get("cmap", default=None, type=str)
 
     if cmap and (cmap.strip() == "" or cmap.lower() == "default"):
         cmap = None
 
-    raw_mode = req.args.get("raw", default="0", type=str) in (
-        "1",
-        "true",
-        "True",
-        "TRUE",
-    )
+    raw_mode = query_flag(req, "raw")
 
     # Parse axis limits (optional)
-    xlim_min = req.args.get("xlim_min", type=float)
-    xlim_max = req.args.get("xlim_max", type=float)
-    ylim_min = req.args.get("ylim_min", type=float)
-    ylim_max = req.args.get("ylim_max", type=float)
+    xlim_min = query_finite_number(req, "xlim_min", None)
+    xlim_max = query_finite_number(req, "xlim_max", None)
+    ylim_min = query_finite_number(req, "ylim_min", None)
+    ylim_max = query_finite_number(req, "ylim_max", None)
 
     xlim = (
         (xlim_min, xlim_max) if xlim_min is not None and xlim_max is not None else None
@@ -560,17 +695,15 @@ def parse_plot_params(req) -> Dict:
     if custom_title and custom_title.strip() == "":
         custom_title = None
 
-    # Wall-units (viscous scaling) view: active only when a positive u_tau is
-    # supplied and the data is calibrated (uncalibrated px data cannot scale).
-    u_tau = req.args.get("u_tau", type=float)
-    nu = req.args.get("nu", default=1.5e-5, type=float)
-    wall_units = bool(
-        u_tau is not None and u_tau > 0 and nu and nu > 0 and not use_uncalibrated
-    )
+    # Wall-units (viscous scaling) view: active when u_tau is supplied and the data
+    # is calibrated (uncalibrated px data cannot scale).
+    u_tau = query_finite_number(req, "u_tau", None, positive=True)
+    nu = query_finite_number(req, "nu", DEFAULT_KINEMATIC_VISCOSITY, positive=True)
+    wall_units = u_tau is not None and not use_uncalibrated
 
     # Validate frame number for calibrated data
     if not use_uncalibrated and not use_merged and not use_stereo:
-        if frame < 1 or frame > cfg.num_frame_pairs:
+        if frame > cfg.num_frame_pairs:
             raise ValueError(
                 f"Frame {frame} out of range. Valid: 1-{cfg.num_frame_pairs}"
             )
@@ -619,25 +752,24 @@ def validate_and_get_paths(
         Dict of resolved paths
 
     Raises:
-        ValueError: If path resolution fails
+        ValueError: The parameters name no folder (``get_data_paths``' refusal, e.g.
+            stereo data without a camera pair).
         UnfinishedRunError: The folder's run manifest says running or failed
             (a ValueError).
+        ConfigRefused: config.yaml is refused when it is read here; raised as it
+            is, for the app to answer.
     """
-    try:
-        paths = get_data_paths(
-            base_dir=params["base_path"],
-            num_frame_pairs=get_config().num_frame_pairs,
-            cam=params["camera"],
-            type_name=params["type_name"],
-            endpoint=params["endpoint"],
-            use_merged=params["use_merged"],
-            use_uncalibrated=params["use_uncalibrated"],
-            use_stereo=params.get("use_stereo", False),
-            stereo_camera_pair=params.get("stereo_camera_pair"),
-        )
-    except Exception as e:
-        logger.error(f"Path resolution failed: {e}")
-        raise ValueError(f"Failed to resolve paths: {e}") from e
+    paths = get_data_paths(
+        base_dir=params["base_path"],
+        num_frame_pairs=get_config().num_frame_pairs,
+        cam=params["camera"],
+        type_name=params["type_name"],
+        endpoint=params["endpoint"],
+        use_merged=params["use_merged"],
+        use_uncalibrated=params["use_uncalibrated"],
+        use_stereo=params.get("use_stereo", False),
+        stereo_camera_pair=params.get("stereo_camera_pair"),
+    )
     require_finished_run(paths["data_dir"], allow_running=live_run_preview)
     return paths
 
@@ -677,6 +809,46 @@ def peak_mag_as_drawn(pr: Any) -> np.ndarray:
     return drawn
 
 
+def run_coordinates(
+    coords_path: Path, run: int, shape: Tuple[int, ...]
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The (x, y) grids of pass ``run`` (1-based) in ``coords_path``, a
+    ``coordinates.mat``, for a field of ``shape``.
+
+    The one reader of a run's coordinates for the image and its cursor, so both place
+    the field on the same grid.
+
+    Returns:
+        None when the file is absent: a run written without one, drawn and read on
+        array indices.
+
+    Raises:
+        ResultFileError: The file exists but cannot be used: it cannot be read, holds
+            no ``coordinates`` struct, its struct lacks ``x`` or ``y``, it holds no pass
+            ``run``, or the pass's grids are not of ``shape``. The message names the
+            file. Never answered with other coordinates in its place.
+    """
+    if not coords_path.exists():
+        return None
+    coords = load_result_mat(coords_path, "coordinates")
+    first = coords.flat[0] if isinstance(coords, np.ndarray) and coords.size else coords
+    for axis in ("x", "y"):
+        if axis not in getattr(first, "_fieldnames", ()):
+            raise ResultFileError(
+                f"{coords_path}: the 'coordinates' struct has no '{axis}' field"
+            )
+    try:
+        cx, cy = extract_coordinates(coords, run)
+    except ValueError as err:  # the run is not in the file: its message says so
+        raise ResultFileError(f"{coords_path}: {err}") from err
+    if cx.shape != tuple(shape) or cy.shape != tuple(shape):
+        raise ResultFileError(
+            f"{coords_path}: pass {run} has x {cx.shape} and y {cy.shape} grids, but "
+            f"the field is {tuple(shape)}"
+        )
+    return cx, cy
+
+
 def load_and_plot_data(
     mat_path: Path,
     coords_path: Optional[Path],
@@ -711,12 +883,10 @@ def load_and_plot_data(
         var_arr, mask_arr = extract_var_and_mask(pr, var, mat_path)
 
     cx = cy = None
-    if coords_path and coords_path.exists():
-        mat = loadmat(str(coords_path), struct_as_record=False, squeeze_me=True)
-        if "coordinates" not in mat:
-            raise ValueError("Variable 'coordinates' not found in coords mat")
-        coords = mat["coordinates"]
-        cx, cy = extract_coordinates(coords, effective_run)
+    if coords_path is not None:
+        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
+        if coords is not None:
+            cx, cy = coords
 
     var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, var, plot_kwargs)
 

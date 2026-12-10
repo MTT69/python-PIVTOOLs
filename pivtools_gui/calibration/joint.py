@@ -768,7 +768,7 @@ def _log_dropped_seed(cam: int, label: str, why: ValueError) -> None:
 # released board (``full3d``) one untilted camera drags every camera's fx off by ~14 % even when
 # the others saw 14 deg of tilt, so ``degenerate`` is a rig-level verdict.
 #
-# Thresholds are anchored on the reference set (Downloads/calibration-test-morgan, 3 cameras,
+# Thresholds are anchored on the reference set (3 cameras,
 # 20 views, healthy: tilt 2.5-64 deg, azimuth spread ~178 deg, standoff range ~160 mm) and on
 # the synthetic above. They are detectors for the unambiguous corner, not a grade: absence of a
 # flag is not a certificate, and no GOOD verdict is ever printed.

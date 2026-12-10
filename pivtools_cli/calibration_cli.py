@@ -16,7 +16,9 @@ one-camera solve for either. A stepped board is calibrated in the GUI and refuse
 In ``detect-charuco`` and ``detect-stereo``, a dot-board view that needs clicks (a
 custom board, or a preset whose fiducials are out of view) is labelled from the clicks
 made in the GUI, stored in the model's ``inputs.mat``; the CLI reads them there and
-makes none of its own. Any saved model can be applied here, however it was calibrated.
+makes none of its own. On either board, origin, +X and +Y clicks saved there on camera
+1's datum view set the world frame. Any saved model can be applied here, however it was
+calibrated.
 
 Config surface
 --------------

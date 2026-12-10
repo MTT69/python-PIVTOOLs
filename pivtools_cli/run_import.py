@@ -150,7 +150,7 @@ def _calibration_source(project: Path, cameras: Tuple[int, ...]) -> Path:
     """``<project>/calibration``, or its ``Cam<k>`` folder for a one-camera rig.
 
     The app always writes ``Cam<k>/``, while PIVTOOLs reads a one-camera
-    standard source at its root (decision 02-3, Morgan 17 Nov).
+    standard source at its root.
     """
     root = project / APP_CALIBRATION_DIRNAME
     if len(cameras) == 1:

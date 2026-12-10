@@ -42,7 +42,7 @@ _STATUS_RANGE = 3  # the running value left 0..65535
 PACK1_PREAMBLE_BYTES = 3
 
 # Output is uint16. lvpyio's behaviour outside this range is unmeasured, so the
-# kernel stops there rather than wrapping (Morgan, 2026-11-17).
+# kernel stops there rather than wrapping.
 _UINT16_MAX = 65535
 
 

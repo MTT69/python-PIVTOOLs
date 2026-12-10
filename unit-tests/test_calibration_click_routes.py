@@ -210,6 +210,28 @@ def test_a_malformed_click_save_is_a_caller_error(env, clicks, message):
     assert message in r.get_json()["error"]
 
 
+@pytest.mark.parametrize(
+    "clicks, field, key",
+    [
+        ({"x": {"1": None}}, V.CLICKS_CAMERA_KEY, "x"),
+        ({"1.5": {"1": None}}, V.CLICKS_CAMERA_KEY, "1.5"),
+        ({"1": {"x": None}}, V.CLICKS_FRAME_KEY.format(camera=1), "x"),
+        ({"1": {"": None}}, V.CLICKS_FRAME_KEY.format(camera=1), ""),
+    ],
+)
+def test_a_click_key_that_is_not_a_number_is_refused_naming_the_clicks(
+    env, clicks, field, key
+):
+    """A camera or frame key of ``clicks`` that is not a whole number is refused in a
+    sentence naming the clicks and the key, never Python's bare int() message."""
+    client, _ = env
+    r = _save(client, clicks)
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json()["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field=field, minimum=1, value=key
+    )
+
+
 def test_generate_detecting_afresh_labels_each_view_from_its_stored_record(
     env, renders
 ):
