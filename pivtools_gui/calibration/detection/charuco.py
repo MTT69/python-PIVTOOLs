@@ -79,6 +79,19 @@ class CharucoParams:
         return self.squares_v - 1
 
 
+def corner_grid_index(corner_id: int, params: CharucoParams) -> Tuple[int, int]:
+    """The (column, row) of ChArUco corner ``corner_id`` on the board drawing.
+
+    OpenCV numbers the interior corners row by row (``board.getChessboardCorners()``
+    puts corner ``id`` at ((column + 1), (row + 1)) squares from the board's top-left
+    corner), so the column is ``id % interior_cols`` and the row ``id // interior_cols``.
+    The detector labels every corner by this rule, and a clicked corner's id is read
+    back to its place on the board through it.
+    """
+    cols = params.interior_cols
+    return int(corner_id % cols), int(corner_id // cols)
+
+
 def build_board(params: CharucoParams):
     dict_id = getattr(cv2.aruco, params.aruco_dict)
     adict = cv2.aruco.getPredefinedDictionary(dict_id)
@@ -160,10 +173,6 @@ class CharucoBoardDetector:
             * 1000.0
         )
 
-    def _grid_index_for_id(self, cid: int) -> tuple:
-        cols = self.params.interior_cols
-        return (int(cid % cols), int(cid // cols))
-
     @staticmethod
     def _marker_ids(gray: np.ndarray, adict) -> np.ndarray:
         """ArUco marker ids found in ``gray`` with dictionary ``adict`` (1-D, may be empty)."""
@@ -242,7 +251,9 @@ class CharucoBoardDetector:
         ids = np.asarray(ch_ids, dtype=int).reshape(-1)
         image_points = np.asarray(ch_corners, dtype=np.float64).reshape(-1, 2)
         board_local = self._corners_mm[ids]
-        grid_indices = np.array([self._grid_index_for_id(i) for i in ids], dtype=int)
+        grid_indices = np.array(
+            [corner_grid_index(i, self.params) for i in ids], dtype=int
+        )
 
         return DetectionResult(
             success=True,

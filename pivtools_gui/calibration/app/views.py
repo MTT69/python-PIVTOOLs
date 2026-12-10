@@ -2236,8 +2236,10 @@ def snap_fiducial():
     the cached datum detection must have been made for that same key -- a detection of
     another source, board or datum frame is refused, never snapped against.
 
-    A labelled (``ok``) datum answers the snapped pixel and the dot's label: drawing index
-    (``grid_col``, ``grid_row``), ``lattice`` and ``level`` (null on a ChArUco board). A
+    A labelled (``ok``) datum answers the snapped pixel and the point's label: grid index
+    (``grid_col``, ``grid_row``: a dot's drawing index, or a ChArUco corner's column and
+    row), ``lattice`` and ``level`` (null on a ChArUco board), and ``corner_id`` (the
+    ChArUco corner's id, the label its click is stored with; null on a dot board). A
     ``needs_clicks`` datum has no labelled dots: the click is echoed with ``snapped`` false
     and the view's status and reason (the view is labelled by ``/calibration/clicks/save``).
     """
@@ -2293,6 +2295,11 @@ def snap_fiducial():
             "grid_row": int(gi[1]),
             "lattice": None if det.lattice is None else str(det.lattice[idx]),
             "level": None if det.level is None else int(det.level[idx]),
+            "corner_id": (
+                int(det.point_ids[idx])
+                if det.board_type == CharucoBoardDetector.board_type
+                else None
+            ),
             "status": det.status,
             "reason": det.reason,
         }
@@ -2330,7 +2337,8 @@ def _click_requests(
 
 @calibration_bp.route("/calibration/clicks/save", methods=["POST"])
 def clicks_save():
-    """Label views that need clicks from the user's world-frame clicks, and store them.
+    """Label views that need clicks, or set the world frame, from the user's world-frame
+    clicks, and store them. Dot boards and ChArUco boards alike.
 
     Body: ``source_path_idx``, ``camera`` (mono) or ``camera_pair`` (the stereo method),
     ``image_format``, ``image_type``, ``datum_frame``, and ``clicks`` = ``{"<camera>":
@@ -2340,9 +2348,11 @@ def clicks_save():
     without clicks (null clears it; absent leaves it).
 
     Each clicked view is detected first. A view that needs clicks is labelled from them; a
-    view the detector labelled keeps its labels, and its clicks are taken only on camera
-    1's datum view, as the world frame (``click_records.view_record``). A stored view goes
-    into the model dir's ``inputs.mat`` (the record, each click with the label of its dot,
+    view the detector labelled (a dot board's fiducials, a ChArUco board's corner ids)
+    keeps its labels, and its clicks are taken only on camera 1's datum view, as the world
+    frame (``click_records.view_record``). A stored view goes into the model dir's
+    ``inputs.mat`` (the record, each click with the label of its point: a dot's drawing
+    label, a ChArUco corner's id,
     and the view's detection when the sidecar holds that camera's views). A cleared view is
     detected again without clicks, and that detection replaces its stored one, so no
     generate reuses labels its clicks gave. Answers each view's ``status``, ``reason``,
@@ -2372,11 +2382,6 @@ def clicks_save():
             raise RequestFieldRefused(
                 MAPPING_REFUSED.format(field="clicks", value=raw_clicks)
             )
-        dots_board = isinstance(params, DotBoardParams)
-        if not dots_board and raw_clicks != {}:
-            raise ValueError(
-                "a ChArUco board is labelled by its marker ids; it takes no clicks"
-            )
         source_idx = _source_idx(data.get)
         stereo = _request_stereo(data.get)
         cameras = (
@@ -2389,10 +2394,11 @@ def clicks_save():
             if stereo
             else _frame_total(data.get, cameras[0], source_idx)
         )[0]
-        requests = (
-            _click_requests(raw_clicks, cameras, frame_total, params.stepped)
-            if dots_board
-            else {}
+        requests = _click_requests(
+            raw_clicks,
+            cameras,
+            frame_total,
+            isinstance(params, DotBoardParams) and params.stepped,
         )
         datum_frame = _datum_frame(data.get)
         image_format = _request_text(data.get, "image_format")
@@ -2450,7 +2456,7 @@ def clicks_save():
                 det, record = CR.view_record(
                     detector.detect(img),
                     lambda img=img: img,
-                    params.board,
+                    params,
                     req,
                     frame_view,
                 )

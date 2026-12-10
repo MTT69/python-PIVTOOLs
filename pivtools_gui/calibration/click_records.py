@@ -32,14 +32,18 @@ A click request, as the GUI sends it per (camera, view)::
      "origin_mm": [X, Y] | None}
 
 Pixels are image-down with (0, 0) the centre of the top-left pixel. The stored record has
-the same shape, with each role carrying the label of the dot it snapped to:
-``{px, index, lattice, level}``.
+the same shape, with each role carrying the label of the point it snapped to: on a dot
+board ``{px, index, lattice, level}``, on a ChArUco board ``{px, corner_id}``.
+
+A ChArUco board's corners are labelled by their ids on every view, so its clicks label
+nothing: they are read only as the world frame, on camera 1's datum view, exactly as clicks
+on a dot-board view the fiducials labelled.
 """
 
 from __future__ import annotations
 
 import copy
-from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple
+from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
 
@@ -47,7 +51,7 @@ from pivtools_core.config_schema.board_preset import STEPPED_BOARD
 
 from . import world_frame as WF
 from .detection.base import DetectionResult
-from .detection.charuco import CharucoBoardDetector
+from .detection.charuco import CharucoBoardDetector, CharucoParams
 from .detection.dot_board import (
     BACK_SIDE,
     FRONT_SIDE,
@@ -58,10 +62,15 @@ from .detection.dots import ANCHORED_BY_CLICKS, NEEDS_CLICKS, OK, REFUSED
 from .detection.dots.clicks import CLICK_KEYS, CLICKED_LEVEL, click_xy
 from .detection.dots.fiducials import is_number
 
+BoardParams = Union[DotBoardParams, CharucoParams]
+
 # The three clicks, named as the dot detector names them.
 CLICK_ROLES = CLICK_KEYS
 ROLE_NAMES = {"origin": "origin", "x_axis": "+X", "y_axis": "+Y"}
+# The label a click carries: a dot's drawing label, or a ChArUco corner's id.
 LABEL_FIELDS = ("index", "lattice", "level")
+CHARUCO_LABEL_FIELDS = ("corner_id",)
+CHARUCO = CharucoBoardDetector.board_type
 # The two levels of a stepped board by the detector's name for the one the origin is on,
 # indexed by the level number (0 nearer the camera).
 CLICKED_LEVEL_NAMES = tuple(sorted(CLICKED_LEVEL, key=CLICKED_LEVEL.__getitem__))
@@ -85,6 +94,12 @@ LABELLED_VIEW_NOT_FRAME = (
     "this view is labelled by the board's fiducials, and clicks on such a view are read "
     "only as the world frame, on camera 1's datum view; clear these clicks or click on the "
     "datum view"
+)
+# The same for a ChArUco board, whose corners every view labels by their ids.
+CHARUCO_VIEW_NOT_FRAME = (
+    "a ChArUco board's corners are labelled by their ids, and clicks on its views are "
+    "read only as the world frame, on camera 1's datum view; clear these clicks or click "
+    "on the datum view"
 )
 
 # The datum's click record carries its own origin_mm: a typed one beside it is refused.
@@ -275,15 +290,17 @@ def clicked_record(request: Mapping[str, Any], detection: DetectionResult) -> di
 
 
 def labelled_record(
-    request: Mapping[str, Any], detection: DetectionResult, board: Mapping[str, Any]
+    request: Mapping[str, Any], detection: DetectionResult, params: BoardParams
 ) -> dict:
-    """The click record of clicks on a view the fiducials labelled: its world frame.
+    """The click record of clicks on a labelled view (by fiducials, or ChArUco corner ids):
+    its world frame.
 
-    Each click is snapped to its dot (:func:`world_frame.label_clicks`) and keeps the
-    drawing's label; on a stepped board the origin's level must be the one the request
-    names, and the frame the clicks make must resolve (:func:`world_frame.resolve_frame`
-    refuses a mirrored frame or one whose handedness disagrees with the face seen).
-    ``ClicksRefused`` names why not.
+    Each click is snapped to its point (:func:`world_frame.label_clicks`) and keeps that
+    point's label (a dot's drawing label, a ChArUco corner's id); on a stepped board the
+    origin's level must be the one the request names, and the frame the clicks make must
+    resolve (:func:`world_frame.resolve_frame` refuses a mirrored frame, +X and +Y not
+    along two perpendicular board axes, or a handedness that disagrees with the face
+    seen). ``ClicksRefused`` names why not.
     """
     px = {role: request[role]["px"] for role in CLICK_ROLES}
     try:
@@ -297,7 +314,7 @@ def labelled_record(
             f"the clicks name level {level}; click the origin on the level it names"
         )
     try:
-        WF.resolve_frame(detection, DotBoardParams(dict(board)), record)
+        WF.resolve_frame(detection, params, record)
     except ValueError as exc:
         raise ClicksRefused(str(exc)) from exc
     return record
@@ -306,34 +323,46 @@ def labelled_record(
 def view_record(
     detection: DetectionResult,
     load_image: Callable[[], np.ndarray],
-    board: Mapping[str, Any],
+    params: BoardParams,
     request: Mapping[str, Any],
     frame_view: bool,
 ) -> Tuple[DetectionResult, dict]:
     """``(detection, record)`` of one view the user clicked, from its detection without clicks.
 
-    A view that needs clicks is detected from them (:func:`detect_clicked`, its image from
-    ``load_image``) and its record holds the labels they land on. A view the fiducials
-    labelled keeps its detection, and its clicks are accepted only on the view that sets
-    the world frame (``frame_view``: camera 1's datum view) as :func:`labelled_record`. A
-    refused view, or clicks that cannot be read, raise ``ClicksRefused`` naming why.
+    A dot-board view that needs clicks is detected from them (:func:`detect_clicked`, its
+    image from ``load_image``) and its record holds the labels they land on. A labelled
+    view (by the board's fiducials, or a ChArUco board's corner ids) keeps its detection,
+    and its clicks are accepted only on the view that sets the world frame
+    (``frame_view``: camera 1's datum view) as :func:`labelled_record`. A refused view,
+    or clicks that cannot be read, raise ``ClicksRefused`` naming why.
     """
     if detection.status == NEEDS_CLICKS:
-        det = detect_clicked(load_image(), board, request)
+        det = detect_clicked(load_image(), params.board, request)
         return det, clicked_record(request, det)
     if detection.status != OK:
         raise ClicksRefused(f"the view was not detected: {detection.reason}")
     if not frame_view:
-        raise ClicksRefused(LABELLED_VIEW_NOT_FRAME)
-    return detection, labelled_record(request, detection, board)
+        raise ClicksRefused(
+            CHARUCO_VIEW_NOT_FRAME
+            if isinstance(params, CharucoParams)
+            else LABELLED_VIEW_NOT_FRAME
+        )
+    return detection, labelled_record(request, detection, params)
 
 
-def check_stored_record(record: Any) -> dict:
-    """A stored click record as plain lists; ``ValueError`` naming the first malformed field.
+def _whole(value: Any) -> bool:
+    """An integer that is not a bool."""
+    return isinstance(value, (int, np.integer)) and not isinstance(value, bool)
 
-    Each role holds ``px`` (two numbers), ``index`` (two integers), ``lattice`` (a string,
-    or None on a board without lattices) and ``level`` (an integer, or None); ``origin_mm``
-    is two numbers or None.
+
+def check_stored_record(record: Any, board_type: str) -> dict:
+    """A stored click record of a ``board_type`` board as plain lists; ``ValueError``
+    naming the first malformed field.
+
+    Each role holds ``px`` (two numbers) and its label: on a ChArUco board ``corner_id``
+    (an integer); on a dot board ``index`` (two integers), ``lattice`` (a string, or None
+    on a board without lattices) and ``level`` (an integer, or None). ``origin_mm`` is
+    two numbers or None.
     """
     if not isinstance(record, Mapping):
         raise ValueError(
@@ -344,14 +373,22 @@ def check_stored_record(record: Any) -> dict:
         entry = record.get(role)
         if not isinstance(entry, Mapping):
             raise ValueError(f"the click record has no {role}")
+        if board_type == CHARUCO:
+            corner_id = entry.get("corner_id")
+            if not _whole(corner_id):
+                raise ValueError(
+                    f"{role}.corner_id must be an integer, got {corner_id!r}"
+                )
+            out[role] = {
+                "px": _px(entry.get("px"), f"{role}.px"),
+                "corner_id": int(corner_id),
+            }
+            continue
         index = entry.get("index")
         if not (
             isinstance(index, (list, tuple))
             and len(index) == 2
-            and all(
-                isinstance(v, (int, np.integer)) and not isinstance(v, bool)
-                for v in index
-            )
+            and all(_whole(v) for v in index)
         ):
             raise ValueError(f"{role}.index must be two integers, got {index!r}")
         absent = [k for k in ("lattice", "level") if k not in entry]
@@ -389,11 +426,21 @@ def request_from_record(record: Mapping[str, Any], board: Mapping[str, Any]) -> 
     return out
 
 
-def _refused(board: Mapping[str, Any], reason: str) -> DetectionResult:
-    """A view the stored clicks cannot label: refused, no dots, ``reason`` naming the click."""
+def _dot_board_type(board: Mapping[str, Any]) -> str:
+    """The detection ``board_type`` of a dot-board drawing."""
+    return "stepped" if board["kind"] == STEPPED_BOARD else "dotboard"
+
+
+def _point_noun(board_type: str) -> str:
+    """What a click lands on: a ChArUco board's corner, or a dot."""
+    return "corner" if board_type == CHARUCO else "dot"
+
+
+def _refused(board_type: str, reason: str) -> DetectionResult:
+    """A view the stored clicks cannot label: refused, no points, ``reason`` naming the click."""
     return DetectionResult(
         success=False,
-        board_type="stepped" if board["kind"] == STEPPED_BOARD else "dotboard",
+        board_type=board_type,
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
         status=REFUSED,
@@ -402,21 +449,24 @@ def _refused(board: Mapping[str, Any], reason: str) -> DetectionResult:
 
 
 def check_labelled_record(
-    detection: DetectionResult, record: Mapping[str, Any], board: Mapping[str, Any]
+    detection: DetectionResult, record: Mapping[str, Any]
 ) -> DetectionResult:
     """A labelled view with its stored click record checked, from the two alone (no image).
 
-    The record's clicks must still snap to the dots they were saved on: the view is
-    returned as it is when they do, else refused naming the click (or the click off its
-    dot).
+    The record's clicks must still snap to the points they were saved on (the dots with
+    their drawing labels, or the ChArUco corners with their ids): the view is returned as
+    it is when they do, else refused naming the click (or the click off every point).
     """
+    kind = detection.board_type
     px = {role: record[role]["px"] for role in CLICK_ROLES}
     try:
         fresh = WF.label_clicks(detection, px, record["origin_mm"])
     except WF.ClickOffDot as exc:
-        return _refused(board, f"the stored clicks no longer land on dots: {exc}")
-    refusal = relabel_refusal(record, fresh)
-    return detection if refusal is None else _refused(board, refusal)
+        return _refused(
+            kind, f"the stored clicks no longer land on {_point_noun(kind)}s: {exc}"
+        )
+    refusal = relabel_refusal(record, fresh, kind)
+    return detection if refusal is None else _refused(kind, refusal)
 
 
 def apply_clicks(
@@ -443,52 +493,66 @@ def apply_clicks(
         if record is None or out[n].status not in (NEEDS_CLICKS, OK):
             continue
         if out[n].status == OK:
-            out[n] = check_labelled_record(out[n], record, board)
+            out[n] = check_labelled_record(out[n], record)
             continue
         request = request_from_record(record, board)
         try:
             det = detect_clicked(load_image(int(frame)), board, request)
             fresh = clicked_record(request, det)
         except ClicksRefused as exc:
-            out[n] = _refused(board, str(exc))
+            out[n] = _refused(_dot_board_type(board), str(exc))
             continue
-        refusal = relabel_refusal(record, fresh)
-        out[n] = det if refusal is None else _refused(board, refusal)
+        refusal = relabel_refusal(record, fresh, _dot_board_type(board))
+        out[n] = det if refusal is None else _refused(_dot_board_type(board), refusal)
     return out
 
 
 def with_stored_clicks(
-    params: Any,
+    params: BoardParams,
     dets: List[DetectionResult],
     frames: Sequence[int],
     imgs: Sequence[np.ndarray],
     records: Mapping[int, dict],
 ) -> List[DetectionResult]:
-    """``dets`` with each dot-board view that needs clicks labelled from its stored click
-    record (:func:`apply_clicks`); a ChArUco board's views as they are.
+    """``dets`` with each view's stored click record applied.
 
-    ``dets[n]`` and ``imgs[n]`` are the view of frame ``frames[n]``.
+    On a dot board, each view that needs clicks is labelled from its record
+    (:func:`apply_clicks`). On a ChArUco board every view is labelled by its corner ids,
+    and a view with a record (camera 1's datum view, whose clicks are the world frame) is
+    refused when a stored click no longer snaps to the corner it was saved on
+    (:func:`check_labelled_record`). ``dets[n]`` and ``imgs[n]`` are the view of frame
+    ``frames[n]``.
     """
-    if not isinstance(params, DotBoardParams) or not records:
+    if not records:
         return dets
+    if isinstance(params, CharucoParams):
+        return [
+            check_labelled_record(det, records[int(frame)])
+            if det.status == OK and int(frame) in records
+            else det
+            for det, frame in zip(dets, frames, strict=True)
+        ]
     image_of = dict(zip(frames, imgs, strict=True))
     return apply_clicks(dets, frames, records, image_of.__getitem__, params.board)
 
 
 def relabel_refusal(
-    stored: Mapping[str, Any], fresh: Mapping[str, Any]
+    stored: Mapping[str, Any], fresh: Mapping[str, Any], board_type: str
 ) -> Optional[str]:
     """Why a re-detection's labels of the stored clicks are refused, or None when they hold.
 
-    Each click must land on the dot with the label it was stored with; the first that does
-    not is named.
+    Each click must land on the point with the label it was stored with (a dot's drawing
+    label, or a ChArUco corner's id on a ``board_type`` ChArUco board); the first that
+    does not is named.
     """
+    fields = CHARUCO_LABEL_FIELDS if board_type == CHARUCO else LABEL_FIELDS
     for role in CLICK_ROLES:
-        was = {k: stored[role][k] for k in LABEL_FIELDS}
-        now = {k: fresh[role][k] for k in LABEL_FIELDS}
+        was = {k: stored[role][k] for k in fields}
+        now = {k: fresh[role][k] for k in fields}
         if was != now:
             return (
-                f"the {ROLE_NAMES[role]} click now lands on a different dot; re-click"
+                f"the {ROLE_NAMES[role]} click now lands on a different "
+                f"{_point_noun(board_type)}; re-click"
             )
     return None
 

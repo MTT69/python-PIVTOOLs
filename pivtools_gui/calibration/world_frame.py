@@ -3,15 +3,16 @@
 :func:`resolve_frame` gives the world frame of a calibration from camera 1's datum view.
 In order of precedence:
 
-1. **Clicks**, when given: origin, +X and +Y as the user means them in the world (+Y up the
-   board's front face, as in DaVis). Each click carries the drawing label of the dot it
-   snapped to, so the frame is read from the labels, never re-derived from pixels.
+1. **Clicks**, when given, on any board: origin, +X and +Y as the user means them in the
+   world (+Y up the board's front face, as in DaVis). Each click carries the label of the
+   point it snapped to (a dot's drawing label, or a ChArUco corner's id), so the frame is
+   read from the labels on the board drawing, never re-derived from pixels.
 2. **The drawing's own frame** for a LaVision preset (a drawing with fiducials): DaVis's
    board frame as it is, its origin at the preset's ``origin_index`` or at index (0, 0) of
    the first lattice.
-3. **The image-anchored default** for ChArUco: +X is the board axis nearest image-right,
-   +Y the perpendicular one nearest image-up, and the origin is the board's own
-   bottom-left corner (from the corner ids, so a partial view keeps it).
+3. **The image-anchored default** for an unclicked ChArUco board: +X is the board axis
+   nearest image-right, +Y the perpendicular one nearest image-up, and the origin is the
+   board's own bottom-left corner (from the corner ids, so a partial view keeps it).
 4. Otherwise (a custom dot board) the view **needs clicks**.
 
 Every frame is right-handed and its +Z = +X x +Y points toward camera 1. A clicked frame
@@ -21,7 +22,9 @@ is honoured on every path.
 
 The board frame every detection is read in: a dot board's is the drawing's (DaVis's world
 frame for a LaVision plate, :func:`~.detection.dot_board.board_frame_points`); a ChArUco
-board's has x along the corner columns, y up the printed board and z out of its face.
+board's has x along the corner columns, y up the printed board and z out of its face, with
+each corner placed by its id (:func:`~.detection.charuco.corner_grid_index`, OpenCV's
+``getChessboardCorners`` order).
 """
 
 from __future__ import annotations
@@ -34,7 +37,7 @@ from scipy.spatial import cKDTree
 
 from .camera_model import scale_factor_axes
 from .detection.base import DetectionResult
-from .detection.charuco import CharucoParams
+from .detection.charuco import CharucoBoardDetector, CharucoParams, corner_grid_index
 from .detection.dot_board import (
     BACK_SIDE,
     FRONT_SIDE,
@@ -246,10 +249,11 @@ def resolve_frame(
     ----------
     detection : camera 1's datum view, detected (status ok).
     board_params : the detector's board: ``DotBoardParams`` or ``CharucoParams``.
-    clicks : the click record ``{origin, x_axis, y_axis: {px, index, lattice, level},
-        origin_mm}``, or None. ``px`` is the clicked pixel (image-down); ``index`` (and on
-        a dot board ``lattice`` and ``level``) the drawing label of the dot it snapped to;
-        ``origin_mm`` (optional) the world X, Y mm of the origin dot.
+    clicks : the click record ``{origin, x_axis, y_axis: {px, <label>}, origin_mm}``, or
+        None. ``px`` is the clicked pixel (image-down); the label is that of the point it
+        snapped to: on a dot board the drawing label ``index``, ``lattice`` and ``level``,
+        on a ChArUco board the ``corner_id``. ``origin_mm`` (optional) is the world X, Y
+        mm of the origin point.
     origin_mm : the world X, Y mm of the origin when there are no clicks.
 
     Raises
@@ -449,13 +453,13 @@ def _image_frame(
 def _click_entry(
     clicks: Mapping[str, Any], role: str, board_params: BoardParams
 ) -> Mapping[str, Any]:
-    """One role of the click record, validated: ``px`` two finite numbers, ``index`` two
-    integers, and on a dot board ``lattice`` and ``level``. FrameInputError names the
-    field."""
+    """One role of the click record, validated: ``px`` two finite numbers, and the label:
+    on a ChArUco board a ``corner_id`` the board has, on a dot board ``index`` two
+    integers with its ``lattice`` and ``level``. FrameInputError names the field."""
     entry = clicks.get(role)
     if not isinstance(entry, Mapping):
         raise FrameInputError(
-            f"clicks.{role} must be {{px, index, lattice, level}}, got {entry!r}"
+            f"clicks.{role} must be the clicked pixel and its label, got {entry!r}"
         )
     px_refusal = f"clicks.{role}.px must be two finite numbers"
     try:
@@ -464,6 +468,19 @@ def _click_entry(
         raise FrameInputError(px_refusal) from exc
     if px.size != 2 or not np.isfinite(px).all():
         raise FrameInputError(px_refusal)
+    if isinstance(board_params, CharucoParams):
+        n_corners = board_params.interior_cols * board_params.interior_rows
+        corner_id = entry.get("corner_id")
+        if not (
+            isinstance(corner_id, (int, np.integer))
+            and not isinstance(corner_id, bool)
+            and 0 <= corner_id < n_corners
+        ):
+            raise FrameInputError(
+                f"clicks.{role}.corner_id must be a corner id of the board, a whole "
+                f"number from 0 to {n_corners - 1}, got {corner_id!r}"
+            )
+        return entry
     index_refusal = f"clicks.{role}.index must be two integers"
     try:
         index = np.asarray(entry.get("index"), dtype=np.float64).reshape(-1)
@@ -482,10 +499,12 @@ def _click_entry(
 def _label_point(
     board_params: BoardParams, side: str, entry: Mapping[str, Any]
 ) -> np.ndarray:
-    """Board-frame mm of a click's labelled dot."""
-    index = np.asarray(entry["index"], dtype=np.float64).reshape(1, 2)
+    """Board-frame mm of the point a click is labelled with: a dot by its drawing label, a
+    ChArUco corner by its id on the board drawing."""
     if isinstance(board_params, CharucoParams):
+        index = np.array([corner_grid_index(entry["corner_id"], board_params)])
         return _charuco_points(index, board_params.square_size_mm)[0]
+    index = np.asarray(entry["index"], dtype=np.float64).reshape(1, 2)
     return board_frame_points(
         board_params.board,
         side,
@@ -621,17 +640,23 @@ def label_clicks(
     """The click record for pixel clicks on ``detection``: each snapped to its nearest point.
 
     ``clicks_px`` holds ``origin``, ``x_axis`` and ``y_axis`` pixels (image-down). Each
-    role of the result is ``{px, index, lattice, level}`` with the snapped point's labels
-    (``lattice`` and ``level`` None on a board without them); ``origin_mm`` is carried
+    role of the result is the clicked ``px`` with the snapped point's label: on a ChArUco
+    board its ``corner_id``; on a dot board its ``index``, ``lattice`` and ``level``
+    (``lattice`` and ``level`` None on a board without them). ``origin_mm`` is carried
     through. Raises ``ValueError`` naming a click that is not within ``SNAP_FRACTION`` of
     the point spacing of any detected point (``ClickOffDot``).
     """
+    charuco = detection.board_type == CharucoBoardDetector.board_type
     out: dict = {}
     for role in CLICK_ROLES:
         xy = np.asarray(clicks_px[role], dtype=np.float64).reshape(2)
         k = snap_index(detection, xy, _ROLE_NAMES[role])
+        px = [float(xy[0]), float(xy[1])]
+        if charuco:
+            out[role] = {"px": px, "corner_id": int(detection.point_ids[k])}
+            continue
         out[role] = {
-            "px": [float(xy[0]), float(xy[1])],
+            "px": px,
             "index": [int(v) for v in detection.grid_indices[k]],
             "lattice": None if detection.lattice is None else str(detection.lattice[k]),
             "level": None if detection.level is None else int(detection.level[k]),
