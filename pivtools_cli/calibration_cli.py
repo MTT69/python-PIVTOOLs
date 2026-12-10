@@ -98,7 +98,6 @@ from pivtools_gui.calibration.inputs_store import (
     try_load_inputs,
 )
 from pivtools_gui.calibration.joint_driver import (
-    DATUM_CLICKS_ON_ANOTHER_IMAGE,
     JointInputs,
     run_joint_from_inputs,
     view_outcome_text,
@@ -885,13 +884,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # the whole rig was detected.
     if clicked is not None and inputs.origin_mm is not None:
         raise SystemExit(f"detect-joint: {CR.TYPED_ORIGIN_BESIDE_CLICKS}")
-    if clicked is not None and int(clicked["frame"]) != datum_frame:
-        raise SystemExit(
-            "detect-joint: "
-            + DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
-                clicked=clicked["frame"], now=datum_frame
-            )
-        )
+    _, moved = inputs.datum_clicks_at(datum_frame)
+    if moved is not None:
+        raise SystemExit(f"detect-joint: {moved}")
 
     cameras = (
         [int(x) for x in str(args.cameras).split(",") if x.strip()]
