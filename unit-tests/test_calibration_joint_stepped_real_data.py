@@ -1,11 +1,12 @@
-"""The multi-camera solve on the real stepped DaVis runs, against the Stereo tab.
+"""The multi-camera solve on the real stepped DaVis runs, against the Stereo tab and DaVis.
 
 Every image goes through the production dot detector at native bit depth. The fiducials
 label every image the detector reads, so the multi-camera labels need no clicks
 (``global_grid.resolve_joint_grid``), and each dot is placed at its drawing position. The
 rigid-rig solve (``joint.run_joint``, the board released in full 3D) is compared with the
 Stereo tab's stepped pair calibration of the same images
-(``stepped_calibrate.calibrate_stepped_stereo``): a second calibration, not truth.
+(``stepped_calibrate.calibrate_stepped_stereo``) and, where DaVis calibrated a pinhole, with
+DaVis's ``Calibration.xml``: second calibrations, not truth.
 
 * Andre's three runs (309-15-3): one image per camera, the cameras on opposite faces
   (transmission), so no dot is seen twice and the board stays at its drawing.
@@ -23,7 +24,7 @@ from typing import Dict, Tuple
 
 import numpy as np
 import pytest
-from davis_compare import read_im7_native
+from davis_compare import davis_pinhole_poses, read_im7_native
 
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dot_board import (
@@ -170,3 +171,46 @@ def test_the_multi_camera_solve_places_camera_2_where_the_stereo_tab_does(
         f"Stereo tab {tab.round(3)}, |difference| {np.linalg.norm(ours - tab):.3f}"
     )
     np.testing.assert_allclose(ours, tab, rtol=0, atol=CAMERA_POSITION_TOL_MM)
+
+
+def _davis_gap(run: Run, measured_mm: float):
+    return pytest.param(
+        run,
+        id=run.name,
+        marks=pytest.mark.xfail(
+            strict=True,
+            reason=(
+                f"measured: camera 2's position in camera 1's frame differs from DaVis's "
+                f"pinhole calibration by {measured_mm} mm (the Stereo tab's differs too); "
+                "the 0.1 mm mark is open, not loosened"
+            ),
+        ),
+    )
+
+
+# Andre's x25 run was calibrated by DaVis with a polynomial, which places no camera.
+@pytest.mark.parametrize(
+    "run",
+    [
+        _davis_gap(ANDRE_X0_2, 17.6),
+        _davis_gap(ANDRE_X_50, 4.3),
+        _davis_gap(ZEFANYA, 9.8),
+        _davis_gap(TYPE_11_RUN, 80.9),
+    ],
+)
+def test_the_multi_camera_solve_places_camera_2_where_davis_does(
+    real_calibration_data, run
+):
+    solved = _solved(real_calibration_data, run)
+    m1, m2 = solved.joint.models[1], solved.joint.models[2]
+    ours = _camera_2_in_camera_1(m1.R, m1.t, m2.R, m2.t)
+    davis = davis_pinhole_poses(real_calibration_data / run.folder / "Calibration.xml")[
+        1
+    ]
+    theirs = _camera_2_in_camera_1(davis[1].R, davis[1].T, davis[2].R, davis[2].T)
+
+    print(
+        f"\n[{run.name}] camera 2 in camera 1's frame (mm): multi-camera {ours.round(3)}, "
+        f"DaVis {theirs.round(3)}, |difference| {np.linalg.norm(ours - theirs):.3f}"
+    )
+    np.testing.assert_allclose(ours, theirs, rtol=0, atol=CAMERA_POSITION_TOL_MM)
