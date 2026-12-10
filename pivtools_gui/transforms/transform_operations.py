@@ -20,6 +20,7 @@ Parametric transformations (require :factor suffix, e.g., "scale_velocity:1000")
 """
 
 import copy
+import functools
 import warnings
 from dataclasses import dataclass
 from pathlib import Path
@@ -571,264 +572,300 @@ def parse_parametric_transform(transformation: str) -> Tuple[str, Optional[float
     return (base_name, factor)
 
 
-def apply_transformation_to_piv_result(pr: Any, transformation: str) -> None:
-    """
-    Apply a geometric transformation to a single piv_result element.
+# =============================================================================
+# The maps of the plane, and how each stored field follows them
+# =============================================================================
 
-    Modifies the piv_result element in-place.
+# A 2x2 signed permutation matrix, as its rows: every flip, rotation and velocity
+# operation is one.
+PlaneMap = Tuple[Tuple[int, int], Tuple[int, int]]
+IDENTITY_MAP: PlaneMap = ((1, 0), (0, 1))
+
+# Each flip and rotation is one orthogonal map M of the plane about the coordinate
+# origin. It moves every position (p' = M p), every vector (u' = M u) and every
+# symmetric 2-tensor (T' = M T M^T) together, while GRID_TRANSFORMS lays the arrays out
+# again. On a grid laid out like camera 1's picture (x ascending along the columns,
+# row 0 holding the largest y, the calibrated layout) the two agree: the grid keeps
+# that layout, and the picture turns or mirrors as named. So rotate_180 is flip_ud then
+# flip_lr on every field.
+GEOMETRIC_MAPS: Dict[str, PlaneMap] = {
+    "flip_ud": ((1, 0), (0, -1)),
+    "flip_lr": ((-1, 0), (0, 1)),
+    "rotate_90_cw": ((0, 1), (-1, 0)),
+    "rotate_90_ccw": ((0, -1), (1, 0)),
+    "rotate_180": ((-1, 0), (0, -1)),
+}
+# The velocity operations relabel or negate the saved velocity components (and the
+# stresses with them) and move nothing else.
+VELOCITY_MAPS: Dict[str, PlaneMap] = {
+    "swap_ux_uy": ((0, 1), (1, 0)),
+    "invert_ux_uy": ((-1, 0), (0, -1)),
+    "invert_ux": ((-1, 0), (0, 1)),
+    "invert_uy": ((1, 0), (0, -1)),
+}
+
+# The fields a transformed result holds, by how they follow a transform. A calibrated
+# mono run saves ux, uy and b_mask; a calibrated ensemble run every field of the
+# ensemble writer; a merged run ux, uy, uz, b_mask and one stress triple.
+#
+# A velocity pair: u' = M u under a flip or rotation, and the velocity operations
+# relabel or negate it; scale_velocity multiplies it by k.
+VELOCITY_PAIR = ("ux", "uy")
+# A position pair (p' = M p; scale_coords multiplies it by k). No PIVTOOLs writer stores
+# positions in a result (coordinates.mat holds them), so a result holding x and y has
+# them kept consistent with coordinates.mat.
+POSITION_PAIR = ("x", "y")
+# The symmetric 2-tensors: each UU/VV/UV triple with one of these suffixes holds the
+# components (0,0), (1,1) and (0,1) of a tensor in velocity squared, which the
+# calibration converts with the velocity (runio._stress_suffixes):
+# T' = M T M^T under a flip or rotation, the velocity operations act on it as on the
+# velocity, and scale_velocity multiplies it by k squared.
+TENSOR_SUFFIXES = (
+    "_stress",
+    "_stress_uncorrected",
+    "_correction",
+    "_window_correction",
+    "_particle_correction",
+)
+TENSOR_TRIPLES = tuple((f"UU{s}", f"VV{s}", f"UV{s}") for s in TENSOR_SUFFIXES)
+# The out-of-plane velocity of a merged result (zero for 2D PIV): the maps act in the
+# plane, so it is laid out again and keeps its value; scale_velocity multiplies it by k.
+OUT_OF_PLANE_VELOCITY = "uz"
+# Scalars on the grid: laid out again with it, values unchanged (the mask, the NaN
+# reason code, the correlation peak height and the fitted background levels).
+SCALAR_FIELDS = ("b_mask", "nan_reason", "peakheight", "c_A", "c_B", "c_AB")
+# Ensemble fields the calibration passes through in the camera's pixel units (fitted
+# peak widths in px^2, the predictor in px per frame with y down the image). They sit
+# on the grid, which the calibration and a transform lay out alike, but their
+# components refer to the camera's pixel axes, which a transform of the calibrated
+# frame does not move: laid out again, values unchanged.
+CAMERA_FRAME_FIELDS = (
+    "sig_AB_x",
+    "sig_AB_y",
+    "sig_AB_xy",
+    "sig_A_x",
+    "sig_A_y",
+    "sig_A_xy",
+    "pred_x",
+    "pred_y",
+)
+# Fields not on the grid, which no transform changes: the window centres in pixels, the
+# window size, and the predictor on the previous pass's padded pixel grid.
+OFF_GRID_FIELDS = (
+    "win_ctrs_x",
+    "win_ctrs_y",
+    "window_size",
+    "padded_pred_x",
+    "padded_pred_y",
+)
+_GRID_FIELDS = (
+    VELOCITY_PAIR
+    + POSITION_PAIR
+    + tuple(f for triple in TENSOR_TRIPLES for f in triple)
+    + (OUT_OF_PLANE_VELOCITY,)
+    + SCALAR_FIELDS
+    + CAMERA_FRAME_FIELDS
+)
+KNOWN_RESULT_FIELDS = frozenset(_GRID_FIELDS + OFF_GRID_FIELDS)
+
+
+def compose_maps(after: PlaneMap, before: PlaneMap) -> PlaneMap:
+    """The map ``before`` then ``after``: the matrix product after @ before."""
+    return tuple(
+        tuple(sum(after[i][k] * before[k][j] for k in range(2)) for j in range(2))
+        for i in range(2)
+    )
+
+
+def _signed_sources(m: PlaneMap) -> Tuple[Tuple[int, int], Tuple[int, int]]:
+    """For each output component, the input component it takes and its sign."""
+    out = []
+    for row in m:
+        (j,) = [k for k in range(2) if row[k] != 0]
+        out.append((j, row[j]))
+    return out[0], out[1]
+
+
+def _signed(arr: Any, sign: int) -> np.ndarray:
+    arr = np.asarray(arr)
+    return arr if sign > 0 else -arr
+
+
+def _map_pair(pr: Any, names: Tuple[str, str], m: PlaneMap) -> None:
+    """The pair of components ``names`` of ``pr`` mapped by ``m``, by relabelling and
+    negating (exact, and a NaN in one component stays out of the other)."""
+    if not all(hasattr(pr, n) for n in names):
+        return
+    values = (getattr(pr, names[0]), getattr(pr, names[1]))
+    (j0, s0), (j1, s1) = _signed_sources(m)
+    setattr(pr, names[0], _signed(values[j0], s0))
+    setattr(pr, names[1], _signed(values[j1], s1))
+
+
+def _map_tensor(pr: Any, triple: Tuple[str, str, str], m: PlaneMap) -> None:
+    """The symmetric tensor (UU, VV, UV) of ``pr`` as M T M^T: with M a signed
+    permutation, T'_ij = s_i s_j T_p(i)p(j)."""
+    uu_name, vv_name, uv_name = triple
+    if not all(hasattr(pr, n) for n in triple):
+        return
+    diagonal = (getattr(pr, uu_name), getattr(pr, vv_name))
+    (j0, s0), (j1, s1) = _signed_sources(m)
+    setattr(pr, uu_name, diagonal[j0])
+    setattr(pr, vv_name, diagonal[j1])
+    setattr(pr, uv_name, _signed(getattr(pr, uv_name), s0 * s1))
+
+
+def _result_field_names(pr: Any) -> List[str]:
+    """The field names of a result element: a loaded MATLAB struct's, or the
+    attributes of one built in memory."""
+    if hasattr(pr, "_fieldnames"):
+        return list(pr._fieldnames)
+    return [k for k in vars(pr) if not k.startswith("_")]
+
+
+def _require_known_fields(pr: Any) -> None:
+    """Refuse a result holding a field no rule says how to transform.
+
+    Raises:
+        ValueError: naming the fields; moving them by guess could leave them on the
+            wrong vectors or with the wrong sign.
+    """
+    unknown = sorted(set(_result_field_names(pr)) - KNOWN_RESULT_FIELDS)
+    if unknown:
+        raise ValueError(
+            f"the result holds field(s) {', '.join(unknown)} with no rule for how a "
+            "transform moves them, so it cannot be transformed. Transforms act on "
+            "calibrated and merged results as PIVTOOLs writes them."
+        )
+
+
+def _relayout_grid_fields(pr: Any, base_name: str) -> None:
+    """Lay every field on the grid out again by the flip or rotation ``base_name``.
+
+    Raises:
+        ValueError: a filled grid field is not the shape of the result's ux, naming it.
+    """
+    permutation = GRID_TRANSFORMS[base_name]
+    grid_shape = np.asarray(pr.ux).shape
+    for name in _GRID_FIELDS:
+        if not hasattr(pr, name):
+            continue
+        arr = np.asarray(getattr(pr, name))
+        if arr.size == 0:
+            continue
+        if arr.shape != grid_shape:
+            raise ValueError(
+                f"the result's {name} is {arr.shape} but its ux is {grid_shape}, so "
+                "it does not sit on the vector grid and cannot be transformed with it"
+            )
+        setattr(pr, name, permutation.apply(arr))
+
+
+def _scale(pr: Any, names: Iterable[str], factor: float) -> None:
+    for name in names:
+        if hasattr(pr, name):
+            setattr(pr, name, np.asarray(getattr(pr, name)) * factor)
+
+
+def apply_transformation_to_piv_result(pr: Any, transformation: str) -> None:
+    """Apply one transformation to a result element (one pass), in place.
+
+    A flip or rotation (:data:`GEOMETRIC_MAPS`) lays every grid field out again
+    (:data:`GRID_TRANSFORMS`) and maps the directional fields by the same M: the
+    velocity pair and any position pair as vectors, every stress-like triple as
+    M T M^T; scalars and the camera-frame ensemble fields keep their values. A velocity
+    operation (:data:`VELOCITY_MAPS`) maps the velocity pair and every stress-like
+    triple alike and moves nothing else. ``scale_velocity:k`` multiplies the velocities
+    by k and the stress-like triples by k squared; ``scale_coords:k`` multiplies any
+    position pair by k. The coordinates.mat of the run is transformed apart, by
+    :func:`apply_transformation_to_coordinates`.
 
     Args:
-        pr: A piv_result struct with vector field attributes (ux, uy, etc.)
-        transformation: One of VALID_TRANSFORMATIONS, optionally with :parameter suffix
-            for parametric transforms (e.g., "scale_velocity:1000")
+        pr: One pass of a piv_result or ensemble_result struct.
+        transformation: One of :data:`VALID_TRANSFORMATIONS`, the parametric ones with
+            their ``:factor``.
 
-    Note:
-        For rotate operations, both the spatial data and velocity components
-        are transformed to maintain physical consistency.
-
-    Parametric transforms:
-        - scale_velocity:factor - multiply ux, uy, uz by factor; stresses by factor²
-        - scale_coords:factor - multiply x, y by factor
-
-    Ensemble-aware: Reynolds stresses (UU_stress, VV_stress, UV_stress) are
-    handled correctly for all transforms:
-        - Geometric (flip/rotate): spatial transform applied to stress fields
-        - scale_velocity:k: stresses scaled by k² (velocity² units)
-        - swap_ux_uy: UU_stress <-> VV_stress (UV_stress unchanged: u'v' = v'u')
-        - invert_ux_uy: stresses unchanged (variance is sign-invariant)
+    Raises:
+        ValueError: the transformation is not one, a scale has no factor, the result
+            holds a field no rule covers, or a grid field is not on the vector grid;
+            each named, with nothing changed.
     """
     logger.debug(f"Applying transformation {transformation} to piv_result")
-
-    # Parse transformation to extract base name and optional parameter
     base_name, param = parse_parametric_transform(transformation)
+    _require_known_fields(pr)
 
-    vector_attrs = ["ux", "uy", "uz", "b_mask", "x", "y"]
-    # Ensemble stress fields (present in calibrated ensemble data)
-    stress_attrs = ["UU_stress", "VV_stress", "UV_stress"]
-    # All spatial fields: vectors + stresses (for geometric transforms)
-    all_spatial_attrs = vector_attrs + stress_attrs
-
-    # Handle parametric transforms first
-    if base_name == "scale_velocity":
+    if base_name in GEOMETRIC_MAPS:
+        m = GEOMETRIC_MAPS[base_name]
+        _relayout_grid_fields(pr, base_name)
+        _map_pair(pr, VELOCITY_PAIR, m)
+        _map_pair(pr, POSITION_PAIR, m)
+        for triple in TENSOR_TRIPLES:
+            _map_tensor(pr, triple, m)
+    elif base_name in VELOCITY_MAPS:
+        m = VELOCITY_MAPS[base_name]
+        _map_pair(pr, VELOCITY_PAIR, m)
+        for triple in TENSOR_TRIPLES:
+            _map_tensor(pr, triple, m)
+    elif base_name in PARAMETRIC_TRANSFORMS:
         if param is None:
-            logger.error("scale_velocity requires a factor parameter")
-            return
-        # Scale velocity components only (not coordinates or mask)
-        for attr in ["ux", "uy", "uz"]:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, arr * param)
-        # Scale Reynolds stresses by factor² (stresses have units of velocity²)
-        for attr in stress_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, arr * (param**2))
-        return
-
-    elif base_name == "scale_coords":
-        if param is None:
-            logger.error("scale_coords requires a factor parameter")
-            return
-        # Scale coordinate grids only (not velocities or mask)
-        for attr in ["x", "y"]:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, arr * param)
-        return
-
-    # Handle non-parametric transforms (use base_name for comparison)
-    # Geometric transforms apply to all spatial fields (velocities + stresses)
-    if base_name == "flip_ud":
-        # Flip upside down
-        for attr in all_spatial_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, np.flipud(arr))
-
-    elif base_name == "rotate_90_cw":
-        # Rotate 90 degrees clockwise
-        for attr in all_spatial_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, np.rot90(arr, k=-1))
-
-    elif base_name == "rotate_90_ccw":
-        # Rotate 90 degrees counter-clockwise
-        for attr in all_spatial_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, np.rot90(arr, k=1))
-
-    elif base_name == "rotate_180":
-        # Rotate 180 degrees (equivalent to two 90-degree rotations)
-        for attr in all_spatial_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, np.rot90(arr, k=2))
-
-    elif base_name == "swap_ux_uy":
-        # Swap ux and uy velocity components
-        if hasattr(pr, "ux") and hasattr(pr, "uy"):
-            ux = pr.ux
-            uy = pr.uy
-            pr.ux = uy
-            pr.uy = ux
-        # Swap UU_stress (u'u') <-> VV_stress (v'v'); UV_stress (u'v') is symmetric
-        if hasattr(pr, "UU_stress") and hasattr(pr, "VV_stress"):
-            uu = pr.UU_stress
-            vv = pr.VV_stress
-            pr.UU_stress = vv
-            pr.VV_stress = uu
-
-    elif base_name == "invert_ux_uy":
-        # Invert (negate) ux and uy velocity components
-        if hasattr(pr, "ux"):
-            ux = np.asarray(pr.ux)
-            pr.ux = -ux
-        if hasattr(pr, "uy"):
-            uy = np.asarray(pr.uy)
-            pr.uy = -uy
-        # Stresses unchanged: variance(-u) = variance(u), and (-u')(-v') = u'v'
-
-    elif base_name == "invert_ux":
-        # Invert (negate) only ux velocity component
-        if hasattr(pr, "ux"):
-            ux = np.asarray(pr.ux)
-            pr.ux = -ux
-        # UV_stress changes sign: (-u')v' = -(u'v')
-        if hasattr(pr, "UV_stress"):
-            uv = np.asarray(pr.UV_stress)
-            if uv.ndim >= 2 and uv.size > 0:
-                pr.UV_stress = -uv
-        # UU_stress, VV_stress unchanged (variance is sign-invariant)
-
-    elif base_name == "invert_uy":
-        # Invert (negate) only uy velocity component
-        if hasattr(pr, "uy"):
-            uy = np.asarray(pr.uy)
-            pr.uy = -uy
-        # UV_stress changes sign: u'(-v') = -(u'v')
-        if hasattr(pr, "UV_stress"):
-            uv = np.asarray(pr.UV_stress)
-            if uv.ndim >= 2 and uv.size > 0:
-                pr.UV_stress = -uv
-        # UU_stress, VV_stress unchanged (variance is sign-invariant)
-
-    elif base_name == "flip_lr":
-        # Flip left-right
-        for attr in all_spatial_attrs:
-            if hasattr(pr, attr):
-                arr = np.asarray(getattr(pr, attr))
-                if arr.ndim >= 2 and arr.size > 0:
-                    setattr(pr, attr, np.fliplr(arr))
-
+            raise ValueError(f"{base_name} needs a factor, as '{base_name}:k'")
+        if base_name == "scale_velocity":
+            _scale(pr, VELOCITY_PAIR + (OUT_OF_PLANE_VELOCITY,), param)
+            _scale(pr, (f for triple in TENSOR_TRIPLES for f in triple), param**2)
+        else:
+            _scale(pr, POSITION_PAIR, param)
     else:
-        logger.warning(f"Unknown transformation: {transformation}")
+        raise ValueError(
+            f"{transformation!r} is not a transformation "
+            f"(one of: {', '.join(VALID_TRANSFORMATIONS)})"
+        )
 
 
 def apply_transformation_to_coordinates(
     coords: np.ndarray, run: int, transformation: str
 ) -> None:
-    """
-    Apply a geometric transformation to coordinates for a specific run.
+    """Apply one transformation to the coordinates of run ``run``, in place.
 
-    Modifies the coordinates in-place.
+    A flip or rotation lays the x and y grids out again (:data:`GRID_TRANSFORMS`) and
+    maps each position by its M (:data:`GEOMETRIC_MAPS`), as
+    :func:`apply_transformation_to_piv_result` does the vectors, so every vector keeps
+    its position. ``scale_coords:k`` multiplies x and y by k. The velocity operations
+    and ``scale_velocity`` leave the coordinates as they are. A run without a grid is
+    left as it is.
 
     Args:
-        coords: Coordinates array (may be object array for multi-run)
-        run: 1-based run number
-        transformation: One of VALID_TRANSFORMATIONS, optionally with :parameter suffix
+        coords: Coordinates array (an object array of runs, or one run's struct).
+        run: 1-based run number.
+        transformation: One of :data:`VALID_TRANSFORMATIONS`.
 
-    Note:
-        Some transformations (flip_ud, flip_lr) don't affect coordinates.
-        Rotation transformations update both x and y coordinate arrays.
-        scale_coords scales x and y by a factor.
-        scale_velocity doesn't affect coordinates.
+    Raises:
+        ValueError: a scale has no factor, or the name is no transformation.
     """
-    # Parse transformation to extract base name and optional parameter
     base_name, param = parse_parametric_transform(transformation)
+    if base_name in PARAMETRIC_TRANSFORMS and param is None:
+        raise ValueError(f"{base_name} needs a factor, as '{base_name}:k'")
+    if base_name not in VALID_TRANSFORMATIONS:
+        raise ValueError(f"{transformation!r} is not a transformation")
+    if base_name not in GEOMETRIC_MAPS and base_name != "scale_coords":
+        return
 
-    # Handle parametric transforms
+    cx, cy = extract_coordinates(coords, run)
+    if cx.size == 0 or cy.size == 0:
+        return
     if base_name == "scale_coords":
-        if param is None:
-            return
-        # Scale x and y coordinates
-        cx, cy = extract_coordinates(coords, run)
-        if cx.size > 0 and cy.size > 0:
-            cx_scaled = cx * param
-            cy_scaled = cy * param
+        new_x, new_y = cx * param, cy * param
+    else:
+        permutation = GRID_TRANSFORMS[base_name]
+        laid_out = (permutation.apply(cx), permutation.apply(cy))
+        (j0, s0), (j1, s1) = _signed_sources(GEOMETRIC_MAPS[base_name])
+        new_x, new_y = _signed(laid_out[j0], s0), _signed(laid_out[j1], s1)
 
-            if isinstance(coords, np.ndarray) and coords.dtype == object:
-                coords[run - 1].x = cx_scaled
-                coords[run - 1].y = cy_scaled
-            else:
-                coords.x = cx_scaled
-                coords.y = cy_scaled
-        return
-
-    # scale_velocity doesn't affect coordinates
-    if base_name == "scale_velocity":
-        return
-
-    # Handle non-parametric transforms
-    if base_name == "flip_ud":
-        # Coordinates stay the same for flip_ud
-        pass
-
-    elif base_name == "rotate_90_cw":
-        # Rotate coordinates 90 degrees clockwise: new_x = old_y, new_y = -old_x
-        cx, cy = extract_coordinates(coords, run)
-        if cx.size > 0 and cy.size > 0:
-            cx_rot = np.rot90(cy, k=-1)
-            cy_rot = np.rot90(-cx, k=-1)
-
-            if isinstance(coords, np.ndarray) and coords.dtype == object:
-                coords[run - 1].x = cx_rot
-                coords[run - 1].y = cy_rot
-            else:
-                coords.x = cx_rot
-                coords.y = cy_rot
-
-    elif base_name == "rotate_90_ccw":
-        # Rotate coordinates 90 degrees counter-clockwise: new_x = -old_y, new_y = old_x
-        cx, cy = extract_coordinates(coords, run)
-        if cx.size > 0 and cy.size > 0:
-            cx_rot = np.rot90(-cy, k=1)
-            cy_rot = np.rot90(cx, k=1)
-
-            if isinstance(coords, np.ndarray) and coords.dtype == object:
-                coords[run - 1].x = cx_rot
-                coords[run - 1].y = cy_rot
-            else:
-                coords.x = cx_rot
-                coords.y = cy_rot
-
-    elif base_name == "rotate_180":
-        # Rotate coordinates 180 degrees: new_x = -old_x, new_y = -old_y
-        cx, cy = extract_coordinates(coords, run)
-        if cx.size > 0 and cy.size > 0:
-            cx_rot = np.rot90(-cx, k=2)
-            cy_rot = np.rot90(-cy, k=2)
-
-            if isinstance(coords, np.ndarray) and coords.dtype == object:
-                coords[run - 1].x = cx_rot
-                coords[run - 1].y = cy_rot
-            else:
-                coords.x = cx_rot
-                coords.y = cy_rot
-
-    elif base_name == "flip_lr":
-        # Coordinates stay the same for flip_lr
-        pass
-
-    # swap_ux_uy and invert_ux_uy don't affect coordinates
+    if isinstance(coords, np.ndarray) and coords.dtype == object:
+        coords[run - 1].x = new_x
+        coords[run - 1].y = new_y
+    else:
+        coords.x = new_x
+        coords.y = new_y
 
 
 def _get_result_key(mat: Dict) -> str:
@@ -1008,39 +1045,75 @@ def process_frame_worker(
 # =============================================================================
 
 
-# The clockwise quarter turns each rotation makes, and the rotation that makes a
-# given count. coordinates.mat follows the turns alone (a flip leaves it as it is,
-# apply_transformation_to_coordinates), so two chains that reorder the grid alike
-# but turn by different counts, such as rotate_90_ccw and
-# [flip_ud, rotate_90_cw, flip_ud], leave different coordinates.
-QUARTER_TURNS = {"rotate_90_cw": 1, "rotate_180": 2, "rotate_90_ccw": 3}
-QUARTER_TURN_ROTATION = {turns: name for name, turns in QUARTER_TURNS.items()}
-# The flips that can follow the rotation in a simplified list: none, either, or both.
-# Both are kept as two flips, not as rotate_180, which would turn the coordinates.
-FLIP_SEQUENCES = ((), ("flip_ud",), ("flip_lr",), ("flip_ud", "flip_lr"))
+# The operations a simplified list is written with, in the order the search tries
+# them, so of two equally short lists the one with the earlier operations is kept.
+SIMPLIFY_ORDER = (
+    "rotate_90_cw",
+    "rotate_180",
+    "rotate_90_ccw",
+    "flip_ud",
+    "flip_lr",
+    "swap_ux_uy",
+    "invert_ux_uy",
+    "invert_ux",
+    "invert_uy",
+)
+# The flips and rotations make the eight maps of the square on the grid and, with
+# them, on the velocity; the velocity operations make the eight on the velocity alone.
+N_SIMPLIFY_STATES = 8 * 8
+
+CanonicalKey = Tuple[GridPermutation, PlaneMap]
+
+
+@functools.lru_cache(maxsize=1)
+def _shortest_lists() -> Dict[CanonicalKey, Tuple[str, ...]]:
+    """The shortest list of flips, rotations and velocity operations reaching each
+    (grid reordering, velocity map), found breadth first over :data:`SIMPLIFY_ORDER`.
+
+    Breadth first, so no list is longer than any chain reaching the same state: a
+    simplified list is never longer than the clicked one. Emitting the flips and
+    rotations first and the velocity operations after would not be: a swap clicked
+    before a quarter turn becomes a swap and two negations after it.
+    """
+    shortest: Dict[CanonicalKey, Tuple[str, ...]] = {
+        (IDENTITY_PERMUTATION, IDENTITY_MAP): ()
+    }
+    level = [((), TransformCanonicalState())]
+    while len(shortest) < N_SIMPLIFY_STATES:
+        next_level = []
+        for names, state in level:
+            for name in SIMPLIFY_ORDER:
+                moved = copy.copy(state)
+                moved.apply_transform(name)
+                key = (moved.grid, moved.velocity)
+                if key not in shortest:
+                    shortest[key] = names + (name,)
+                    next_level.append((names + (name,), moved))
+        if not next_level:
+            raise RuntimeError(
+                f"the operations reach {len(shortest)} of {N_SIMPLIFY_STATES} "
+                "grid and velocity maps"
+            )
+        level = next_level
+    return shortest
 
 
 @dataclass
 class TransformCanonicalState:
     """What a chain of transformations does, independent of how it was clicked.
 
-    Flips and quarter turns do not commute, so the chain's reordering of the grid is
-    tracked as one composed reordering (``grid``, composed with
-    :meth:`GridPermutation.then` from :data:`GRID_TRANSFORMS`), beside the net
-    clockwise quarter turns the coordinates follow. Swapping the velocity components
-    and negating one of them do not commute either, so the velocity is tracked as
-    where each saved component comes from and its sign. These move no vector between
-    nodes, and the flips and rotations leave the components as they are, so the two
-    groups commute with each other and with the scales.
+    A flip or rotation acts on the grid, the coordinates and the velocity together
+    (one element of the eight maps of the square), so the chain's flips and rotations
+    are tracked as one composed grid reordering (``grid``, by
+    :meth:`GridPermutation.then` over :data:`GRID_TRANSFORMS`), which fixes the map of
+    the coordinates too. The velocity operations act on the velocity alone, and do not
+    commute with the flips and rotations nor with each other, so the velocity is
+    tracked as the whole map of its saved components (``velocity``, a signed
+    permutation). The scales commute with everything.
     """
 
     grid: GridPermutation = IDENTITY_PERMUTATION
-    quarter_turns: int = 0
-    # The saved ux holds the input uy (and the saved uy the input ux).
-    swapped: bool = False
-    # The saved ux, uy are negated (after any swap).
-    negate_ux: bool = False
-    negate_uy: bool = False
+    velocity: PlaneMap = IDENTITY_MAP
     velocity_scale: float = 1.0
     coord_scale: float = 1.0
 
@@ -1048,21 +1121,11 @@ class TransformCanonicalState:
         """Apply a transformation to update canonical state."""
         base_name, param = parse_parametric_transform(transformation)
 
-        if base_name in GRID_TRANSFORMS:
+        if base_name in GEOMETRIC_MAPS:
             self.grid = self.grid.then(GRID_TRANSFORMS[base_name])
-            self.quarter_turns = (
-                self.quarter_turns + QUARTER_TURNS.get(base_name, 0)
-            ) % 4
-        elif base_name == "swap_ux_uy":
-            self.swapped = not self.swapped
-            self.negate_ux, self.negate_uy = self.negate_uy, self.negate_ux
-        elif base_name == "invert_ux_uy":
-            self.negate_ux = not self.negate_ux
-            self.negate_uy = not self.negate_uy
-        elif base_name == "invert_ux":
-            self.negate_ux = not self.negate_ux
-        elif base_name == "invert_uy":
-            self.negate_uy = not self.negate_uy
+            self.velocity = compose_maps(GEOMETRIC_MAPS[base_name], self.velocity)
+        elif base_name in VELOCITY_MAPS:
+            self.velocity = compose_maps(VELOCITY_MAPS[base_name], self.velocity)
         elif base_name == "scale_velocity" and param is not None:
             self.velocity_scale *= param
         elif base_name == "scale_coords" and param is not None:
@@ -1074,40 +1137,10 @@ class TransformCanonicalState:
                 f"{', '.join(PARAMETRIC_TRANSFORMS)} take ':factor')"
             )
 
-    def _geometric_operations(self) -> List[str]:
-        """The rotation making the net quarter turns, then the flips that complete
-        the grid's reordering."""
-        rotation = QUARTER_TURN_ROTATION.get(self.quarter_turns)
-        turned = GRID_TRANSFORMS[rotation] if rotation else IDENTITY_PERMUTATION
-        for flips in FLIP_SEQUENCES:
-            placed = turned
-            for flip in flips:
-                placed = placed.then(GRID_TRANSFORMS[flip])
-            if placed == self.grid:
-                return ([rotation] if rotation else []) + list(flips)
-        # Every rotation and flip transposes the grid exactly when it turns it an odd
-        # number of quarter turns, so a flip sequence always completes the rotation.
-        raise RuntimeError(
-            f"no rotation and flips reproduce the grid reordering {self.grid} with "
-            f"{self.quarter_turns} quarter turns"
-        )
-
     def to_minimal_operations(self) -> List[str]:
-        """The shortest list that does what the tracked chain does.
-
-        The flips and rotations come first, then the velocity operations, then the
-        scales; the groups commute, so this order changes nothing.
-        """
-        result = self._geometric_operations()
-
-        if self.swapped:
-            result.append("swap_ux_uy")
-        if self.negate_ux and self.negate_uy:
-            result.append("invert_ux_uy")
-        elif self.negate_ux:
-            result.append("invert_ux")
-        elif self.negate_uy:
-            result.append("invert_uy")
+        """The shortest list that does what the tracked chain does
+        (:func:`_shortest_lists`), then the scales, which commute with everything."""
+        result = list(_shortest_lists()[(self.grid, self.velocity)])
 
         # Emit scale operations (only if not identity)
         if abs(self.velocity_scale - 1.0) > 1e-10:
