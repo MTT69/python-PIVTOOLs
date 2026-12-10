@@ -135,6 +135,9 @@ CLICK_RECORD_MISSING = (
     "at {where}, camera {camera} is labelled by clicks that are no longer saved; detect "
     "the view again and click it"
 )
+# The detector labels every dot from the clicks, then its quality check may drop a dot,
+# a clicked one among them: the click is on a dot, but on none the view returns.
+CLICKED_DOT_DROPPED = "the clicked {role} dot was dropped by the detector's quality check: click another dot"
 # Two images tied by clicks on the same three dots (:func:`tie_pair`) are named in full
 # ("camera 2 image 4"); a stereo pair's two cameras are named by number at a named view,
 # so each stereo sentence is the pair sentence with "camera" before each number.
@@ -183,10 +186,6 @@ CHARUCO_NOT_PLACED = (
 # (``DetectionResult.anchored_by``): its labels are the other image's, so it counts as
 # labelled and can be the labelled side of a later tie.
 ANCHORED_BY_TIE = "tied"
-
-# The detector labels the clicked dots before its quality gate, so a clicked dot the gate
-# then drops keeps its label in the click record and has no pixel in the detection.
-CLICKED_DOT_DROPPED = "the clicked {role} dot was dropped by the detector's quality check: click another dot"
 
 # The status a click-save route answers for a view whose record it cleared.
 VIEW_CLEARED = "cleared"
@@ -558,21 +557,45 @@ def apply_clicks(
     out = list(detections)
     for n, frame in enumerate(frames):
         record = records.get(int(frame))
-        if record is None or out[n].status not in (NEEDS_CLICKS, OK):
+        if record is None:
             continue
-        if out[n].status == OK:
-            out[n] = check_labelled_record(out[n], record)
-            continue
-        request = request_from_record(record, board)
-        try:
-            det = detect_clicked(load_image(int(frame)), board, request)
-            fresh = clicked_record(request, det)
-        except ClicksRefused as exc:
-            out[n] = _refused(_dot_board_type(board), str(exc))
-            continue
-        refusal = relabel_refusal(record, fresh, _dot_board_type(board))
-        out[n] = det if refusal is None else _refused(_dot_board_type(board), refusal)
+        out[n] = labelled_from_record(
+            out[n],
+            record,
+            lambda request, frame=frame: detect_clicked(
+                load_image(int(frame)), board, request
+            ),
+            board,
+        )
     return out
+
+
+def labelled_from_record(
+    detection: DetectionResult,
+    record: Mapping[str, Any],
+    detect: Callable[[Mapping[str, Any]], DetectionResult],
+    board: Mapping[str, Any],
+) -> DetectionResult:
+    """One dot-board view with its stored click record applied (:func:`apply_clicks`).
+
+    A view that needs clicks is detected from them (``detect(request)``, the click request
+    the record gives), and the labels its clicks land on must be the stored ones, else it
+    is refused naming the click. A view the fiducials labelled keeps its labels, and its
+    stored clicks must still snap to the dots they were saved on
+    (:func:`check_labelled_record`). Any other view is returned as it is.
+    """
+    if detection.status == OK:
+        return check_labelled_record(detection, record)
+    if detection.status != NEEDS_CLICKS:
+        return detection
+    request = request_from_record(record, board)
+    try:
+        det = detect(request)
+        fresh = clicked_record(request, det)
+    except ClicksRefused as exc:
+        return _refused(_dot_board_type(board), str(exc))
+    refusal = relabel_refusal(record, fresh, _dot_board_type(board))
+    return det if refusal is None else _refused(_dot_board_type(board), refusal)
 
 
 def with_stored_clicks(
@@ -625,29 +648,27 @@ def relabel_refusal(
     return None
 
 
-def check_clicked_dots_kept(
+def dropped_click_refusal(
     detection: DetectionResult, record: Mapping[str, Any]
-) -> None:
-    """Refuse a dot-board ``detection`` that dropped a dot ``record`` clicked.
+) -> Optional[str]:
+    """:data:`CLICKED_DOT_DROPPED` naming the first click of a dot-board ``record``
+    whose labelled dot ``detection`` does not return, or None when it returns all three.
 
-    ``record`` is the click record the detection was made from, each click with the label
-    the detector gave its dot (``click_labels``, read before the quality gate). A dot the
-    gate then dropped keeps that label but has no pixel in the detection, so the click
-    cannot be read on it: ``ClicksRefused`` (:data:`CLICKED_DOT_DROPPED`) names the first
-    such click.
+    The labels of a detection from clicks are read before the detector's quality check
+    (:func:`clicked_record`), so a clicked dot the check dropped keeps its label in the
+    record but has no point in the view.
     """
-    index = np.asarray(detection.grid_indices, dtype=np.int64).reshape(-1, 2)
+    index = np.asarray(detection.grid_indices).reshape(-1, 2)
     for role in CLICK_ROLES:
         entry = record[role]
-        hit = (index[:, 0] == int(entry["index"][0])) & (
-            index[:, 1] == int(entry["index"][1])
-        )
+        here = np.all(index == np.asarray(entry["index"]), axis=1)
         if detection.lattice is not None:
-            hit &= np.asarray(detection.lattice) == entry["lattice"]
+            here &= np.asarray(detection.lattice) == str(entry["lattice"])
         if detection.level is not None:
-            hit &= np.asarray(detection.level) == entry["level"]
-        if not hit.any():
-            raise ClicksRefused(CLICKED_DOT_DROPPED.format(role=ROLE_NAMES[role]))
+            here &= np.asarray(detection.level) == int(entry["level"])
+        if not here.any():
+            return CLICKED_DOT_DROPPED.format(role=ROLE_NAMES[role])
+    return None
 
 
 def labelled_by_clicks(detection: DetectionResult) -> bool:

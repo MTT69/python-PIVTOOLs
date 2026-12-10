@@ -37,6 +37,7 @@ def _solve(**kwargs) -> J.JointResult:
         origin_mm=None,
         pairings=[],
         skipped=[],
+        placements=[],
     ).index
     return J.run_joint(
         detections,

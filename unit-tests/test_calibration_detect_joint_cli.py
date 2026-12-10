@@ -243,8 +243,9 @@ def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_conf
     assert handed["inputs"].pairings == [pairing]
     assert handed["inputs"].skipped == [[2, 3]]
     # The images the saved clicks are read on are kept from the detection pass.
+    monkeypatch.setattr(CR, "detect_clicked", lambda image, board, request: image.shape)
     for camera, frame in ((1, 2), (2, 2)):
-        assert handed["load_image"](camera, frame).shape == (8, 8)
+        assert handed["detect_clicked"](camera, frame, {}) == (8, 8)
 
 
 def test_detect_joint_solves_with_the_saved_placements_and_keeps_their_images(
@@ -263,7 +264,8 @@ def test_detect_joint_solves_with_the_saved_placements_and_keeps_their_images(
     handed = solved.value.args[0]
     assert handed["inputs"].placements == [placement]
     # The placed image is detected from its clicks, so it is kept from the detection pass.
-    assert handed["load_image"](2, 3).shape == (8, 8)
+    monkeypatch.setattr(CR, "detect_clicked", lambda image, board, request: image.shape)
+    assert handed["detect_clicked"](2, 3, {}) == (8, 8)
 
 
 def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detecting(

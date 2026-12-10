@@ -28,11 +28,7 @@ from pivtools_gui.calibration.detection.dot_board import (
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.joint import run_joint
-from pivtools_gui.calibration.joint_driver import (
-    JointInputs,
-    image_rows,
-    label_joint_images,
-)
+from pivtools_gui.calibration.joint_driver import clicked_detector, image_rows
 from pivtools_gui.calibration.record import IMAGE_ROW_KEYS
 
 # The three dots clicked on the datum, and the dots each pairing clicks in both images.
@@ -324,6 +320,54 @@ def test_a_pairing_whose_clicks_are_not_the_ones_the_image_was_detected_from_is_
     assert (2, 0) not in grid.index
 
 
+def _without_dot(det, image, ij):
+    """``det`` with the dot of drawing label ``ij`` dropped, as the detector's quality check drops a dot after the
+    clicks have labelled it: its ``click_labels`` keep the clicked dot."""
+    keep = ~((image.ij[:, 0] == ij[0]) & (image.ij[:, 1] == ij[1]))
+    assert not keep.all(), ij
+    return dataclasses.replace(
+        det,
+        image_points=det.image_points[keep],
+        board_local_points=det.board_local_points[keep],
+        grid_indices=det.grid_indices[keep],
+        lattice=det.lattice[keep],
+        level=det.level[keep],
+    )
+
+
+@pytest.mark.parametrize("role", list(CR.CLICK_ROLES))
+def test_a_clicked_dot_the_quality_check_dropped_refuses_the_pairing_naming_it(role):
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    dets[2][0] = J.needs_clicks()
+    pairing = _tie(imgs, dets, (1, 1), (2, 1))
+    dropped = PAIR_DOTS[CR.CLICK_ROLES.index(role)]
+    dets[2][0] = _without_dot(dets[2][0], imgs[(2, 1)], dropped)
+    grid = _resolve(dets, [pairing])
+    why = CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES[role])
+    assert grid.errors == [
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 1", second="camera 2 image 1", why=why
+        )
+    ]
+    assert _row(grid, (2, 1)).reason == why
+
+
+def test_a_clicked_datum_dot_the_quality_check_dropped_refuses_the_frame_naming_it():
+    imgs = J.rig(1, cameras=(1, 2))
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks()] for c in (1, 2)}
+    det, record = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = _without_dot(det, imgs[(1, 1)], DATUM_DOTS[0])
+    grid = _resolve(dets, datum_clicks=record, params=params)
+    assert grid.errors == [
+        GG.DATUM_FRAME_REFUSED.format(
+            camera=1,
+            frame=1,
+            why=CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES["origin"]),
+        )
+    ]
+
+
 def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
     imgs = J.rig(1, cameras=(1, 2))
     params = custom_dot_params(J.PITCH_MM)
@@ -581,7 +625,7 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
     out = GG.detect_paired_images(
         dets,
         J.PARAMS,
-        load,
+        clicked_detector(load, J.PARAMS),
         datum_frame=1,
         datum_clicks=None,
         pairings=[pairing],
@@ -598,62 +642,42 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
     assert out[1] == dets[1]
 
 
-def test_an_image_is_detected_from_its_first_pairing_that_a_skip_leaves_in(monkeypatch):
-    """Camera 2 at position 2 is paired twice: first with camera 1 there, which is skipped,
-    on three dots one column back, then with camera 2 at position 1. The skipped pairing
-    ties nothing, so the image is detected from the second one's clicks, the clicks its
-    labelling reads."""
+def test_a_pairing_with_a_skipped_image_is_not_the_one_an_image_is_detected_from(
+    monkeypatch,
+):
+    """Camera 2's image needs clicks and is in two pairings: first with a skipped image, on other dots, then with a
+    labelled one. The skipped pairing ties nothing, so the image is detected from the live pairing's clicks and
+    placed on the truth."""
     monkeypatch.setattr(CR, "detect_clicked", J.detect_clicked)
     imgs, dets = _labelled_rig(2, cameras=(1, 2))
-    dets[2][1] = J.needs_clicks()
-    back = tuple((i - 1, j) for i, j in PAIR_DOTS)
-    skipped_pairing = J.pairing(
-        (1, 2),
-        J.labelled_record(dets[1][1], imgs[(1, 2)], *back),
-        (2, 2),
-        J.clicked(imgs[(2, 2)], *back)[1],
+    dets[2][0] = J.needs_clicks()
+    other = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    _, other_rec = J.clicked(imgs[(2, 1)], *other)
+    skipped_pair = J.pairing(
+        (1, 2), J.labelled_record(dets[1][1], imgs[(1, 2)], *other), (2, 1), other_rec
     )
-    live = J.pairing(
-        (2, 1),
-        J.labelled_record(dets[2][0], imgs[(2, 1)], *PAIR_DOTS),
-        (2, 2),
-        J.clicked(imgs[(2, 2)], *PAIR_DOTS)[1],
+    _, rec = J.clicked(imgs[(2, 1)], *PAIR_DOTS)
+    live_pair = J.pairing(
+        (1, 1), J.labelled_record(dets[1][0], imgs[(1, 1)], *PAIR_DOTS), (2, 1), rec
     )
-    inputs = JointInputs(pairings=[skipped_pairing, live], skipped=[[1, 2]])
-    grid = label_joint_images(dets, J.PARAMS, lambda c, f: imgs[(c, f)], 1, inputs)
-    assert grid.errors == []
-    _assert_placed(grid, imgs, keys=[(2, 2)])
-    assert _row(grid, (2, 2)).partner == (2, 1)
+    pairings, skipped = [skipped_pair, live_pair], [[1, 2]]
 
-
-@pytest.mark.parametrize("role", CR.CLICK_ROLES)
-def test_a_clicked_dot_the_quality_check_dropped_is_refused_by_name(role):
-    """The detector labels the clicked dots before its quality gate, so a dot it then drops
-    keeps its label in the click record but has no pixel to snap to: the pairing names
-    the dropped dot, never a click that lands on a different one."""
-    imgs, dets = _labelled_rig(1, cameras=(1, 2))
-    det, rec = J.clicked(imgs[(2, 1)], *PAIR_DOTS)
-    clicked_ij = PAIR_DOTS[CR.CLICK_ROLES.index(role)]
-    keep = ~(
-        (imgs[(2, 1)].ij[:, 0] == clicked_ij[0])
-        & (imgs[(2, 1)].ij[:, 1] == clicked_ij[1])
+    out = GG.detect_paired_images(
+        dets,
+        J.PARAMS,
+        clicked_detector(lambda camera, frame: imgs[(camera, frame)], J.PARAMS),
+        datum_frame=1,
+        datum_clicks=None,
+        pairings=pairings,
+        skipped=skipped,
+        placements=[],
     )
-    dets[2][0] = dataclasses.replace(
-        det,
-        image_points=det.image_points[keep],
-        board_local_points=det.board_local_points[keep],
-        grid_indices=det.grid_indices[keep],
-        lattice=det.lattice[keep],
-        level=det.level[keep],
-    )
-    lab_rec = J.labelled_record(dets[1][0], imgs[(1, 1)], *PAIR_DOTS)
-    grid = _resolve(dets, [J.pairing((1, 1), lab_rec, (2, 1), rec)])
-    why = CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES[role])
-    assert grid.errors == [
-        GG.PAIRING_REFUSED.format(
-            first="camera 1 image 1", second="camera 2 image 1", why=why
-        )
+    assert [out[2][0].click_labels[k]["index"] for k in range(3)] == [
+        rec[role]["index"] for role in CR.CLICK_ROLES
     ]
+    grid = _resolve(out, pairings, skipped=skipped)
+    assert grid.errors == []
+    _assert_placed(grid, imgs, keys=[(1, 1), (2, 1)])
 
 
 # ---------------------------------------------------------------------------
