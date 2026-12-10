@@ -59,10 +59,11 @@ class DetectionResult:
         fiducials or the user's clicks (dot boards; always True when ok), None for a
         detector that does not report it.
     anchored_by : what labelled the dots (dot boards): the fiducials' name, ``"clicks"``
-        for the user's clicks alone, or ``"clicks (agrees with <fiducials>)"``; None for
-        a view no labels were fixed on, or a detector that does not report it. A stereo
-        pair ties a view labelled by its clicks alone to the other camera's labels
-        (``click_records.tie_stereo_labels``).
+        for the user's clicks alone, ``"clicks (agrees with <fiducials>)"``, or
+        ``"tied"`` for a view labelled by its clicks and then relabelled onto another
+        image's labels by clicks on the same three dots (``click_records.tie_pair``,
+        which a stereo pair's ``tie_stereo_labels`` uses); None for a view no labels were
+        fixed on, or a detector that does not report it.
     click_labels : the label of each clicked dot, in click order (origin, +X, +Y), read
         before any quality gate drops a dot: ``{"index": [i, j], "lattice", "level"}``,
         or None for a click off the drawing (dot boards). None when the clicks did not
