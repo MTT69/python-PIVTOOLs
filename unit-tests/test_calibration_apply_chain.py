@@ -114,8 +114,8 @@ def chain(tmp_path, monkeypatch):
     yield app.test_client(), base, source, stamps
 
 
-# The image block of the stereo source's settings file: the frame check reads the
-# calibration images it names (none are on disk here).
+# The image block of the stereo source's settings file, as a calibration made
+# from images has it (none are on disk here: an apply reads no calibration image).
 CALIBRATION_IMAGES = {"image_format": "calib%05d.tif", "image_type": "standard"}
 
 
@@ -233,10 +233,10 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
 # ---------------------------------------------------------------------------
 
 
-def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
-    """The stereo knobs are read from the file as stored, but the frame check needs
-    the calibration images it names: an unset image format is refused, naming the
-    file and the key, before any job starts."""
+def test_stereo_apply_with_the_image_unset_applies(chain):
+    """The stereo knobs are read from the file as stored, and an apply calibrates
+    vectors, never calibration images: a file whose image format and type are
+    unset applies to every frame."""
     client, base, source, _stamps = chain
     save_stereo_source(source)
     cs.save_settings(source, {"image": {"image_format": None, "image_type": None}})
@@ -247,11 +247,10 @@ def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
         "/calibration/apply",
         json={"source_path_idx": 0, "method": "stereo", "stereo": True, "dt": 1e-3},
     ).get_json()
-    assert resp == {
-        "success": False,
-        "error": f"Calibration settings {cs.settings_path(source)} has "
-        "image.image_format unset. Set it in the GUI Calibration tab or in the file.",
-    }
+    assert resp["success"] is True, resp
+    status = _wait(client, resp["job_id"])
+    assert status["status"] == "completed", status
+    assert status["n_frames"] == N_FRAMES
 
 
 # ---------------------------------------------------------------------------

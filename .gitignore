@@ -5,7 +5,6 @@ test/
 check_mat.ipynb
 .gitignore
 __pycache__/
-morgan.jpeg
 
 # Python build artifacts
 *.pyc

@@ -29,7 +29,6 @@ from pivtools_core.calibration_settings import (
     read_stored_settings,
     require_stored_settings,
 )
-from pivtools_core.config import Config
 from pivtools_core.config_schema.spec import (
     CALIBRATION_ACTIVE_METHODS,
     OLD_CALIBRATION_ACTIVE_IDS,
@@ -53,7 +52,6 @@ from .apply import (
     calibrate_stress_tensor,
 )
 from .camera_model import CameraModel
-from .frame_match import check_calibration_frames
 from .record import MonoRecord, StereoRecord
 
 logger = logging.getLogger(__name__)
@@ -152,13 +150,11 @@ def apply_settings(source, method: str, stereo: bool) -> Optional[Dict[str, obje
 
     Read as stored (:func:`calibration_settings.read_stored_settings`): an apply
     calibrates vectors, not calibration images, so an unset image format or type
-    does not stop this read (the planner's calibration frame check then refuses it,
-    as it needs the calibration images the file names). The file gives the values a
-    request or flag leaves out (board, model type, camera, stereo pair and kernel),
-    so it is required: with none they would come from the defaults template. The one
-    exception is a mono scale-factor apply, which may have no file: a scale factor
-    typed in without calibration images has none, which is how the frame check tells
-    it apart (``frame_match.IMAGELESS``), and its apply reads no value from the file.
+    does not stop this read. The file gives the values a request or flag leaves out
+    (board, model type, camera, stereo pair and kernel), so it is required: with
+    none they would come from the defaults template. The one exception is a mono
+    scale-factor apply, which may have no file: a scale factor typed in without
+    calibration images has none, and its apply reads no value from the file.
 
     Returns:
         The checked document, or None for a mono scale-factor source with no file.
@@ -238,15 +234,6 @@ def plan_apply_units(
     Every unit also carries ``cameras``: ``(cam,)`` for mono, ``(cam1, cam2)`` in record
     order for stereo, so a caller can say which cameras the run covers.
 
-    Before returning, the calibration's pixel frame is checked against the PIV images
-    of every unit (``frame_match.check_calibration_frames``): the PIV source paired
-    with each planned base path, or every configured source for an ``explicit`` unit,
-    whose vectors name no base path. A mismatch raises ``CalibrationFrameMismatch``
-    (a ``ValueError``) before any job starts, and a ``.pivraw`` run the reader refuses
-    raises its ``PivrawError``. A pairing applied without a comparison puts its warning
-    in every unit's ``frame_warnings`` (a tuple, the same for every unit), which the
-    callers show in the apply result.
-
     Stereo ``uncal1`` / ``uncal2`` follow the RECORD's camera order (``rec.record_pair``),
     not ``camera_pair``'s: the pair dir is shared by ``(1, 2)`` and ``(2, 1)``, and
     ``reconstruct_stereo_run`` pairs ``uncal1`` with ``record.model1``, which is
@@ -305,7 +292,6 @@ def plan_apply_units(
                 )
             ]
             _require_finished_runs(units)
-            _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
             base = base_paths[bi]
@@ -359,7 +345,6 @@ def plan_apply_units(
                 )
             ]
             _require_finished_runs(units)
-            _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
             base = base_paths[bi]
@@ -390,7 +375,6 @@ def plan_apply_units(
                     )
                 )
     _require_finished_runs(units)
-    _check_frames(full_cfg, source, units, base_indices)
     return units
 
 
@@ -419,43 +403,6 @@ def _require_finished_runs(units: List[Dict]) -> None:
             f"Calibration not applied: {len(reasons)} input folder(s) hold an "
             f"unfinished PIV run.\n  - {joined}"
         )
-
-
-def _check_frames(
-    full_cfg: Config,
-    source: Path,
-    units: List[Dict],
-    base_indices: Optional[List[int]],
-) -> None:
-    """Refuse the plan unless the calibration's pixel frame is the PIV images'.
-
-    Stores the check's warnings in each unit's ``frame_warnings``.
-
-    ``base_indices`` are the planned base paths; each is paired with the PIV source
-    at the same index of ``paths.source_paths``. None (an explicit unit, which names
-    no base path) checks every configured source.
-
-    Raises:
-        ValueError: A planned base path has no source path at its index.
-        CalibrationFrameMismatch: ``frame_match.check_calibration_frames`` refuses.
-    """
-    sources = full_cfg.source_paths
-    if base_indices is None:
-        piv_sources = list(sources)
-    else:
-        unpaired = [i for i in base_indices if i >= len(sources)]
-        if unpaired:
-            raise ValueError(
-                f"base path(s) {unpaired} have no source path at the same index "
-                f"({len(sources)} source path(s) configured), so the PIV images "
-                "behind their vectors are unknown and the calibration cannot be "
-                "checked against them"
-            )
-        piv_sources = [sources[i] for i in base_indices]
-    cameras = sorted({int(c) for u in units for c in u["cameras"]})
-    warnings = check_calibration_frames(full_cfg, source, cameras, piv_sources)
-    for unit in units:
-        unit["frame_warnings"] = warnings
 
 
 # Config.save_timestamped_copy names snapshots "config_<YYYY-MM-DD_HH-MM-SS>.yaml".

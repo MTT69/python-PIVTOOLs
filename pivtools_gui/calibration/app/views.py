@@ -101,7 +101,6 @@ from pivtools_gui.calibration.detection.charuco import (
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.detection.dots.fiducials import is_number
-from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
     GlobalGridSpec,
     first_view_orientation_candidates,
@@ -3992,9 +3991,9 @@ def apply_model():
         return jsonify({"success": False, "error": str(exc)}), 200
     except _ApplyRequestError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
-    except (PivrawError, CalibrationFrameMismatch) as exc:
-        # The run the reader refuses, or a calibration not in the PIV images' pixel
-        # frame: the inputs are refused, with the reader's or the check's own text.
+    except PivrawError as exc:
+        # The planner reads the frame-pair count: a run the reader refuses is
+        # refused here, with the reader's own text.
         return jsonify({"success": False, "error": str(exc)}), 400
     except (FileNotFoundError, ValueError, IndexError) as exc:
         # The planner's messages already name the camera / model / dataset; only a
@@ -4055,9 +4054,6 @@ def apply_model():
 
     n_units = len(units)
     out_dirs = [str(u["out"]) for u in units]
-    # Pairings applied without a frame comparison (frame_match.WARN): shown with the
-    # result from the start, in the start response and in every status poll.
-    frame_warnings = list(units[0]["frame_warnings"])
     # Which cameras this run covers (mono applies every configured camera), so the GUI
     # can label it "Apply to all N cameras".
     cameras = sorted({int(c) for u in units for c in u["cameras"]})
@@ -4089,10 +4085,10 @@ def apply_model():
             dt_source=[dt_source] * n_units,
             cameras=cameras,
             n_cameras=len(cameras),
-            # Non-fatal problems (frames not compared; a provenance stamp that failed
+            # Non-fatal problems (frames skipped; a provenance stamp that failed
             # after the vectors were written), one line each, for the GUI to show
             # beside the result.
-            warnings=list(frame_warnings),
+            warnings=[],
         )
         cancel_event = threading.Event()
         _apply_cancel_events[job_id] = cancel_event
@@ -4100,7 +4096,7 @@ def apply_model():
     def _run():
         total_written = 0
         total_skipped = 0
-        warnings: List[str] = list(frame_warnings)
+        warnings: List[str] = []
         try:
             job_manager.update_job(
                 job_id, status="running", progress=0, processed=0, total=n_units
@@ -4233,7 +4229,6 @@ def apply_model():
             "job_id": job_id,
             "cameras": cameras,
             "n_cameras": len(cameras),
-            "warnings": frame_warnings,
         }
     )
 
@@ -5472,20 +5467,15 @@ def self_cal_run():
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    # The particle images must be in the model's pixel frame, and a run
-    # the reader refuses is refused here, before any job, with the reader's text.
+    # A run the reader refuses is refused here, before any job, with the reader's text.
     try:
-        frame_warnings = list(
-            c2sc.check_self_cal_frames(full_cfg, source, base_idx, cam1, cam2)
-        )
-    except (PivrawError, CalibrationFrameMismatch) as exc:
+        c2sc.check_self_cal_source(full_cfg, base_idx)
+    except PivrawError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    job_id = job_manager.create_job(
-        "calibration_self_cal", out_dir=str(figdir), warnings=frame_warnings
-    )
+    job_id = job_manager.create_job("calibration_self_cal", out_dir=str(figdir))
 
     def _run():
         import math as _m
@@ -5551,7 +5541,7 @@ def self_cal_run():
             job_manager.fail_job(job_id, str(exc))
 
     threading.Thread(target=_run, daemon=True).start()
-    return jsonify({"success": True, "job_id": job_id, "warnings": frame_warnings})
+    return jsonify({"success": True, "job_id": job_id})
 
 
 @calibration_bp.route("/calibration/self_cal/status/<job_id>", methods=["GET"])
