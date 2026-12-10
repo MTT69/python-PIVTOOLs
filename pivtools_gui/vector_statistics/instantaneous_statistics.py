@@ -17,7 +17,7 @@ import pickle
 from datetime import datetime
 from functools import partial
 from pathlib import Path
-from typing import Callable, Optional, Tuple
+from typing import Callable, Dict, Optional, Tuple
 
 import matplotlib
 import matplotlib.pyplot as plt
@@ -34,6 +34,12 @@ from pivtools_gui.utils.worker_pool import (
 matplotlib.use("Agg")
 
 from pivtools_core.config import get_config, reload_config
+from pivtools_core.coordinate_utils import (
+    IDENTITY_PERMUTATION,
+    GridPermutation,
+    read_grid_permutation,
+    require_pass_permutation,
+)
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.run_manifest import (
     MANIFEST_NAME,
@@ -46,14 +52,58 @@ from pivtools_core.vector_loading import (
     load_vectors_from_directory,
 )
 from pivtools_gui.vector_statistics.correlation_quality import (
-    aggregate as corr_aggregate,
-)
-from pivtools_gui.vector_statistics.correlation_quality import (
+    Aggregates,
     discover_frame_files,
     extract_frame_record,
     plot_nan_reasons,
     plot_timeseries,
 )
+from pivtools_gui.vector_statistics.correlation_quality import (
+    aggregate as corr_aggregate,
+)
+
+# Correlation quality is measured per camera, on each camera's own PIV windows. A
+# merged or stereo grid is resampled from several cameras' vectors, so no window of
+# one camera is a node of it: the maps have nowhere to go.
+CORR_QUALITY_NOT_PER_CAMERA = (
+    "correlation quality cannot be computed for the {target} data: it is measured "
+    "on one camera's PIV windows, and the {target} grid is resampled from several "
+    "cameras, so no camera's window is a node of it. Compute it on each camera's "
+    "calibrated or uncalibrated run instead."
+)
+
+
+def _laid_out_quality_maps(
+    agg: Aggregates,
+    perm: GridPermutation,
+    grid_shape: Tuple[int, ...],
+    run_num: int,
+) -> Dict[str, np.ndarray]:
+    """A run's correlation-quality maps, laid out like the target's vector grid.
+
+    The maps come from the uncalibrated files, in the camera's pixel order; ``perm``
+    is the reordering the target's grid was saved with (the identity for the
+    uncalibrated run itself), so each map value lands on the node of the window it was
+    measured in.
+
+    Raises:
+        ValueError: a laid-out map's shape differs from the target's grid, so the
+            uncalibrated windows are not the target's vectors.
+    """
+    maps = {"nan_pct": agg.nan_pct_map, "peak_mag_mean": agg.peak_mag_map}
+    if agg.ratio_map is not None:
+        maps["peak_ratio_median"] = agg.ratio_map
+    out = {name: perm.apply(m) for name, m in maps.items()}
+    shape = out["nan_pct"].shape
+    if shape != tuple(grid_shape):
+        raise ValueError(
+            f"correlation quality run {run_num}: the uncalibrated windows lay out as "
+            f"{shape} but this run's vector grid is {tuple(grid_shape)}; the "
+            "uncalibrated run is not the one these vectors were calibrated from. "
+            "Re-apply the calibration."
+        )
+    return out
+
 
 # ===================== CONFIGURATION =====================
 
@@ -570,6 +620,13 @@ class VectorStatisticsProcessor:
                 f"[Statistics] Found {len(valid_runs)} valid runs: {valid_runs}"
             )
 
+            # Where each run's correlation-quality maps go on this target's grid, read
+            # before anything is computed so a target that cannot place them is refused
+            # up front.
+            corr_layouts: Dict[int, GridPermutation] = {}
+            if "correlation_quality" in active_stats:
+                corr_layouts = self._corr_quality_layouts(valid_runs)
+
             # Create output directories
             self.mean_stats_dir.mkdir(parents=True, exist_ok=True)
             if save_figures:
@@ -640,13 +697,17 @@ class VectorStatisticsProcessor:
                     progress_callback,
                     progress_band=corr_band,
                 )
-                # Attach the 2-D maps so they ride the normal mean_stats
-                # save/figure path.
+                # Attach the 2-D maps, laid out like this target's grid, so they ride
+                # the normal mean_stats save/figure path.
                 for run_num, agg in corr_quality_results.items():
-                    mean_results[run_num]["nan_pct"] = agg.nan_pct_map
-                    mean_results[run_num]["peak_mag_mean"] = agg.peak_mag_map
-                    if agg.ratio_map is not None:
-                        mean_results[run_num]["peak_ratio_median"] = agg.ratio_map
+                    mean_results[run_num].update(
+                        _laid_out_quality_maps(
+                            agg,
+                            corr_layouts[run_num],
+                            mean_results[run_num]["mean_ux"].shape,
+                            run_num,
+                        )
+                    )
 
             # Phase 2: Compute instantaneous statistics (if requested)
             if should_save_inst:
@@ -1055,6 +1116,37 @@ class VectorStatisticsProcessor:
 
         logger.info(f"[Statistics] Completed {completed}/{n_frames} frames")
 
+    def _corr_quality_layouts(self, valid_runs: list) -> Dict[int, GridPermutation]:
+        """How each run's correlation-quality maps are laid out on this target's grid.
+
+        The uncalibrated run is the source of the maps, so they need no reordering. A
+        calibrated mono run's ``coordinates.mat`` records the reordering its
+        calibration used per pass (``coordinate_utils.read_grid_permutation``).
+
+        Returns
+        -------
+        dict
+            run_num (1-based) -> GridPermutation.
+
+        Raises
+        ------
+        ValueError
+            A merged or stereo target (:data:`CORR_QUALITY_NOT_PER_CAMERA`); a
+            calibrated mono run whose coordinates.mat has no layout record (made by
+            an older PIVTOOLs) or none for one of ``valid_runs``.
+        """
+        if self.use_merged or self.use_stereo:
+            target = "merged" if self.use_merged else "stereo"
+            raise ValueError(CORR_QUALITY_NOT_PER_CAMERA.format(target=target))
+        if self.use_uncalibrated:
+            return {run: IDENTITY_PERMUTATION for run in valid_runs}
+        coords_path = self.data_dir / "coordinates.mat"
+        perms = read_grid_permutation(coords_path)
+        return {
+            run: require_pass_permutation(perms, run - 1, coords_path)
+            for run in valid_runs
+        }
+
     def _compute_correlation_quality(
         self,
         valid_runs: list,
@@ -1069,11 +1161,14 @@ class VectorStatisticsProcessor:
         just ux/uy/b_mask — so this always reads the uncalibrated data dir
         regardless of which source the statistics run targets.
 
+        The maps come back in the camera's pixel order; ``_laid_out_quality_maps``
+        places them on the target's grid. Merged and stereo targets are refused
+        before this runs (``_corr_quality_layouts``).
+
         Returns
         -------
         dict
-            run_num -> Aggregates. Empty for merged/stereo targets (no
-            per-camera uncalibrated source), with a visible log message.
+            run_num -> Aggregates.
 
         Raises
         ------
@@ -1081,15 +1176,6 @@ class VectorStatisticsProcessor:
             If the uncalibrated data is missing or lacks the quality
             fields — deliberately loud, no silent skip.
         """
-        if self.use_merged or self.use_stereo:
-            logger.warning(
-                "[Statistics] correlation quality skipped for %s — "
-                "per-camera uncalibrated vector data required "
-                "(merged/stereo targets have none)",
-                self.cam_folder,
-            )
-            return {}
-
         uncal_dir = get_data_paths(
             base_dir=self.base_dir,
             num_frame_pairs=self.num_frame_pairs,
