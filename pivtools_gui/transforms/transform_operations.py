@@ -550,6 +550,14 @@ def coordinate_runs_with_data(coords: Any) -> List[int]:
     return [i for i in range(n) if extract_coordinates(coords, i + 1)[0].size > 0]
 
 
+def run_has_vectors(pr: Any) -> bool:
+    """Whether a result pass holds a vector grid, the passes a transformation lays
+    out again. A pass whose every vector failed (ux all NaN) holds one: it is laid
+    out with its coordinates, which every transform lays out (its NaNs stay NaN and
+    its mask and other grid fields move with the grid)."""
+    return is_run_valid(pr, fields=("ux",), require_2d=False, reject_all_nan=False)
+
+
 def transformed_grid_permutations(
     perms: Mapping[int, GridPermutation],
     runs: Iterable[int],
@@ -1097,12 +1105,10 @@ def process_frame_worker(
         result_key = _get_result_key(mat)
         piv_result = mat[result_key]
 
-        # Apply transformations to all non-empty runs
+        # Apply transformations to every run holding a vector grid
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
             for pr in piv_result:
-                if is_run_valid(
-                    pr, fields=("ux",), require_2d=False, reject_all_nan=True
-                ):
+                if run_has_vectors(pr):
                     for trans in transformations:
                         apply_transformation_to_piv_result(pr, trans)
         else:
