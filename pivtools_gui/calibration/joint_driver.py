@@ -19,6 +19,7 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import click_records as CR
 from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
@@ -104,14 +105,17 @@ class JointInputs:
 
     ``datum_clicks`` is camera 1's click record on the datum image with the 1-based
     ``frame`` it was clicked on (None when not clicked), ``origin_mm`` the typed world X, Y
-    of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]`` and
-    ``skipped`` ``[[camera, frame]]``, frames 1-based.
+    of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]``, ``skipped``
+    ``[[camera, frame]]`` and ``placements`` ``[{camera, frame, clicks, index}]`` (an image
+    placed by its clicked origin dot's column and row from the world origin dot), frames
+    1-based.
     """
 
     datum_clicks: Optional[Dict[str, Any]] = None
     origin_mm: Optional[List[float]] = None
     pairings: List[Dict[str, Any]] = field(default_factory=list)
     skipped: List[List[int]] = field(default_factory=list)
+    placements: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def of(cls, side: Optional[InputsRecord]) -> "JointInputs":
@@ -119,7 +123,11 @@ class JointInputs:
         if side is None:
             return cls()
         return cls(
-            side.datum_clicks, side.origin_mm, list(side.pairings), list(side.skipped)
+            side.datum_clicks,
+            side.origin_mm,
+            list(side.pairings),
+            list(side.skipped),
+            list(side.placements),
         )
 
     def datum_clicks_at(
@@ -138,18 +146,30 @@ class JointInputs:
         return {k: v for k, v in self.datum_clicks.items() if k != "frame"}, None
 
 
+def clicked_detector(
+    load_image: Callable[[int, int], np.ndarray], board_params: BoardParams
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """``detect_clicked(camera, frame, request)``: image ``(camera, frame)`` (frame
+    1-based, ``load_image(camera, frame)``) detected from a click request on the dot board
+    (``click_records.detect_clicked``). Only a dot board's images are detected from
+    clicks."""
+    return lambda camera, frame, request: CR.detect_clicked(
+        load_image(camera, frame), board_params.board, request
+    )
+
+
 def label_joint_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
-    load_image: Callable[[int, int], np.ndarray],
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
     datum_frame: int,
     inputs: JointInputs,
 ) -> JointGrid:
     """Every image of a multi-camera calibration labelled from the saved inputs.
 
     The images that need clicks are detected from the clicks that label them
-    (``global_grid.detect_paired_images``, ``load_image(camera, frame)`` giving an image,
-    frames 1-based), then labelled and placed under camera 1's world frame at the 1-based
+    (``global_grid.detect_paired_images``, ``detect_clicked(camera, frame, request)``
+    detecting an image, frames 1-based, :func:`clicked_detector`), then labelled and placed under camera 1's world frame at the 1-based
     ``datum_frame`` (``global_grid.resolve_joint_grid``). Datum clicks made on another
     image than ``datum_frame`` are not applied, and their refusal
     (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``.
@@ -158,10 +178,12 @@ def label_joint_images(
     paired = detect_paired_images(
         detections_by_cam,
         board_params,
-        load_image,
+        detect_clicked,
         datum_frame,
         datum_clicks,
         inputs.pairings,
+        inputs.skipped,
+        placements=inputs.placements,
     )
     grid = resolve_joint_grid(
         paired,
@@ -171,6 +193,7 @@ def label_joint_images(
         inputs.origin_mm,
         inputs.pairings,
         inputs.skipped,
+        placements=inputs.placements,
     )
     if moved is not None:
         grid.errors.insert(0, moved)
@@ -270,7 +293,7 @@ def run_joint_from_inputs(
     *,
     inputs: JointInputs,
     datum_frame: int,
-    load_image: Callable[[int, int], np.ndarray],
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
     source: Path,
     board: str,
     model_type: str,
@@ -291,8 +314,8 @@ def run_joint_from_inputs(
     ``detections_by_cam`` are the images as detected without clicks, ``inputs`` the saved
     datum clicks, typed origin, pairings and skips, and ``datum_frame`` the settings' Datum
     view (1-based): the world frame is set on the rig's lowest camera's image there.
-    :func:`label_joint_images` labels them (``load_image(camera, frame)`` gives an image to
-    detect from its clicks). Any refusal of the labelling (a pairing refused, datum clicks
+    :func:`label_joint_images` labels them (``detect_clicked(camera, frame, request)``
+    detects an image from its clicks, :func:`clicked_detector`). Any refusal of the labelling (a pairing refused, datum clicks
     made on another image, a datum that cannot set the frame) refuses the solve whole
     (:data:`LABELS_REFUSED`) and nothing is saved. ``cameras`` is the expected camera set,
     asserted against the cameras the solve resolves so a silently-dropped camera fails
@@ -342,7 +365,7 @@ def run_joint_from_inputs(
     n_views = int(n_views)
 
     grid = label_joint_images(
-        detections_by_cam, board_params, load_image, datum_frame, inputs
+        detections_by_cam, board_params, detect_clicked, datum_frame, inputs
     )
     if grid.errors:
         raise ValueError(LABELS_REFUSED.format(errors="; ".join(grid.errors)))

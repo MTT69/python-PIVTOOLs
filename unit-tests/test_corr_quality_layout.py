@@ -452,15 +452,17 @@ def test_clearing_a_transform_restores_the_record(transform_workspace):
 
 def test_a_run_without_a_record_is_transformed_without_one(transform_workspace):
     """Merged runs and runs calibrated by an older PIVTOOLs carry no record: the
-    transform rewrites their coordinates and adds none."""
+    transform rewrites their coordinates and adds none. The command line applies its
+    list to the data the run was made with, so it runs first; the viewer continues
+    from there."""
     base, cal = transform_workspace
     path = cal / "coordinates.mat"
     scipy.io.savemat(
         str(path), {"coordinates": scipy.io.loadmat(str(path))["coordinates"]}
     )
 
-    _transform_in_viewer(base, ["rotate_90_cw"])
     _transform_from_config(base, ["flip_lr"])
+    _transform_in_viewer(base, ["rotate_90_cw"])
     assert GRID_PERMUTATION_VARIABLE not in scipy.io.loadmat(str(path))
 
 

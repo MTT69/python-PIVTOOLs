@@ -20,9 +20,11 @@ from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 from .transform_operations import (
     apply_transformation_to_coordinates,
     compose_into_grid_record,
+    configured_list_to_apply,
     coordinate_runs_with_data,
     load_required_coords_for_transform,
     process_frame_worker,
+    read_applied_transformations,
     refused_frames,
     require_current_transform_rules,
     restore_original_coordinates,
@@ -236,8 +238,10 @@ class TransformProcessor:
         Returns
         -------
         dict
-            Result with success, transforms, transformed_files, total_files,
-            elapsed_time; error (naming the files not written) when it fails.
+            Result with success, transforms, transformed_files,
+            already_transformed_files (files that already held the list, left
+            as they were), total_files, elapsed_time; error (naming the files
+            not written) when it fails.
         """
         start_time = time.time()
         try:
@@ -260,17 +264,38 @@ class TransformProcessor:
 
             total_files = len(vector_files)
             processed_files = 0
+            transformed_files = 0
+            already_transformed_files = 0
 
-            # The coordinates are read and checked first, and every vector file is
-            # checked in memory: a file refused on its own stops the tree before
-            # anything is written. coordinates.mat is written last, once every
-            # vector file is, so a failed write never leaves the coordinates
-            # transformed over vectors that are not.
+            # The list is for the data the run was made with. coordinates.mat is
+            # read, checked, put back from its backup and transformed in memory
+            # first, and every vector file is checked in memory: a refusal stops
+            # the tree before anything is written. coordinates.mat is written
+            # last, once every vector file is, so a failed write never leaves the
+            # coordinates transformed over vectors that are not. A file already
+            # transformed with the list is left as it is.
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
             require_current_transform_rules(coords_mat, coords_file)
+            coords_restored = "coordinates_original" in coords_mat
+            restore_original_coordinates(coords_mat)
+            coords_applied = read_applied_transformations(coords_mat, coords_file)
+            if configured_list_to_apply(coords_applied, transforms, coords_file):
+                coords = coords_mat["coordinates"]
+                coord_runs = coordinate_runs_with_data(coords)
+                for trans in transforms:
+                    for run_idx in coord_runs:
+                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
+                compose_into_grid_record(
+                    coords_mat, coords_file, coord_runs, transforms
+                )
+                coords_list, write_coords = transforms, True
+            else:
+                # Already transformed with the list; a preview put back is written.
+                coords_list, write_coords = coords_applied, coords_restored
+
             refused = refused_frames(
                 process_frame_worker,
-                [(f, (f, transforms)) for f in vector_files],
+                [(f, (f, transforms, True)) for f in vector_files],
             )
             if refused:
                 return {
@@ -294,15 +319,20 @@ class TransformProcessor:
                         process_frame_worker,
                         mat_file,
                         transforms,
+                        True,
                     )
                     futures[future] = mat_file
 
                 for future in as_completed(futures):
-                    reason = future.result()
-                    if reason is None:
-                        processed_files += 1
+                    outcome = future.result()
+                    if outcome.refused is not None:
+                        not_written.append(f"{futures[future]} ({outcome.refused})")
                     else:
-                        not_written.append(f"{futures[future]} ({reason})")
+                        processed_files += 1
+                        if outcome.already_transformed:
+                            already_transformed_files += 1
+                        else:
+                            transformed_files += 1
                     if progress_callback:
                         progress = (
                             int(processed_files / total_files * 100)
@@ -327,23 +357,16 @@ class TransformProcessor:
                     "elapsed_time": elapsed_time,
                 }
 
-            # The configured list is applied to the coordinates from before any
-            # viewer transform, as it is to each vector file.
-            restore_original_coordinates(coords_mat)
-            coords = coords_mat["coordinates"]
-            coord_runs = coordinate_runs_with_data(coords)
-            for trans in transforms:
-                for run_idx in coord_runs:
-                    apply_transformation_to_coordinates(coords, run_idx + 1, trans)
-            compose_into_grid_record(coords_mat, coords_file, coord_runs, transforms)
-            save_mat_from_transform(
-                coords_file, transformed_coords_to_saveable(coords_mat)
-            )
+            if write_coords:
+                save_mat_from_transform(
+                    coords_file, transformed_coords_to_saveable(coords_mat, coords_list)
+                )
 
             return {
                 "success": True,
                 "transforms": transforms,
-                "transformed_files": processed_files,
+                "transformed_files": transformed_files,
+                "already_transformed_files": already_transformed_files,
                 "total_files": total_files,
                 "elapsed_time": time.time() - start_time,
             }

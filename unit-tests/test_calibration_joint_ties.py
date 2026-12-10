@@ -44,7 +44,13 @@ _CLICKS = {"origin": {}, "x_axis": {}, "y_axis": {}}
 
 def _ties(dets, params=J.PARAMS, datum_frame=1, clicks=None, pairings=(), skipped=()):
     return tie_candidates(
-        dets, params, datum_frame, clicks, list(pairings), list(skipped)
+        dets,
+        params,
+        datum_frame,
+        clicks,
+        list(pairings),
+        list(skipped),
+        placements=[],
     )
 
 
@@ -140,25 +146,37 @@ def test_a_removed_pairing_takes_the_pairings_that_tied_through_it():
     camera 2 at position 1, and camera 1 at position 2 to camera 2 at position 2: each depends on the first."""
     dets = _detections(2, {(1, 1)})
     pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2)), _pair((2, 2), (1, 2))]
-    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0) == [1, 2]
-    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 1) == [2]
-    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 2) == []
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0, placements=[]) == [
+        1,
+        2,
+    ]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 1, placements=[]) == [
+        2
+    ]
+    assert (
+        pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 2, placements=[]) == []
+    )
 
 
 def test_a_pairing_still_tied_another_way_stays():
     dets = _detections(2, {(1, 1), (1, 2)})
     pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2)), _pair((1, 2), (2, 2))]
-    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0) == []
+    assert (
+        pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0, placements=[]) == []
+    )
 
 
 def test_on_a_custom_board_pairings_tie_through_the_datum():
     dets = _detections(2, set())
     pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2))]
     params = custom_dot_params(J.PITCH_MM)
-    assert pairings_tied_through(dets, params, 1, pairings, [], 0) == [1]
+    assert pairings_tied_through(dets, params, 1, pairings, [], 0, placements=[]) == [1]
 
 
 def test_a_pairing_with_a_skipped_image_ties_nothing_through():
     dets = _detections(2, {(1, 1)})
     pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2))]
-    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [[2, 2]], 0) == []
+    assert (
+        pairings_tied_through(dets, J.PARAMS, 1, pairings, [[2, 2]], 0, placements=[])
+        == []
+    )

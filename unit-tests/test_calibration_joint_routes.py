@@ -205,7 +205,24 @@ def _job(job_id):
     return job
 
 
-INPUT_KEYS = ("datum_clicks", "origin_mm", "pairings", "skipped")
+INPUT_KEYS = ("datum_clicks", "origin_mm", "pairings", "skipped", "placements")
+
+
+def _index(ij):
+    """The world index of drawing dot ``ij`` under the drawing's frame: its column and row
+    from the drawing's origin dot along +X (the drawing's i) and +Y (the drawing's -j)."""
+    return [int(ij[0]), -int(ij[1])]
+
+
+def _placement_request(rig, image, dots=PAIR_DOTS, index=None):
+    """The placement/save body fields of ``image`` clicked on ``dots`` at their true index,
+    or at ``index``."""
+    return {
+        "camera": image[0],
+        "frame": image[1],
+        "clicks": J.request(rig.images[image], *dots),
+        "index": _index(dots[0]) if index is None else index,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -302,6 +319,49 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     assert model["skipped"] == [[2, 3]]
     assert [(p["a"]["camera"], p["a"]["frame"]) for p in model["pairings"]] == [(1, 2)]
     assert model["datum_clicks"]["frame"] == DATUM_FRAME
+
+
+def test_an_image_detected_from_its_clicks_is_not_detected_again_until_they_or_the_images_change(
+    client, rig, monkeypatch
+):
+    """Camera 2 at position 2 needs clicks. Saving its pairing detects it from them; every resolve after that serves
+    that detection, until its clicks change or a Detect reads the images again."""
+    detected = []
+    stand_in = CR.detect_clicked
+
+    def counting(shot, board, request):
+        detected.append((shot.truth.camera, shot.truth.frame))
+        return stand_in(shot, board, request)
+
+    monkeypatch.setattr(CR, "detect_clicked", counting)
+    _detect(client)
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    saved = len(detected)
+    assert saved > 0 and set(detected) == {(2, 2)}
+
+    _resolve(client)
+    _resolve(client)
+    assert len(detected) == saved
+
+    other = ((10, 10), (12, 10), (10, 7))
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2), other),
+        b=_pairing_side(rig, (2, 2), other),
+    )
+    resaved = len(detected)
+    assert resaved > saved
+    assert _by_image(_resolve(client))[(2, 2)]["labelled_by"] == GG.LABELLED_BY_PAIRING
+    assert len(detected) == resaved
+
+    _detect(client)
+    assert len(detected) == resaved + 1 and set(detected) == {(2, 2)}
 
 
 def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tmp_path):
@@ -655,6 +715,173 @@ def test_a_pairing_removal_names_a_malformed_image(client, value):
 
 
 # ---------------------------------------------------------------------------
+# Placements
+# ---------------------------------------------------------------------------
+
+
+def test_a_placed_image_is_labelled_by_its_index_saved_answered_and_removed(
+    client, rig
+):
+    """Camera 2 at position 2 is placed by the clicked origin dot's index under the
+    drawing's frame: its clicked dots carry their world index, it needs no tie, the rig
+    solves to the exact floor, and a removal puts it back to needing a tie."""
+    _detect(client)
+    body = _placement_request(rig, (2, 2))
+    status, saved = _post(client, "placement/save", **body)
+    assert (status, saved) == (200, {"success": True})
+
+    (stored,) = _model(client)["placements"]
+    assert (stored["camera"], stored["frame"], stored["index"]) == (
+        2,
+        2,
+        _index(PAIR_DOTS[0]),
+    )
+    assert [stored["clicks"][r]["px"] for r in CR.CLICK_ROLES] == [
+        body["clicks"][r]["px"] for r in CR.CLICK_ROLES
+    ]
+    assert stored["clicks"]["origin_mm"] is None
+
+    placed = _by_image(_resolve(client))[(2, 2)]
+    assert (placed["labelled_by"], placed["partner"], placed["reason"]) == (
+        GG.LABELLED_BY_PLACED,
+        None,
+        None,
+    )
+    assert (placed["needs_tie"], placed["candidates"]) == (False, [])
+    for dot in PAIR_DOTS:
+        k = placed["points"].index(rig.images[(2, 2)].px_of(dot))
+        assert placed["global_index"][k] == _index(dot), dot
+
+    status, started = _post(client, "generate")
+    assert status == 200 and started["success"], started
+    rows = {(r["camera"], r["frame"]): r for r in _job(started["job_id"])["images"]}
+    assert rows[(2, 2)]["labelled_by"] == GG.LABELLED_BY_PLACED
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in rows.values()), rows
+
+    status, removed = _post(client, "placement/remove", camera=2, frame=2)
+    assert (status, removed) == (200, {"success": True})
+    assert _model(client)["placements"] == []
+    assert _by_image(_resolve(client))[(2, 2)]["needs_tie"] is True
+
+
+def test_a_placed_image_is_a_tie_candidate_and_its_removal_takes_the_ties_through_it(
+    client, rig
+):
+    """Camera 2 at position 3 needs clicks too and is tied to the placed image; removing
+    the placement removes that pairing, which tied only through it."""
+    rig.detections[(2, 3)] = J.needs_clicks()
+    _detect(client)
+    status, saved = _post(client, "placement/save", **_placement_request(rig, (2, 2)))
+    assert (status, saved) == (200, {"success": True})
+    assert [2, 2] in _by_image(_resolve(client))[(2, 3)]["candidates"]
+
+    status, saved = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (2, 2)),
+        b=_pairing_side(rig, (2, 3)),
+    )
+    assert (status, saved) == (200, {"success": True})
+    tied = _by_image(_resolve(client))[(2, 3)]
+    assert (tied["labelled_by"], tied["partner"]) == (GG.LABELLED_BY_PAIRING, [2, 2])
+
+    status, removed = _post(client, "placement/remove", camera=2, frame=2)
+    assert (status, removed) == (200, {"success": True})
+    model = _model(client)
+    assert (model["placements"], model["pairings"]) == ([], [])
+
+
+def test_a_placement_saved_again_replaces_the_saved_one(client, rig):
+    _detect(client)
+    for index in ([1, 1], _index(PAIR_DOTS[0])):
+        _post(client, "placement/save", **_placement_request(rig, (2, 2), index=index))
+    assert [p["index"] for p in _model(client)["placements"]] == [_index(PAIR_DOTS[0])]
+
+
+def test_an_image_the_fiducials_label_is_not_placed(client, rig):
+    _detect(client)
+    status, reply = _post(client, "placement/save", **_placement_request(rig, (1, 3)))
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.PLACED_LABELLED.format(image="camera 1 image 3"),
+        },
+    )
+    assert _model(client)["placements"] == []
+
+
+def test_an_image_tied_by_a_pairing_to_a_labelled_image_is_not_placed(client, rig):
+    _detect(client)
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    status, reply = _post(client, "placement/save", **_placement_request(rig, (2, 2)))
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.PLACED_AND_TIED.format(
+                image="camera 2 image 2", partner="camera 1 image 2"
+            ),
+        },
+    )
+    assert _model(client)["placements"] == []
+
+
+def test_a_charuco_rig_is_not_placed(client, rig, tmp_path):
+    _settings(tmp_path, board=charuco_board())
+    status, reply = _post(client, "placement/save", **_placement_request(rig, (2, 2)))
+    assert (status, reply) == (200, {"success": False, "error": CR.CHARUCO_NOT_PLACED})
+
+
+def test_a_placement_of_an_image_the_rig_does_not_have_is_refused(client, rig):
+    _detect(client)
+    body = {**_placement_request(rig, (2, 2)), "frame": N_FRAMES + 1}
+    status, reply = _post(client, "placement/save", **body)
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.NO_SUCH_IMAGE.format(
+                what="the placement", image=f"camera 2 image {N_FRAMES + 1}"
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize("value", [[1.5, 0], [True, 0], [1], "1,2", None])
+def test_a_placement_index_that_is_not_two_whole_numbers_is_refused(client, rig, value):
+    body = {**_placement_request(rig, (2, 2)), "index": value}
+    status, reply = _post(client, "placement/save", **body)
+    assert status == 400
+    assert reply["error"] == CR.PLACEMENT_INDEX_REFUSED.format(value=value)
+
+
+def test_a_placement_that_types_a_world_origin_is_refused(client, rig):
+    body = _placement_request(rig, (2, 2))
+    body["clicks"] = {**body["clicks"], "origin_mm": [1.0, 2.0]}
+    status, reply = _post(client, "placement/save", **body)
+    assert status == 400
+    assert reply["error"] == V.PLACEMENT_NAMES_NO_ORIGIN
+
+
+def test_removing_a_placement_that_is_not_saved_is_refused(client):
+    _detect(client)
+    status, reply = _post(client, "placement/remove", camera=2, frame=2)
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": V.JOINT_NO_SUCH_PLACEMENT.format(image="camera 2 image 2"),
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
 # generate and model
 # ---------------------------------------------------------------------------
 
@@ -732,6 +959,7 @@ def test_every_model_reply_carries_the_saved_inputs(client):
         "origin_mm": None,
         "pairings": [],
         "skipped": [],
+        "placements": [],
     }
 
 

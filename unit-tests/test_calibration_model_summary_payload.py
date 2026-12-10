@@ -230,7 +230,13 @@ _JOINT_META = {
     "image_rows": rec.format_image_rows([]),
 }
 # Every joint model reply carries the saved multi-camera inputs: none are saved here.
-_NO_INPUTS = {"datum_clicks": None, "origin_mm": None, "pairings": [], "skipped": []}
+_NO_INPUTS = {
+    "datum_clicks": None,
+    "origin_mm": None,
+    "pairings": [],
+    "skipped": [],
+    "placements": [],
+}
 
 
 def _save_joint(model_dir: Path, meta: dict) -> Path:

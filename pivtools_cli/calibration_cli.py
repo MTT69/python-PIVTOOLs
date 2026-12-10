@@ -19,8 +19,9 @@ made in the GUI, stored in the model's ``inputs.mat``; the CLI reads them there 
 makes none of its own. On either board, origin, +X and +Y clicks saved there on camera
 1's datum view set the world frame. ``detect-joint`` labels the rig's images from what the
 GUI saved in the joint ``inputs.mat``: camera 1's datum clicks on the settings' Datum view
-(``rig.datum_frame``), the pairings that tie the images the board does not label, and the
-skipped images. Any saved model can be applied here, however it was calibrated.
+(``rig.datum_frame``), the pairings that tie the images the board does not label, the
+placements that place an image by its clicked origin dot's index, and the skipped images.
+Any saved model can be applied here, however it was calibrated.
 
 Config surface
 --------------
@@ -88,6 +89,7 @@ from pivtools_gui.calibration.board_setup import (
 )
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.global_grid import placement_image
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
@@ -99,6 +101,7 @@ from pivtools_gui.calibration.inputs_store import (
 )
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
+    clicked_detector,
     run_joint_from_inputs,
     view_outcome_text,
 )
@@ -851,8 +854,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
     the joint ``inputs.mat`` (``joint_driver.run_joint_from_inputs``): the board labels
     the images it can by itself (a preset's fiducials, a ChArUco board's corner ids),
     camera 1's datum clicks on the settings' Datum view (``rig.datum_frame``) set the
-    world frame (else the board's frame, offset by the typed origin), the saved pairings
-    tie the other images, and the skipped images are left out. Datum clicks made on
+    world frame (else the board's frame, offset by the typed origin), the saved placements
+    place images by their clicked origin dot's index, the saved pairings tie the other
+    images, and the skipped images are left out. Datum clicks made on
     another image than the Datum view, or any refusal of the labelling, refuse the solve.
     Then, by ``model_type``:
 
@@ -943,11 +947,18 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # the real image size (the joint solve seeds the principal point from it).
     detections: Dict[int, List[DetectionResult]] = {}
     image_size_by_cam: Dict[int, Tuple[int, int]] = {}
-    # The images the saved clicks are read on (camera 1's datum image and each pairing's
-    # two), kept from the detection pass for the detection from their clicks.
-    clicked_images = {(min(cameras), datum_frame)} | {
-        (int(p[s]["camera"]), int(p[s]["frame"])) for p in inputs.pairings for s in "ab"
-    }
+    # The images the saved clicks are read on (camera 1's datum image, each pairing's two
+    # and each placed image), kept from the detection pass for the detection from their
+    # clicks.
+    clicked_images = (
+        {(min(cameras), datum_frame)}
+        | {
+            (int(p[s]["camera"]), int(p[s]["frame"]))
+            for p in inputs.pairings
+            for s in "ab"
+        }
+        | {placement_image(p) for p in inputs.placements}
+    )
     kept: Dict[Tuple[int, int], np.ndarray] = {}
     for cam in cameras:
         detector = build_detector(board, params)
@@ -1024,7 +1035,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
             image_size_by_cam,
             inputs=inputs,
             datum_frame=datum_frame,
-            load_image=lambda camera, frame: kept[(camera, frame)],
+            detect_clicked=clicked_detector(
+                lambda camera, frame: kept[(camera, frame)], params
+            ),
             source=source,
             board=board,
             model_type=model_type,
@@ -1672,7 +1685,7 @@ def register_calibration_subparsers(subparsers):
         "--force",
         action="store_true",
         help="replace an inputs.mat made by an older PIVTOOLs or damaged; its saved "
-        "datum clicks, origin, pairings and skips are unused (every view is always "
+        "datum clicks, origin, pairings, placements and skips are unused (every view is always "
         "detected)",
     )
     _add_geometry_args(p)

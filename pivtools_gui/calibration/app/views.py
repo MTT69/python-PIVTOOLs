@@ -26,14 +26,15 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/set_datum       -> shift a type's coordinates.mat (viewer datum/offset)
 - POST /calibration/apply (+ /apply/status/<id>) -> apply the model to PIV output (job)
 - POST /calibration/joint/resolve_grid -> the multi-camera labelling and ties (live overlay)
-- POST /calibration/joint/datum/save | skip | pairing/save | pairing/remove -> the saved
-  multi-camera inputs
+- POST /calibration/joint/datum/save | skip | pairing/save | pairing/remove |
+  placement/save | placement/remove -> the saved multi-camera inputs
 - POST /calibration/joint/generate (+ /generate/status/<id>) -> the multi-camera solve (job)
 - GET  /calibration/joint/model     -> the saved multi-camera inputs and model
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import threading
@@ -117,6 +118,8 @@ from pivtools_gui.calibration.global_grid import (
     NO_SUCH_IMAGE,
     pairing_images,
     pairings_tied_through,
+    pairings_tied_through_placement,
+    placement_image,
     tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
@@ -142,6 +145,7 @@ from pivtools_gui.calibration.joint_driver import (
     JOINT_BOARDS,
     JointInputs,
     camera_is_blank,
+    clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
     view_outcome_text,
@@ -289,6 +293,11 @@ _datum_lock = threading.Lock()
 # _joint_detect), keyed by _joint_det_key so a param change forces a re-detect.
 _joint_detect_cache: dict = {}
 _joint_detect_lock = threading.Lock()
+# Each multi-camera image that needs clicks, as detected from its clicks, so a resolve does
+# not detect an unchanged image again: (source path, det_key, camera, frame) -> (click
+# request, detection). Served only for the same request; a Detect (refresh) drops the
+# source's entries, as its images may have changed on disk. Guarded by _joint_detect_lock.
+_joint_clicked_cache: dict = {}
 
 # Apply jobs: cooperative cancel events keyed by job id (the video_maker pattern), and the
 # lock that makes "no running apply overlaps my output dirs" + create_job + registering
@@ -4409,6 +4418,11 @@ JOINT_IMAGE_NOT_DETECTED = (
 )
 JOINT_PAIRS_ITSELF = "the pairing names {image} twice; pair it with another image"
 JOINT_NO_SUCH_PAIRING = "no pairing of {first} and {second} is saved"
+JOINT_NO_SUCH_PLACEMENT = "no placement of {image} is saved"
+PLACEMENT_NAMES_NO_ORIGIN = (
+    "clicks.origin_mm must be null on a placement: the datum sets the world origin, and "
+    "the index counts from it"
+)
 IMAGE_REFUSED = (
     "{field} must be [camera, frame], two whole numbers from 1, got {value!r}"
 )
@@ -4537,6 +4551,62 @@ def _joint_image_loader(
     )
 
 
+def _joint_setup_detector(
+    s: "JointSetup",
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """:func:`_joint_clicked_detector` for a route's joint setup."""
+    return _joint_clicked_detector(
+        s.source_idx,
+        _joint_det_key(
+            s.board, s.params, s.cameras, s.n_views, s.source_idx, s.image_format
+        ),
+        s.image_format,
+        s.image_type,
+        s.params,
+    )
+
+
+def _joint_det_key(board, params, cameras, n_views, source_idx, image_format) -> str:
+    """The ``det_key`` the joint detections of these settings are stored under."""
+    return joint_det_key(
+        board,
+        n_views,
+        image_format,
+        infer_image_type(image_format),
+        cameras,
+        params,
+        zero_based=_zero_based(source_idx),
+    )
+
+
+def _joint_clicked_detector(
+    source_idx: int,
+    det_key: str,
+    image_format: Optional[str],
+    image_type: Optional[str],
+    params,
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """``joint_driver.clicked_detector`` on the source's images, each detection served
+    from :data:`_joint_clicked_cache` while its click request is unchanged."""
+    path = str(_source_path(source_idx))
+    detect = clicked_detector(
+        _joint_image_loader(source_idx, image_format, image_type), params
+    )
+
+    def cached(camera: int, frame: int, request: Mapping[str, Any]) -> DetectionResult:
+        key = (path, det_key, int(camera), int(frame))
+        with _joint_detect_lock:
+            hit = _joint_clicked_cache.get(key)
+        if hit is not None and hit[0] == request:
+            return hit[1]
+        det = detect(camera, frame, request)
+        with _joint_detect_lock:
+            _joint_clicked_cache[key] = (copy.deepcopy(dict(request)), det)
+        return det
+
+    return cached
+
+
 def _joint_detect(
     board,
     params,
@@ -4574,8 +4644,9 @@ def _joint_detect(
     # The source enters as its resolved PATH, not its index: an in-place edit of the path at
     # the same index is a different rig and must not be served the old directory's detections.
     zero_based = _zero_based(source_idx)
+    path = str(_source_path(source_idx))
     key = (
-        str(_source_path(source_idx)),
+        path,
         str(board),
         int(n_views),
         str(image_format),
@@ -4584,16 +4655,13 @@ def _joint_detect(
         repr(params),
         zero_based,
     )
-    det_key = joint_det_key(
-        board,
-        n_views,
-        image_format,
-        infer_image_type(image_format),
-        cameras,
-        params,
-        zero_based=zero_based,
-    )
-    if not refresh:
+    det_key = _joint_det_key(board, params, cameras, n_views, source_idx, image_format)
+    if refresh:
+        # The images are read again, so no detection from clicks of the old ones is kept.
+        with _joint_detect_lock:
+            for k in [k for k in _joint_clicked_cache if k[0] == path]:
+                del _joint_clicked_cache[k]
+    else:
         with _joint_detect_lock:
             hit = _joint_detect_cache.get(key)
         if hit is not None:
@@ -4704,10 +4772,11 @@ def joint_resolve_grid():
 
     A success answers ``images``, one per image of every camera: ``camera``, ``frame``
     (1-based), ``status``, ``labelled_by`` (``fiducials``, ``datum_clicks``, ``pairing``,
-    ``skipped``, ``unlabelled``), ``partner`` (``[camera, frame]`` or null), ``moved_board``,
-    ``n``, ``points`` (pixels), ``global_index`` (one per point, null when the image is not
-    placed), ``reason`` (why it is left out, else null), ``needs_tie`` (it is not labelled
-    by the board, the datum's clicks or a pairing, nor skipped) and ``candidates``
+    ``placed``, ``skipped``, ``unlabelled``), ``partner`` (``[camera, frame]`` or null),
+    ``moved_board``, ``n``, ``points`` (pixels), ``global_index`` (one per point, null when
+    the image is not placed under the world frame), ``reason`` (why it is left out, else
+    null), ``needs_tie`` (it is not labelled by the board, the datum's clicks, a placement
+    or a pairing, nor skipped) and ``candidates``
     (``[[camera, frame]]``, every image labelled now that it can be paired with, any
     camera, any board position; empty unless ``needs_tie``,
     ``global_grid.tie_candidates``); ``errors``, every refusal of the saved inputs, each one
@@ -4745,7 +4814,7 @@ def joint_resolve_grid():
         grid = label_joint_images(
             detections,
             s.params,
-            _joint_image_loader(s.source_idx, s.image_format, s.image_type),
+            _joint_setup_detector(s),
             s.datum_frame,
             inputs,
         )
@@ -4761,7 +4830,13 @@ def joint_resolve_grid():
 
     clicks, _ = inputs.datum_clicks_at(s.datum_frame)
     ties = tie_candidates(
-        detections, s.params, s.datum_frame, clicks, inputs.pairings, inputs.skipped
+        detections,
+        s.params,
+        s.datum_frame,
+        clicks,
+        inputs.pairings,
+        inputs.skipped,
+        placements=inputs.placements,
     )
     images = []
     for row in grid.images:
@@ -5033,7 +5108,8 @@ def _pairing_record(
     params: DotBoardParams,
     load: Callable[[int, int], np.ndarray],
 ) -> dict:
-    """The stored click record of one side of a pairing: on an image that needs clicks,
+    """The stored click record of one side of a pairing, or of a placement: on an image
+    that needs clicks,
     the labels the clicks give it (``click_records.detect_clicked``); on a labelled one,
     the labels of the dots they land on. ``ValueError`` (``ClicksRefused``) names why the
     clicks cannot be read."""
@@ -5117,14 +5193,21 @@ def joint_pairing_save():
         with_it = dataclasses.replace(
             inputs, pairings=_with_pairing(inputs.pairings, pairing)
         )
+        detect = _joint_clicked_detector(
+            source_idx,
+            side.det_key,
+            image.get("image_format"),
+            image.get("image_type"),
+            params,
+        )
         added = label_joint_images(
-            side.detections, params, load, datum_frame, with_it
+            side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
             # Only the refusals the pairing adds are its own: one the saved inputs
             # already had (labelled again only when there is one) is not.
             before = label_joint_images(
-                side.detections, params, load, datum_frame, inputs
+                side.detections, params, detect, datum_frame, inputs
             ).errors
             added = [e for e in added if e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
@@ -5202,9 +5285,193 @@ def joint_pairing_remove():
                 prev.pairings,
                 prev.skipped,
                 found[0],
+                placements=prev.placements,
             ),
         }
         return {"pairings": [p for i, p in enumerate(prev.pairings) if i not in gone]}
+
+    return _joint_write(model_dir, board, mutate)
+
+
+def _request_placement_clicks(data: Mapping[str, Any], stepped: bool) -> dict:
+    """A placement request's click request (``stepped``: the board is a stepped one, whose
+    clicks name the origin's level), naming no world origin.
+
+    Raises:
+        RequestFieldRefused: The clicks are not a click request, naming the field, or they
+            name a world origin (:data:`PLACEMENT_NAMES_NO_ORIGIN`).
+    """
+    clicks = data.get("clicks")
+    if not isinstance(clicks, Mapping):
+        raise RequestFieldRefused(MAPPING_REFUSED.format(field="clicks", value=clicks))
+    try:
+        req = CR.check_click_request(clicks, stepped)
+    except ValueError as exc:
+        raise RequestFieldRefused(str(exc)) from None
+    if req["origin_mm"] is not None:
+        raise RequestFieldRefused(PLACEMENT_NAMES_NO_ORIGIN)
+    return req
+
+
+def _with_placement(
+    placements: List[Dict[str, Any]], placement: Dict[str, Any]
+) -> List[Dict[str, Any]]:
+    """``placements`` with ``placement`` saved: in the place of a saved placement of the
+    same image, else last."""
+    key = placement_image(placement)
+    out = [placement if placement_image(p) == key else p for p in placements]
+    return out if placement in out else [*out, placement]
+
+
+@calibration_bp.route("/calibration/joint/placement/save", methods=["POST"])
+def joint_placement_save():
+    """Place an image by its clicked origin dot's index, and save the placement.
+
+    Body: ``method``, ``source_path_idx``, ``camera``, ``frame`` (1-based), ``clicks``
+    (``{origin: {px}, x_axis: {px}, y_axis: {px}, origin_mm: null}``, the three dots
+    clicked as the world's origin, +X and +Y would be) and ``index`` (``[column, row]``,
+    whole numbers: the clicked origin dot counted from the world origin dot along +X and
+    +Y; on a stepped board, on the clicked origin's level). The clicks are read on the
+    image's stored detection (:func:`_pairing_record`) and stored with the labels they
+    land on. The rig is then labelled with the placement
+    (``joint_driver.label_joint_images``): a refusal it adds is the save's refusal (an
+    image the fiducials label, ``global_grid.PLACED_LABELLED``; the datum with clicks,
+    ``global_grid.PLACED_DATUM_WITH_CLICKS``; an image a pairing ties to a labelled one,
+    ``global_grid.PLACED_AND_TIED``; an index off the board,
+    ``click_records.PLACED_OFF_LATTICE``), and nothing is saved. A placement of the same
+    image replaces the saved one in its place. A ChArUco board is refused
+    (``click_records.CHARUCO_NOT_PLACED``). Answers ``{success: true}``, or
+    ``{success: false, error}``. A malformed body is a 400 naming the field; an index
+    that is not two whole numbers is ``click_records.PLACEMENT_INDEX_REFUSED``, and clicks
+    naming a world origin :data:`PLACEMENT_NAMES_NO_ORIGIN`.
+    """
+    data = request.get_json() or {}
+    get = data.get
+    try:
+        _refuse_joint_unread(get, generate=False)
+        _, board, params, _ = _resolve_board(get)
+        stepped = isinstance(params, DotBoardParams) and params.stepped
+        key = (
+            _required_whole_number(get, "camera", 1),
+            _required_whole_number(get, "frame", 1),
+        )
+        req = _request_placement_clicks(data, stepped)
+        try:
+            index = CR.check_index(get("index"))
+        except ValueError as exc:
+            raise RequestFieldRefused(str(exc)) from None
+        source_idx = _source_idx(get)
+        model_dir = rec.joint_model_dir_for_source(_source_path(source_idx), board)
+        datum_frame = _joint_datum_frame(get)
+        image = _settings_idx(source_idx).get("image") or {}
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
+    except ValueError as exc:  # the request names a board, or no method
+        return jsonify({"success": False, "error": str(exc)}), 200
+    if isinstance(params, CharucoParams):
+        return jsonify({"success": False, "error": CR.CHARUCO_NOT_PLACED}), 200
+    load = _joint_image_loader(
+        source_idx, image.get("image_format"), image.get("image_type")
+    )
+    try:
+        side = _stored_detections(model_dir)
+        placement = {
+            "camera": key[0],
+            "frame": key[1],
+            "clicks": _pairing_record(
+                _stored_image(side, key, "the placement"), key, req, params, load
+            ),
+            "index": index,
+        }
+        inputs = JointInputs.of(side)
+        with_it = dataclasses.replace(
+            inputs, placements=_with_placement(inputs.placements, placement)
+        )
+        detect = _joint_clicked_detector(
+            source_idx,
+            side.det_key,
+            image.get("image_format"),
+            image.get("image_type"),
+            params,
+        )
+        added = label_joint_images(
+            side.detections, params, detect, datum_frame, with_it
+        ).errors
+        if added:
+            # Only the refusals the placement adds are its own: one the saved inputs
+            # already had (labelled again only when there is one) is not.
+            before = label_joint_images(
+                side.detections, params, detect, datum_frame, inputs
+            ).errors
+            added = [e for e in added if e not in before]
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the image
+    except (ValueError, OSError, InputsCorrupt) as exc:
+        # ClicksRefused (a ValueError): the clicks cannot be read on the image.
+        return jsonify({"success": False, "error": str(exc)}), 200
+    if added:
+        return jsonify({"success": False, "error": "; ".join(added)}), 200
+    stamp = side.detection_stamp
+    return _joint_write(
+        model_dir,
+        board,
+        lambda prev: {
+            "placements": _with_placement(_detected(prev, stamp).placements, placement)
+        },
+    )
+
+
+@calibration_bp.route("/calibration/joint/placement/remove", methods=["POST"])
+def joint_placement_remove():
+    """Remove a saved placement, and every pairing that tied only through it.
+
+    Body: ``method``, ``source_path_idx``, ``camera`` and ``frame`` (1-based), the placed
+    image. A pairing that tied an image only because the placed image was labelled ties
+    nothing without it, and goes with it (``global_grid.pairings_tied_through_placement``).
+    A placement that is not saved is refused by name (:data:`JOINT_NO_SUCH_PLACEMENT`).
+    Answers ``{success: true}``, or ``{success: false, error}`` with nothing saved. A
+    malformed body is a 400 naming the field.
+    """
+    data = request.get_json() or {}
+    get = data.get
+    try:
+        _refuse_joint_unread(get, generate=False)
+        _, board, params, _ = _resolve_board(get)
+        key = (
+            _required_whole_number(get, "camera", 1),
+            _required_whole_number(get, "frame", 1),
+        )
+        model_dir = rec.joint_model_dir_for_source(
+            _source_path(_source_idx(get)), board
+        )
+        datum_frame = _joint_datum_frame(get)
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
+    except ValueError as exc:  # the request names a board, or no method
+        return jsonify({"success": False, "error": str(exc)}), 200
+
+    def mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        if prev is None or not prev.detections:
+            raise ValueError(JOINT_NOT_DETECTED)
+        if not any(placement_image(p) == key for p in prev.placements):
+            raise ValueError(
+                JOINT_NO_SUCH_PLACEMENT.format(image=f"camera {key[0]} image {key[1]}")
+            )
+        gone = set(
+            pairings_tied_through_placement(
+                prev.detections,
+                params,
+                datum_frame,
+                prev.pairings,
+                prev.skipped,
+                placements=prev.placements,
+                removed=key,
+            )
+        )
+        return {
+            "placements": [p for p in prev.placements if placement_image(p) != key],
+            "pairings": [p for i, p in enumerate(prev.pairings) if i not in gone],
+        }
 
     return _joint_write(model_dir, board, mutate)
 
@@ -5386,9 +5653,7 @@ def joint_generate():
                 image_size_by_cam,
                 inputs=inputs,
                 datum_frame=s.datum_frame,
-                load_image=_joint_image_loader(
-                    s.source_idx, s.image_format, s.image_type
-                ),
+                detect_clicked=_joint_setup_detector(s),
                 source=s.source,
                 board=s.board,
                 model_type=model_type,
@@ -5456,13 +5721,15 @@ JOINT_CAMERAS_DIFFER = (
 def _joint_inputs_payload(side: Optional[InputsRecord]) -> Dict[str, Any]:
     """The saved joint inputs every ``joint/model`` reply carries: ``datum_clicks`` (camera
     1's click record with the 1-based ``frame`` it was clicked on, or null),
-    ``origin_mm`` (the typed origin, or null), ``pairings`` and ``skipped``."""
+    ``origin_mm`` (the typed origin, or null), ``pairings``, ``skipped`` and
+    ``placements`` (``[{camera, frame, clicks, index}]``)."""
     inputs = JointInputs.of(side)
     return {
         "datum_clicks": inputs.datum_clicks,
         "origin_mm": inputs.origin_mm,
         "pairings": inputs.pairings,
         "skipped": inputs.skipped,
+        "placements": inputs.placements,
     }
 
 
@@ -5485,7 +5752,7 @@ def joint_model():
     board to unify).
 
     Every reply carries the saved inputs (:func:`_joint_inputs_payload`): ``datum_clicks``,
-    ``origin_mm``, ``pairings`` and ``skipped``, with or without a model. A joint
+    ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model. A joint
     inputs.mat that cannot be read (made by another PIVTOOLs, damaged, unread) answers its
     reason as ``error`` with none saved. A model that exists answers ``exists: true``, its
     summary, ``geometry`` and ``images``: the per-image rows its records saved

@@ -35,8 +35,12 @@ Parametric transformations (require :factor suffix, e.g., "scale_velocity:1000")
 - scale_coords: Multiply x, y coordinates by factor (for unit conversions like m to mm)
 
 A file a transform writes records the rules it was written by
-(``TRANSFORM_RULES_KEY``); a file left mid-transform by other rules is refused
-(:func:`require_current_transform_rules`) until its transforms are cleared.
+(``TRANSFORM_RULES_KEY``) and the list applied to its data against the data the run
+was made with (``APPLIED_KEY``); a file left mid-transform by other rules is refused
+(:func:`require_current_transform_rules`) until its transforms are cleared. The
+command line applies a list to the data the run was made with, so a file already
+transformed with that list is left as it is and one transformed with another is
+refused (:func:`configured_list_to_apply`).
 """
 
 import copy
@@ -52,6 +56,7 @@ from typing import (
     Iterable,
     List,
     Mapping,
+    NamedTuple,
     Optional,
     Sequence,
     Tuple,
@@ -83,6 +88,10 @@ COORDINATES_FILENAME = "coordinates.mat"
 
 # The frame .mat key holding the transformations applied to it since its backup.
 PENDING_KEY = "pending_transformations"
+# The key recording, on every file a transform writes, the list applied to the data
+# the PIV run (or the calibration apply, or the merger) wrote, simplified. On a frame
+# holding a viewer preview it describes the backup; the preview is the pending list.
+APPLIED_KEY = "applied_transformations"
 LOADMAT_OPTIONS = {"struct_as_record": False, "squeeze_me": True}
 
 # A calibrated mono run's coordinates.mat records how its grid is ordered relative to
@@ -126,6 +135,20 @@ NEWER_TRANSFORM_RULES = (
 DAMAGED_TRANSFORM_RULES = (
     "{path}: its record of the transform rules ({recorded!r}) is not a whole number, "
     "so the rules it was transformed by are unknown: re-run the step that made it."
+)
+# A file holding the current rules was written with the list applied to it
+# (APPLIED_KEY); one without that list cannot be told transformed from not.
+APPLIED_LIST_MISSING = (
+    "{path}: it records the current transform rules but not the transformations "
+    f"applied to it ({APPLIED_KEY}), so whether they were applied cannot be told: "
+    "re-run the step that made the run."
+)
+# The command line applies a list to the data the run was made with; a file already
+# transformed with another list is not that data.
+TRANSFORMED_WITH_ANOTHER_LIST = (
+    "{path}: transformed with {applied}, but the transform asks for {wanted}. A list "
+    "is applied to the data the run was made with, which this file no longer holds: "
+    "transform it further in the vector viewer, or re-run the step that made the run."
 )
 GRID_RECORD_PASS_MISSING = (
     "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
@@ -187,6 +210,74 @@ def pending_transformations_to_saveable(names: List[str]) -> np.ndarray:
     return cell
 
 
+def _cell_names(value: Any) -> Optional[List[str]]:
+    """The names in a list of names as :data:`LOADMAT_OPTIONS` reads a cell array
+    back, or None when ``value`` is no such list.
+
+    A cell array reads as an object array of str, or as the str itself when it holds
+    one name (``squeeze_me``); an empty one as an empty array. A list of str is a
+    list built in memory before it is saved.
+    """
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list) and all(isinstance(n, str) for n in value):
+        return list(value)
+    if isinstance(value, np.ndarray):
+        if value.size == 0:
+            return []
+        if value.dtype == object and all(isinstance(n, str) for n in value.flat):
+            return [str(n) for n in value.flat]
+    return None
+
+
+def read_applied_transformations(mat: Mapping, path: Path) -> List[str]:
+    """The list recorded as applied to a file's data (:data:`APPLIED_KEY`), against
+    the data the run was made with; empty when the file records none.
+
+    Raises:
+        ValueError: the record is not a list of transformation names; the message
+            names ``path``.
+    """
+    if APPLIED_KEY not in mat:
+        return []
+    names = _cell_names(mat[APPLIED_KEY])
+    if names is None:
+        raise ValueError(
+            f"{path}: {APPLIED_KEY} must be a list of transformation names, got "
+            f"{mat[APPLIED_KEY]!r}"
+        )
+    is_valid, error = validate_transformations(names, allow_empty=True)
+    if not is_valid:
+        raise ValueError(f"{path}: {APPLIED_KEY} holds {error}")
+    return names
+
+
+def configured_list_to_apply(
+    applied: List[str], transformations: List[str], path: Path
+) -> bool:
+    """Whether a file whose data was transformed with ``applied`` (its backup put
+    back first, :func:`read_applied_transformations`) takes ``transformations``, a
+    list for the data the run was made with.
+
+    Returns:
+        True when the file holds that data (``applied`` empty); False when it is
+        already transformed with the same list, so it is left as it is.
+
+    Raises:
+        ValueError: it is transformed with another list
+            (:data:`TRANSFORMED_WITH_ANOTHER_LIST`, naming ``path`` and both lists).
+    """
+    if not applied:
+        return True
+    if simplify_transformations(applied) == simplify_transformations(transformations):
+        return False
+    raise ValueError(
+        TRANSFORMED_WITH_ANOTHER_LIST.format(
+            path=path, applied=", ".join(applied), wanted=", ".join(transformations)
+        )
+    )
+
+
 def _pending_names(value: Any, source: Any) -> List[str]:
     """The names in a pending list as :data:`LOADMAT_OPTIONS` reads it back.
 
@@ -200,15 +291,10 @@ def _pending_names(value: Any, source: Any) -> List[str]:
             or anything else that is not a list of names. The message names
             ``source`` and, for a text array, the fix.
     """
-    if isinstance(value, str):
-        return [value]
-    if isinstance(value, list) and all(isinstance(n, str) for n in value):
-        return list(value)
+    names = _cell_names(value)
+    if names is not None:
+        return names
     if isinstance(value, np.ndarray):
-        if value.size == 0:
-            return []
-        if value.dtype == object and all(isinstance(n, str) for n in value.flat):
-            return [str(n) for n in value.flat]
         if value.dtype.kind == "U":
             raise ValueError(
                 f"{source}: {PENDING_KEY} is saved as a text array, which pads "
@@ -254,10 +340,16 @@ _TRANSFORM_BACKUP_KEYS = (
 )
 
 
-def stamp_transform_rules(mat: Dict) -> None:
+def stamp_transform_rules(mat: Dict, applied: List[str]) -> None:
     """Record on ``mat`` (a frame's or coordinates.mat's contents about to be saved
-    by a transform) that it is transformed by the current rules."""
+    by a transform) that it is transformed by the current rules, and the list
+    ``applied`` to its data against the data the run was made with
+    (:data:`APPLIED_KEY`; on a frame holding a viewer preview, the list its backup
+    holds)."""
     mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION)
+    mat[APPLIED_KEY] = pending_transformations_to_saveable(
+        simplify_transformations(list(applied))
+    )
 
 
 def require_current_transform_rules(mat: Mapping, path: Path) -> None:
@@ -278,8 +370,10 @@ def require_current_transform_rules(mat: Mapping, path: Path) -> None:
     Raises:
         ValueError: naming the file and the cause: :data:`OLDER_TRANSFORM_RULES` (for
             coordinates.mat, also naming the frames in its folder holding that
-            transform), :data:`NEWER_TRANSFORM_RULES` or
-            :data:`DAMAGED_TRANSFORM_RULES`.
+            transform), :data:`NEWER_TRANSFORM_RULES`,
+            :data:`DAMAGED_TRANSFORM_RULES`, or :data:`APPLIED_LIST_MISSING` (the
+            current rules without the list applied, written before the list was
+            recorded).
     """
     if TRANSFORM_RULES_KEY in mat:
         recorded = np.asarray(mat[TRANSFORM_RULES_KEY])
@@ -293,6 +387,8 @@ def require_current_transform_rules(mat: Mapping, path: Path) -> None:
             raise ValueError(DAMAGED_TRANSFORM_RULES.format(path=path, recorded=value))
         version = int(value)
         if version == TRANSFORM_RULES_VERSION:
+            if APPLIED_KEY not in mat:
+                raise ValueError(APPLIED_LIST_MISSING.format(path=path))
             return
         if version > TRANSFORM_RULES_VERSION:
             raise ValueError(
@@ -505,6 +601,10 @@ def mat_dict_to_saveable(mat: dict) -> dict:
             result[key] = pending_transformations_to_saveable(
                 _pending_names(value, PENDING_KEY)
             )
+        elif key == APPLIED_KEY:
+            result[key] = pending_transformations_to_saveable(
+                read_applied_transformations(mat, Path(APPLIED_KEY))
+            )
         else:
             # Keep other values as-is
             result[key] = value
@@ -533,6 +633,10 @@ def coords_mat_to_saveable(coords_mat: dict) -> dict:
             result[key] = coords_to_structured_array(value)
         elif key in _GRID_RECORD_KEYS:
             result[key] = _grid_record_to_saveable(coords_mat, key)
+        elif key == APPLIED_KEY:
+            result[key] = pending_transformations_to_saveable(
+                read_applied_transformations(coords_mat, Path(COORDINATES_FILENAME))
+            )
         else:
             result[key] = value
 
@@ -546,15 +650,16 @@ def _grid_record_to_saveable(coords_mat: dict, key: str) -> np.ndarray:
     return grid_permutation_record(coords_mat[key], n_passes)
 
 
-def transformed_coords_to_saveable(coords_mat: dict) -> dict:
+def transformed_coords_to_saveable(coords_mat: dict, applied: List[str]) -> dict:
     """The transformed coordinates, the grid layout record and the record of the
-    transform rules (:func:`stamp_transform_rules`), ready to save.
+    transform rules with the list ``applied`` to them against the coordinates the run
+    was made with (:func:`stamp_transform_rules`), ready to save.
 
     Any backup copies are left out: this writes a tree transformed as a whole, which
     keeps no pre-transform state.
     """
     result = {"coordinates": coords_to_structured_array(coords_mat["coordinates"])}
-    stamp_transform_rules(result)
+    stamp_transform_rules(result, applied)
     if GRID_PERMUTATION_VARIABLE in coords_mat:
         result[GRID_PERMUTATION_VARIABLE] = _grid_record_to_saveable(
             coords_mat, GRID_PERMUTATION_VARIABLE
@@ -1191,33 +1296,47 @@ def transform_result_runs(piv_result: Any, transformations: List[str]) -> None:
                 apply_transformation_to_piv_result(pr, trans)
 
 
+class FrameOutcome(NamedTuple):
+    """What :func:`process_frame_worker` did with one file."""
+
+    # Why the file was not (or, checking only, would not be) written, as
+    # "ExceptionType: message"; None when it was.
+    refused: Optional[str]
+    # The file already held the list asked for, so it was left as it was.
+    already_transformed: bool
+
+
 def process_frame_worker(
     mat_file: Path,
     transformations: List[str],
+    from_original: bool,
     write: bool = True,
-) -> Optional[str]:
+) -> FrameOutcome:
     """Transform one vector file in place, in a worker process.
 
-    The list is applied to the file's data from before any viewer transform: a frame
-    the viewer transformed is first put back from its backup
-    (:func:`restore_original_frame`), so the list is applied once whatever was
-    clicked on the frame. Every run with vectors gets ``transformations``; the
-    viewer's pending list and backup are dropped, since the file now holds the list
-    applied whole. It rewrites the vectors only: the run's coordinates.mat is shared
-    by every frame, so the caller transforms it once. At module level so a
-    ProcessPoolExecutor can pickle it.
+    A frame the viewer previewed a transform on is first put back from its backup
+    (:func:`restore_original_frame`) and its pending list dropped, so whatever was
+    clicked on it, the file then holds the data its record of applied
+    transformations describes (:func:`read_applied_transformations`). Every run with
+    vectors then gets ``transformations`` and the record is updated. It rewrites the
+    vectors only: the run's coordinates.mat is shared by every frame, so the caller
+    transforms it once. At module level so a ProcessPoolExecutor can pickle it.
 
     Args:
         mat_file: The file holding piv_result or ensemble_result.
         transformations: The transformations, in order.
+        from_original: True for a list against the data the run was made with (the
+            command line, config.yaml's lists): a file already transformed with the
+            same list is left as it is, one transformed with another is refused
+            (:func:`configured_list_to_apply`). False for a list continuing from
+            what the file holds (the viewer applying a clicked list to every frame).
         write: False to check the file only: everything is done in memory and
             nothing is saved (:func:`refused_frames`).
 
     Returns:
-        None once the file is written (or, with ``write`` False, would be);
-        otherwise why it was not, as "ExceptionType: message" (refused by
-        :func:`require_current_transform_rules` or for a field no rule covers, or not
-        readable or writable). A refused file is left as it was.
+        The outcome. A refused file (by :func:`require_current_transform_rules`,
+        :func:`configured_list_to_apply`, for a field no rule covers, or not readable
+        or writable) is left as it was.
     """
     mat_file = Path(mat_file)
     try:
@@ -1225,21 +1344,32 @@ def process_frame_worker(
         require_current_transform_rules(mat, mat_file)
         if not any(k in mat for k in ("ensemble_result", "piv_result")):
             raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
-        restore_original_frame(mat)
+        restored = restore_original_frame(mat)
         mat.pop(PENDING_KEY, None)
+        applied = read_applied_transformations(mat, mat_file)
+        if from_original and not configured_list_to_apply(
+            applied, transformations, mat_file
+        ):
+            # Already transformed with the list; a preview put back is written.
+            if write and restored:
+                stamp_transform_rules(mat, applied)
+                save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
+            return FrameOutcome(refused=None, already_transformed=True)
         transform_result_runs(mat[result_key_of(mat)], transformations)
         if write:
-            stamp_transform_rules(mat)
+            stamp_transform_rules(mat, [*applied, *transformations])
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-        return None
+        return FrameOutcome(refused=None, already_transformed=False)
 
     except Exception as e:  # a worker process: the reason goes back to the caller
         logger.error(f"Error transforming {mat_file}: {e}")
-        return f"{type(e).__name__}: {e}"
+        return FrameOutcome(
+            refused=f"{type(e).__name__}: {e}", already_transformed=False
+        )
 
 
 def refused_frames(
-    worker: Callable[..., Optional[str]], calls: Sequence[Tuple[Path, tuple]]
+    worker: Callable[..., FrameOutcome], calls: Sequence[Tuple[Path, tuple]]
 ) -> List[str]:
     """Every frame a transform would refuse, found before any file is written.
 
@@ -1262,7 +1392,7 @@ def refused_frames(
             executor.submit(worker, *args, write=False): path for path, args in calls
         }
         for future in as_completed(futures):
-            reason = future.result()
+            reason = future.result().refused
             if reason is not None:
                 refused.append(f"{futures[future]} ({reason})")
     return sorted(refused)
