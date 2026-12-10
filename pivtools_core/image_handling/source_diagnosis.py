@@ -744,8 +744,8 @@ def recording_notes(info: SetInfo) -> str:
 def recording_warnings(info: SetInfo) -> List[str]:
     """What DaVis itself warns about a ``.set`` recording, one sentence each.
 
-    ``SetIsSuspicious`` set to anything but 0 is a warning, not a refusal
-    (decided 17 Nov): DaVis does not say why, so the user checks the images.
+    ``SetIsSuspicious`` set to anything but 0 is a warning, not a refusal:
+    DaVis does not say why, so the user checks the images.
     """
     if info.suspicious_flag is None or info.suspicious_flag == "0":
         return []

@@ -13,7 +13,7 @@ Key design choices:
   M -= PSI_k @ (PSI_k.T @ M), not sequential rank-1 deflation — identical
   in exact arithmetic, without N x n_pixels temporaries
 - No gc.collect() here: this code runs on Dask workers, where collection
-  is forbidden (see CLAUDE.md gotcha — GC only on the client)
+  is forbidden (GC only on the client)
 
 Precision validation (2026-07-28, real Cam4 data, 65 batches x 2 channels):
 float32 vs float64 selected identical mode counts on 130/130 batch-channels

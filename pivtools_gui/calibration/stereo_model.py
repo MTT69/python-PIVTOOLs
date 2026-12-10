@@ -1,6 +1,6 @@
 """calibration.stereo_model — stereo calibration + 3C reconstruction.
 
-This module serves TWO distinct stereo paths; do not conflate them (CLAUDE.md gotcha #7):
+This module serves TWO distinct stereo paths; do not conflate them:
 
 1. Flat same-side pairs — ``StereoCalibrator.run_stereo``. Each camera's intrinsics are
    fit independently, then the cross-camera relative pose comes from
@@ -46,13 +46,12 @@ from scipy.ndimage import distance_transform_edt
 
 from pivtools_core.calibration_settings import fix_k2_applies
 from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
-from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
+from pivtools_core.coordinate_utils import grid_layout, layout_meshgrid
 
 from .apply import local_jacobians
 from .camera_model import (
     CameraModel,
     DistortionModel,
-    Polynomial3DModel,
     fit_intrinsics,
     opencv_refusal,
 )
@@ -70,9 +69,6 @@ from .world_frame import BoardParams, frame_axes_world, world_points
 MIN_STEREO_VIEWS = 1  # raise below this many usable shared views
 MIN_SHARED_POINTS = 6  # a view must share >= this many features to contribute
 _STEREO_VIEWS_WEAK = 3  # warn below this many shared views (pose weakly constrained)
-# The sign of world +Z relative to camera 1: +1, because every world frame is built with
-# +Z = +X x +Y pointing toward camera 1 (``world_frame.resolve_frame``).
-WORLD_Z_TOWARD_CAMERA_1 = 1.0
 
 
 def compose_stereo(
@@ -84,29 +80,6 @@ def compose_stereo(
     R_stereo = R2 @ R1.T
     T_stereo = t2 - R_stereo @ t1
     return R_stereo, T_stereo.reshape(3, 1)
-
-
-def camera_z_sign(model1, model2) -> float:
-    """Convention sign for the out-of-plane axis: +Z (and +w) points TOWARD the cameras.
-
-    The world frame's +Z = +X x +Y from the clicked axes; its physical direction is
-    not otherwise pinned (and a reflected/synthetic projection can recover it either
-    way). We define +w as toward the cameras and enforce it.
-
-    Pinhole: from the recovered geometry -- camera centre C = -R^T t; if the cameras
-    lie on the -Z side of the measurement plane the reconstructed w is negated.
-
-    Polynomial (``Polynomial3DModel``): there is no camera centre, so the sign is the
-    world frame's own: its +Z points toward camera 1 by construction
-    (``world_frame.resolve_frame``), so +1.
-
-    Returns +1 (no change) or -1 (negate w). Leaves the in-plane u,v untouched.
-    """
-    if isinstance(model1, Polynomial3DModel) or isinstance(model2, Polynomial3DModel):
-        return WORLD_Z_TOWARD_CAMERA_1
-    c1 = (-model1.R.T @ model1.t).ravel()
-    c2 = (-model2.R.T @ model2.t).ravel()
-    return 1.0 if (c1[2] + c2[2]) >= 0.0 else -1.0
 
 
 def _view_clicks(
@@ -445,7 +418,6 @@ class StereoCalibrator:
         # self-describing too (both cameras share the one board).
         if rec1.board_meta.get("geometry"):
             meta.setdefault("geometry", rec1.board_meta["geometry"])
-        meta["z_sign_toward_cameras"] = camera_z_sign(rec1.camera_model, model2)
         meta["stereo_rms_px"] = float(stereo_rms)
         meta["stereo_method"] = "stereoCalibrate"
         # The number of shared views cv2.stereoCalibrate actually ran on — can be fewer
@@ -686,9 +658,11 @@ def regular_world_grid(
 
     ``coords1_px``/``coords2_px`` are the cameras' PIV grids, (H,W,2) image-down pixel
     meshgrids. Returns ``(X, Y, Z, spacing_mm)``: X/Y are axis-aligned world-mm meshgrids
-    (Hg, Wg) with constant spacing, laid out like camera 1's image (row 0 at its top,
-    column 0 at its left, in any world frame: ``image_order_meshgrid`` with the axis
-    directions read from camera 1's PIV grid) — ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
+    (Hg, Wg) with constant spacing, in the saved layout read from camera 1's PIV grid
+    (``coordinate_utils.grid_layout``): like camera 1's image (row 0 at its top, column
+    0 at its left) in any world frame within 45 degrees of it, else by the world axes (x
+    ascending along the columns, row 0 at the largest y) —
+    ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
     (the same sheet plane ``back_project_to_plane`` uses), and ``spacing_mm`` is the
     spacing used.
 
@@ -799,17 +773,15 @@ def regular_world_grid(
             f"too small for a regular grid at spacing {spacing:.4g} mm "
             f"({ny}x{nx} points)"
         )
-    # Laid out like camera 1's image: the axis directions are read from camera 1's own
-    # PIV grid (image-ordered) as it lands on the sheet.
+    # The saved layout is read from camera 1's own PIV grid (image-ordered) as it lands
+    # on the sheet.
     w1 = np.where(worlds[0][1][:, None], worlds[0][0], np.nan).reshape(
         grids[0].shape[:2] + (2,)
     )
-    x_right, y_down = image_axis_directions(w1[..., 0], w1[..., 1])
-    X, Y = image_order_meshgrid(
+    X, Y = layout_meshgrid(
         x0 + spacing * np.arange(nx),
         y0 + spacing * np.arange(ny),
-        x_increases_right=x_right,
-        y_increases_down=y_down,
+        grid_layout(w1[..., 0], w1[..., 1]),
     )
     Z = z_world + X * np.tan(tilt_y) + Y * np.tan(tilt_x)
 

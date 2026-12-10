@@ -12,8 +12,6 @@ no images are read and no correlation is recomputed. The quality channels
 exist only in UNCALIBRATED vector files (calibrated files carry just
 ux/uy/b_mask), so sweeps must point at the uncalibrated data dir.
 
-Design spec: docs/superpowers/specs/2026-07-28-correlation-quality-report-design.md
-
 Conventions (verified against save_results.py / cpu_instantaneous.py):
     b_mask True  = statically masked window (excluded from every denominator)
     nan_mask     = the honest failure record (ux may be infilled)

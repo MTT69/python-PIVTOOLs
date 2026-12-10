@@ -56,7 +56,7 @@ def _pivraw_workspace(tmp_path: Path, case: str) -> Path:
 
 
 def test_a_run_that_cannot_align_exits_non_zero_with_the_reason(tmp_path):
-    """PC T6: the reader's refusal reaches the user and the exit code."""
+    """The reader's refusal reaches the user and the exit code."""
     work = _pivraw_workspace(tmp_path, "df_2cam_missed_trigger_cam2")
     result = _run_cli(work, "instantaneous")
     output = result.stdout + result.stderr

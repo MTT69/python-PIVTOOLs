@@ -1,6 +1,6 @@
-"""A dataset selection that names no real dataset is refused by name (R2d Q2).
+"""A dataset selection that names no real dataset is refused by name.
 
-Decision (Morgan, 17 Nov 2026): ``Config.resolve_active_paths`` used to drop
+``Config.resolve_active_paths`` used to drop
 out-of-range indices and ignore a malformed ``PIV_ACTIVE_PATHS`` (falling back
 to the config file), so Run PIV on dataset 5 of a one-dataset config started a
 job that processed nothing. Now an index outside the datasets, a non-integer

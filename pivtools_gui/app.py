@@ -241,7 +241,7 @@ def make_raw_cache_key(
 ) -> tuple:
     """Generate consistent cache key for raw images. Include all parameters that affect output.
 
-    The image settings are in it (CLAUDE.md gotcha 6): the type and format
+    The image settings are in it: the type and format
     decide the files read, and the pairing settings decide which recorded
     frames pair ``idx`` is (time_resolved pair 2 is frames 2 and 3,
     skip_frames pair 2 is frames 3 and 4). The camera path carries

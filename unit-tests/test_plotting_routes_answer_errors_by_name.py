@@ -259,7 +259,7 @@ REFUSALS = [
     ("check_limits", {}, lambda b: _missing(_frame(b)), 404, "No .mat files found"),
     ("check_runs", {}, lambda b: _missing(_frame(b)), 404, "{path}"),
     ("check_runs", {}, lambda b: _half_written(_frame(b)), 404, "{path}"),
-    ("get_uncalibrated_image", {"index": ""}, None, 400, "Index parameter required"),
+    ("get_uncalibrated_image", {"index": ""}, None, 400, "'index'"),
     ("get_uncalibrated_image", {}, lambda b: _missing(_frame(b)), 404, "{path}"),
     ("get_vector_at_position", {}, lambda b: _missing(_frame(b)), 400, "{path}"),
     ("get_vector_at_position", {}, lambda b: _half_written(_frame(b)), 404, "{path}"),

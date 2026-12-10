@@ -1,8 +1,8 @@
-"""The three msb-first and grouped DaVis pixel encodings (ticket D8).
+"""The three msb-first and grouped DaVis pixel encodings.
 
 ``mono-10pmsb`` (the NTNU Imager MX PIV cameras), ``mono-12pmsb`` and
 ``mono-12packed``. Their layouts were settled against lvpyio 1.3.1, LaVision's own
-reader, not taken from the names (01-lavision-readers REPORT A1-A3):
+reader, not taken from the names:
 
     mono-10pmsb    PFNC Mono10pmsb, 4 px in 5 bytes, one big-endian bit stream
                        p0 =  b0         << 2 | b1 >> 6

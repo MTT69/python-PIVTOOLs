@@ -12,13 +12,13 @@ import threading
 from flask import Blueprint, jsonify, request
 from loguru import logger
 
-from pivtools_core.config import PairingStrideError, get_config
+from pivtools_core.config import get_config
 from pivtools_core.config_schema import ConfigRefused
-from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
     gate_blueprint,
 )
+from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.transforms import (
     VALID_TRANSFORMATIONS,
@@ -61,6 +61,22 @@ def _processor_location(data: dict) -> dict:
     }
 
 
+def _body_frame(data: dict) -> int:
+    """The body's required ``frame``: the 1-based frame the transform acts on, or
+    whose pending transformations a batch applies.
+
+    Raises:
+        RequestFieldRefused: It is absent, or not a whole number from 1 (a flag or a
+            fraction included, never read as another frame); the message quotes it.
+    """
+    frame = data.get("frame")
+    if isinstance(frame, bool) or not isinstance(frame, int) or frame < 1:
+        raise RequestFieldRefused(
+            f"'frame' must be a whole number from 1 (got {frame!r})"
+        )
+    return frame
+
+
 # =============================================================================
 # Single Frame Transformation
 # =============================================================================
@@ -85,7 +101,7 @@ def transform_frame():
     try:
         data = request.get_json() or {}
         base_path = data.get("base_path", "")
-        frame = int(data.get("frame", 1))
+        frame = _body_frame(data)
         transformation = data.get("transformation", "")
         location = _processor_location(data)
         camera = location.pop("camera")
@@ -147,9 +163,6 @@ def transform_frame():
     except ValueError as e:
         logger.warning(f"transform_frame: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception as e:
-        logger.exception(f"transform_frame: unexpected error: {e}")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 # =============================================================================
@@ -175,7 +188,7 @@ def clear_transform():
     try:
         data = request.get_json() or {}
         base_path = data.get("base_path", "")
-        frame = int(data.get("frame", 1))
+        frame = _body_frame(data)
         location = _processor_location(data)
         camera = location.pop("camera")
 
@@ -217,9 +230,6 @@ def clear_transform():
     except ValueError as e:
         logger.warning(f"clear_transform: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception as e:
-        logger.exception(f"clear_transform: unexpected error: {e}")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 # =============================================================================
@@ -249,7 +259,7 @@ def transform_all_frames():
     logger.info("transform_all_frames endpoint called")
     data = request.get_json() or {}
     base_path = data.get("base_path", "")
-    source_frame = int(data.get("frame", 1))
+    source_frame = _body_frame(data)
     try:
         location = _processor_location(data)
     except ValueError as e:
@@ -279,48 +289,42 @@ def transform_all_frames():
     if not base_path:
         return jsonify({"success": False, "error": "base_path required"}), 400
 
-    # Get pending transformations from source frame
-    try:
-        processor = VectorTransformProcessor(
-            base_path=base_path,
-            transformations=[],  # Will get from source frame
-            camera=None,  # Process all cameras
-            **location,
+    # Get pending transformations from the source frame. A .pivraw run the reader
+    # refuses, or strides the image type cannot be read with, reaches the app's
+    # handlers as a 400 naming the cause; a refused config its refusal body; a fault
+    # a 500 naming it.
+    processor = VectorTransformProcessor(
+        base_path=base_path,
+        transformations=[],  # Will get from source frame
+        camera=None,  # Process all cameras
+        **location,
+    )
+
+    status_result = processor.get_transform_status(
+        frame=source_frame, camera=source_camera
+    )
+    if not status_result["success"]:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": status_result.get("error", "Unknown error"),
+                }
+            ),
+            400,
         )
 
-        status_result = processor.get_transform_status(
-            frame=source_frame, camera=source_camera
+    transformations = status_result.get("pending_transformations", [])
+    if not transformations:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": "No pending transformations found on source frame",
+                }
+            ),
+            400,
         )
-        if not status_result["success"]:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": status_result.get("error", "Unknown error"),
-                    }
-                ),
-                400,
-            )
-
-        transformations = status_result.get("pending_transformations", [])
-        if not transformations:
-            return (
-                jsonify(
-                    {
-                        "success": False,
-                        "error": "No pending transformations found on source frame",
-                    }
-                ),
-                400,
-            )
-
-    except (PivrawError, PairingStrideError) as e:
-        # A .pivraw run the reader refuses, or strides the image type cannot
-        # be read with: the message names the cause and the fix.
-        return jsonify({"success": False, "error": str(e)}), 400
-    except Exception as e:
-        logger.exception(f"Error getting transform status: {e}")
-        return jsonify({"success": False, "error": str(e)}), 500
 
     # Create job using JobManager (thread-safe)
     job_id = job_manager.create_job(

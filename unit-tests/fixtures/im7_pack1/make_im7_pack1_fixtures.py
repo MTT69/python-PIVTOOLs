@@ -10,8 +10,7 @@ the design.
 
 Fixtures:
   high_nibble_8   16x4, one frame. The nibble run 0x12 0x88 reads +1, +2, then a
-                  HIGH nibble 8 as -8, and the LOW nibble 8 ends the run
-                  (container-unknowns C6).
+                  HIGH nibble 8 as -8, and the LOW nibble 8 ends the run.
   carry_3frames   8x2, three frames. The preamble precedes frame 0 only, and
                   frames 1 and 2 open with a delta and a nibble run, so their
                   values depend on the running value carried from the frame

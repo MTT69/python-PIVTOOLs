@@ -311,7 +311,7 @@ def test_cameras_that_see_opposite_faces_cannot_be_tied_by_clicks():
     d2 = v2[0].detection
     r2 = CR.labelled_record(
         CR.check_click_request(
-            _request(v2[0], origin=(1, 1), y_steps=-1, lattice="B"), stepped=True
+            _request(v2[0], origin=(1, 1), lattice="B"), stepped=True
         ),
         d2,
         DotBoardParams(S.board()),

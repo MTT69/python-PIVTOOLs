@@ -5,9 +5,8 @@ conversion lives here (``project`` / ``back_project_to_plane`` / ``projection_ja
 ``frames`` handles only the integer pixel<->matlab offset. No implicit Y-flips:
 the sign of every axis is carried by ``R``, ``t`` and the projection math.
 
-Fit policy reproduces the DaVis gold standard for the FlowMaster Scheimpflug rig
-(see ``docs/calibration-v2/PRD.md`` sec 8.2): 4-coefficient distortion
-``[k1, k2, p1, p2, 0]`` (k3 fixed), ``fx == fy`` (fixed aspect ratio), principal
+Fit policy reproduces the DaVis gold standard for the FlowMaster Scheimpflug rig:
+4-coefficient distortion ``[k1, k2, p1, p2, 0]`` (k3 fixed), ``fx == fy`` (fixed aspect ratio), principal
 point free, bundled intrinsics across all views (two-stage: intrinsics from every
 view, then fix intrinsics and solve the measurement pose). RMS reported in pixels.
 
@@ -193,8 +192,7 @@ class Polynomial3DModel:
     ``tilt_x`` / ``tilt_y`` define the sheet ``z = z_world + tan(tx)*X + tan(ty)*Y``.
 
     A polynomial has no camera centre, so it carries no sign for the out-of-plane axis:
-    the world frame it is fitted in has +Z toward camera 1 by construction
-    (``stereo_model.camera_z_sign``).
+    its +Z is the world frame's, the one it is fitted in.
     """
 
     coeffs_u: np.ndarray  # (20,) normalised-world basis -> image u (px)

@@ -1,4 +1,4 @@
-"""D1 — the calibration CLI loader reads every format via the shared reader.
+"""The calibration CLI loader reads every format via the shared reader.
 
 Regression test for the bug where ``detect-planar`` / ``detect-stereo`` loaded
 calibration frames with ``cv2.imread`` only. ``cv2.imread`` returns ``None`` on a
@@ -69,7 +69,7 @@ def test_load_one_standard_png_roundtrips(tmp_path):
     assert np.array_equal(out, img)
 
 
-# The real im7 read is proven by running the CLI on actual LaVision data (the D5 dataset
+# The real im7 read is proven by running the CLI on actual LaVision data (the real-data
 # runs on bailey/merle/andre), not by a monkeypatched stand-in. read_single_frame — the
 # reader the CLI now calls — is already the production PIV pair reader (load_images.read_pair),
 # so its .im7/.set decoding is exercised by every production PIV run.

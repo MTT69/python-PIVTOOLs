@@ -9,7 +9,7 @@ against a fixed expectation; anything else raises :class:`AttrFormatError`
 naming the file, the byte offset and what was found.
 
 File layout (decoded 2026-11-16 from DaVis 10.2.1 and 11.4.0.91 recordings and
-checked against lvpyio 1.3.1, attr-decode REPORT §2 A)::
+checked against lvpyio 1.3.1)::
 
     offset 0      header, HEADER_SIZE bytes: u32 version (== 1), then zeros
     offset 1024   entry 0: records ..., END_ENTRY record
@@ -35,7 +35,7 @@ Record types:
 
 Types 1, 3, 4, 5, 6 occur in real recordings. Type 2 was seen through lvpyio on
 a synthetic file only (it returns uint16 (1, N)) and is accepted on that
-evidence (Morgan, 17 Nov). lvpyio raises "Attribute of type N is unknown" for
+evidence. lvpyio raises "Attribute of type N is unknown" for
 N >= 7. lvpyio also skips a marker record that carries a value; no real file has
 one, so it is refused.
 
@@ -47,7 +47,7 @@ binds each AttributeReader to one frame or to the whole image buffer
 (:class:`AttrBinding`, built by ``set_reader``). Several files may bind to one
 frame (DaVis 11 splits camera, timing and trigger keys into separate files); a
 frame's attributes are their union, and for a key in two of them the file
-declared later in StreamSet.xml wins (lvpyio's rule, attr-decode REPORT A5).
+declared later in StreamSet.xml wins (lvpyio's rule).
 """
 
 from __future__ import annotations
@@ -637,11 +637,11 @@ def group_cameras(rec: RecordingAttributes) -> Optional[Tuple[LabelledCamera, ..
       "B" on adjacent streams;
     - CameraName's number and model agree within a camera;
     - numbered by first frame stream, the cameras' CameraName numbers are
-      1..n in that order (true on every real recording, attr-decode REPORT C1).
+      1..n in that order (true on every real recording).
 
     Returns:
         Cameras in order of their first frame stream. None when no image of the
-        recording carries camera keys (decided 17 Nov: treated as a recording
+        recording carries camera keys (such a recording is treated as one
         without ``.attr``).
     """
     name = rec.set_dir.name
