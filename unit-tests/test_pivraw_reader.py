@@ -35,12 +35,14 @@ Usage:
     pytest unit-tests/test_pivraw_reader.py -v
 """
 
+import json
 import shutil
 import sys
 from pathlib import Path
 
 import numpy as np
 import pytest
+import tifffile
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -536,6 +538,60 @@ def test_read_pair_and_read_batch_through_config(tmp_path):
         batch = _read_batch(1, 2, run, camera, cfg)
         assert batch.shape == (2, 2, *DF_SHAPE) and batch.dtype == np.float32
         np.testing.assert_array_equal(batch, frames.reshape(2, 2, *DF_SHAPE))
+
+
+# A calibration note as pivtools-acquisition writes it beside each image
+# (its CONTRACTS section 3.2).
+_CALIBRATION_NOTE = {
+    "format_version": 1,
+    "view_rotation": "none",
+    "dark_id": None,
+    "dark_subtracted": False,
+    "pixel_rule": "mono12p",
+    "camera_serial": "SIM1",
+}
+
+
+def test_a_calibration_saved_inside_the_run_folder_leaves_the_run_as_it_reads(
+    tmp_path,
+):
+    """pivtools-acquisition can save the calibration inside the run folder
+    (``<run>/calibration``, a replaced one in ``<run>/calibrationHistory``) and
+    then record into that folder. The run reads exactly as a copy without them:
+    the same cameras, frame counts and frames, by file and through the config.
+    """
+    plain = copy_case(tmp_path, DF_CLEAN, "plain")
+    run = copy_case(tmp_path, DF_CLEAN, "with_calibration")
+    image = np.arange(DF_SHAPE[0] * DF_SHAPE[1], dtype=np.uint16).reshape(DF_SHAPE)
+    current = run / "calibration" / "Cam1" / "00001.tif"
+    archived = run / "calibrationHistory" / "cal_x" / "Cam1" / "00001.tif"
+    for tif in (current, archived):
+        tif.parent.mkdir(parents=True)
+        tifffile.imwrite(tif, image)
+    note = current.with_name(current.name + ".json")
+    note.write_text(json.dumps(_CALIBRATION_NOTE, indent=2), encoding="utf-8")
+
+    assert pivraw_reader.run_cameras(run) == pivraw_reader.run_cameras(plain) == (1, 2)
+    for camera in (1, 2):
+        name = f"Camera{camera}.pivraw"
+        n = get_pivraw_frame_count(run / name)
+        assert n == get_pivraw_frame_count(plain / name) == 4
+        for idx in range(1, n + 1):
+            np.testing.assert_array_equal(
+                read_pivraw_single(run / name, idx),
+                read_pivraw_single(plain / name, idx),
+            )
+    for folder in (plain, run):
+        cfg_dir = tmp_path / f"config_{folder.name}"
+        cfg_dir.mkdir()
+        cfg = Config(path=str(write_piv_config(cfg_dir, folder, 2, 4)))
+        for camera in (1, 2):
+            frames = expected_frames(DF_CLEAN, camera)
+            for p in (1, 2):
+                np.testing.assert_array_equal(
+                    read_pair(p, folder, camera, cfg), frames[2 * p - 2 : 2 * p]
+                )
+    assert current.read_bytes() and note.exists() and archived.exists()
 
 
 def test_read_pair_with_wrong_preset_fails_loudly(tmp_path):
