@@ -19,7 +19,9 @@ invalidation case it cannot see.
 """
 
 import os
+import struct
 import threading
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Tuple
@@ -27,12 +29,15 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import numpy as np
 
 from ..calibration_settings import (
+    CalibrationSettingsError,
     CalibrationSettingsMissing,
+    CalibrationSettingsRefused,
     default_settings,
     refuse_non_calibration_type,
     try_load_settings,
 )
-from ..config import Config
+from ..config import CalibrationSourceError, Config
+from ..config_schema import ConfigRefused
 from .load_images import read_single_frame
 from .path_utils import (
     CONTAINER_IMAGE_TYPES,
@@ -750,6 +755,24 @@ def validate_calibration_images(
     )
 
 
+# The faults of the config or a source's settings file, each a ValueError the app
+# answers itself: never read as a container that will not give its count.
+CONFIG_FAULTS = (
+    CalibrationSourceError,
+    CalibrationSettingsError,
+    CalibrationSettingsRefused,
+    ConfigRefused,
+)
+# What the .set reader raises for a container it cannot read: a file or companion
+# folder the disk will not give up (OSError), a layout it refuses by name (ValueError),
+# a decoder or scales XML that will not parse (ElementTree.ParseError).
+SET_UNREADABLE = (OSError, ValueError, ET.ParseError)
+# What the .cine reader (cinereader) raises for a header it cannot read, measured on
+# truncated and garbled files: a short read (struct.error), a file-type field that is
+# not text (UnicodeDecodeError, a ValueError), a file the disk will not give up.
+CINE_UNREADABLE = (OSError, ValueError, struct.error)
+
+
 class FrameCount(NamedTuple):
     """A calibration view count and where it was read from.
 
@@ -794,11 +817,13 @@ def get_calibration_frame_count(
         The disk would not list the camera folder.
     ValueError
         No images match the format, the ``.cine`` file is missing, a container
-        reader fails (chained), or a container reports zero frames.
+        reader cannot read the container (:data:`SET_UNREADABLE`,
+        :data:`CINE_UNREADABLE`, chained), or a container reports zero frames.
 
     A fault of the config or the source's settings file (an unlisted source, a
-    settings value unset, a file the schema refuses) is raised as its own type,
-    before any image is looked at.
+    settings value unset, a file the schema refuses, :data:`CONFIG_FAULTS`) is raised
+    as its own type, and so is any other error of a reader (a coding fault): neither
+    is an unreadable container.
     """
     # Image sourcing comes from the source's settings sidecar.
     source, image = _resolve_image_settings(config, source_path_idx)
@@ -819,7 +844,9 @@ def get_calibration_frame_count(
         # images per Frame stream, i.e. views per camera.
         try:
             n = get_set_entry_count(camera_path)
-        except Exception as exc:
+        except CONFIG_FAULTS:
+            raise  # the config's or the settings' to fix, not the container's
+        except SET_UNREADABLE as exc:
             raise ValueError(
                 f"could not read the entry count of {camera_path}: {exc}"
             ) from exc
@@ -835,7 +862,9 @@ def get_calibration_frame_count(
             raise ValueError(mismatch)
         try:
             n = get_cine_frame_count(str(cine_path))
-        except Exception as exc:
+        except CONFIG_FAULTS:
+            raise  # the config's or the settings' to fix, not the container's
+        except CINE_UNREADABLE as exc:
             raise ValueError(
                 f"could not read the frame count of {cine_path}: {exc}"
             ) from exc

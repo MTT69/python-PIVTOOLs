@@ -776,6 +776,35 @@ def test_a_datum_that_needs_clicks_without_them_is_refused(client):
     assert error.startswith("camera 1: the datum view needs clicks (")
 
 
+@pytest.mark.parametrize(
+    "clicks, field, key",
+    [
+        ({"x": {"1": None}}, V.CLICKS_CAMERA_KEY, "x"),
+        ({"1": {"x": None}}, V.CLICKS_FRAME_KEY.format(camera=1), "x"),
+    ],
+)
+def test_a_stepped_click_key_that_is_not_a_number_is_refused_naming_the_clicks(
+    client, clicks, field, key
+):
+    """As on the flat route: a key of ``clicks`` that is not a whole number is refused
+    in a sentence naming the clicks and the key."""
+    _sid, done = _detect(client, [1])
+    r = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+            "detection_stamp": done["detection_stamp"],
+            "clicks": clicks,
+        },
+    )
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json()["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field=field, minimum=1, value=key
+    )
+
+
 def test_near_collinear_clicks_are_answered_refused_and_not_stored(
     client, scene, tmp_path
 ):
@@ -2153,21 +2182,24 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
     client, tmp_path, monkeypatch
 ):
     """``source_idx`` is not a request field: the stepped routes read the source as the
-    flat routes do, from ``source_path_idx`` alone."""
+    flat routes do, from ``source_path_idx`` alone, and refuse a ``source_idx`` by name
+    rather than restore source 0 while the caller meant source 3."""
     _detect(client, [1])
     sv._sequence_cache.clear()
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
+    query = {"source_path_idx": 0, "method": "planar", "camera": 1}
 
-    body = client.get(
+    restored = client.get("/calibration/stepped/restore_sequence", query_string=query)
+    refused = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={
-            "source_idx": 3,
-            "source_path_idx": 0,
-            "method": "planar",
-            "camera": 1,
-        },
-    ).get_json()
+        query_string={**query, "source_idx": 3},
+    )
 
+    body = restored.get_json()
     assert body["exists"] and body["cameras"] == [1], body
+    assert refused.status_code == 400, refused.get_json()
+    assert refused.get_json()["error"] == V.FIELD_NOT_READ.format(
+        field="source_idx", why=sv.STEPPED_SOURCE_IDX_NOT_READ, value="3"
+    )
