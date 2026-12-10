@@ -212,7 +212,7 @@ def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
         datum_frame=1,
         load_image=lambda camera, frame: imgs[(camera, frame)],
         source=tmp_path,
-        board="dotboard",
+        board="stepped",
         model_type=model_type,
         spacing_mm=S.PITCH_MM,
         dt=1.0,

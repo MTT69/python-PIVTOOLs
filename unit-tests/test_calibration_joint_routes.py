@@ -16,6 +16,7 @@ from typing import Dict, Tuple
 import numpy as np
 import pytest
 from fixtures import joint_views as J
+from fixtures import joint_views_stepped as S
 from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board
 
@@ -111,9 +112,22 @@ def rig():
     return Rig()
 
 
+class SteppedRig(Rig):
+    """The rig on a stepped board (``fixtures.joint_views_stepped``), every image labelled
+    by its fiducials."""
+
+    def __init__(self):
+        self.images = S.rig(N_FRAMES, CAMERAS)[0]
+        self.detections = {k: S.labelled(img) for k, img in self.images.items()}
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch, rig):
-    _settings(tmp_path)
+    return _serve(tmp_path, monkeypatch, rig, J.detect_clicked)
+
+
+def _serve(tmp_path, monkeypatch, rig, detect_clicked, board=None):
+    _settings(tmp_path, board=board)
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(
         V,
@@ -131,7 +145,7 @@ def client(tmp_path, monkeypatch, rig):
     monkeypatch.setattr(
         CR,
         "detect_clicked",
-        lambda shot, board, request: J.detect_clicked(shot.truth, board, request),
+        lambda shot, board, request: detect_clicked(shot.truth, board, request),
     )
     monkeypatch.setattr(V.threading, "Thread", _Inline)
     return backend_client(V.calibration_bp)
@@ -306,6 +320,29 @@ def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tm
     assert (status, cleared) == (200, {"success": True})
     assert _resolve(client)["errors"] == []
     assert _model(client)["datum_clicks"] is None
+
+
+def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monkeypatch):
+    """The viewer meshes each image by (i, j) pairs; a stepped dot's lattice and level stay
+    with the solve, which the job runs on the stepped board's own record."""
+    rig = SteppedRig()
+    stepped = _serve(
+        tmp_path, monkeypatch, rig, S.detect_clicked, boards.preset_board(S.PRESET)
+    )
+
+    body = _detect(stepped)
+
+    assert body["errors"] == []
+    for (camera, frame), row in _by_image(body).items():
+        assert row["global_index"] == rig.images[(camera, frame)].ij.tolist()
+
+    status, started = _post(stepped, "generate")
+    assert status == 200 and started["success"], started
+    job = _job(started["job_id"])
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in job["images"]), job["images"]
+    record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
+    assert record.board_type == "stepped"
+    assert {len(k) for k in record.board} == {4}
 
 
 # ---------------------------------------------------------------------------

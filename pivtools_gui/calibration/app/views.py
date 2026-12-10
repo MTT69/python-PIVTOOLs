@@ -133,11 +133,13 @@ from pivtools_gui.calibration.inputs_store import (
     update_inputs,
 )
 from pivtools_gui.calibration.joint import (
+    FLAT_KEY_WIDTH,
     PoseDiversity,
     format_pose_diversity,
     pose_diversity_from_meta,
 )
 from pivtools_gui.calibration.joint_driver import (
+    JOINT_BOARDS,
     JointInputs,
     label_joint_images,
     run_joint_from_inputs,
@@ -4485,8 +4487,10 @@ def _joint_setup(
         requested_format = _request_text(get, "image_format")
         requested_type = _request_text(get, "image_type")
     board = _request_board(get)[0]
-    if board not in ("dotboard", "charuco"):
-        raise ValueError(f"joint: board must be dotboard|charuco, got {board!r}")
+    if board not in JOINT_BOARDS:
+        raise ValueError(
+            f"joint: board must be {'|'.join(JOINT_BOARDS)}, got {board!r}"
+        )
     source_idx = _source_idx(get)
     source = _source_path(source_idx)
     settings = _settings_idx(source_idx)
@@ -4771,8 +4775,12 @@ def joint_resolve_grid():
                 "moved_board": row.moved_board,
                 "n": row.n,
                 "points": np.asarray(det.image_points, dtype=float).tolist(),
+                # The viewer meshes an image by each dot's (i, j); a stepped board's key
+                # also carries the dot's level and lattice, which only the solve reads.
                 "global_index": (
-                    None if placed is None else np.asarray(placed, dtype=int).tolist()
+                    None
+                    if placed is None
+                    else np.asarray(placed, dtype=int)[:, :FLAT_KEY_WIDTH].tolist()
                 ),
                 "reason": row.reason or None,
                 "needs_tie": (row.camera, row.frame) in ties,

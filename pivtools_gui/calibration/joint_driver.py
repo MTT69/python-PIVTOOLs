@@ -88,6 +88,8 @@ DATUM_CLICKS_ON_ANOTHER_IMAGE = (
 # A solve from saved inputs any one of which is refused: nothing is solved, so no saved
 # click or pairing is silently left out of a calibration.
 LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
+# The boards the multi-camera calibration takes (the settings' board backends).
+JOINT_BOARDS = ("dotboard", "stepped", "charuco")
 # The multi-camera polynomial maps one plane per camera; a stepped board's dots lie on two.
 STEPPED_POLYNOMIAL_REFUSED = (
     "the multi-camera polynomial maps one plane per camera, and a stepped board's dots lie "
@@ -308,8 +310,10 @@ def run_joint_from_inputs(
     from the figure writers is a fault of the code and propagates.
     """
     dt = require_positive_dt(dt, "run_joint_from_inputs")
-    if board not in ("dotboard", "charuco"):
-        raise ValueError(f"joint: board must be dotboard|charuco, got {board!r}")
+    if board not in JOINT_BOARDS:
+        raise ValueError(
+            f"joint: board must be {'|'.join(JOINT_BOARDS)}, got {board!r}"
+        )
     if model_type not in ("pinhole", "polynomial"):
         raise ValueError(
             f"joint: model_type must be pinhole|polynomial, got {model_type!r}"
