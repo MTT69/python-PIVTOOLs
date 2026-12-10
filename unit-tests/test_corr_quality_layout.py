@@ -264,3 +264,16 @@ def test_the_record_must_cover_every_run_with_vectors(tmp_path):
     assert not result["success"]
     assert f"pass {PASS}" in result["error"]
     assert "Re-apply the calibration" in result["error"]
+
+
+def test_an_uncalibrated_run_reprocessed_on_another_grid_is_refused(tmp_path):
+    """The uncalibrated run was re-run on a different grid after the calibration was
+    applied: its windows are not these vectors, so the maps are refused, not placed."""
+    _, uncal, cal = _calibrated_run(tmp_path, QUARTER_TURN_PAIRS[0])
+    _write_uncalibrated_run(uncal, passes=(None, (4, 6)))
+
+    result = _processor(tmp_path, cal).process(
+        requested_statistics=["correlation_quality"], save_figures=False
+    )
+    assert not result["success"]
+    assert "not the one these vectors were calibrated from" in result["error"]
