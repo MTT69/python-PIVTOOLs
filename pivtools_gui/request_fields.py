@@ -46,6 +46,29 @@ def refuse_unread_query_fields(req, route: str, read: AbstractSet[str]) -> None:
         )
 
 
+def refuse_repeated_query_fields(req, route: str) -> None:
+    """Refuse a query that sends a field more than once.
+
+    Werkzeug's ``args.get(name)`` reads a repeated field at its first value, so
+    ``?camera=1&camera=2`` would show camera 1 with nothing to say the 2 was dropped.
+
+    Raises:
+        RequestFieldRefused: A field is sent more than once; the message names each
+            such field with every value it was sent, and the route.
+    """
+    repeated = sorted(
+        (name, values) for name, values in req.args.lists() if len(values) > 1
+    )
+    if repeated:
+        listed = "; ".join(
+            f"{name!r} as {', '.join(repr(v) for v in values)}"
+            for name, values in repeated
+        )
+        raise RequestFieldRefused(
+            f"{route} reads each query field once; the query sends {listed}"
+        )
+
+
 def query_whole_number(
     req, name: str, default: Optional[int], minimum: Optional[int] = None
 ) -> Optional[int]:

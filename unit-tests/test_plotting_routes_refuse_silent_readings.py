@@ -157,6 +157,8 @@ def test_a_healthy_run_reports_the_coordinates_of_the_node_under_the_cursor(
 
 
 def test_a_run_written_without_coordinates_reports_array_indices(rig):
+    """As the plot draws them: x the column, y the rows up from the last row, so the
+    bottom-right node is at y 0."""
     client, base = rig
     _write_result(_data_dir(base, uncalibrated=True))
 
@@ -164,7 +166,7 @@ def test_a_run_written_without_coordinates_reports_array_indices(rig):
 
     assert res.status_code == 200, res.get_data(as_text=True)
     body = res.get_json()
-    assert (body["x"], body["y"], body["i"], body["j"]) == (COLS - 1, ROWS - 1, 2, 3)
+    assert (body["x"], body["y"], body["i"], body["j"]) == (COLS - 1, 0, 2, 3)
 
 
 def _coordinates_half_written(folder: Path) -> Path:

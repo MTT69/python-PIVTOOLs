@@ -38,7 +38,9 @@ from pivtools_gui.request_fields import (
     query_camera,
     query_camera_pair,
     query_choice,
+    query_flag,
     query_whole_number,
+    refuse_repeated_query_fields,
     refuse_unread_query_fields,
 )
 from pivtools_gui.vector_statistics.correlation_quality import (
@@ -47,7 +49,12 @@ from pivtools_gui.vector_statistics.correlation_quality import (
     plot_timeseries,
 )
 
-from ..plot_maker import field_axis_limits, field_axis_order, make_scalar_settings
+from ..plot_maker import (
+    field_axis_limits,
+    field_axis_order,
+    field_grid,
+    make_scalar_settings,
+)
 from .shared_utils import (
     DRAWING_QUERY_FIELDS,
     LOCATION_QUERY_FIELDS,
@@ -110,14 +117,40 @@ GET_VECTOR_AT_POSITION_FIELDS = LOCATION_QUERY_FIELDS | {
 gate_blueprint(vector_plot_bp, lambda: get_config())
 
 
-def _refuse_unread(read: frozenset) -> None:
-    """Refuse a query field the requested route does not read, naming the route by
-    the last part of its path (``check_stat_vars`` and ``check_vars`` share a view).
+def _refuse_unread_or_repeated(read: frozenset) -> None:
+    """Refuse a query field sent more than once, or one the requested route does not
+    read, naming the route by the last part of its path (``check_stat_vars`` and
+    ``check_vars`` share a view).
 
     Raises:
-        RequestFieldRefused: See :func:`refuse_unread_query_fields`.
+        RequestFieldRefused: See :func:`refuse_repeated_query_fields` and
+            :func:`refuse_unread_query_fields`.
     """
-    refuse_unread_query_fields(request, request.path.rsplit("/", 1)[-1], read)
+    route = request.path.rsplit("/", 1)[-1]
+    refuse_repeated_query_fields(request, route)
+    refuse_unread_query_fields(request, route, read)
+
+
+ENSEMBLE_TYPE_NAME = "ensemble"
+
+
+def _read_the_ensemble_tree(params: dict, reader: str) -> None:
+    """Point ``params`` at the ensemble result tree, which ``reader`` always reads.
+
+    A ``type_name`` the request sends must agree; it is never replaced in silence.
+
+    Raises:
+        RequestFieldRefused: The request sends another ``type_name``; the message
+            quotes it and names the reader.
+    """
+    sent = request.args.get("type_name")
+    if sent is not None and sent != ENSEMBLE_TYPE_NAME:
+        raise RequestFieldRefused(
+            f"'type_name' is {sent!r}, but {reader} reads the ensemble result "
+            f"(type_name {ENSEMBLE_TYPE_NAME!r}); send {ENSEMBLE_TYPE_NAME!r} or leave "
+            "it out"
+        )
+    params["type_name"] = ENSEMBLE_TYPE_NAME
 
 
 def _nan_safe(v):
@@ -170,7 +203,7 @@ def plot_vector():
             - mean: mean_stats/mean_stats.mat
     """
     try:
-        _refuse_unread(PLOT_VECTOR_FIELDS)
+        _refuse_unread_or_repeated(PLOT_VECTOR_FIELDS)
         logger.debug("plot_vector: received request")
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
@@ -252,7 +285,7 @@ def plot_vector():
 def plot_stats():
     """Plot statistics data after running instantaneous_statistics."""
     try:
-        _refuse_unread(PLOT_STATS_FIELDS)
+        _refuse_unread_or_repeated(PLOT_STATS_FIELDS)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         mean_stats_dir = Path(paths["stats_dir"]) / "mean_stats"
@@ -306,7 +339,7 @@ def plot_corr_quality():
     from io import BytesIO
 
     try:
-        _refuse_unread(PLOT_CORR_QUALITY_FIELDS)
+        _refuse_unread_or_repeated(PLOT_CORR_QUALITY_FIELDS)
         params = parse_plot_params(request)
         which = request.args.get("which", default="timeseries", type=str)
         if which not in ("timeseries", "nan_reasons"):
@@ -367,10 +400,10 @@ def plot_corr_quality():
 def plot_ensemble():
     """Plot ensemble PIV data (single result file with mean fields)."""
     try:
-        _refuse_unread(PLOT_ENSEMBLE_FIELDS)
+        _refuse_unread_or_repeated(PLOT_ENSEMBLE_FIELDS)
         logger.debug("plot_ensemble: received request")
         params = parse_plot_params(request)
-        params["type_name"] = "ensemble"  # Override type
+        _read_the_ensemble_tree(params, "plot_ensemble")
 
         # Ensemble structs use bare names; a dropdown prefix on var is dropped.
         _, raw_var = split_var_source(params["var"])
@@ -479,7 +512,7 @@ def plot_ensemble():
 def check_vars():
     """Inspect a .mat and return available variable names."""
     try:
-        _refuse_unread(CHECK_VARS_FIELDS)
+        _refuse_unread_or_repeated(CHECK_VARS_FIELDS)
         frame = query_whole_number(request, "frame", None, minimum=1)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
@@ -526,7 +559,7 @@ def check_all_vars():
     required): the two results can come from different camera pairs.
     """
     try:
-        _refuse_unread(CHECK_ALL_VARS_FIELDS)
+        _refuse_unread_or_repeated(CHECK_ALL_VARS_FIELDS)
         params = parse_plot_params(request)
         frame = params["frame"]
         paths = validate_and_get_paths(params)
@@ -694,7 +727,7 @@ def check_limits():
     so passes at other resolutions never enter the range.
     """
     try:
-        _refuse_unread(CHECK_LIMITS_FIELDS)
+        _refuse_unread_or_repeated(CHECK_LIMITS_FIELDS)
         if request.args.get("run") is None:
             raise RequestFieldRefused(
                 "check_limits needs 'run', the 1-based pass the view draws"
@@ -708,8 +741,7 @@ def check_limits():
                 "colour range"
             )
         if source == "ens":
-            # Same override as plot_ensemble: the ensemble directory, not a frame one.
-            params["type_name"] = "ensemble"
+            _read_the_ensemble_tree(params, f"the ensemble variable {params['var']!r}")
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
         stats_dir = Path(paths["stats_dir"])
@@ -833,7 +865,7 @@ def check_runs():
     lacks the variable or holds it as other than numbers is an error naming the file.
     """
     try:
-        _refuse_unread(CHECK_RUNS_FIELDS)
+        _refuse_unread_or_repeated(CHECK_RUNS_FIELDS)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
@@ -908,10 +940,13 @@ def check_available_data():
     Check what data sources are available for a given base path and camera.
 
     Returns availability flags for uncalibrated/calibrated instantaneous and ensemble,
-    merged data, and statistics.
+    merged data, and statistics. The stereo sources (``stereo_instantaneous``,
+    ``stereo_ensemble``, ``stereo_statistics``) are lists with one entry per stereo
+    pair the config holds, in its order, each naming its ``camera_pair``; empty with
+    fewer than two cameras.
     """
     try:
-        _refuse_unread(CHECK_AVAILABLE_DATA_FIELDS)
+        _refuse_unread_or_repeated(CHECK_AVAILABLE_DATA_FIELDS)
         base_path = request.args.get("base_path", default=None, type=str)
         base_idx = query_whole_number(request, "base_path_idx", 0)
         cfg = get_config()
@@ -951,23 +986,10 @@ def check_available_data():
             "merged_ensemble": {"exists": False, "frame_count": 1, "variables": []},
             "statistics": {"exists": False, "variables": []},
             "merged_statistics": {"exists": False, "variables": []},
-            "stereo_instantaneous": {
-                "exists": False,
-                "frame_count": 0,
-                "variables": [],
-                "camera_pair": None,
-            },
-            "stereo_ensemble": {
-                "exists": False,
-                "frame_count": 1,
-                "variables": [],
-                "camera_pair": None,
-            },
-            "stereo_statistics": {
-                "exists": False,
-                "variables": [],
-                "camera_pair": None,
-            },
+            # One entry per configured stereo pair, each naming its camera_pair.
+            "stereo_instantaneous": [],
+            "stereo_ensemble": [],
+            "stereo_statistics": [],
         }
 
         def check_directory_for_frames(
@@ -1101,13 +1123,12 @@ def check_available_data():
             Path(merged_inst_paths["stats_dir"])
         )
 
-        # Stereo data is looked for at the config's first stereo pair (file-based
-        # detection). A config with fewer than two cameras names no pair: its stereo
-        # sources stay unavailable with no camera_pair, never read at a pair it does
-        # not hold.
-        stereo_pairs = cfg.stereo_pairs
-        if stereo_pairs:
-            cam_pair = stereo_pairs[0]
+        # Stereo data is looked for at every stereo pair the config holds (file-based
+        # detection), each listed with its camera_pair: a four-camera rig's (3, 4)
+        # results are offered beside (1, 2). A config with fewer than two cameras names
+        # no pair, so its stereo sources list none, never read at a pair it does not
+        # hold.
+        for cam_pair in cfg.stereo_pairs:
             stereo_inst_paths = get_data_paths(
                 base_dir=base_path,
                 num_frame_pairs=num_frame_pairs,
@@ -1122,7 +1143,7 @@ def check_available_data():
                 source_name="stereo_instantaneous",
             )
             stereo_result["camera_pair"] = list(cam_pair)
-            available["stereo_instantaneous"] = stereo_result
+            available["stereo_instantaneous"].append(stereo_result)
 
             stereo_ens_paths = get_data_paths(
                 base_dir=base_path,
@@ -1138,17 +1159,17 @@ def check_available_data():
                 source_name="stereo_ensemble",
             )
             stereo_ens_result["camera_pair"] = list(cam_pair)
-            available["stereo_ensemble"] = stereo_ens_result
+            available["stereo_ensemble"].append(stereo_ens_result)
 
-            # Stereo statistics
             stereo_stats_result = check_statistics(Path(stereo_inst_paths["stats_dir"]))
             stereo_stats_result["camera_pair"] = list(cam_pair)
-            available["stereo_statistics"] = stereo_stats_result
+            available["stereo_statistics"].append(stereo_stats_result)
 
-        # File-based stereo detection: has_stereo_data is True if stereo data exists
-        has_stereo_data = (
-            available["stereo_instantaneous"]["exists"]
-            or available["stereo_ensemble"]["exists"]
+        # File-based stereo detection: stereo vectors exist at some pair
+        has_stereo_data = any(
+            entry["exists"]
+            for source in ("stereo_instantaneous", "stereo_ensemble")
+            for entry in available[source]
         )
 
         return jsonify(
@@ -1176,10 +1197,24 @@ def check_available_data():
 
 @vector_plot_bp.route("/get_uncalibrated_image", methods=["GET"])
 def get_uncalibrated_image():
-    """Return a single uncalibrated PNG by index if present."""
+    """Return a single uncalibrated PNG by index if present.
+
+    It reads the uncalibrated result and draws it in pixels, so ``is_uncalibrated``
+    may be left out; sent false, it is refused rather than drawn from the calibrated
+    folder under pixel labels.
+    """
     try:
-        _refuse_unread(GET_UNCALIBRATED_IMAGE_FIELDS)
-        params = parse_plot_params(request)
+        _refuse_unread_or_repeated(GET_UNCALIBRATED_IMAGE_FIELDS)
+        if request.args.get("is_uncalibrated") is not None and not query_flag(
+            request, "is_uncalibrated"
+        ):
+            raise RequestFieldRefused(
+                "get_uncalibrated_image draws the uncalibrated result in pixels; "
+                "'is_uncalibrated' must be 1 or left out (got "
+                f"{request.args['is_uncalibrated']!r})"
+            )
+        params = dict(parse_plot_params(request))
+        params["use_uncalibrated"] = True
         cfg = get_config()
         idx = query_whole_number(request, "index", None, minimum=1)
         if idx is None:
@@ -1197,7 +1232,6 @@ def get_uncalibrated_image():
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
             max_run = piv_result.size
 
-        params = dict(params)
         params["run"] = max_run
 
         b64_img, W, H, extra, effective_run = load_and_plot_data(
@@ -1254,7 +1288,7 @@ def _cursor_fraction_arg(name: str) -> float:
 def get_vector_at_position():
     """Return physical coordinate and values at a given image position."""
     try:
-        _refuse_unread(GET_VECTOR_AT_POSITION_FIELDS)
+        _refuse_unread_or_repeated(GET_VECTOR_AT_POSITION_FIELDS)
         params = parse_plot_params(request)
         x_percent = _cursor_fraction_arg("x_percent")
         y_percent = _cursor_fraction_arg("y_percent")
@@ -1262,9 +1296,8 @@ def get_vector_at_position():
         # Determine data source - must be done BEFORE path resolution
         var_source = query_choice(request, "var_source", CURSOR_SOURCES)
 
-        # Override type_name for ensemble data so path resolution uses ensemble directory
         if var_source == "ens":
-            params["type_name"] = "ensemble"
+            _read_the_ensemble_tree(params, "var_source 'ens'")
 
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
@@ -1298,7 +1331,6 @@ def get_vector_at_position():
         var_arr = np.asarray(getattr(pr, var_name))
         if var_arr.ndim < 2:
             var_arr = var_arr.reshape(var_arr.shape[0], -1)
-        H, W = var_arr.shape
 
         # Load coordinates - check stats folder for mean, else use data_dir
         if var_source == "mean":
@@ -1309,34 +1341,16 @@ def get_vector_at_position():
             coords_file = data_dir / "coordinates.mat"
         coords = run_coordinates(coords_file, effective_run, var_arr.shape)
 
-        # The plot draws array row 0 at the top; mirror that here for the cursor->coordinate
-        # mapping. Reported values stay raw (no reflection, no negation).
-        xlim = params.get("xlim")
-        ylim = params.get("ylim")
-
-        if coords is not None:
-            cx_arr, cy_arr = coords
-            target_x, target_y = cursor_target(
-                cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
-            )
-
-            dist = np.sqrt((cx_arr - target_x) ** 2 + (cy_arr - target_y) ** 2)
-            min_idx = np.unravel_index(np.nanargmin(dist), dist.shape)
-            i, j = int(min_idx[0]), int(min_idx[1])
-            coord_x, coord_y = float(cx_arr[i, j]), float(cy_arr[i, j])
-        else:
-            xp = max(0.0, min(1.0, x_percent))
-            yp = max(0.0, min(1.0, y_percent))
-            j = int(round(xp * (W - 1)))
-            i = int(round(yp * (H - 1)))  # array row 0 at the top
-            i, j = max(0, min(H - 1, i)), max(0, min(W - 1, j))
-
-            x_coords = np.asarray(getattr(pr, "x", None))
-            y_coords = np.asarray(getattr(pr, "y", None))
-            if x_coords.shape == var_arr.shape and y_coords.shape == var_arr.shape:
-                coord_x, coord_y = float(x_coords[i, j]), float(y_coords[i, j])
-            else:
-                coord_x, coord_y = float(j), float(i)
+        # The grid the plot draws the field on (a run without coordinates.mat on array
+        # indices), so the cursor reports the coordinates the axes show. Reported
+        # values stay raw (no reflection, no negation).
+        cx_arr, cy_arr = field_grid(*(coords or (None, None)), var_arr.shape)
+        target_x, target_y = cursor_target(
+            cx_arr, cy_arr, x_percent, y_percent, params["xlim"], params["ylim"]
+        )
+        dist = np.hypot(cx_arr - target_x, cy_arr - target_y)
+        i, j = (int(k) for k in np.unravel_index(np.nanargmin(dist), dist.shape))
+        coord_x, coord_y = float(cx_arr[i, j]), float(cy_arr[i, j])
 
         ux_arr = np.asarray(getattr(pr, "ux", None))
         uy_arr = np.asarray(getattr(pr, "uy", None))

@@ -38,7 +38,7 @@ from pivtools_gui.request_fields import (
     query_whole_number,
 )
 
-from ..plot_maker import make_scalar_settings
+from ..plot_maker import drawn_values, make_scalar_settings
 
 # Unit mapping for different PIV variables
 # Used to automatically select correct units when plotting
@@ -363,10 +363,14 @@ def create_and_return_plot(
     H, W = int(var_arr.shape[0]), int(var_arr.shape[1])
 
     if raw:
+        arr = np.asarray(var_arr).squeeze()
+        # A missing limit is the range of the finite values; with none the field is
+        # refused by name before any figure is made, never drawn under an invented
+        # range.
+        valid_data = drawn_values(arr, None, settings.variableName)
         dpi = 100
         fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi)
         ax = fig.add_axes([0, 0, 1, 1])
-        arr = np.asarray(var_arr).squeeze()
 
         vmin = (
             getattr(settings, "lower_limit", None)
@@ -379,19 +383,10 @@ def create_and_return_plot(
             else None
         )
 
-        # Handle NaN/Inf in automatic limit calculation
-        if vmin is None or vmax is None:
-            valid_data = arr[~(np.isnan(arr) | np.isinf(arr))]
-            if len(valid_data) > 0:
-                if vmin is None:
-                    vmin = float(np.min(valid_data))
-                if vmax is None:
-                    vmax = float(np.max(valid_data))
-            else:
-                if vmin is None:
-                    vmin = 0.0
-                if vmax is None:
-                    vmax = 1.0
+        if vmin is None:
+            vmin = float(np.min(valid_data))
+        if vmax is None:
+            vmax = float(np.max(valid_data))
 
         cmap_name = getattr(settings, "cmap", None) or "bwr"
         cmap = plt.cm.get_cmap(cmap_name)
@@ -614,9 +609,10 @@ def parse_plot_params(req) -> Dict:
     if custom_title and custom_title.strip() == "":
         custom_title = None
 
-    # Wall-units (viscous scaling) view: active when u_tau and nu are supplied and the
-    # data is calibrated (uncalibrated px data cannot scale). One without the other is
-    # refused: y+ needs both, and no fluid is assumed.
+    # Wall-units (viscous scaling) view: active when u_tau and nu are supplied. One
+    # without the other is refused: y+ needs both, and no fluid is assumed. Uncalibrated
+    # data (pixel displacements on pixel axes) has no wall scaling, so the two are
+    # refused there rather than dropped under a view that says it is scaled.
     sent = [name for name in WALL_UNITS_QUERY_FIELDS if req.args.get(name) is not None]
     if len(sent) == 1:
         (missing,) = set(WALL_UNITS_QUERY_FIELDS) - set(sent)
@@ -624,9 +620,15 @@ def parse_plot_params(req) -> Dict:
             f"the wall-units view needs '{missing}' with '{sent[0]}': u_tau is the "
             "friction velocity (m/s) and nu the kinematic viscosity (m^2/s) of the flow"
         )
+    if sent and use_uncalibrated:
+        raise RequestFieldRefused(
+            "the wall-units view scales calibrated data only: 'u_tau' and 'nu' were "
+            "sent on uncalibrated data, whose pixel displacements and axes have no "
+            "friction velocity or viscosity to divide by"
+        )
     u_tau = query_finite_number(req, "u_tau", None, positive=True)
     nu = query_finite_number(req, "nu", None, positive=True)
-    wall_units = u_tau is not None and not use_uncalibrated
+    wall_units = u_tau is not None
 
     # Validate frame number for calibrated data
     if not use_uncalibrated and not use_merged and not use_stereo:

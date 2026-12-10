@@ -271,8 +271,7 @@ def test_with_one_camera_the_offer_names_no_stereo_pair_and_reads_no_stereo_fold
     assert res.status_code == 200, res.get_data(as_text=True)
     body = res.get_json()
     for source in ("stereo_instantaneous", "stereo_ensemble", "stereo_statistics"):
-        assert body["available"][source]["exists"] is False
-        assert body["available"][source]["camera_pair"] is None
+        assert body["available"][source] == []
     assert body["has_stereo_data"] is False
 
 
@@ -285,7 +284,7 @@ def test_with_two_cameras_the_offer_reads_the_config_pair(tmp_path, monkeypatch)
     )
 
     assert res.status_code == 200, res.get_data(as_text=True)
-    stereo = res.get_json()["available"]["stereo_instantaneous"]
+    (stereo,) = res.get_json()["available"]["stereo_instantaneous"]
     assert (stereo["exists"], stereo["camera_pair"]) == (True, [1, 2])
 
 

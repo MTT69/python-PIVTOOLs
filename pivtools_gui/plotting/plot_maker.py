@@ -33,7 +33,6 @@ class Settings:
     title: str = ""
     levels: int | list = 500
     cmap: str | None = None
-    corners: tuple | None = None
     lower_limit: float | None = None
     upper_limit: float | None = None
     _xlabel: str = "x"
@@ -75,7 +74,6 @@ def make_scalar_settings(
     levels: int | list = 100,
     lower_limit: float | None = None,
     upper_limit: float | None = None,
-    corners: tuple | None = None,
     coords_x: np.ndarray | None = None,
     coords_y: np.ndarray | None = None,
     symmetric_around_zero: bool = True,
@@ -95,7 +93,6 @@ def make_scalar_settings(
         title=title or f"{variable} pass {run_label}",
         levels=levels,
         cmap=cmap,
-        corners=corners,
         lower_limit=lower_limit,
         upper_limit=upper_limit,
         _xlabel="x",
@@ -210,17 +207,24 @@ def _in_data_order(lim, descending: bool) -> tuple[float, float]:
     return (hi, lo) if descending else (lo, hi)
 
 
-def _field_grid(
+def field_grid(
     coords_x: np.ndarray | None, coords_y: np.ndarray | None, shape: tuple
 ) -> tuple[np.ndarray, np.ndarray]:
-    """The 2-D ``(X, Y)`` grids a field of ``shape`` is drawn on, from its coordinates:
-    2-D grids of the field's shape, or 1-D axes of its column and row counts.
+    """The 2-D ``(X, Y)`` grids a field of ``shape`` is drawn on.
+
+    From its coordinates: 2-D grids of the field's shape, or 1-D axes of its column and
+    row counts. With neither, the array indices: x is the column number and y counts
+    rows up from the last, so row 0 is drawn on top. The plot and its cursor both take
+    the grid from here, so the cursor reports the coordinates the axes show.
 
     Raises:
         ValueError: Only one of the two is given, or they fit neither layout; the
             message gives their shapes and the field's. Never drawn on array indices
             in their place: the plot would place the field on a grid it does not have.
     """
+    if coords_x is None and coords_y is None:
+        ny, nx = shape
+        return tuple(np.meshgrid(np.arange(nx), np.arange(ny - 1, -1, -1)))
     if coords_x is None or coords_y is None:
         given, missing = ("x", "y") if coords_y is None else ("y", "x")
         raise ValueError(
@@ -240,6 +244,32 @@ def _field_grid(
     )
 
 
+def drawn_values(
+    variable: np.ndarray, mask: np.ndarray | None, name: str
+) -> np.ndarray:
+    """The values of a field that are drawn: those not masked and finite.
+
+    ``contourf`` leaves NaN and infinite values undrawn, as it does masked ones, so the
+    colour range is taken over these and nothing else.
+
+    Raises:
+        ValueError: No value is drawn; the message names the field and says whether
+            every value is NaN or every value is masked or not finite. Never drawn as
+            an empty field under an invented colour range.
+    """
+    values = np.ma.array(variable, mask=mask).compressed()
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        if np.all(np.isnan(variable)):
+            reason = "is NaN"
+        else:
+            reason = "is masked or not finite (NaN or infinite)"
+        raise ValueError(
+            f"every value of {name} {reason}, so the field has nothing to draw"
+        )
+    return values
+
+
 # Function to plot a scalar field with masking and customizable settings
 def plot_scalar_field(variable, mask, settings):  # efe
     # Extract plot settings
@@ -253,44 +283,21 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Mask the variable array where mask is True
     masked_var = np.ma.array(variable, mask=mask)
 
-    # Coordinate arrays: the given coords_x/coords_y, which must fit the field; with
-    # none, the corners, else array indices.
-    if settings.coords_x is not None or settings.coords_y is not None:
-        X, Y = _field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
-    else:
-        ny, nx = variable.shape
-        if settings.corners is not None and all(
-            c is not None for c in settings.corners
-        ):
-            x0, y0, x1, y1 = settings.corners
-            x = np.linspace(x0, x1, nx)
-            y = np.linspace(y0, y1, ny)
-        else:
-            x = np.arange(nx)
-            y = np.arange(ny - 1, -1, -1)
-        X, Y = np.meshgrid(x, y)
+    # The given coords_x/coords_y, which must fit the field; with none, array indices.
+    X, Y = field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
+    # Refused before any figure is made, so a refusal leaves no figure open.
+    drawn = drawn_values(variable, mask, settings.variableName)
 
     # Create the plot (object-oriented API)
     fig, ax = plt.subplots(figsize=(13, 8))
     ax.set_facecolor("gray")  # <-- gray shows through masked holes
     ax.set_aspect(settings.aspect)
 
-    # Determine limits
+    # Colour limits: the given pair, else the range of the values drawn.
     if settings.lower_limit is not None and settings.upper_limit is not None:
         vmin, vmax = settings.lower_limit, settings.upper_limit
     else:
-        # Use nanmin/nanmax to handle NaN values properly
-        valid_data = masked_var.compressed()  # Get unmasked data
-        if len(valid_data) > 0:
-            vmin = float(np.nanmin(valid_data))
-            vmax = float(np.nanmax(valid_data))
-            # Check if min/max are still NaN (all valid data is NaN)
-            if np.isnan(vmin) or np.isnan(vmax) or np.isinf(vmin) or np.isinf(vmax):
-                # Fallback to sensible defaults
-                vmin, vmax = 0.0, 1.0
-        else:
-            # No valid data at all - use defaults
-            vmin, vmax = 0.0, 1.0
+        vmin, vmax = float(drawn.min()), float(drawn.max())
 
     # Enforce symmetric scale around zero if data spans negative and positive
     use_two_slope = False
