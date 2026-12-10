@@ -848,11 +848,15 @@ def _require_known_fields(pr: Any) -> None:
 def _relayout_grid_fields(pr: Any, base_name: str) -> None:
     """Lay every field on the grid out again by the flip or rotation ``base_name``.
 
+    Every field's shape is checked before any is laid out, so a refusal leaves the
+    pass as it was.
+
     Raises:
         ValueError: a filled grid field is not the shape of the result's ux, naming it.
     """
     permutation = GRID_TRANSFORMS[base_name]
     grid_shape = np.asarray(pr.ux).shape
+    fields = {}
     for name in _GRID_FIELDS:
         if not hasattr(pr, name):
             continue
@@ -864,7 +868,10 @@ def _relayout_grid_fields(pr: Any, base_name: str) -> None:
                 f"the result's {name} is {arr.shape} but its ux is {grid_shape}, so "
                 "it does not sit on the vector grid and cannot be transformed with it"
             )
-        setattr(pr, name, permutation.apply(arr))
+        fields[name] = arr
+    laid_out = {name: permutation.apply(arr) for name, arr in fields.items()}
+    for name, arr in laid_out.items():
+        setattr(pr, name, arr)
 
 
 def _scale(pr: Any, names: Iterable[str], factor: float) -> None:
