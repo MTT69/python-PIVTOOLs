@@ -454,7 +454,7 @@ def test_charuco_joint_drops_failed_view(tmp_path):
         _IMG_SIZES,
         inputs=JointInputs(),
         datum_frame=1,
-        load_image=None,
+        detect_clicked=None,
         source=tmp_path,
         board="charuco",
         model_type="pinhole",

@@ -99,6 +99,7 @@ from pivtools_gui.calibration.inputs_store import (
 )
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
+    clicked_detector,
     run_joint_from_inputs,
     view_outcome_text,
 )
@@ -1024,7 +1025,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
             image_size_by_cam,
             inputs=inputs,
             datum_frame=datum_frame,
-            load_image=lambda camera, frame: kept[(camera, frame)],
+            detect_clicked=clicked_detector(
+                lambda camera, frame: kept[(camera, frame)], params
+            ),
             source=source,
             board=board,
             model_type=model_type,
