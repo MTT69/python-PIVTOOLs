@@ -72,14 +72,23 @@ def corner_clicks(
     return label_clicks(det, corner_click_px(det), origin_mm)
 
 
+# Image-down unit vectors of the screen directions a click can follow.
+SCREEN_UP = (0.0, -1.0)
+SCREEN_DOWN = (0.0, 1.0)
+
+
 def screen_axis_clicks(
-    det: DetectionResult, origin_mm: Optional[Sequence[float]] = None
+    det: DetectionResult,
+    origin_mm: Optional[Sequence[float]] = None,
+    y_screen: Tuple[float, float] = SCREEN_UP,
 ) -> dict:
-    """The labelled click record a user makes looking at the image: +X right, +Y up.
+    """The labelled click record a user makes looking at the image: +X right, +Y along
+    ``y_screen`` (up by default; down on a camera that sees the back face, where +Y up the
+    board's front face runs down the screen).
 
     The origin is the first dot (by lattice, level, index) with all four grid neighbours
     on its own lattice and level; +X is the neighbour nearest image-right of it and +Y
-    the one nearest image-up.
+    the one nearest ``y_screen``.
     """
     gi = np.asarray(det.grid_indices)
     lat = np.asarray(det.lattice)
@@ -108,6 +117,6 @@ def screen_axis_clicks(
     clicks_px = {
         "origin": [float(v) for v in o],
         "x_axis": nearest(np.array([1.0, 0.0])),
-        "y_axis": nearest(np.array([0.0, -1.0])),
+        "y_axis": nearest(np.array(y_screen)),
     }
     return label_clicks(det, clicks_px, origin_mm)

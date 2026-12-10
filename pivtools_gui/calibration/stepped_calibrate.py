@@ -51,7 +51,7 @@ from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
 from .detection.dots import OK
 from .record import MonoRecord, StereoRecord, WorldFrame, geometry_meta
-from .stereo_model import camera_z_sign, compose_stereo
+from .stereo_model import compose_stereo
 from .world_frame import apply_frame, frame_axes_world, resolve_frame
 
 STEREO_CONFIGS = ("auto", "same_side", "transmission")
@@ -362,7 +362,7 @@ def _calibrate_stepped_mono_poly3d(
 
     The two physical levels of ONE view give the Z leverage, so no extra poses are
     needed (matches DaVis ``poly1`` = 1 image/camera). ``datum_obj`` is in the world
-    frame, whose +Z points toward camera 1.
+    frame, whose +Z leaves the board's front face (DaVis's).
     """
     model = fit_polynomial3d(datum_obj, datum_img, image_size)
     logger.info(
@@ -454,7 +454,8 @@ def calibrate_stepped_mono(
     Returns
     -------
     MonoRecord with a ``CameraModel`` (one (R,t,K,dist) covering both surfaces) in the
-    world frame, whose +Z points toward camera 1. For the pinhole fit ``board_meta``
+    world frame, whose +Z leaves the board's front face (DaVis's), so it points away
+    from a camera 1 on the back face. For the pinhole fit ``board_meta``
     reports the reprojection gate (``n_gated_points``, ``gate_limit_px``).
 
     Raises
@@ -491,7 +492,7 @@ def calibrate_stepped_mono(
     logger.info(
         f"cam{camera}: the board's front face is "
         f"{'toward' if z_toward_own else 'away from'} this camera; world frame "
-        f"'{wf.mode}', +Z toward camera 1"
+        f"'{wf.mode}', +Z out of the board's front face"
     )
 
     datum_obj = np.asarray(datum.board_local_points, dtype=np.float32)
@@ -805,9 +806,9 @@ def calibrate_stepped_stereo(
 
     if model_type == "polynomial3d":
         # A polynomial pair has no extrinsic pose: no compose_stereo, no baseline/angle.
-        # 3C reconstruction works model-agnostically from each model's project/jacobian
-        # (camera_z_sign: +Z toward camera 1, the frame's construction). This is the
-        # DaVis poly representation -- per-camera fit quality, no rig geometry.
+        # 3C reconstruction works model-agnostically from each model's project/jacobian,
+        # W along the world frame's own +Z. This is the DaVis poly representation --
+        # per-camera fit quality, no rig geometry.
         logger.info(
             f"stepped stereo poly3d ({resolved_config}): cam{cam1} RMS={model1.rms_px:.3f}px, "
             f"cam{cam2} RMS={model2.rms_px:.3f}px (baseline/angle n/a for polynomial)"
@@ -817,7 +818,6 @@ def calibrate_stepped_stereo(
             {
                 "stereo_config": str(resolved_config),
                 "model_type": "polynomial3d",
-                "z_sign_toward_cameras": camera_z_sign(model1, model2),
                 "stereo_method": "polynomial",
                 "n_stereo_views": int(
                     min(len(rec1.per_view_rms), len(rec2.per_view_rms))
@@ -868,7 +868,6 @@ def calibrate_stepped_stereo(
             "n_gated_points2": int(rec2.board_meta["n_gated_points"]),
             "gate_limit_px1": float(rec1.board_meta["gate_limit_px"]),
             "gate_limit_px2": float(rec2.board_meta["gate_limit_px"]),
-            "z_sign_toward_cameras": camera_z_sign(model1, model2),
             "stereo_method": "compose",
             "n_stereo_views": int(min(len(rec1.per_view_rms), len(rec2.per_view_rms))),
             "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),

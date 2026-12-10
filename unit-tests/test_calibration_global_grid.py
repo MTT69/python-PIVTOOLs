@@ -441,7 +441,7 @@ def test_charuco_undetected_datum_view_is_a_reason_for_the_overlay():
 
 @pytest.mark.parametrize("resolver", [resolve_global_grid, resolve_global_grid_partial])
 def test_a_datum_view_on_another_camera_is_refused_naming_it(resolver):
-    """The world frame's +Z points toward camera 1, so the datum view must be camera 1's."""
+    """Camera 1 sets the world frame, so the datum view must be camera 1's."""
     detections = {
         cam: [_charuco_view(17.0 * (cam + v)) for v in range(2)] for cam in (1, 2)
     }
