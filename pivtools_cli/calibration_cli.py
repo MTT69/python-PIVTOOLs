@@ -1796,7 +1796,7 @@ def register_calibration_subparsers(subparsers):
         "--z-world",
         type=float,
         default=None,
-        help="light-sheet plane Z in mm (default 0.0 = the calibration-board plane)",
+        help="light-sheet plane Z in mm (default 0.0, the world Z = 0 plane)",
     )
     p.add_argument("--tilt-x", type=float, default=None, help="sheet tilt (rad)")
     p.add_argument("--tilt-y", type=float, default=None, help="sheet tilt (rad)")
