@@ -115,8 +115,6 @@ from pivtools_gui.calibration.detection.dots.fiducials import is_number
 from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
-    ClickedDetections,
-    RigClickedDetections,
     pairing_images,
     pairings_tied_through,
     pairings_tied_through_placement,
@@ -290,10 +288,6 @@ _datum_lock = threading.Lock()
 # _joint_detect), keyed by _joint_det_key so a param change forces a re-detect.
 _joint_detect_cache: dict = {}
 _joint_detect_lock = threading.Lock()
-# The joint images detected from their clicks (a datum, a pairing's or a placement's), kept
-# per rig and click record so the live resolve-grid loop detects each once; a Detect of a
-# source forgets that source's (_joint_detect).
-_joint_clicked_detections = ClickedDetections()
 
 # Apply jobs: cooperative cancel events keyed by job id (the video_maker pattern), and the
 # lock that makes "no running apply overlaps my output dirs" + create_job + registering
@@ -4545,40 +4539,6 @@ def _joint_image_loader(
     )
 
 
-def _joint_rig_det_key(
-    board: str,
-    n_views: int,
-    image_format: Optional[str],
-    cameras: List[int],
-    params: BoardParams,
-    source_idx: int,
-) -> str:
-    """The detection key of a rig's joint detections (``inputs_store.joint_det_key``):
-    every setting the detections depend on, the source aside."""
-    return joint_det_key(
-        board,
-        n_views,
-        image_format,
-        infer_image_type(image_format),
-        cameras,
-        params,
-        zero_based=_zero_based(source_idx),
-    )
-
-
-def _joint_clicked(
-    source_idx: int,
-    det_key: str,
-    image_format: Optional[str],
-    image_type: Optional[str],
-) -> RigClickedDetections:
-    """The joint detections from clicks kept for one rig: the source's images, read as
-    ``image_format`` and ``image_type``, detected under ``det_key``."""
-    return _joint_clicked_detections.for_rig(
-        (str(_source_path(source_idx)), det_key, str(image_format), str(image_type))
-    )
-
-
 def _joint_detect(
     board,
     params,
@@ -4626,14 +4586,16 @@ def _joint_detect(
         repr(params),
         zero_based,
     )
-    det_key = _joint_rig_det_key(
-        board, n_views, image_format, cameras, params, source_idx
+    det_key = joint_det_key(
+        board,
+        n_views,
+        image_format,
+        infer_image_type(image_format),
+        cameras,
+        params,
+        zero_based=zero_based,
     )
-    if refresh:
-        # The images are read afresh: a detection from clicks made on the old ones is not
-        # theirs.
-        _joint_clicked_detections.forget(lambda rig: rig[0] == key[0])
-    else:
+    if not refresh:
         with _joint_detect_lock:
             hit = _joint_detect_cache.get(key)
         if hit is not None:
@@ -4788,19 +4750,6 @@ def joint_resolve_grid():
             _joint_image_loader(s.source_idx, s.image_format, s.image_type),
             s.datum_frame,
             inputs,
-            _joint_clicked(
-                s.source_idx,
-                _joint_rig_det_key(
-                    s.board,
-                    s.n_views,
-                    s.image_format,
-                    s.cameras,
-                    s.params,
-                    s.source_idx,
-                ),
-                s.image_format,
-                s.image_type,
-            ),
         )
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
@@ -5173,17 +5122,14 @@ def joint_pairing_save():
         with_it = dataclasses.replace(
             inputs, pairings=_with_pairing(inputs.pairings, pairing)
         )
-        clicked = _joint_clicked(
-            source_idx, side.det_key, image.get("image_format"), image.get("image_type")
-        )
         added = label_joint_images(
-            side.detections, params, load, datum_frame, with_it, clicked
+            side.detections, params, load, datum_frame, with_it
         ).errors
         if added:
             # Only the refusals the pairing adds are its own: one the saved inputs
             # already had (labelled again only when there is one) is not.
             before = label_joint_images(
-                side.detections, params, load, datum_frame, inputs, clicked
+                side.detections, params, load, datum_frame, inputs
             ).errors
             added = [e for e in added if e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
@@ -5363,17 +5309,14 @@ def joint_placement_save():
         with_it = dataclasses.replace(
             inputs, placements=_with_placement(inputs.placements, placement)
         )
-        clicked = _joint_clicked(
-            source_idx, side.det_key, image.get("image_format"), image.get("image_type")
-        )
         added = label_joint_images(
-            side.detections, params, load, datum_frame, with_it, clicked
+            side.detections, params, load, datum_frame, with_it
         ).errors
         if added:
             # Only the refusals the placement adds are its own: one the saved inputs
             # already had (labelled again only when there is one) is not.
             before = label_joint_images(
-                side.detections, params, load, datum_frame, inputs, clicked
+                side.detections, params, load, datum_frame, inputs
             ).errors
             added = [e for e in added if e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
@@ -5641,19 +5584,6 @@ def joint_generate():
                 figure_dir=figure_dir,
                 image_loader=image_loader,
                 board_params=s.params,
-                clicked=_joint_clicked(
-                    s.source_idx,
-                    _joint_rig_det_key(
-                        s.board,
-                        s.n_views,
-                        s.image_format,
-                        s.cameras,
-                        s.params,
-                        s.source_idx,
-                    ),
-                    s.image_format,
-                    s.image_type,
-                ),
             )
             job_manager.complete_job(
                 job_id,

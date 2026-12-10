@@ -25,7 +25,6 @@ from .detection.base import DetectionResult
 from .global_grid import (
     ImageLabel,
     JointGrid,
-    RigClickedDetections,
     detect_paired_images,
     resolve_joint_grid,
 )
@@ -143,7 +142,6 @@ def label_joint_images(
     load_image: Callable[[int, int], np.ndarray],
     datum_frame: int,
     inputs: JointInputs,
-    clicked: Optional[RigClickedDetections] = None,
 ) -> JointGrid:
     """Every image of a multi-camera calibration labelled from the saved inputs.
 
@@ -152,8 +150,7 @@ def label_joint_images(
     frames 1-based), then labelled and placed under camera 1's world frame at the 1-based
     ``datum_frame`` (``global_grid.resolve_joint_grid``). Datum clicks made on another
     image than ``datum_frame`` are not applied, and their refusal
-    (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``. ``clicked`` keeps the
-    detections from clicks between labellings of the rig (``global_grid.ClickedDetections``).
+    (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``.
     """
     datum_clicks, moved = inputs.datum_clicks_at(datum_frame)
     paired = detect_paired_images(
@@ -165,7 +162,6 @@ def label_joint_images(
         inputs.pairings,
         skipped=inputs.skipped,
         placements=inputs.placements,
-        clicked=clicked,
     )
     grid = resolve_joint_grid(
         paired,
@@ -283,7 +279,6 @@ def run_joint_from_inputs(
     fix_aspect_ratio: bool = True,
     figure_dir: Optional[Path] = None,
     image_loader: Optional[Callable[[int, int], Optional[np.ndarray]]] = None,
-    clicked: Optional[RigClickedDetections] = None,
 ) -> JointDriverResult:
     """Label every image from the saved inputs, run the joint/polynomial solve, save, and
     report.
@@ -292,7 +287,7 @@ def run_joint_from_inputs(
     datum clicks, typed origin, pairings and skips, and ``datum_frame`` the settings' Datum
     view (1-based): the world frame is set on the rig's lowest camera's image there.
     :func:`label_joint_images` labels them (``load_image(camera, frame)`` gives an image to
-    detect from its clicks, ``clicked`` the detections from clicks already made). Any refusal of the labelling (a pairing refused, datum clicks
+    detect from its clicks). Any refusal of the labelling (a pairing refused, datum clicks
     made on another image, a datum that cannot set the frame) refuses the solve whole
     (:data:`LABELS_REFUSED`) and nothing is saved. ``cameras`` is the expected camera set,
     asserted against the cameras the solve resolves so a silently-dropped camera fails
@@ -336,7 +331,7 @@ def run_joint_from_inputs(
     n_views = int(n_views)
 
     grid = label_joint_images(
-        detections_by_cam, board_params, load_image, datum_frame, inputs, clicked
+        detections_by_cam, board_params, load_image, datum_frame, inputs
     )
     if grid.errors:
         raise ValueError(LABELS_REFUSED.format(errors="; ".join(grid.errors)))

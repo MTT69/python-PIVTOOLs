@@ -598,52 +598,6 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
     assert out[1] == dets[1]
 
 
-def test_a_detection_from_clicks_is_kept_for_its_image_record_and_rig(monkeypatch):
-    """Labelling the rig again detects a clicked image again only when its click record,
-    or the rig its detections came from, changed, or the rig was forgotten (a Detect)."""
-    monkeypatch.setattr(CR, "detect_clicked", J.detect_clicked)
-    imgs, dets = _labelled_rig(2, cameras=(1, 2))
-    dets[2][1] = J.needs_clicks()
-    loads = []
-
-    def load(camera, frame):
-        loads.append((camera, frame))
-        return imgs[(camera, frame)]
-
-    def pairing(dots):
-        return J.pairing(
-            (2, 1),
-            J.labelled_record(dets[2][0], imgs[(2, 1)], *dots),
-            (2, 2),
-            J.clicked(imgs[(2, 2)], *dots)[1],
-        )
-
-    store = GG.ClickedDetections()
-    rig_a, rig_b = (
-        store.for_rig(("source", "key-a")),
-        store.for_rig(("source", "key-b")),
-    )
-
-    def label(dots, rig):
-        inputs = JointInputs(pairings=[pairing(dots)])
-        grid = label_joint_images(dets, J.PARAMS, load, 1, inputs, clicked=rig)
-        assert grid.errors == []
-        _assert_placed(grid, imgs, keys=[(2, 2)])
-
-    label(PAIR_DOTS, rig_a)
-    label(PAIR_DOTS, rig_a)
-    assert loads == [(2, 2)]
-    back = tuple((i - 1, j) for i, j in PAIR_DOTS)
-    label(back, rig_a)
-    assert loads == [(2, 2)] * 2
-    label(back, rig_b)
-    assert loads == [(2, 2)] * 3
-    store.forget(lambda rig: rig[1] == "key-a")
-    label(back, rig_a)
-    label(back, rig_b)
-    assert loads == [(2, 2)] * 4
-
-
 def test_an_image_is_detected_from_its_first_pairing_that_a_skip_leaves_in(monkeypatch):
     """Camera 2 at position 2 is paired twice: first with camera 1 there, which is skipped,
     on three dots one column back, then with camera 2 at position 1. The skipped pairing
