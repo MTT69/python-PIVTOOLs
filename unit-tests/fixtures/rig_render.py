@@ -26,8 +26,7 @@ import numpy as np
 from dot_board_render import render_board_at
 
 from fixtures.calibration_boards import dot_board
-from fixtures.walk_clicks import ClickScript
-from pivtools_gui.calibration import global_grid as GG
+from fixtures.tie_clicks import TieScript
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import (
@@ -122,6 +121,9 @@ class RenderedRig:
     board_poses: Dict[int, Tuple[np.ndarray, np.ndarray]]  # board -> world, per frame
     images: Dict[ImageKey, RigImage]
     size: Tuple[int, int]
+    relief_mm: Optional[Callable[[int, int], float]] = (
+        None  # each dot's lift off the plane
+    )
 
     @property
     def camera_ids(self) -> List[int]:
@@ -220,12 +222,15 @@ def render_rig(
     extent: Optional[dict] = None,
     size: Tuple[int, int] = SIZE,
     seed: int = 0,
+    relief_mm: Optional[Callable[[int, int], float]] = None,
 ) -> RenderedRig:
     """Render every camera's image at every board position.
 
     ``board_poses[f] = (R, t)`` maps the board's DaVis frame to the world at frame ``f``.
     ``hide_fiducials`` lists the ``(camera, frame)`` images whose fiducial rings are drawn as
     plain dots. ``extent`` sizes a custom board's lattice. Each image's noise has its own seed.
+    ``relief_mm(i, j)`` lifts drawing dot (i, j) off the board plane, toward the cameras (mm),
+    for a board that is not flat (``dot_board_render.render_board_at``).
     """
     hidden = {(int(c), int(f)) for c, f in hide_fiducials}
     if hidden:
@@ -250,6 +255,7 @@ def render_rig(
                 extent=extent,
                 rings_as_dots=(c, f) in hidden,
                 seed=seed + 100 * c + f,
+                relief_mm=relief_mm,
             )
             images[(c, f)] = RigImage(c, f, r.image, r.px, r.index, (c, f) in hidden)
     return RenderedRig(
@@ -259,6 +265,7 @@ def render_rig(
         board_poses=dict(board_poses),
         images=images,
         size=size,
+        relief_mm=relief_mm,
     )
 
 
@@ -280,9 +287,11 @@ def convergent_rig(
     extent: Optional[dict] = None,
     camera_x_mm: Mapping[int, float] = None,
     seed: int = 0,
+    relief_mm: Optional[Callable[[int, int], float]] = None,
 ) -> RenderedRig:
     """Cameras side by side at the standoff, each aimed at the board's centre at position 1;
-    position 1 is the board as drawn (the world frame), the rest tilted and shifted."""
+    position 1 is the board as drawn (the world frame), the rest tilted and shifted.
+    ``relief_mm`` is :func:`render_rig`'s."""
     camera_x_mm = camera_x_mm or {1: -100.0, 2: 100.0, 3: 0.0}
     centre = board_centre_mm(board, extent)
     K = camera_matrix()
@@ -295,7 +304,13 @@ def convergent_rig(
     for f in range(2, n_frames + 1):
         poses[f] = board_pose(rng, centre, centre)
     return render_rig(
-        board, cameras, poses, hide_fiducials=hide_fiducials, extent=extent, seed=seed
+        board,
+        cameras,
+        poses,
+        hide_fiducials=hide_fiducials,
+        extent=extent,
+        seed=seed,
+        relief_mm=relief_mm,
     )
 
 
@@ -342,20 +357,23 @@ def chain_rig(n_per_pair: int, *, seed: int = 0) -> RenderedRig:
 
 
 # ---------------------------------------------------------------------------
-# Scripted clicks from the truth: the same three dots in both images of a step
+# Scripted ties from the truth: the same three dots in both images
 # ---------------------------------------------------------------------------
 
 # Clicked dots sit at least this far inside both frames (px), clear of the detector's
 # frame-edge cut.
 CLICK_MARGIN_PX = 60.0
 
+TriDots = Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]
 
-def shared_dots(
+
+def try_shared_dots(
     a: RigImage, b: RigImage, margin_px: float = CLICK_MARGIN_PX
-) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
+) -> Optional[TriDots]:
     """Three dots both images show at least ``margin_px`` inside the frame: an origin, the dot
     along +X (i + 1) and the dot up the board (j - 1); the origin nearest the shared dots'
-    mean label, so the clicks sit in the middle of what both images see."""
+    mean label, so the clicks sit in the middle of what both images see. None when the
+    images share no such three dots."""
 
     def inside(img: RigImage) -> set:
         W, H = img.image.shape[1], img.image.shape[0]
@@ -369,44 +387,46 @@ def shared_dots(
 
     both = inside(a) & inside(b)
     usable = [o for o in both if (o[0] + 1, o[1]) in both and (o[0], o[1] - 1) in both]
-    assert usable, (
-        f"camera {a.camera} image {a.frame} and camera {b.camera} image {b.frame} "
-        "share no three dots"
-    )
+    if not usable:
+        return None
     mean = np.mean(list(both), axis=0)
     o = min(usable, key=lambda k: (np.hypot(k[0] - mean[0], k[1] - mean[1]), k))
     return o, (o[0] + 1, o[1]), (o[0], o[1] - 1)
 
 
-def rig_clicks(
+def shared_dots(
+    a: RigImage, b: RigImage, margin_px: float = CLICK_MARGIN_PX
+) -> TriDots:
+    """:func:`try_shared_dots`, for two images that must share three dots."""
+    dots = try_shared_dots(a, b, margin_px)
+    assert dots is not None, (
+        f"camera {a.camera} image {a.frame} and camera {b.camera} image {b.frame} "
+        "share no three dots"
+    )
+    return dots
+
+
+def rig_ties(
     rig: RenderedRig,
     detections: Dict[int, List[DetectionResult]],
-    dots: Optional[Callable[[RigImage, RigImage], Tuple[Sequence, Sequence]]] = None,
-    partners: Optional[Mapping[ImageKey, ImageKey]] = None,
-) -> ClickScript:
-    """The walk's clicks on a rendered rig, from the truth: each step's proposed partner, or
-    the one ``partners`` names for its image (picked from the step's candidates, as from the
-    walk's list), and ``dots(image, partner)`` choosing the drawing dots clicked in each, as
-    ``(dots in the step's image, dots in the partner)``. By default the same
-    :func:`shared_dots` in both, as an honest user clicks; a different choice models a wrong
-    pick."""
+    dots: Optional[
+        Callable[[RigImage, RigImage], Optional[Tuple[Sequence, Sequence]]]
+    ] = None,
+) -> TieScript:
+    """The ties on a rendered rig, clicked from the truth. ``dots(image, partner)`` chooses
+    the drawing dots clicked, ``(dots in the image, dots in the partner)``, or None when the
+    two share none: by default the same :func:`try_shared_dots` in both, as an honest user
+    clicks; a different choice models a wrong pick."""
 
     def same(img: RigImage, partner: RigImage):
-        d = shared_dots(img, partner)
-        return d, d
+        d = try_shared_dots(img, partner)
+        return None if d is None else (d, d)
 
     choose = dots or same
-
-    def pick(step: GG.WalkStep):
-        key = (partners or {}).get(step.image, step.partner)
-        assert key == step.partner or key in step.candidates, (step, key)
-        img_dots, partner_dots = choose(rig.images[step.image], rig.images[key])
-        return key, img_dots, partner_dots
-
-    return ClickScript(
+    return TieScript(
         detections=detections,
         board=rig.board,
         load=rig.load,
         px_of=lambda key, ij: rig.images[key].px_of(ij),
-        pick=pick,
+        shared=lambda a, b: choose(rig.images[a], rig.images[b]),
     )

@@ -8,12 +8,10 @@ its ``Calibration.xml`` for the camera positions: a second, closed calibration, 
 
 * Stepped boards (Andre's three projects and Zefanya on the 309-15-3, a two-camera Type 11
   run): every image the fiducials label is labelled with no clicks, identically to DaVis,
-  under one relation for the whole rig. The multi-camera solve places a board on one flat
-  lattice, so it refuses a stepped board, naming each image.
+  under one relation for the whole rig.
 * Bailey (QR7, two cameras, six positions): the two cameras never see the same dot (their
   fields of view abut on the board), so every image that needs clicks is tied to the same
-  camera at another position, as a user picks that partner in the walk. The clicks are
-  DaVis's own marks. The labels then equal DaVis's, and the solved camera positions are
+  camera at another position. The clicks are DaVis's own marks. The labels then equal DaVis's, and the solved camera positions are
   compared with DaVis's six-view pinhole calibration.
 
 Merle's QR7 run is not used: its views are overexposed (``test_calibration_acceptance.py``).
@@ -37,7 +35,7 @@ from davis_compare import (
     davis_world,
     read_im7_native,
 )
-from fixtures.walk_clicks import ClickScript
+from fixtures.tie_clicks import TieScript
 
 from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration.boards import load_preset
@@ -48,7 +46,6 @@ from pivtools_gui.calibration.detection.dot_board import (
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.joint import run_joint
 from pivtools_gui.calibration.joint_driver import image_rows
-from pivtools_gui.calibration.world_frame import GridIndexError, frame_grid_index
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
@@ -161,14 +158,12 @@ def _assert_one_relation_with_davis(
 
 
 # ---------------------------------------------------------------------------
-# (f) Stepped boards: zero-click labels equal DaVis's; the solve refuses the board
+# (f) Stepped boards: zero-click labels equal DaVis's
 # ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("run", STEPPED_RUNS, ids=[r.name for r in STEPPED_RUNS])
-def test_f_zero_click_labels_on_a_stepped_rig_equal_davis_and_its_placement_is_refused_by_name(
-    real_calibration_data, run
-):
+def test_f_zero_click_labels_on_a_stepped_rig_equal_davis(real_calibration_data, run):
     real = RealRun(real_calibration_data, run)
     dets = real.detect()
 
@@ -183,17 +178,9 @@ def test_f_zero_click_labels_on_a_stepped_rig_equal_davis_and_its_placement_is_r
     assert grid.frame is not None and grid.frame.mode == "fiducials"
     _assert_one_relation_with_davis(real, labelled)
 
-    # The multi-camera solve needs one flat lattice: each labelled image is refused by name.
-    with pytest.raises(GridIndexError) as refusal:
-        frame_grid_index(grid.frame, labelled[(1, 1)], real.params)
-    assert grid.index == {}
-    assert grid.errors == [
-        f"camera {c} image {f}: {refusal.value}" for c, f in sorted(labelled)
-    ]
-
 
 # ---------------------------------------------------------------------------
-# (g) Bailey: the walk clicked on DaVis's marks; labels and camera positions
+# (g) Bailey: ties clicked on DaVis's marks; labels and camera positions
 # ---------------------------------------------------------------------------
 
 
@@ -219,33 +206,28 @@ def _three_marks(run: RealRun, a, b):
     return o, (o[0] + 1, o[1]), (o[0], o[1] + 1)
 
 
-def _davis_clicks(run: RealRun, dets) -> ClickScript:
-    """The walk's clicks on DaVis's marks: the step's proposed partner when DaVis marks three
-    dots in both, else the first of the step's candidates that has them, as a user picks a
-    partner from the walk's list."""
+def _davis_ties(run: RealRun, dets) -> TieScript:
+    """Ties clicked on DaVis's marks: the three marks DaVis has in both images."""
 
-    def pick(step: GG.WalkStep):
-        for partner in [step.partner, *step.candidates]:
-            dots = _three_marks(run, step.image, partner)
-            if dots is not None:
-                return partner, dots, dots
-        raise AssertionError(f"no partner of {step.image} shares three DaVis marks")
+    def shared(a, b):
+        dots = _three_marks(run, a, b)
+        return None if dots is None else (dots, dots)
 
-    return ClickScript(
+    return TieScript(
         detections=dets,
         board=run.board,
         load=run.load,
         px_of=lambda key, dot: _davis_grid(run, key)[dot],
-        pick=pick,
+        shared=shared,
     )
 
 
 @pytest.fixture(scope="module")
 def bailey(real_calibration_data):
-    """Bailey through the walk: ``(run, detections, pairings, grid)``."""
+    """Bailey with every image that needs clicks tied: ``(run, detections, pairings, grid)``."""
     run = RealRun(real_calibration_data, BAILEY)
     dets = run.detect()
-    pairings, _ = _davis_clicks(run, dets).walk(run.params, datum_frame=1)
+    pairings = _davis_ties(run, dets).tie_all()
     paired = GG.detect_paired_images(dets, run.params, run.load, 1, None, pairings)
     grid = GG.resolve_joint_grid(paired, run.params, 1, None, None, pairings, [])
     return run, dets, pairings, grid
@@ -259,7 +241,7 @@ def test_g_baileys_cameras_share_no_dot_at_any_position(real_calibration_data):
         assert not _davis_grid(run, (1, f)).keys() & _davis_grid(run, (2, f)).keys(), f
 
 
-def test_g_bailey_labels_through_the_walk_equal_davis(bailey):
+def test_g_bailey_labels_through_its_ties_equal_davis(bailey):
     run, dets, pairings, grid = bailey
     needs = {
         (c, f + 1)
@@ -346,7 +328,7 @@ def _datum_to_davis(run: RealRun, grid, relation) -> Tuple[np.ndarray, np.ndarra
 def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
     bailey, single_opencv_thread, make_figures
 ):
-    """Solve the rig from the walk's labels and compare where it puts the cameras with
+    """Solve the rig from the tied labels and compare where it puts the cameras with
     DaVis's six-view pinhole calibration: camera 2's position in camera 1's frame (no world
     frame involved) and each camera's centre in DaVis's world (the board at position 1)."""
     run, _, pairings, grid = bailey
@@ -481,14 +463,14 @@ def _bailey_figure(run: RealRun, grid, pairings: Sequence[dict], rows) -> Path:
         sc, ax=axes, shrink=0.8, label="global X label (board column, pitches)"
     )
     fig.suptitle(
-        "Bailey (QR7, 2 cameras x 6 positions) through the multi-camera walk, clicked on "
+        "Bailey (QR7, 2 cameras x 6 positions), ties clicked on "
         "DaVis's marks\ndots coloured by global X label; white triangles = the three "
         "clicked dots (origin, +X, +Y) of each pairing; red title = tied by a moved-board "
         "link; RMS = reprojection RMS of the rigid-rig solve",
         fontsize=11,
     )
     FIGURE_DIR.mkdir(parents=True, exist_ok=True)
-    path = FIGURE_DIR / f"{date.today().isoformat()}-multicamera-walk-bailey.png"
+    path = FIGURE_DIR / f"{date.today().isoformat()}-multicamera-ties-bailey.png"
     fig.savefig(path, dpi=110)
     plt.close(fig)
     return path

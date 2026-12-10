@@ -19,6 +19,7 @@ back far level at -(thickness - step).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import cv2
@@ -147,6 +148,7 @@ def render_board_at(
     blur_px: float = 1.0,
     seed: int = 0,
     side: str = "front",
+    relief_mm: Callable[[int, int], float] | None = None,
 ) -> Render:
     """Render one side of `board` seen by a camera at a given pose: the same image model as
     :func:`render_board`, with the camera placed by the caller.
@@ -154,6 +156,10 @@ def render_board_at(
     K is the (3, 3) camera matrix (no distortion); R, t map the drawing's DaVis board frame (the module docstring's
     world frame) to the camera, x_cam = R x + t. The other arguments are :func:`render_board`'s. Marks outside the
     frame are not drawn and have no truth row, so a pose that misses the board gives a blank image.
+
+    ``relief_mm(i, j)``, when given, lifts mark (i, j) of every level off the drawn plane by that many mm toward the
+    camera, for a board that is not flat: each mark is drawn as a flat disc at its lifted depth and its truth pixel is
+    its lifted centre's projection. The returned R, t stay those of the flat drawing.
     """
     D, c = _davis_frame(board, side)
     R_render = np.asarray(R, float) @ D
@@ -171,6 +177,7 @@ def render_board_at(
         blur_px=blur_px,
         seed=seed,
         side=side,
+        relief_mm=relief_mm,
     )
 
 
@@ -212,8 +219,12 @@ def _render(
     blur_px: float,
     seed: int,
     side: str,
+    relief_mm: Callable[[int, int], float] | None = None,
 ) -> Render:
-    """Render one side of `board` with a render-frame point P going to the camera as R (P - centre) + t."""
+    """Render one side of `board` with a render-frame point P going to the camera as R (P - centre) + t.
+
+    ``relief_mm(i, j)`` lifts each mark toward the camera (render-frame depth decreases); see :func:`render_board_at`.
+    """
     W, H = size
     pitch = float(board["pitch_mm"])
     r_dot = 0.5 * float(board["mark"]["diameter_mm"])
@@ -269,7 +280,10 @@ def _render(
     shapes = [(kind, li, XY, (lat, idx)) for kind, li, lat, idx, XY in marks]
     shapes += [(form, li, XY, None) for form, li, XY in fid_between]
     for kind, li, XY, label in shapes:
-        Hm = plane_h(li * step)
+        lift = (
+            relief_mm(*label[1]) if relief_mm is not None and label is not None else 0.0
+        )
+        Hm = plane_h(li * step - lift)
         Hinv = np.linalg.inv(Hm)
         reach = (
             r_dot
