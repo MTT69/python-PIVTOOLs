@@ -277,7 +277,7 @@ class TransformProcessor:
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
             require_current_transform_rules(coords_mat, coords_file)
             coords_restored = "coordinates_original" in coords_mat
-            restore_original_coordinates(coords_mat)
+            restore_original_coordinates(coords_mat, coords_file)
             coords_applied = read_applied_transformations(coords_mat, coords_file)
             if configured_list_to_apply(coords_applied, transforms, coords_file):
                 coords = coords_mat["coordinates"]

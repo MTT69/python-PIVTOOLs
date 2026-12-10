@@ -322,7 +322,7 @@ class VectorTransformProcessor:
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
 
             # Restore from backups
-            mat, coords_mat = restore_original_data(mat, coords_mat)
+            mat, coords_mat = restore_original_data(mat, coords_mat, coords_file)
 
             # config.yaml first: save() refuses before writing anything. It
             # holds what the restored frame holds, against the data the run was
@@ -403,8 +403,9 @@ class VectorTransformProcessor:
         once to what the backup holds (:func:`process_frame_worker`,
         :func:`restore_original_coordinates`); the backups and pending lists are
         dropped, and each file records the list now applied to it against the data
-        the run was made with. config.yaml's list for the source camera is set to
-        the source frame's, so the CLI finds the files already transformed with it.
+        the run was made with. Each transformed camera's list in config.yaml is
+        set to what its tree's coordinates.mat now records, so the CLI finds the
+        files already transformed with it; a camera left out keeps its list.
 
         Every frame and each tree's coordinates are restored and transformed in
         memory first, so a refusal writes nothing. Then config.yaml is saved, then
@@ -433,7 +434,7 @@ class VectorTransformProcessor:
             - error: str (if failed)
 
         Raises:
-            ConfigRefused: config.yaml refuses the source camera's list, or is
+            ConfigRefused: config.yaml refuses a transformed camera's list, or is
                 refused on read; no file is written.
         """
         start_time = time.time()
@@ -496,7 +497,7 @@ class VectorTransformProcessor:
                     continue
                 coords_file, coords_mat = load_required_coords_for_transform(data_dir)
                 require_current_transform_rules(coords_mat, coords_file)
-                restore_original_coordinates(coords_mat)
+                restore_original_coordinates(coords_mat, coords_file)
                 coords_applied = read_applied_transformations(coords_mat, coords_file)
                 coords = coords_mat["coordinates"]
                 coord_runs = coordinate_runs_with_data(coords)
@@ -543,20 +544,19 @@ class VectorTransformProcessor:
                     "elapsed_time": time.time() - start_time,
                 }
 
-            # config.yaml next (the CLI reads the list from there): save() refuses
-            # before writing, so a refused list writes no vector file.
-            if any(cam == source_camera for cam, _, _, _, _ in trees):
-                config = get_config()
-                config.set_camera_transforms(
-                    source_camera,
-                    simplify_transformations(
-                        [
-                            *read_applied_transformations(source_mat, source_mat_file),
-                            *transformations,
-                        ]
-                    ),
-                )
-                config.save()
+            # config.yaml next (the CLI reads the lists from there): each
+            # transformed camera's list becomes what its tree's coordinates will
+            # record, so the CLI finds the tree already transformed with it.
+            # save() refuses before writing, so a refused list writes no vector
+            # file.
+            config = get_config()
+            for cam, _, _, _, coords_list in trees:
+                camera_list = simplify_transformations(coords_list)
+                if camera_list:
+                    config.set_camera_transforms(cam, camera_list)
+                else:
+                    config.clear_camera_transforms(cam)
+            config.save()
 
             # Frames a worker reports as not written, with why; the job fails
             # naming them.

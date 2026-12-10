@@ -1185,14 +1185,15 @@ def backup_original_data(
 
 
 def restore_original_data(
-    mat: Dict, coords_mat: Optional[Dict] = None
-) -> Tuple[Dict, Optional[Dict]]:
+    mat: Dict, coords_mat: Dict, coords_file: Path
+) -> Tuple[Dict, Dict]:
     """
     Restore piv_result/ensemble_result and coordinates from _original backups and remove backups.
 
     Args:
         mat: Dictionary containing piv_result/ensemble_result and _original backup
-        coords_mat: Optional dictionary containing coordinates
+        coords_mat: The run's coordinates.mat (:func:`load_coords_for_transform`)
+        coords_file: That file, for the message
 
     Returns:
         Tuple of (updated_mat, updated_coords_mat) with original data restored
@@ -1200,24 +1201,22 @@ def restore_original_data(
     Raises:
         ValueError: the coordinates carry a grid layout record but no copy of it from
             before the transform, so the restored coordinates would keep a record
-            turned with them; nothing is changed.
+            turned with them; the message names ``coords_file``. Nothing is changed.
     """
-    if coords_mat is not None:
-        _require_grid_record_backup(coords_mat)
+    _require_grid_record_backup(coords_mat, coords_file)
     if restore_original_frame(mat):
         mat[PENDING_KEY] = []
-    if coords_mat is not None:
-        restore_original_coordinates(coords_mat)
+    restore_original_coordinates(coords_mat, coords_file)
     return mat, coords_mat
 
 
-def _require_grid_record_backup(coords_mat: Dict) -> None:
+def _require_grid_record_backup(coords_mat: Dict, coords_file: Path) -> None:
     """Refuse coordinates whose backup cannot restore their grid layout record.
 
     Raises:
         ValueError: the coordinates carry a grid layout record and a copy from before
             the transform, but no copy of the record, so the restored coordinates
-            would keep a record turned with them.
+            would keep a record turned with them; the message names ``coords_file``.
     """
     if (
         "coordinates_original" in coords_mat
@@ -1225,9 +1224,9 @@ def _require_grid_record_backup(coords_mat: Dict) -> None:
         and GRID_PERMUTATION_BACKUP not in coords_mat
     ):
         raise ValueError(
-            f"the coordinates have a copy from before the transform but their grid "
-            f"layout record ({GRID_PERMUTATION_VARIABLE}) has none, so the transform "
-            "cannot be cleared. Re-apply the calibration."
+            f"{coords_file}: the coordinates have a copy from before the transform "
+            f"but their grid layout record ({GRID_PERMUTATION_VARIABLE}) has none, so "
+            "the transform cannot be cleared. Re-apply the calibration."
         )
 
 
@@ -1247,16 +1246,16 @@ def restore_original_frame(mat: Dict) -> bool:
     return True
 
 
-def restore_original_coordinates(coords_mat: Dict) -> None:
-    """Put coordinates.mat back from the backup the first viewer transform made
-    (``coordinates_original`` and the grid layout record's copy), dropping it. Left
-    as it is when it holds no backup.
+def restore_original_coordinates(coords_mat: Dict, coords_file: Path) -> None:
+    """Put coordinates.mat (``coords_file``) back from the backup the first viewer
+    transform made (``coordinates_original`` and the grid layout record's copy),
+    dropping it. Left as it is when it holds no backup.
 
     Raises:
-        ValueError: the record has no copy to restore (:func:`_require_grid_record_backup`);
-            nothing is changed.
+        ValueError: the record has no copy to restore (:func:`_require_grid_record_backup`,
+            naming ``coords_file``); nothing is changed.
     """
-    _require_grid_record_backup(coords_mat)
+    _require_grid_record_backup(coords_mat, coords_file)
     if "coordinates_original" not in coords_mat:
         return
     logger.debug("Restoring: coordinates_original -> coordinates")

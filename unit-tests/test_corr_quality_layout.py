@@ -475,8 +475,10 @@ def test_a_record_with_no_backup_is_not_restored_from_nothing():
         "coordinates_original": 0,
         GRID_PERMUTATION_VARIABLE: {PASS: IDENTITY_PERMUTATION},
     }
-    with pytest.raises(ValueError, match="Re-apply the calibration"):
-        restore_original_data(mat, coords_mat)
+    coords_file = Path("run") / "coordinates.mat"
+    with pytest.raises(ValueError, match="Re-apply the calibration") as info:
+        restore_original_data(mat, coords_mat, coords_file)
+    assert str(coords_file) in str(info.value)
 
 
 def test_another_cameras_record_follows_the_batch(transform_workspace):
