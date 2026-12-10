@@ -1268,6 +1268,93 @@ def joint_walk(
     return steps
 
 
+def images_a_skip_skips(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    datum_frame: int,
+    pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
+    image: ImageKey,
+) -> List[ImageKey]:
+    """The images a skip of ``image`` leaves out: its whole board position, every camera's
+    image there, when it is that position's anchor tied by a moved-board link (the first
+    :func:`joint_walk` step there, so no image there is labelled by itself and the others
+    pair with it); otherwise ``image`` alone."""
+    at_position = [
+        s
+        for s in joint_walk(
+            detections_by_cam, board_params, datum_frame, pairings, skipped
+        )
+        if s.image[1] == image[1]
+    ]
+    if (
+        at_position
+        and at_position[0].image == image
+        and at_position[0].kind == WALK_MOVED_BOARD
+    ):
+        return [
+            (c, image[1])
+            for c in sorted(int(c) for c in detections_by_cam)
+            if _image_detection(detections_by_cam, (c, image[1])) is not None
+        ]
+    return [image]
+
+
+def pairings_tied_through(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    datum_frame: int,
+    pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
+    removed: int,
+) -> List[int]:
+    """The indices of the pairings that tie nothing once pairing ``removed`` is gone.
+
+    A pairing ties when one of its images is labelled: by the board itself (or, where the
+    datum's clicks give the labels, the datum), or by an earlier tie. Each pairing listed
+    had such an image with pairing ``removed`` and has none without it. A pairing with a
+    skipped image ties nothing either way.
+    """
+    cams = sorted(int(c) for c in detections_by_cam)
+    datum = (cams[0], int(datum_frame))
+    skip = {(int(c), int(f)) for c, f in skipped}
+    keys = [pairing_images(p) for p in pairings]
+    by_board = {
+        (c, f)
+        for c in cams
+        for f in range(1, len(detections_by_cam[c]) + 1)
+        if (c, f) not in skip
+        and _labelled_by_board(
+            _image_detection(detections_by_cam, (c, f)), board_params
+        )
+    }
+    roots = by_board | (
+        {datum} if _labels_are_the_datums(by_board, board_params) else set()
+    )
+    live = [i for i, (a, b) in enumerate(keys) if a not in skip and b not in skip]
+
+    def tied(without: Optional[int]) -> set:
+        labelled = set(roots)
+        grew = True
+        while grew:
+            grew = False
+            for i in live:
+                a, b = keys[i]
+                if i != without and (a in labelled) != (b in labelled):
+                    labelled |= {a, b}
+                    grew = True
+        return labelled
+
+    before, after = tied(None), tied(removed)
+    return [
+        i
+        for i in live
+        if i != removed
+        and (keys[i][0] in before or keys[i][1] in before)
+        and not (keys[i][0] in after or keys[i][1] in after)
+    ]
+
+
 # How an image came by its global labels (a per-image row's ``labelled_by``).
 LABELLED_BY_FIDUCIALS = "fiducials"
 LABELLED_BY_DATUM_CLICKS = "datum_clicks"
