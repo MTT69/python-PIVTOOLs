@@ -4905,7 +4905,10 @@ def joint_generate():
     The completed job carries ``figures_skipped``, ``{"<camera>": "<Type>: <message>"}``:
     each camera whose views the proof figures could not read again
     (:data:`FIGURE_IMAGES_UNREAD`), so its detection overlay and dewarp figures were not
-    written; empty when every camera's were.
+    written; empty when every camera's were. It also carries ``figures_unwritten``,
+    ``"<Type>: <message>"`` when the figure folder could not be written
+    (``joint_driver.FIGURES_UNWRITABLE``; the calibration is saved), else null. Any other
+    error from the figure writers fails the job by name.
     """
     data = request.get_json() or {}
     get = data.get
@@ -5078,6 +5081,7 @@ def joint_generate():
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
                 figures_skipped=figures_skipped,
+                figures_unwritten=res.figures_unwritten,
             )
         except Exception as exc:
             # The job's top level: it fails, recording the fault's type and message as
