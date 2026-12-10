@@ -4680,7 +4680,8 @@ def joint_inputs_save():
     read-merge-write: each key it names replaces the stored key, a key it names as null
     is removed, and a key it does not name keeps its stored value. So the wizard sends
     only the part it changed (the datum, the links, the extend hints), and a save can
-    never wipe a part it did not send. A key the block does not hold is refused by name
+    never wipe a part it did not send. A key the wizard does not save (``board_release``
+    among them, which the ChArUco generate stores) is refused by name
     (``inputs_store.JOINT_COORDS_KEY_UNKNOWN``) and nothing is written.
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. Every check runs on the merged block: a

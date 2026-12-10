@@ -30,8 +30,8 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   way round, and ``joint/inputs`` returns it; the overlay and the solve read it.
 - Joint datum clicks are saved only on a datum view its detection labelled.
 - The joint coords save is a partial: each key it names replaces the stored key, null
-  removes it, the rest are kept, per source; every check runs on the merged block, and a
-  key the block does not hold is refused by name.
+  removes it, the rest are kept, per source; every check runs on the merged block; a
+  key the wizard does not save (``board_release`` among them) is refused by name.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
@@ -1493,6 +1493,32 @@ def test_a_joint_coords_key_the_block_does_not_hold_is_refused_by_name(
         "error": INP.JOINT_COORDS_KEY_UNKNOWN.format(
             keys="'anchor'", known=", ".join(sorted(INP.JOINT_COORDS_KEYS))
         ),
+    }
+    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
+
+
+def test_the_board_release_is_not_saved_through_the_joint_coords(tmp_path, monkeypatch):
+    """The joint wizard saves six keys; the board release is the ChArUco generate's to
+    store, so a save naming it is refused by name and nothing is written."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    refused = _joint_save(client, global_grid={"board_release": "full3d"})
+
+    assert refused["success"] is False, refused
+    assert refused == {
+        "success": False,
+        "error": INP.JOINT_COORDS_KEY_UNKNOWN.format(
+            keys="'board_release'", known=", ".join(sorted(INP.JOINT_COORDS_KEYS))
+        ),
+    }
+    assert INP.JOINT_COORDS_KEYS == {
+        "datum_camera",
+        "datum_view",
+        "datum_clicks",
+        "anchors",
+        "cameras",
+        "camera_extends",
     }
     assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
 

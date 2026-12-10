@@ -833,10 +833,11 @@ def joint_datum_origin_mm(datum: Dict[str, Any]) -> Optional[List[float]]:
         raise ValueError(f"the joint datum_clicks.{exc}") from exc
 
 
-# Every key the joint coords block holds: the wizard's datum (camera, view, clicks), its
-# cross-camera links (anchors), the confirmed extend hints, the rig's cameras, and the
-# board release the ChArUco generate stores beside them. Read by the GUI routes'
-# ``_joint_setup`` and joint generate and by the CLI's ``detect-joint``.
+# Every key the joint wizard saves into the coords block: its datum (camera, view, clicks),
+# its cross-camera links (anchors), the confirmed extend hints and the rig's cameras. Read
+# by the GUI routes' ``_joint_setup`` and joint generate and by the CLI's
+# ``detect-joint``. The block's ``board_release`` is not among them: the ChArUco generate
+# stores the release it solved with, and a save naming it is refused.
 JOINT_COORDS_KEYS = frozenset(
     {
         "datum_camera",
@@ -845,13 +846,12 @@ JOINT_COORDS_KEYS = frozenset(
         "anchors",
         "cameras",
         "camera_extends",
-        "board_release",
     }
 )
 
 JOINT_COORDS_KEY_UNKNOWN = (
-    "global_grid names {keys}, which the joint global coordinates do not hold; "
-    "they hold {known}"
+    "global_grid names {keys}, which the joint global coordinates do not save; "
+    "they save {known}"
 )
 
 
@@ -863,8 +863,9 @@ def _merge_joint_coords(
     Each key ``partial`` names replaces the stored value; a key it names as None is
     removed, so its readers take their default (no datum clicks, the first view); a key
     it does not name keeps its stored value. ``ValueError``
-    (:data:`JOINT_COORDS_KEY_UNKNOWN`) names a key the block does not hold, which would
-    otherwise be stored unread.
+    (:data:`JOINT_COORDS_KEY_UNKNOWN`) names a key the wizard does not save
+    (``board_release`` among them), which would otherwise be stored unread or overwrite
+    the release the ChArUco generate stored.
     """
     unknown = sorted(set(partial) - JOINT_COORDS_KEYS)
     if unknown:
