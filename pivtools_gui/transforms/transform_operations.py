@@ -71,6 +71,7 @@ from pivtools_core.coordinate_utils import (
     grid_permutation_record,
     read_grid_permutation,
 )
+from pivtools_core.transform_rules import TRANSFORM_RULES_VERSION
 from pivtools_core.vector_loading import is_run_valid
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
@@ -106,12 +107,14 @@ GRID_TRANSFORMS: Dict[str, GridPermutation] = {
     "rotate_180": GridPermutation(transpose=False, flip_rows=True, flip_cols=True),
 }
 # Every file a transform writes (a frame's .mat, coordinates.mat) records the rules it
-# was transformed by. Version 2: each flip and rotation is one map of the plane applied
-# to positions, velocities and stresses together (GEOMETRIC_MAPS). Files an earlier
-# PIVTOOLs transformed carry no record; one still holding that transform's pending list
-# or backups is refused, so the two rules are never composed.
+# was transformed by (TRANSFORM_RULES_VERSION). Files an earlier PIVTOOLs transformed
+# carry no record. What is checked: a file recording other rules is refused, and so
+# is one with no record still holding a transform's pending list or backups (left
+# mid-transform). A run an earlier PIVTOOLs transformed whole, with no record, no
+# pending list and no backup, cannot be told from an untransformed one and is
+# accepted. Its usual source, a camera list in config.yaml saved by an earlier
+# PIVTOOLs, is refused where it is read (Config.transforms_cameras).
 TRANSFORM_RULES_KEY = "transform_rules"
-TRANSFORM_RULES_VERSION = 2
 OLDER_TRANSFORM_RULES = (
     "{path}: transformed by an older PIVTOOLs: clear the transforms and apply them "
     "again."
