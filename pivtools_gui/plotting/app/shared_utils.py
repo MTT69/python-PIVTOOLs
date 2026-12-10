@@ -5,7 +5,6 @@ Contains common functions used across plotting and interactive endpoints.
 """
 
 import base64
-import math
 from io import BytesIO
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -30,9 +29,15 @@ from pivtools_core.vector_loading import (
     find_non_empty_run,
     load_result_mat,
 )
-from pivtools_gui.request_fields import RequestFieldRefused
+from pivtools_gui.request_fields import (
+    RequestFieldRefused,
+    query_camera,
+    query_camera_pair,
+    query_finite_number,
+    query_flag,
+    query_whole_number,
+)
 
-from ...utils import camera_number
 from ..plot_maker import make_scalar_settings
 
 # Unit mapping for different PIV variables
@@ -502,128 +507,41 @@ def base_path_at(cfg: Any, base_idx: int) -> str:
     return cfg.base_paths[base_idx]
 
 
-# Spellings of a query flag. Anything else is refused, never read as false.
-FLAG_TRUE = ("1", "true", "True", "TRUE")
-FLAG_FALSE = ("0", "false", "False", "FALSE")
-
-# Kinematic viscosity (m^2/s) of the wall-units view when the request sends u_tau but
-# no nu: air at about 15 C, the wind-tunnel case the view was written for.
-DEFAULT_KINEMATIC_VISCOSITY = 1.5e-5
-
-
-def query_whole_number(
-    req, name: str, default: Optional[int], minimum: Optional[int] = None
-) -> Optional[int]:
-    """Query field ``name`` as a whole number, or ``default`` when the request has none.
-
-    Werkzeug's ``args.get(name, type=int)`` returns the default when the value does
-    not convert, so a garbled frame would be read as frame 1; this refuses it instead.
-
-    Raises:
-        RequestFieldRefused: The value is not a whole number, or is below ``minimum``;
-            the message names the field and quotes the value.
-    """
-    raw = req.args.get(name)
-    if raw is None:
-        return default
-    floor = "" if minimum is None else f" from {minimum}"
-    refused = RequestFieldRefused(
-        f"'{name}' must be a whole number{floor} (got {raw!r})"
-    )
-    try:
-        value = int(raw)
-    except ValueError:
-        raise refused from None
-    if minimum is not None and value < minimum:
-        raise refused
-    return value
-
-
-def query_finite_number(
-    req, name: str, default: Optional[float], positive: bool = False
-) -> Optional[float]:
-    """Query field ``name`` as a finite number (above 0 when ``positive``), or
-    ``default`` when the request has none.
-
-    Raises:
-        RequestFieldRefused: The value is not a finite number, or not above 0 when it
-            must be; the message names the field and quotes the value.
-    """
-    raw = req.args.get(name)
-    if raw is None:
-        return default
-    kind = "a finite number above 0" if positive else "a finite number"
-    refused = RequestFieldRefused(f"'{name}' must be {kind} (got {raw!r})")
-    try:
-        value = float(raw)
-    except ValueError:
-        raise refused from None
-    if not math.isfinite(value) or (positive and value <= 0):
-        raise refused
-    return value
-
-
-def query_flag(req, name: str) -> bool:
-    """Query flag ``name``: one of :data:`FLAG_TRUE` or :data:`FLAG_FALSE`, false when
-    the request has none.
-
-    Raises:
-        RequestFieldRefused: Any other spelling; the message names the field and
-            quotes the value.
-    """
-    raw = req.args.get(name)
-    if raw is None or raw in FLAG_FALSE:
-        return False
-    if raw in FLAG_TRUE:
-        return True
-    raise RequestFieldRefused(f"'{name}' must be 1 or 0, true or false (got {raw!r})")
-
-
-def query_camera(req) -> int:
-    """Query field ``camera`` as a camera number (``2`` or ``Cam2``), 1 when absent.
-
-    Raises:
-        RequestFieldRefused: It names no camera; the message quotes the value.
-    """
-    raw = req.args.get("camera", default="1")
-    try:
-        return camera_number(raw)
-    except ValueError:
-        raise RequestFieldRefused(
-            f"'camera' must be a camera number (got {raw!r})"
-        ) from None
-
-
-def query_camera_pair(req, name: str) -> Tuple[int, int]:
-    """Required query field ``name`` as a camera pair sent as ``"cam1,cam2"``.
-
-    Raises:
-        RequestFieldRefused: It is absent, or not two whole numbers; the message names
-            the field and quotes the value.
-    """
-    raw = req.args.get(name)
-    try:
-        first, second = (int(p) for p in (raw or "").split(","))
-    except ValueError:
-        raise RequestFieldRefused(
-            f"'{name}' must be two camera numbers 'cam1,cam2' (got {raw!r})"
-        ) from None
-    return first, second
-
-
-def query_choice(req, name: str, choices: Tuple[str, ...]) -> str:
-    """Query field ``name`` as one of ``choices``; the first when the request has none.
-
-    Raises:
-        RequestFieldRefused: Any other value; the message names the field, quotes the
-            value and lists the choices.
-    """
-    raw = req.args.get(name)
-    if raw is None:
-        return choices[0]
-    if raw not in choices:
-        raise RequestFieldRefused(f"'{name}' must be one of {choices} (got {raw!r})")
-    return raw
+# The query fields of parse_plot_params that name the result tree a route reads.
+LOCATION_QUERY_FIELDS = frozenset(
+    {
+        "base_path",
+        "base_path_idx",
+        "camera",
+        "merged",
+        "is_uncalibrated",
+        "is_stereo",
+        "camera_pair",
+        "type_name",
+        "endpoint",
+    }
+)
+# The query fields of parse_plot_params that say how a field is drawn, the wall-units
+# view's u_tau and nu among them. ``frame`` is each route's own to read or not.
+DRAWING_QUERY_FIELDS = frozenset(
+    {
+        "var",
+        "run",
+        "lower_limit",
+        "upper_limit",
+        "cmap",
+        "raw",
+        "xlim_min",
+        "xlim_max",
+        "ylim_min",
+        "ylim_max",
+        "title",
+        "u_tau",
+        "nu",
+    }
+)
+# The wall-units view's two scales, each meaningless without the other.
+WALL_UNITS_QUERY_FIELDS = ("u_tau", "nu")
 
 
 def parse_plot_params(req) -> Dict:
@@ -632,8 +550,8 @@ def parse_plot_params(req) -> Dict:
 
     Every numeric field and flag is parsed explicitly: a value that does not parse is
     refused by name, never read as the field's default. An absent field takes its
-    default (camera 1, frame 1, pass 1, flags false, no colour or axis limits,
-    :data:`DEFAULT_KINEMATIC_VISCOSITY`).
+    default (camera 1, frame 1, pass 1, flags false, no colour or axis limits, no
+    wall-units view).
 
     Args:
         req: Flask request object
@@ -643,8 +561,9 @@ def parse_plot_params(req) -> Dict:
 
     Raises:
         RequestFieldRefused: A field does not parse or is out of its range (frame and
-            run from 1, limits finite, u_tau and nu above 0, base_path_idx naming a
-            base path, camera_pair two camera numbers on stereo data).
+            run from 1, limits finite, u_tau and nu above 0 and sent together,
+            base_path_idx naming a base path, camera_pair two camera numbers on stereo
+            data).
         ValueError: The frame is outside the config's frame pairs (calibrated
             per-camera data).
     """
@@ -695,10 +614,18 @@ def parse_plot_params(req) -> Dict:
     if custom_title and custom_title.strip() == "":
         custom_title = None
 
-    # Wall-units (viscous scaling) view: active when u_tau is supplied and the data
-    # is calibrated (uncalibrated px data cannot scale).
+    # Wall-units (viscous scaling) view: active when u_tau and nu are supplied and the
+    # data is calibrated (uncalibrated px data cannot scale). One without the other is
+    # refused: y+ needs both, and no fluid is assumed.
+    sent = [name for name in WALL_UNITS_QUERY_FIELDS if req.args.get(name) is not None]
+    if len(sent) == 1:
+        (missing,) = set(WALL_UNITS_QUERY_FIELDS) - set(sent)
+        raise RequestFieldRefused(
+            f"the wall-units view needs '{missing}' with '{sent[0]}': u_tau is the "
+            "friction velocity (m/s) and nu the kinematic viscosity (m^2/s) of the flow"
+        )
     u_tau = query_finite_number(req, "u_tau", None, positive=True)
-    nu = query_finite_number(req, "nu", DEFAULT_KINEMATIC_VISCOSITY, positive=True)
+    nu = query_finite_number(req, "nu", None, positive=True)
     wall_units = u_tau is not None and not use_uncalibrated
 
     # Validate frame number for calibrated data
