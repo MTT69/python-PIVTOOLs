@@ -1361,12 +1361,12 @@ def test_a_joint_detect_on_a_current_sidecar_reports_no_ignored_clicks(
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 7
+# DETECTOR_VERSION 8
 # ---------------------------------------------------------------------------
 
 
 def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
-    assert dots.DETECTOR_VERSION == 7
+    assert dots.DETECTOR_VERSION == 8
     assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
 
 

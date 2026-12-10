@@ -19,6 +19,12 @@ from threadpoolctl import threadpool_limits
 
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, detect_dots
+from pivtools_gui.calibration.detection.dots.api import (
+    MIN_MISS_PX,
+    OUTLIER_Z,
+    consistent_marks,
+)
+from pivtools_gui.calibration.detection.dots.find import robust_sigma
 
 # A returned centre must lie within this distance of the projected circle centre on a clean render (1 % noise, 1 px
 # blur); the outline fit's centre error on such renders is a few hundredths of a pixel.
@@ -362,3 +368,29 @@ def test_a_25_megapixel_view_is_detected_within_the_single_thread_budget(name, b
     assert elapsed <= SINGLE_THREAD_BUDGET_S, (
         f"median {elapsed:.2f} s on one thread (runs {[round(s, 2) for s in times]})"
     )
+
+
+def _modified_z(v: float, vals: np.ndarray) -> float:
+    """The consistency check's relative score of a miss among the view's misses."""
+    return (v - np.median(vals)) / robust_sigma(vals)
+
+
+def test_the_consistency_check_keeps_a_mark_missed_by_less_than_the_floor():
+    """On a clean view every leave-one-out miss is tiny, so a miss well inside the noise
+    level can still be an outlier among them; the check keeps it. A miss above the floor
+    that is also an outlier is still dropped, and a mark with no prediction is dropped."""
+    loo = {(i, 0): float(v) for i, v in enumerate(np.linspace(0.01, 0.03, 40))}
+    small, large = 0.9 * MIN_MISS_PX, 1.5 * MIN_MISS_PX
+    loo[(100, 0)] = small
+    loo[(101, 0)] = large
+    loo[(102, 0)] = float("nan")
+    vals = np.array([v for v in loo.values() if np.isfinite(v)])
+    assert _modified_z(small, vals) > OUTLIER_Z  # the relative test alone drops it
+    assert _modified_z(large, vals) > OUTLIER_Z
+
+    kept = consistent_marks(loo)
+
+    assert (100, 0) in kept
+    assert (101, 0) not in kept
+    assert (102, 0) not in kept
+    assert set(kept) == {k for k in loo if k[0] < 40} | {(100, 0)}
