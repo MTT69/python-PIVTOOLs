@@ -411,7 +411,10 @@ def test_clicks_that_put_z_into_the_front_face_are_refused_on_the_back_face():
     with pytest.raises(FrameError) as err:
         resolve_frame(det, params, clicks)
     assert err.value.status == REFUSED
-    assert "mirror" in err.value.reason
+    # the refusal says what to click on this view, and why
+    assert "mirrored frame" in err.value.reason
+    assert "+Y runs clockwise from +X" in err.value.reason
+    assert "sees the board's back face" in err.value.reason
 
 
 def test_a_mirrored_click_is_refused():
@@ -426,7 +429,9 @@ def test_a_mirrored_click_is_refused():
     with pytest.raises(FrameError) as err:
         resolve_frame(det, params, clicks)
     assert err.value.status == REFUSED
-    assert "mirror" in err.value.reason
+    assert "mirrored frame" in err.value.reason
+    assert "+Y runs counter-clockwise from +X" in err.value.reason
+    assert "sees the board's front face" in err.value.reason
 
 
 def test_clicks_that_disagree_with_the_board_face_are_refused():
@@ -444,7 +449,8 @@ def test_clicks_that_disagree_with_the_board_face_are_refused():
     with pytest.raises(FrameError) as err:
         resolve_frame(det, params, clicks)
     assert err.value.status == REFUSED
-    assert "face" in err.value.reason
+    assert "disagrees with their labels" in err.value.reason
+    assert "sees the board's back face" in err.value.reason
 
 
 @pytest.mark.parametrize(

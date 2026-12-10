@@ -304,6 +304,53 @@ def test_merger_grid_matches_the_stereo_layout(deg):
     np.testing.assert_allclose(ux[-1, -1], _field(gX[-1, -1], gY[-1, -1]), atol=tol)
 
 
+def _facing_camera(centre_x_mm: float, deg: float) -> CameraModel:
+    """A pinhole square-on to the Z=0 sheet above world x = ``centre_x_mm``, its
+    picture turned ``deg`` on the screen. Square-on keeps its calibrated grid regular."""
+    rotation = _turned(deg)
+    centre = np.array([[centre_x_mm], [0.0], [STANDOFF_MM]])
+    return CameraModel(K, np.zeros(5), rotation, -rotation @ centre, IMAGE_SIZE)
+
+
+def _saved_mono_camera(model: CameraModel) -> dict:
+    """One camera's mono output as the apply saves it: its calibrated grid and field,
+    reordered into the saved layout."""
+    world = calibrate_coordinates(model, _piv_coords())
+    perm = runio.mono_layouts({1: (world[..., 0], world[..., 1])})[1]
+    X, Y = perm.apply(world[..., 0]), perm.apply(world[..., 1])
+    return {
+        "x": X,
+        "y": Y,
+        "ux": _field(X, Y),
+        "uy": np.zeros_like(X),
+        "mask": np.zeros(X.shape, dtype=bool),
+        "transposed": perm.transpose,
+    }
+
+
+# Two square-on cameras either side of world x = 0, overlapping by most of a picture.
+MERGE_CAMERA_OFFSET_MM = 60.0
+
+
+def test_the_merger_reads_a_quarter_turned_mono_camera_by_its_world_grid():
+    """Camera 2 mounted a quarter turn from camera 1 saves its mono arrays by the world
+    axes, camera 1 its own image layout; the merge keeps camera 1's layout and every
+    node's own vector."""
+    m1 = _facing_camera(-MERGE_CAMERA_OFFSET_MM, 0.0)
+    m2 = _facing_camera(+MERGE_CAMERA_OFFSET_MM, 90.0)
+    cams = {1: _saved_mono_camera(m1), 2: _saved_mono_camera(m2)}
+    assert not cams[1].pop("transposed")
+    assert cams[2].pop("transposed")
+
+    X, Y, ux, _, _ = VectorMerger.merge_n_camera_fields(cams)
+
+    _assert_layout(m1, X, Y, 0.0)
+    finite = np.isfinite(ux)
+    assert finite.sum() > 0.5 * finite.size
+    tol = MERGE_TOL_OF_RANGE * np.ptp(_field(X, Y))
+    np.testing.assert_allclose(ux[finite], _field(X, Y)[finite], atol=tol)
+
+
 @FRAMES
 def test_merger_grid_matches_stereo_layout_in_any_frame(facing):
     m1, m2 = _stereo_pair(facing)

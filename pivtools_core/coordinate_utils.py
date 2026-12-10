@@ -182,8 +182,9 @@ def grid_layout(x: np.ndarray, y: np.ndarray) -> GridLayout:
     ``x`` and ``y`` are world coordinates laid out like camera 1's image (row 0 at the
     top, column 0 at the left): camera 1's calibrated PIV grid, or a saved grid already
     in the layout (a merger reads camera 1's saved output, which gives the same
-    layout back). The median steps over finite neighbours decide, so a few non-finite
-    points (rays that miss the sheet) do not.
+    layout back). A mono run of another camera has only its own image, so it reads its
+    own camera's grid the same way. The median steps over finite neighbours decide, so
+    a few non-finite points (rays that miss the sheet) do not.
 
     World +X running nearer camera 1's vertical (its median step down the rows larger
     in size than along the columns) gives the world-axes layout
@@ -269,9 +270,9 @@ IDENTITY_PERMUTATION = GridPermutation(
 def camera_grid_permutation(
     x: np.ndarray, y: np.ndarray, turned: bool
 ) -> GridPermutation:
-    """The permutation that lays a grid kept in camera 1's pixel order out as saved.
+    """The permutation that lays a grid kept in its camera's pixel order out as saved.
 
-    A mono run keeps camera 1's PIV pixel grid, which is already in the image layout,
+    A mono run keeps its camera's PIV pixel grid, which is already in the image layout,
     so that layout needs no change. In the world-axes layout (``turned``, from
     :func:`grid_layout` of the run's grid) the arrays are transposed, so x runs along
     the columns, then flipped so x ascends along the columns and y descends down the
