@@ -716,11 +716,11 @@ def detect_stereo_command(args):
         and cam1 in side.detections
         and cam2 in side.detections
     )
+    records = stored.clicks if stored else {}
+    frames = _view_frames(n_views)
     if cache_hit:
         det1, det2 = side.detections[cam1], side.detections[cam2]
     else:
-        records = stored.clicks if stored else {}
-        frames = _view_frames(n_views)
         det1 = CR.with_stored_clicks(
             params,
             [detector.detect(im) for im in imgs1],
@@ -759,6 +759,9 @@ def detect_stereo_command(args):
         figure_dir=fig_dir,
         det1=det1,
         det2=det2,
+        # Each camera's saved clicks per view tie the two cameras' labels.
+        view_clicks1=[records.get(cam1, {}).get(f) for f in frames],
+        view_clicks2=[records.get(cam2, {}).get(f) for f in frames],
     )
     rec.stamp_datum_view(
         record.board_meta,

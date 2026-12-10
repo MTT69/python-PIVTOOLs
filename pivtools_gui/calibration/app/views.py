@@ -2399,8 +2399,10 @@ def clicks_save():
 
     Each clicked view is detected first. A view that needs clicks is labelled from them; a
     view the detector labelled (a dot board's fiducials, a ChArUco board's corner ids)
-    keeps its labels, and its clicks are taken only on camera 1's datum view, as the world
-    frame (``click_records.view_record``). A stored view goes into the model dir's
+    keeps its labels, and its clicks are taken on camera 1's datum view, as the world
+    frame, and in a dot-board stereo pair on any view of either camera, as the dots the
+    other camera's clicks there are tied to (``click_records.view_record``,
+    ``click_records.tie_stereo_labels``). A stored view goes into the model dir's
     ``inputs.mat`` (the record, each click with the label of its point: a dot's drawing
     label, a ChArUco corner's id,
     and the view's detection when the sidecar holds that camera's views). A cleared view is
@@ -2509,6 +2511,8 @@ def clicks_save():
                     params,
                     req,
                     frame_view,
+                    # A flat stereo pair is matched at every view both cameras detect.
+                    tie_view=stereo,
                 )
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
@@ -2930,11 +2934,11 @@ def generate_model():
                 and cam1 in side.detections
                 and cam2 in side.detections
             )
+            frames = list(range(1, frame_total + 1))
+            stored = side.clicks if side else {}
             if cache_hit:
                 det1, det2 = side.detections[cam1], side.detections[cam2]
             else:
-                frames = list(range(1, frame_total + 1))
-                stored = side.clicks if side else {}
                 det1 = CR.with_stored_clicks(
                     params,
                     _detect_parallel(board, params, imgs1),
@@ -2966,6 +2970,9 @@ def generate_model():
                 figure_dir=fig_dir,
                 det1=det1,
                 det2=det2,
+                # Each camera's saved clicks per view tie the two cameras' labels.
+                view_clicks1=[stored.get(cam1, {}).get(f) for f in frames],
+                view_clicks2=[stored.get(cam2, {}).get(f) for f in frames],
             )
             method = _require_meta(record.board_meta, "stereo_method", "stereo solve")
             n_pairs = int(

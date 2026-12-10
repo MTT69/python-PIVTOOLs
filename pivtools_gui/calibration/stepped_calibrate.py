@@ -46,7 +46,7 @@ from .camera_model import (
     per_view_rms,
     require_physical_intrinsics,
 )
-from .click_records import check_stereo_labelling
+from .click_records import StereoView, tie_stereo_labels
 from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
 from .detection.dots import OK
@@ -702,6 +702,7 @@ def calibrate_stepped_stereo(
     images1: Optional[Sequence[np.ndarray]] = None,
     images2: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
+    camera2_datum_clicks: Optional[Mapping[str, Any]] = None,
 ) -> StereoRecord:
     """Calibrate a stepped-board stereo pair into one shared board frame.
 
@@ -715,16 +716,20 @@ def calibrate_stepped_stereo(
     face when the board's +Z points toward both or away from both), or 'same_side' /
     'transmission', which must agree with the detections. ``frame_clicks`` /
     ``origin_mm`` set the world frame on camera 1's datum view
-    (``world_frame.resolve_frame``); camera 2's datum pose is solved in that same frame.
-    ``images{1,2}`` + ``figure_dir`` are figures-only.
+    (``world_frame.resolve_frame``); camera 2's datum pose is solved in that same frame,
+    from its labels. ``frame_clicks`` (camera 1's click record of the datum view) and
+    ``camera2_datum_clicks`` (camera 2's, None where it has none) tie the two cameras'
+    datum labels first (``click_records.tie_stereo_labels``): a datum labelled by its
+    clicks alone is relabelled into the other camera's board labels, and camera 1's frame
+    is read from its relabelled record. ``images{1,2}`` + ``figure_dir`` are figures-only.
 
     Returns a ``StereoRecord`` whose ``world_frame`` is camera 1's.
 
     Raises
     ------
     ValueError : an unknown ``stereo_config``, a stated one the detections contradict,
-        a datum view the two cameras label differently or both by clicks alone
-        (``click_records.check_stereo_labelling``, before any solve), or any
+        a datum view whose two cameras' labels cannot be tied by their clicks
+        (``click_records.tie_stereo_labels``, before any solve), or any
         ``calibrate_stepped_mono`` refusal.
     """
     if stereo_config not in STEREO_CONFIGS:
@@ -745,11 +750,23 @@ def calibrate_stepped_stereo(
             )
     # The cameras are tied together at the datum view alone (camera 2's datum pose is
     # solved in camera 1's frame from its labels); every other pose fits one camera only.
-    check_stereo_labelling(
-        [("the datum view", detections1[datum_index], detections2[datum_index])],
+    (tied,) = tie_stereo_labels(
+        [
+            StereoView(
+                "the datum view",
+                detections1[datum_index],
+                frame_clicks,
+                detections2[datum_index],
+                camera2_datum_clicks,
+            )
+        ],
         cam1,
         cam2,
+        DotBoardParams(dict(board)),
     )
+    detections1, detections2 = list(detections1), list(detections2)
+    detections1[datum_index], detections2[datum_index] = tied.view1, tied.view2
+    frame_clicks = tied.clicks1
     z_toward_cam1 = _z_toward_camera(detections1[datum_index], cam1)
     cam2_sees_cam1_face = _z_toward_camera(detections2[datum_index], cam2) == (
         z_toward_cam1

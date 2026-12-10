@@ -234,6 +234,36 @@ def test_a_camera_labelled_from_its_own_origin_is_tied_in_by_its_links_not_its_l
         np.testing.assert_array_equal(resolved[(2, v)], truth[(2, v)])
 
 
+def test_the_joint_solve_does_not_tie_clicked_views_the_way_a_stereo_pair_does(
+    monkeypatch,
+):
+    """A camera labelled by its own clicks and without clicks on the same dots in another
+    camera, which a stereo pair refuses, is placed by its links: the joint solve never
+    reaches the stereo pair's tie."""
+    from pivtools_gui.calibration import click_records as CR
+    from pivtools_gui.calibration import stepped_calibrate, stereo_model
+
+    def _not_called(*_args, **_kwargs):
+        raise AssertionError("the joint solve tied labels as a stereo pair does")
+
+    for module in (CR, stereo_model, stepped_calibrate):
+        monkeypatch.setattr(module, "tie_stereo_labels", _not_called)
+    detections, truth, pixel_of = _make_dataset(5)
+    detections[2] = [
+        dataclasses.replace(
+            det,
+            grid_indices=det.grid_indices + np.asarray(CLICKED_ORIGIN_SHIFT),
+            anchored_by=CR.ANCHORED_BY_CLICKS,
+        )
+        for det in detections[2]
+    ]
+
+    resolved = resolve_global_grid(detections, _spec(pixel_of), PARAMS).index
+
+    for key, g_true in truth.items():
+        np.testing.assert_array_equal(resolved[key], g_true, err_msg=f"at {key}")
+
+
 def test_inconsistent_correspondences_raise():
     """A cross-camera link whose two clicks name different physical dots must raise."""
     detections, truth, pixel_of = _make_dataset(0)

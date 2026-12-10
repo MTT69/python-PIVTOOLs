@@ -172,7 +172,7 @@ def board_points(detection: DetectionResult, board_params: BoardParams) -> np.nd
     raise TypeError(f"no board frame for {type(board_params).__name__}")
 
 
-def _side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
+def side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     """The board face the camera sees: ``front`` or ``back``.
 
     A ChArUco board and a one-sided drawing are seen from the front. On a two-sided
@@ -562,7 +562,7 @@ def _clicked_frame(
                     f"the {_ROLE_NAMES[role]} click is on the other level of the board; "
                     "click a dot on the origin's level",
                 )
-    side = _side_seen(detection, board_params)
+    side = side_seen(detection, board_params)
     pitch = board_pitch(board_params)
     p = {role: _label_point(board_params, side, e) for role, e in entries.items()}
     ex = _axis((p["x_axis"] - p["origin"])[:2], "+X", pitch)
