@@ -20,6 +20,7 @@ import numpy as np
 import pytest
 
 from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration.click_records import ClicksRefused
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
@@ -872,3 +873,45 @@ def test_the_joint_origin_is_the_datum_clicks_origin_mm(tmp_path, origin_mm, exp
         tmp_path, board_type="dotboard", coords=_joint_coords(origin_mm=origin_mm)
     )
     assert INP.joint_origin_mm(load_inputs(tmp_path)) == expected
+
+
+# ---------------------------------------------------------------------------
+# Joint datum clicks only on a datum view its detection labelled
+# ---------------------------------------------------------------------------
+
+
+def _joint_detections_saved(model_dir) -> None:
+    """Camera 1's stored joint detections: view 0 labelled by its fiducials, view 1
+    waiting for clicks."""
+    save_inputs(
+        model_dir,
+        path_type="joint",
+        board_type="dotboard",
+        detections={1: [_labelled_dot_detection(), _needs_clicks_detection()]},
+    )
+
+
+def test_joint_datum_clicks_on_a_view_its_detection_did_not_label_are_refused(
+    tmp_path,
+):
+    """The joint detection applies no click records, so clicks saved on such a datum
+    would never be used: refused by name, and nothing is written."""
+    _joint_detections_saved(tmp_path)
+    coords = {**_joint_coords(origin_mm=None), "datum_camera": 1, "datum_view": 1}
+
+    with pytest.raises(ClicksRefused) as refused:
+        INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
+
+    assert str(refused.value) == INP.JOINT_DATUM_NOT_LABELLED.format(
+        camera=1, frame=2, status="needs_clicks"
+    )
+    assert load_inputs(tmp_path).coords is None
+
+
+def test_joint_datum_clicks_on_a_view_its_fiducials_labelled_are_saved(tmp_path):
+    _joint_detections_saved(tmp_path)
+    coords = {**_joint_coords(origin_mm=None), "datum_camera": 1, "datum_view": 0}
+
+    INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
+
+    assert load_inputs(tmp_path).coords == coords

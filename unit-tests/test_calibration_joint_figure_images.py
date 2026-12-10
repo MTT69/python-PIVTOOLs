@@ -8,6 +8,11 @@ the camera and the reason, ``{"<camera>": "<Type>: <message>"}``, so the GUI can
 Any other error is a fault of the code, raised out of the image loader, never recorded as
 an unreadable image.
 
+A figure folder that cannot be written (an ``OSError``, here a file where the folder goes)
+leaves the calibration saved and the job completed, with ``figures_unwritten`` giving
+``"<Type>: <message>"`` (null when the figures were written). Any other error from the
+figure writers is a fault of the code and fails the job by name.
+
 The job runs on the real joint routes over the synthetic ChArUco rig (``_joint_route``);
 the figure writer is a stand-in that loads each camera's datum image through the job's
 image loader and records what the loader raised.
@@ -15,6 +20,7 @@ image loader and records what the loader raised.
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import Dict, List, Optional
 
 import pytest
@@ -26,6 +32,7 @@ from test_calibration_generate_strict import (  # noqa: E402  (sibling-test reus
 import pivtools_gui.calibration.app.views as V
 from pivtools_core.calibration_settings import CalibrationSettingsError
 from pivtools_gui.calibration import figures as FIG
+from pivtools_gui.calibration import record as rec
 
 UNREADABLE_CAMERA = 2
 UNREADABLE = {
@@ -81,6 +88,7 @@ def test_a_job_whose_images_all_read_skips_no_figures(tmp_path, monkeypatch):
     status = _completed(client, body)
 
     assert status["figures_skipped"] == {}
+    assert status["figures_unwritten"] is None
     assert raised == {}
 
 
@@ -100,11 +108,41 @@ def test_a_camera_whose_images_do_not_read_is_named_in_the_job_with_the_reason(
     assert raised == {}
 
 
-def test_a_fault_of_the_code_is_raised_out_of_the_image_loader(tmp_path, monkeypatch):
+def test_a_fault_of_the_code_in_the_figures_fails_the_job_by_name(
+    tmp_path, monkeypatch
+):
     client, body = _joint_route(tmp_path, monkeypatch)
     raised = _figures_loading_each_datum(monkeypatch, TypeError("a coding fault"))
 
-    status = _completed(client, body)
+    start = client.post("/calibration/joint/generate", json=body).get_json()
+    assert start["success"] is True, start
+    status = _wait_joint(client, start["job_id"])
 
     assert raised == {UNREADABLE_CAMERA: ["TypeError"]}
-    assert status["figures_skipped"] == {}
+    assert status["status"] == "failed", status
+    assert status["error"] == "TypeError: a coding fault"
+
+
+@pytest.mark.parametrize(
+    "model_type, writer",
+    [
+        ("pinhole", "write_joint_figures"),
+        ("polynomial", "write_joint_polynomial_figures"),
+    ],
+)
+def test_a_figure_folder_that_cannot_be_written_is_named_in_the_job(
+    tmp_path, monkeypatch, model_type, writer
+):
+    real_writer = getattr(FIG, writer)
+    client, body = _joint_route(tmp_path, monkeypatch)
+    monkeypatch.setattr(FIG, writer, real_writer)
+    model_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    figure_dir = model_dir.parent / "figures"
+    figure_dir.parent.mkdir(parents=True, exist_ok=True)
+    figure_dir.write_text("a file where the figure folder goes")
+
+    status = _completed(client, {**body, "model_type": model_type})
+
+    assert status["figures_unwritten"].startswith("FileExistsError: "), status
+    assert repr(str(figure_dir)) in status["figures_unwritten"]  # as OSError quotes it
+    assert status["paths"] and all(Path(p).is_file() for p in status["paths"])

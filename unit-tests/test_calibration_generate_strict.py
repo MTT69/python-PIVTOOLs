@@ -28,6 +28,7 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
 - The joint origin: ``joint/inputs/save`` stores a typed ``origin_mm`` alone or with the
   coords (absent keeps it, null clears it), refuses it beside the datum's clicks either
   way round, and ``joint/inputs`` returns it; the overlay and the solve read it.
+- Joint datum clicks are saved only on a datum view its detection labelled.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
@@ -69,6 +70,7 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection import dots
+from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams, detector_board
 from pivtools_gui.calibration.pipeline import Calibrator
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
@@ -1280,6 +1282,41 @@ def test_a_typed_joint_origin_beside_the_datum_clicks_is_refused_either_way(
     assert _joint_inputs(client) == {"coords": cleared, "origin_mm": TYPED_ORIGIN}
 
 
+def test_joint_datum_clicks_are_saved_only_on_a_datum_its_detection_labelled(
+    tmp_path, monkeypatch
+):
+    """The joint detection applies no click records: datum clicks on a view it left
+    waiting for clicks are refused by name and not written; on a view its fiducials
+    labelled they are saved."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    waiting = DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        status="needs_clicks",
+        reason="fiducials not found",
+    )
+    INP.save_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
+        path_type="joint",
+        board_type="dotboard",
+        detections={1: [_detection(TILTS[0])[0], waiting]},
+    )
+
+    on_waiting = {**JOINT_DATUM_COORDS, "datum_view": 1}
+    assert _joint_save(client, global_grid=on_waiting) == {
+        "success": False,
+        "error": INP.JOINT_DATUM_NOT_LABELLED.format(
+            camera=1, frame=2, status="needs_clicks"
+        ),
+    }
+    assert _joint_inputs(client)["coords"] is None
+
+    assert _joint_save(client, global_grid=JOINT_DATUM_COORDS)["success"]
+    assert _joint_inputs(client)["coords"] == JOINT_DATUM_COORDS
+
+
 def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatch):
     client, body = _joint_route(tmp_path, monkeypatch)
     assert _joint_save(client, origin_mm=TYPED_ORIGIN)["success"]
@@ -1361,12 +1398,12 @@ def test_a_joint_detect_on_a_current_sidecar_reports_no_ignored_clicks(
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 7
+# DETECTOR_VERSION 8
 # ---------------------------------------------------------------------------
 
 
 def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
-    assert dots.DETECTOR_VERSION == 7
+    assert dots.DETECTOR_VERSION == 8
     assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
 
 

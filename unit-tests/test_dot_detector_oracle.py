@@ -3,7 +3,9 @@
 `fixtures/dot_detector_oracle.npz` holds this detector's own output on every development real view of the
 calibration data volume, frozen on 3 Dec 2026: per view its status, reason and anchoring, and the centres, centre
 sigmas, drawing indices, lattices and levels of its marks. The detector frozen fits each mark's outline on its
-whole edge band and drops a mark by the relative consistency test alone (no absolute floor).
+whole edge band and drops a mark by the relative consistency test alone. The detector since keeps any mark missed
+by at most MIN_MISS_PX (0.1 px) whatever the relative test says; no mark of these views is restored by it, so the
+fixture stands unchanged.
 
 The detector began as an exact port of a research detector, and was proven equal to it on these views at commit
 30a846f. Since then it departs from that code on purpose, so this fixture no longer pins research equality. It
