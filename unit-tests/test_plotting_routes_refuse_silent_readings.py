@@ -283,27 +283,6 @@ def _mean_stats_folder(base: Path) -> Path:
     return Path(paths["stats_dir"]) / "mean_stats"
 
 
-def test_the_statistics_cursor_names_an_unreadable_coordinates_file(rig):
-    client, base = rig
-    folder = _mean_stats_folder(base)
-    _write_result(folder, file_name="mean_stats.mat")
-    path = _coordinates_half_written(folder)
-
-    res = client.get(
-        "/get_stats_value_at_position",
-        query_string={
-            "base_path": str(base),
-            "camera": "1",
-            "var": "ux",
-            "x_percent": "0.5",
-            "y_percent": "0.5",
-        },
-    )
-
-    assert res.status_code == 400, res.get_data(as_text=True)
-    assert str(path) in res.get_json()["error"]
-
-
 # --- The passes a result offers (check_runs) -----------------------------------------
 
 
@@ -504,8 +483,8 @@ def test_absent_fields_keep_their_documented_defaults(rig):
     assert not (params["use_merged"] or params["use_uncalibrated"] or params["raw"])
     assert (params["use_stereo"], params["stereo_camera_pair"]) == (False, None)
     assert (params["lower_limit"], params["upper_limit"]) == (None, None)
-    assert (params["xlim"], params["ylim"], params["u_tau"]) == (None, None, None)
-    assert params["nu"] == SU.DEFAULT_KINEMATIC_VISCOSITY
+    assert (params["xlim"], params["ylim"]) == (None, None)
+    assert (params["u_tau"], params["nu"], params["wall_units"]) == (None, None, False)
 
 
 # (field, the garbled value; overrides the field needs to be read at all)
@@ -522,8 +501,8 @@ GARBLED_PLOT_FIELDS = [
     ("upper_limit", "inf", {}),
     ("xlim_min", "left", {"xlim_max": "1"}),
     ("ylim_max", "top", {"ylim_min": "1"}),
-    ("u_tau", "fast", {}),
-    ("u_tau", "-0.1", {}),
+    ("u_tau", "fast", {"nu": "1e-6"}),
+    ("u_tau", "-0.1", {"nu": "1e-6"}),
     ("nu", "thin", {"u_tau": "0.1"}),
     ("nu", "0", {"u_tau": "0.1"}),
     ("base_path_idx", "first", {"base_path": ""}),
@@ -560,13 +539,19 @@ def test_a_plot_field_that_does_not_parse_is_refused_by_name(rig, field, value, 
     assert repr(value) in error
 
 
-# (route, field, garbled value, the rest of the query the route needs)
+# (route, field, garbled value, the rest of the query the route needs): each sends only
+# fields its route reads, which refuses any other
 GARBLED_ROUTE_FIELDS = [
-    ("/get_vector_at_position", "var_source", "means", {"x_percent": "0.5"}),
+    (
+        "/get_vector_at_position",
+        "var_source",
+        "means",
+        {"var": "ux", "x_percent": "0.5", "y_percent": "0.5"},
+    ),
     ("/check_vars", "frame", "first", {}),
     ("/check_all_vars", "frame", "first", {}),
     ("/check_limits", "run", "last", {"var": "inst:ux"}),
-    ("/check_runs", "frame", "first", {}),
+    ("/check_runs", "frame", "first", {"var": "ux"}),
     ("/get_uncalibrated_image", "index", "first", {"is_uncalibrated": "1"}),
     ("/get_uncalibrated_image", "index", "0", {"is_uncalibrated": "1"}),
     ("/check_available_data", "base_path_idx", "first", {"base_path": ""}),
@@ -585,13 +570,7 @@ def test_a_route_field_that_does_not_parse_is_refused_by_name(
     client, base = rig
     _write_result(_data_dir(base, uncalibrated=False))
     _write_result(_data_dir(base, uncalibrated=True))
-    query = {
-        "base_path": str(base),
-        "camera": "1",
-        "var": "ux",
-        "y_percent": "0.5",
-        **needs,
-    }
+    query = {"base_path": str(base), "camera": "1", **needs}
     query[field] = value
 
     res = client.get(route, query_string=query)

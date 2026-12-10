@@ -170,6 +170,11 @@ def load_particle_pairs(
 
     Ported from the v1 ``self_calibration_service.load_source_images``, importing the
     core/cli loaders directly so calibration does not depend on the v1 service.
+
+    Raises:
+        ValueError: ``n_images`` is not positive, or the source has no frame pairs.
+        Any error of the image reader (``read_pair``), as raised: a sampled frame
+            that cannot be read stops the load, never skipped.
     """
     from pivtools_core.image_handling.load_images import (
         load_mask_for_camera,
@@ -180,6 +185,11 @@ def load_particle_pairs(
     if n_images <= 0:
         raise ValueError(f"n_images must be a positive integer (got {n_images!r})")
     total = int(config.num_frame_pairs)
+    if total < 1:
+        raise ValueError(
+            f"the PIV source has no frame pairs to load for self-calibration "
+            f"(num_frame_pairs {total})"
+        )
     if n_images >= total:
         indices = list(range(1, total + 1))
     else:
@@ -189,20 +199,16 @@ def load_particle_pairs(
     cam1_path = build_piv_camera_path(config, base_path_idx, cam1)
     cam2_path = build_piv_camera_path(config, base_path_idx, cam2)
 
+    # Every sampled pair is read or the load stops with the reader's error (which
+    # names the file): a skipped frame would fit the sheet to fewer, different frames
+    # than asked, as main PIV refuses an unreadable pair rather than skip it.
     pairs1: List[np.ndarray] = []
     pairs2: List[np.ndarray] = []
     for idx in indices:
-        try:
-            pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config))
-            pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config))
-            pairs1.append(pair1.astype(np.float32))
-            pairs2.append(pair2.astype(np.float32))
-        except Exception as e:  # one bad frame must not abort the whole load
-            logger.warning("self-cal: failed to load frame %s: %s", idx, e)
-            continue
-
-    if not pairs1:
-        raise ValueError("no particle images could be loaded for self-calibration")
+        pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config))
+        pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config))
+        pairs1.append(pair1.astype(np.float32))
+        pairs2.append(pair2.astype(np.float32))
 
     stack1 = np.stack(pairs1)  # (N, 2, H, W)
     stack2 = np.stack(pairs2)

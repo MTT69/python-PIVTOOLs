@@ -524,3 +524,76 @@ class _FakeResult:
         self.converged = conv
         self.final_rms_disparity = rms
         self.n_iterations = n
+
+
+# ---------------------------------------------------------------------------
+# Particle-image loader: every sampled frame is read, or the load stops
+# ---------------------------------------------------------------------------
+
+LOADER_FRAME_PAIRS = 4
+LOADER_SHAPE = (8, 10)
+
+
+class _LoaderConfig:
+    num_frame_pairs = LOADER_FRAME_PAIRS
+
+
+def _patch_reader(monkeypatch, unreadable: dict):
+    """``read_pair`` gives a (2, H, W) pair per frame, and raises ``unreadable[idx]``
+    for a frame listed there; the camera path is the camera's folder name."""
+    import pivtools_core.image_handling.load_images as LI
+    import pivtools_core.image_handling.path_utils as PU
+
+    def read_pair(idx, camera_path, camera, config):
+        if idx in unreadable:
+            raise unreadable[idx]
+        return np.full((2, *LOADER_SHAPE), float(10 * camera + idx))
+
+    monkeypatch.setattr(LI, "read_pair", read_pair)
+    monkeypatch.setattr(
+        PU, "build_piv_camera_path", lambda cfg, idx, cam: Path(f"Cam{cam}")
+    )
+
+
+def test_the_loader_reads_frame_a_of_every_sampled_pair(monkeypatch):
+    _patch_reader(monkeypatch, {})
+
+    imgs1, imgs2 = SC.load_particle_pairs(
+        _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+    )
+
+    assert [float(im[0, 0]) for im in imgs1] == [11.0, 12.0, 13.0, 14.0]
+    assert [float(im[0, 0]) for im in imgs2] == [21.0, 22.0, 23.0, 24.0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError("Image file not found: Cam2/00003.tif"),
+        ValueError("OpenCV could not decode 00003.tif; the file is damaged."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_a_frame_the_reader_cannot_read_stops_the_load_with_its_error(
+    monkeypatch, error
+):
+    """Never skipped: the sheet would be fitted to fewer frames than asked, chosen by
+    which files happened to read, with only a log line to say so. Main PIV refuses an
+    unreadable pair the same way."""
+    _patch_reader(monkeypatch, {3: error})
+
+    with pytest.raises(type(error)) as caught:
+        SC.load_particle_pairs(
+            _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+        )
+
+    assert caught.value is error
+
+
+def test_a_source_without_frame_pairs_is_refused_before_any_read(monkeypatch):
+    _patch_reader(monkeypatch, {})
+    config = _LoaderConfig()
+    config.num_frame_pairs = 0
+
+    with pytest.raises(ValueError, match="no frame pairs"):
+        SC.load_particle_pairs(config, 0, 1, 2, 1, apply_filters=False)

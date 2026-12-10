@@ -210,6 +210,36 @@ def _in_data_order(lim, descending: bool) -> tuple[float, float]:
     return (hi, lo) if descending else (lo, hi)
 
 
+def _field_grid(
+    coords_x: np.ndarray | None, coords_y: np.ndarray | None, shape: tuple
+) -> tuple[np.ndarray, np.ndarray]:
+    """The 2-D ``(X, Y)`` grids a field of ``shape`` is drawn on, from its coordinates:
+    2-D grids of the field's shape, or 1-D axes of its column and row counts.
+
+    Raises:
+        ValueError: Only one of the two is given, or they fit neither layout; the
+            message gives their shapes and the field's. Never drawn on array indices
+            in their place: the plot would place the field on a grid it does not have.
+    """
+    if coords_x is None or coords_y is None:
+        given, missing = ("x", "y") if coords_y is None else ("y", "x")
+        raise ValueError(
+            f"the field {tuple(shape)} was given {given} coordinates but no {missing} "
+            "coordinates"
+        )
+    cx, cy = np.asarray(coords_x), np.asarray(coords_y)
+    if cx.ndim == 2 and cx.shape == tuple(shape) and cy.shape == tuple(shape):
+        return cx, cy
+    ny, nx = shape
+    if cx.ndim == 1 and cy.ndim == 1 and cx.size == nx and cy.size == ny:
+        return tuple(np.meshgrid(cx, cy))
+    raise ValueError(
+        f"x coordinates {cx.shape} and y coordinates {cy.shape} do not fit the field "
+        f"{tuple(shape)}: 2-D grids of its shape or 1-D axes of {nx} columns and "
+        f"{ny} rows"
+    )
+
+
 # Function to plot a scalar field with masking and customizable settings
 def plot_scalar_field(variable, mask, settings):  # efe
     # Extract plot settings
@@ -223,33 +253,19 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Mask the variable array where mask is True
     masked_var = np.ma.array(variable, mask=mask)
 
-    # Generate coordinate arrays: prefer provided coords_x/coords_y, else corners, else indices
-    X = Y = None
-    if settings.coords_x is not None and settings.coords_y is not None:
-        cx, cy = np.asarray(settings.coords_x), np.asarray(settings.coords_y)
-        # 2D grid case matching variable shape
-        if (
-            cx.ndim == 2
-            and cy.ndim == 2
-            and cx.shape == variable.shape
-            and cy.shape == variable.shape
-        ):
-            X, Y = cx, cy
-        # 1D axes case
-        elif cx.ndim == 1 and cy.ndim == 1:
-            ny, nx = variable.shape
-            if cx.size == nx and cy.size == ny:
-                X, Y = np.meshgrid(cx, cy)
-    if X is None or Y is None:
+    # Coordinate arrays: the given coords_x/coords_y, which must fit the field; with
+    # none, the corners, else array indices.
+    if settings.coords_x is not None or settings.coords_y is not None:
+        X, Y = _field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
+    else:
+        ny, nx = variable.shape
         if settings.corners is not None and all(
             c is not None for c in settings.corners
         ):
             x0, y0, x1, y1 = settings.corners
-            ny, nx = variable.shape
             x = np.linspace(x0, x1, nx)
             y = np.linspace(y0, y1, ny)
         else:
-            ny, nx = variable.shape
             x = np.arange(nx)
             y = np.arange(ny - 1, -1, -1)
         X, Y = np.meshgrid(x, y)
