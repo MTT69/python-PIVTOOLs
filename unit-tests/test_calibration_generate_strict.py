@@ -29,6 +29,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   coords (absent keeps it, null clears it), refuses it beside the datum's clicks either
   way round, and ``joint/inputs`` returns it; the overlay and the solve read it.
 - Joint datum clicks are saved only on a datum view its detection labelled.
+- The joint coords save is a partial: each key it names replaces the stored key, null
+  removes it, the rest are kept, per source; every check runs on the merged block, and a
+  key the block does not hold is refused by name.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
@@ -1184,10 +1187,10 @@ def _joint_save(client, **body):
     return client.post("/calibration/joint/inputs/save", json=payload).get_json()
 
 
-def _joint_inputs(client) -> dict:
+def _joint_inputs(client, source_path_idx: int = 0) -> dict:
     return client.get(
         "/calibration/joint/inputs",
-        query_string={"source_path_idx": 0, "method": "planar"},
+        query_string={"source_path_idx": source_path_idx, "method": "planar"},
     ).get_json()
 
 
@@ -1215,6 +1218,7 @@ def test_a_joint_origin_saved_alone_is_stored_kept_by_a_coords_save_and_cleared_
     assert _joint_save(client, origin_mm=TYPED_ORIGIN) == {
         "success": True,
         "origin_mm": TYPED_ORIGIN,
+        "coords": None,
     }
     assert _joint_inputs(client) == {"coords": None, "origin_mm": TYPED_ORIGIN}
 
@@ -1222,7 +1226,11 @@ def test_a_joint_origin_saved_alone_is_stored_kept_by_a_coords_save_and_cleared_
     assert _joint_save(client, global_grid=coords)["origin_mm"] == TYPED_ORIGIN
     assert _joint_inputs(client) == {"coords": coords, "origin_mm": TYPED_ORIGIN}
 
-    assert _joint_save(client, origin_mm=None) == {"success": True, "origin_mm": None}
+    assert _joint_save(client, origin_mm=None) == {
+        "success": True,
+        "origin_mm": None,
+        "coords": coords,
+    }
     assert _joint_inputs(client) == {"coords": coords, "origin_mm": None}
 
 
@@ -1275,10 +1283,12 @@ def test_a_typed_joint_origin_beside_the_datum_clicks_is_refused_either_way(
     assert refused == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
     assert _joint_inputs(client)["origin_mm"] is None
 
-    cleared = {**JOINT_DATUM_COORDS, "datum_clicks": None}
-    assert _joint_save(client, global_grid=cleared, origin_mm=TYPED_ORIGIN)["success"]
+    assert _joint_save(
+        client, global_grid={"datum_clicks": None}, origin_mm=TYPED_ORIGIN
+    )["success"]
     again = _joint_save(client, global_grid=JOINT_DATUM_COORDS)
     assert again == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
+    cleared = {k: v for k, v in JOINT_DATUM_COORDS.items() if k != "datum_clicks"}
     assert _joint_inputs(client) == {"coords": cleared, "origin_mm": TYPED_ORIGIN}
 
 
@@ -1315,6 +1325,176 @@ def test_joint_datum_clicks_are_saved_only_on_a_datum_its_detection_labelled(
 
     assert _joint_save(client, global_grid=JOINT_DATUM_COORDS)["success"]
     assert _joint_inputs(client)["coords"] == JOINT_DATUM_COORDS
+
+
+# ---------------------------------------------------------------------------
+# The joint coords save is a partial: it changes only the keys it names
+# ---------------------------------------------------------------------------
+
+# Camera 2 tied to the datum view by two shared dots, and its confirmed extend direction
+# (string camera keys, as JSON carries them).
+JOINT_LINK_ANCHORS = [
+    {
+        "camera": 2,
+        "view": 0,
+        "correspondences": [
+            {"pixel": [20.0, 30.0], "same_as": [1, 0], "ref_pixel": [300.0, 400.0]},
+            {"pixel": [60.0, 30.0], "same_as": [1, 0], "ref_pixel": [340.0, 400.0]},
+        ],
+    }
+]
+JOINT_EXTENDS = {"2": [1.0, 0.0]}
+JOINT_FULL_COORDS = {
+    **JOINT_DATUM_COORDS,
+    "anchors": JOINT_LINK_ANCHORS,
+    "camera_extends": JOINT_EXTENDS,
+}
+MOVED_DATUM_CLICKS = {
+    "origin": [120.0, 380.0],
+    "x_axis": [160.0, 380.0],
+    "y_axis": [120.0, 340.0],
+    "origin_mm": [0.0, 0.0],
+}
+
+
+@pytest.mark.parametrize(
+    "partial",
+    [
+        {"datum_camera": 1, "datum_view": 0, "datum_clicks": MOVED_DATUM_CLICKS},
+        {"datum_clicks": MOVED_DATUM_CLICKS},
+        {"anchors": []},
+        {"camera_extends": {"2": [0.0, 1.0]}},
+    ],
+    ids=["datum", "datum-clicks-only", "links", "extend-hints"],
+)
+def test_a_joint_coords_save_keeps_every_stored_key_it_does_not_name(
+    tmp_path, monkeypatch, partial
+):
+    """The wizard saves one part at a time (the datum, the links, the extend hints): the
+    part it sends replaces those keys, and the stored anchors, extend hints and datum
+    clicks it does not send are kept. The reply carries the stored block."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    out = _joint_save(client, global_grid=partial)
+
+    merged = {**JOINT_FULL_COORDS, **partial}
+    assert _joint_inputs(client) == {"coords": merged, "origin_mm": None}
+    assert out == {"success": True, "origin_mm": None, "coords": merged}
+
+
+def test_null_joint_datum_clicks_clear_only_the_datum_clicks(tmp_path, monkeypatch):
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    assert _joint_save(client, global_grid={"datum_clicks": None})["success"]
+
+    kept = {k: v for k, v in JOINT_FULL_COORDS.items() if k != "datum_clicks"}
+    assert _joint_inputs(client)["coords"] == kept
+
+
+def _two_dot_board_sources(tmp_path, monkeypatch):
+    """The joint inputs routes over two dot-board sources, ``source_path_idx`` 0 and 1."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    sources = {idx: tmp_path / f"source{idx}" for idx in (0, 1)}
+    for source in sources.values():
+        source.mkdir()
+        cs.save_settings(
+            source,
+            {
+                "image": {"image_format": FMT, "image_type": "standard"},
+                "board": dot_board(pitch_mm=SPACING_MM),
+            },
+        )
+    monkeypatch.setattr(V, "_source_path", lambda idx: sources[int(idx)])
+    return client
+
+
+def test_joint_coords_saves_to_two_sources_never_cross(tmp_path, monkeypatch):
+    client = _two_dot_board_sources(tmp_path, monkeypatch)
+    other = {**JOINT_DATUM_COORDS, "datum_view": 1, "anchors": []}
+    assert _joint_save(client, source_path_idx=0, global_grid=JOINT_FULL_COORDS)[
+        "success"
+    ]
+    assert _joint_save(client, source_path_idx=1, global_grid=other)["success"]
+
+    assert _joint_save(client, source_path_idx=0, global_grid={"anchors": []})[
+        "success"
+    ]
+    assert _joint_save(client, source_path_idx=1, global_grid={"datum_clicks": None})[
+        "success"
+    ]
+
+    assert _joint_inputs(client, 0)["coords"] == {**JOINT_FULL_COORDS, "anchors": []}
+    assert _joint_inputs(client, 1)["coords"] == {
+        k: v for k, v in other.items() if k != "datum_clicks"
+    }
+
+
+def test_a_joint_datum_view_change_is_checked_against_the_stored_datum_clicks(
+    tmp_path, monkeypatch
+):
+    """A save naming only the datum view moves the stored datum clicks with it: on a view
+    the joint detection did not label they would never be used, so the save is refused
+    by name and nothing is written."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    waiting = DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        status="needs_clicks",
+        reason="fiducials not found",
+    )
+    INP.save_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
+        path_type="joint",
+        board_type="dotboard",
+        detections={1: [_detection(TILTS[0])[0], waiting]},
+    )
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    refused = _joint_save(client, global_grid={"datum_view": 1})
+
+    assert refused == {
+        "success": False,
+        "error": INP.JOINT_DATUM_NOT_LABELLED.format(
+            camera=1, frame=2, status="needs_clicks"
+        ),
+    }
+    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
+
+
+def test_a_typed_joint_origin_beside_the_stored_datum_clicks_is_refused_with_a_partial(
+    tmp_path, monkeypatch
+):
+    """A coords save that does not name the datum clicks keeps them, so a typed origin
+    sent beside it is still beside them: refused, and nothing is written."""
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    refused = _joint_save(client, global_grid={"anchors": []}, origin_mm=TYPED_ORIGIN)
+
+    assert refused == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
+    assert _joint_inputs(client) == {"coords": JOINT_FULL_COORDS, "origin_mm": None}
+
+
+def test_a_joint_coords_key_the_block_does_not_hold_is_refused_by_name(
+    tmp_path, monkeypatch
+):
+    client = _dot_board_joint(tmp_path, monkeypatch)
+    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
+
+    refused = _joint_save(client, global_grid={"anchors": [], "anchor": []})
+
+    assert refused["success"] is False, refused
+    assert refused == {
+        "success": False,
+        "error": INP.JOINT_COORDS_KEY_UNKNOWN.format(
+            keys="'anchor'", known=", ".join(sorted(INP.JOINT_COORDS_KEYS))
+        ),
+    }
+    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
 
 
 def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatch):

@@ -833,6 +833,56 @@ def joint_datum_origin_mm(datum: Dict[str, Any]) -> Optional[List[float]]:
         raise ValueError(f"the joint datum_clicks.{exc}") from exc
 
 
+# Every key the joint coords block holds: the wizard's datum (camera, view, clicks), its
+# cross-camera links (anchors), the confirmed extend hints, the rig's cameras, and the
+# board release the ChArUco generate stores beside them. Read by the GUI routes'
+# ``_joint_setup`` and joint generate and by the CLI's ``detect-joint``.
+JOINT_COORDS_KEYS = frozenset(
+    {
+        "datum_camera",
+        "datum_view",
+        "datum_clicks",
+        "anchors",
+        "cameras",
+        "camera_extends",
+        "board_release",
+    }
+)
+
+JOINT_COORDS_KEY_UNKNOWN = (
+    "global_grid names {keys}, which the joint global coordinates do not hold; "
+    "they hold {known}"
+)
+
+
+def _merge_joint_coords(
+    stored: Optional[Dict[str, Any]], partial: Dict[str, Any]
+) -> Dict[str, Any]:
+    """The joint coords block after a save of ``partial`` over ``stored``.
+
+    Each key ``partial`` names replaces the stored value; a key it names as None is
+    removed, so its readers take their default (no datum clicks, the first view); a key
+    it does not name keeps its stored value. ``ValueError``
+    (:data:`JOINT_COORDS_KEY_UNKNOWN`) names a key the block does not hold, which would
+    otherwise be stored unread.
+    """
+    unknown = sorted(set(partial) - JOINT_COORDS_KEYS)
+    if unknown:
+        raise ValueError(
+            JOINT_COORDS_KEY_UNKNOWN.format(
+                keys=", ".join(repr(k) for k in unknown),
+                known=", ".join(sorted(JOINT_COORDS_KEYS)),
+            )
+        )
+    merged = dict(stored or {})
+    for key, value in partial.items():
+        if value is None:
+            merged.pop(key, None)
+        else:
+            merged[key] = value
+    return merged
+
+
 def save_joint_inputs(
     model_dir,
     *,
@@ -840,40 +890,45 @@ def save_joint_inputs(
     coords: Any = _UNSET,
     origin_mm: Any = _UNSET,
 ) -> InputsRecord:
-    """Store the joint wizard's clicked coords, its typed origin_mm, or both, and return
-    the record as written; a field not given keeps its stored value.
+    """Store a change to the joint wizard's clicked coords, its typed origin_mm, or both,
+    and return the record as written; a field not given keeps its stored value.
 
+    ``coords`` is a partial block, merged over the stored one inside the sidecar's
+    read-merge-write (:func:`_merge_joint_coords`): each key it names replaces the stored
+    key, None removes it, and a key it does not name is kept. The merge reads the stored
+    record, never a copy the caller holds, so a save of one part (the datum, the links,
+    the extend hints) cannot wipe another.
     ``origin_mm`` is the world X, Y mm of the origin for a datum without clicks (None
-    clears it). ``ValueError`` names a malformed value, or a request giving neither;
-    ``click_records.ClicksRefused`` is raised, and nothing written, when the result
-    would hold a typed origin beside the datum's clicks, which name the origin
-    themselves (``TYPED_ORIGIN_BESIDE_CLICKS``), or when the coords hold datum clicks
-    on a view whose stored detection did not label it (:data:`JOINT_DATUM_NOT_LABELLED`).
+    clears it). ``ValueError`` names a malformed value, a key the coords block does not
+    hold, or a request giving neither; ``click_records.ClicksRefused`` is raised, and
+    nothing written, when the merged result would hold a typed origin beside the datum's
+    clicks, which name the origin themselves (``TYPED_ORIGIN_BESIDE_CLICKS``), or datum
+    clicks on a view whose stored detection did not label it
+    (:data:`JOINT_DATUM_NOT_LABELLED`).
     """
     if coords is _UNSET and origin_mm is _UNSET:
         raise ValueError("the request names neither global_grid nor origin_mm to save")
     if coords is not _UNSET and not isinstance(coords, dict):
         raise ValueError(f"global_grid must be an object, got {coords!r}")
-    if coords is not _UNSET:
-        datum = _joint_datum_clicks(coords)
-        if datum is not None:
-            joint_datum_origin_mm(datum)
     typed = origin_mm if origin_mm is _UNSET else check_origin_mm(origin_mm)
 
     def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
         kept_coords = prev.coords if prev else None
         kept_origin = prev.origin_mm if prev else None
-        if coords is not _UNSET:
-            _check_joint_datum_labelled(coords, prev.detections if prev else None)
-        stored_origin_mm(
-            True,
-            kept_origin if typed is _UNSET else typed,
-            None,
-            _joint_datum_clicks(kept_coords if coords is _UNSET else coords),
+        fin_coords = (
+            kept_coords
+            if coords is _UNSET
+            else _merge_joint_coords(kept_coords, coords)
         )
+        datum = _joint_datum_clicks(fin_coords)
+        if coords is not _UNSET:
+            if datum is not None:
+                joint_datum_origin_mm(datum)
+            _check_joint_datum_labelled(fin_coords, prev.detections if prev else None)
+        stored_origin_mm(True, kept_origin if typed is _UNSET else typed, None, datum)
         fields: Dict[str, Any] = {"path_type": "joint", "board_type": board_type}
         if coords is not _UNSET:
-            fields["coords"] = coords
+            fields["coords"] = fin_coords
         if typed is not _UNSET:
             fields["origin_mm"] = typed
         return fields
