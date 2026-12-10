@@ -17,6 +17,7 @@ import math
 from typing import Any, List, Mapping, Optional, Tuple
 
 from ..features import acquisition_runs_offered
+from ..transform_rules import TRANSFORM_RULES_VERSION, TRANSFORMS_RULES_VERSION_KEY
 from .engine import (
     UNFILLED,
     Block,
@@ -1192,6 +1193,19 @@ SCHEMA = Block(
             {
                 "base_path_idx": Field("int", template=0, lo=0),
                 "type_name": Field("str", template="instantaneous", choices=TYPE_NAMES),
+                # Absent in a config.yaml an older PIVTOOLs wrote; a camera list
+                # saved without it, or under an older version, is refused where it
+                # is read (Config.transforms_cameras).
+                TRANSFORMS_RULES_VERSION_KEY: Field(
+                    "int",
+                    template=TRANSFORM_RULES_VERSION,
+                    default=UNFILLED,
+                    lo=1,
+                    doc=(
+                        "The rules the camera lists were saved under; PIVTOOLs writes it\n"
+                        "with each list."
+                    ),
+                ),
                 "cameras": Block(
                     keys=Field("int", lo=1),
                     values=Block(
@@ -1213,8 +1227,11 @@ SCHEMA = Block(
                 "flip_ud (x,y)->(x,-y); flip_lr (x,y)->(-x,y); rotate_90_cw (x,y)->(y,-x);\n"
                 "rotate_90_ccw (x,y)->(-y,x); rotate_180 (x,y)->(-x,-y) = flip_ud + flip_lr.\n"
                 "swap_ux_uy, invert_ux_uy, invert_ux, invert_uy act on velocities only;\n"
-                "scale_velocity:<k> and scale_coords:<k> scale. Runs transformed by an\n"
-                "older PIVTOOLs must be cleared and transformed again."
+                "scale_velocity:<k> and scale_coords:<k> scale. A run an older PIVTOOLs\n"
+                "left mid-transform (a pending list or backups) is refused until it is\n"
+                "cleared; one it transformed whole records nothing to tell it by and is\n"
+                "taken as it is. Camera lists saved by an older PIVTOOLs (no rules_version)\n"
+                "are refused: clear them and set the transforms again."
             ),
         ),
         # Optional top-level lists the GUI keeps; no processing step reads them.

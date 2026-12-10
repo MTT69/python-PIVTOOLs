@@ -12,14 +12,20 @@ an older transform with one sentence. Clearing the transforms still works on it.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Dict, List
+from unittest import mock
 
 import numpy as np
 import pytest
 import scipy.io
 from fixtures.configs import make_test_config
 
+from pivtools_cli import cli
+from pivtools_core.config import get_config
+from pivtools_core.config_schema import ConfigRefused, template_document
+from pivtools_core.transform_rules import TRANSFORMS_RULES_VERSION_KEY
 from pivtools_gui.transforms import VectorTransformProcessor
 from pivtools_gui.transforms.transform_operations import (
     PENDING_KEY,
@@ -272,3 +278,190 @@ def test_the_batch_names_a_frame_transformed_by_older_rules_and_leaves_it(tree):
     assert not res["success"]
     assert str(old_frame) in res["error"] and OLDER_RULES in res["error"]
     assert old_frame.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# A frame refused on its own stops the transform before anything is written
+# ---------------------------------------------------------------------------
+
+
+def _refusable_frame(base: Path, cam: int, frame: int, cause: str) -> None:
+    """Make one frame one the transform refuses on its own: recording older rules,
+    holding a field no rule covers, or holding a grid field off the vector grid."""
+    path = _cam_dir(base, cam) / (VECTOR_FORMAT % frame)
+    mat = scipy.io.loadmat(str(path))
+    fields = {k: list(mat["piv_result"][k][0]) for k in mat["piv_result"].dtype.names}
+    extra = {}
+    if cause == "older_rules":
+        extra[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION - 1)
+    elif cause == "unknown_field":
+        fields["vorticity_guess"] = [np.empty((0, 0)), np.ones(SHAPE)]
+    else:
+        fields["b_mask"] = [np.empty((0, 0)), np.zeros((SHAPE[0] + 1, SHAPE[1]))]
+    scipy.io.savemat(str(path), {"piv_result": _runs(fields), **extra})
+
+
+REFUSAL_CAUSES = ("older_rules", "unknown_field", "off_grid_field")
+
+
+@pytest.mark.parametrize("cause", REFUSAL_CAUSES)
+def test_the_cli_writes_nothing_when_one_frame_is_refused(tree, cause):
+    _refusable_frame(tree, cam=1, frame=N_FRAMES, cause=cause)
+    before = _snapshot(tree)
+
+    res = TransformProcessor(
+        base_dir=tree, camera_transforms={1: ["rotate_90_cw"]}
+    ).process_camera(1)
+
+    assert not res["success"]
+    assert str(_cam_dir(tree, 1) / (VECTOR_FORMAT % N_FRAMES)) in res["error"]
+    assert _snapshot(tree) == before
+
+
+@pytest.mark.parametrize("cause", REFUSAL_CAUSES)
+def test_the_batch_writes_nothing_when_one_frame_is_refused(tree, cause):
+    assert _click(tree, "rotate_90_cw")["success"]
+    _refusable_frame(tree, cam=2, frame=N_FRAMES, cause=cause)
+    before = _snapshot(tree)
+
+    res = _batch(tree)
+
+    assert not res["success"]
+    assert str(_cam_dir(tree, 2) / (VECTOR_FORMAT % N_FRAMES)) in res["error"]
+    assert _snapshot(tree) == before
+
+
+# ---------------------------------------------------------------------------
+# A transform list config.yaml holds from an older PIVTOOLs is refused
+# ---------------------------------------------------------------------------
+
+OLDER_LIST = (
+    "this transform list was saved by an older PIVTOOLs, whose flips and rotations "
+    "moved only the arrays: clear it and set the transforms again"
+)
+
+
+def _config_lists(lists: Dict[int, List[str]], rules_version=None) -> None:
+    """config.yaml's transform lists as an older PIVTOOLs left them: no rules
+    version, or the one given."""
+    config = get_config()
+    block = config.data["transforms"]
+    block["cameras"] = {cam: {"operations": ops} for cam, ops in lists.items()}
+    if rules_version is None:
+        block.pop(TRANSFORMS_RULES_VERSION_KEY, None)
+    else:
+        block[TRANSFORMS_RULES_VERSION_KEY] = rules_version
+    config.save()
+
+
+def _saved_rules_version():
+    return get_config(refresh=True).data["transforms"].get(TRANSFORMS_RULES_VERSION_KEY)
+
+
+def _cli(*options: str) -> int:
+    with mock.patch.object(sys, "argv", ["pivtools-cli", "transform", *options]):
+        with pytest.raises(SystemExit) as info:
+            cli.main()
+    return info.value.code
+
+
+@pytest.mark.parametrize("version", [None, TRANSFORM_RULES_VERSION - 1])
+def test_the_cli_refuses_a_configured_list_saved_under_older_rules(
+    tree, capsys, version
+):
+    _config_lists({1: ["rotate_90_cw"]}, rules_version=version)
+    before = _snapshot(tree)
+
+    assert _cli("--camera", "1") == 1
+
+    assert OLDER_LIST in capsys.readouterr().err
+    assert _snapshot(tree) == before
+
+
+def test_the_cli_applies_a_list_saved_under_the_current_rules(tree):
+    _config_lists({1: ["rotate_90_cw"]}, rules_version=TRANSFORM_RULES_VERSION)
+    assert _cli("--camera", "1") == 0
+
+
+def test_a_click_beside_a_list_saved_under_older_rules_is_refused(tree):
+    _config_lists({2: ["flip_ud"]})
+    before = _snapshot(tree)
+
+    with pytest.raises(ConfigRefused, match=OLDER_LIST):
+        _click(tree, "rotate_90_cw")
+
+    assert _snapshot(tree) == before
+
+
+def test_a_click_saves_its_list_with_the_rules_version(tree):
+    _config_lists({})
+    assert _click(tree, "rotate_90_cw")["success"]
+    assert _saved_rules_version() == TRANSFORM_RULES_VERSION
+    assert get_config().transforms_cameras == {1: ["rotate_90_cw"]}
+
+
+def test_clearing_lists_saved_under_older_rules_lets_the_transforms_be_set_again(
+    tree,
+):
+    _config_lists({1: ["flip_ud"], 2: ["flip_lr"]})
+    config = get_config()
+    for cam in CAMERAS:
+        config.clear_camera_transforms(cam)
+    config.save()
+
+    assert _click(tree, "rotate_90_cw")["success"]
+    assert _saved_rules_version() == TRANSFORM_RULES_VERSION
+
+
+def test_a_fresh_config_records_the_rules_version():
+    assert (
+        template_document()["transforms"][TRANSFORMS_RULES_VERSION_KEY]
+        == TRANSFORM_RULES_VERSION
+    )
+
+
+# ---------------------------------------------------------------------------
+# The refusal names its cause: older, newer or a damaged record
+# ---------------------------------------------------------------------------
+
+
+def _record_rules(base: Path, value) -> None:
+    """Frame 1 of camera 1, transformed and then re-saved recording ``value`` as its
+    rules (as MATLAB re-saves a number: a double)."""
+    assert _click(base, "flip_ud")["success"]
+    frame_file = _cam_dir(base, 1) / (VECTOR_FORMAT % 1)
+    mat = scipy.io.loadmat(str(frame_file))
+    mat[TRANSFORM_RULES_KEY] = value
+    scipy.io.savemat(
+        str(frame_file), {k: v for k, v in mat.items() if not k.startswith("__")}
+    )
+
+
+def test_a_frame_recording_newer_rules_is_refused_as_newer(tree):
+    _record_rules(tree, np.int32(TRANSFORM_RULES_VERSION + 1))
+    res = _click(tree, "flip_ud")
+    assert not res["success"]
+    assert "transformed by a newer PIVTOOLs" in res["error"]
+    assert OLDER_RULES not in res["error"]
+
+
+def test_the_current_rules_resaved_as_a_double_are_accepted(tree):
+    _record_rules(tree, np.float64(TRANSFORM_RULES_VERSION))
+    assert _click(tree, "flip_ud")["success"]
+
+
+@pytest.mark.parametrize("value", [TRANSFORM_RULES_VERSION + 0.5, np.nan])
+def test_a_rules_record_that_is_no_version_is_refused_as_damaged(tree, value):
+    _record_rules(tree, np.float64(value))
+    res = _click(tree, "flip_ud")
+    assert not res["success"]
+    assert "is not a whole number" in res["error"]
+    assert OLDER_RULES not in res["error"]
+
+
+def test_older_coordinates_are_refused_naming_the_frame_holding_the_transform(tree):
+    _leave_mid_transform_by_older_rules(tree, frame=2)
+    res = _click(tree, "flip_ud", frame=1)
+    assert not res["success"]
+    assert OLDER_RULES in res["error"]
+    assert "B00002.mat" in res["error"]
