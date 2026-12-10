@@ -575,14 +575,10 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
     Unlike :func:`_rig` this never falls through to the defaults template, so a caller
     that needs a user-chosen value (the stereo camera pair) cannot pick up the
     template's ``[1, 2]`` by accident. A present-but-invalid sidecar still raises, and
-    so does a malformed ``source_path_idx`` (``RequestFieldRefused``).
+    so do a malformed ``source_path_idx`` (``RequestFieldRefused``) and a source the
+    config cannot name (``APP_ANSWERED_CONFIG_ERRORS``): neither is "no pair saved".
     """
-    source_idx = _source_idx(get)
-    try:
-        source = _source_path(source_idx)
-    except ValueError:
-        return {}
-    settings = cs.try_load_settings(source)
+    settings = cs.try_load_settings(_source_path(_source_idx(get)))
     return (settings or {}).get("rig") or {}
 
 
@@ -695,12 +691,11 @@ def get_calibration_settings():
     nothing is written until the client saves. The stored file is returned as stored, its image
     format and type possibly unset (the blank file ``init-settings`` and a run
     import write), so the form can complete it. A file the sidecar schema
-    refuses is answered by the settings gate before this runs, never reseeded.
+    refuses is answered by the settings gate before this runs, never reseeded. A source
+    index the request cannot name, a source the config does not list and a refused
+    config are the app's answer (``RequestFieldRefused``, ``APP_ANSWERED_CONFIG_ERRORS``).
     """
-    try:
-        source = _source_path(_source_idx(request.args.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(request.args.get))
     existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
@@ -745,13 +740,12 @@ def reset_calibration_settings():
     (:func:`~pivtools_core.calibration_settings.set_aside_refused_settings`), so
     the next ``GET /calibration/settings`` reseeds the form from the model records
     on disk; nothing is written until the user saves. Models and images are kept.
-    Answers 409 when the file reads (nothing to reset) and 404 when there is none.
+    Answers 409 when the file reads (nothing to reset) and 404 when there is none. A
+    source index the request cannot name, a source the config does not list and a
+    refused config are the app's answer.
     """
     data = request.get_json(force=True) or {}
-    try:
-        source = _source_path(_source_idx(data.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(data.get))
     path = cs.settings_path(source)
     try:
         kept = cs.set_aside_refused_settings(source)
@@ -813,16 +807,15 @@ def save_calibration_settings():
 
     Every save reconciles ``image.camera_subfolders`` with the configured camera
     count (empty at one camera, at most one entry per camera otherwise), so the
-    returned ``settings`` carry the list actually stored.
+    returned ``settings`` carry the list actually stored. A source index the request
+    cannot name, a source the config does not list and a refused config are the app's
+    answer.
     """
     data = request.get_json(force=True) or {}
     partial = _request_mapping(data.get, "settings")
     if partial is None:
         raise RequestFieldRefused(SETTINGS_REQUIRED)
-    try:
-        source = _source_path(_source_idx(data.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(data.get))
     on_disk_error = _source_on_disk_error(source)
     if on_disk_error is not None:
         return jsonify({"error": on_disk_error}), 400
@@ -1751,8 +1744,8 @@ def detect_datum():
         _datum_cache.pop(camera, None)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
-    except RequestFieldRefused:
-        raise  # the request's to fix, answered 400 by the app
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
     except ValueError as exc:
         # Missing board geometry is a routine incomplete-form condition, not a fault —
         # the message is already actionable, so one WARNING line, no traceback.
@@ -1764,6 +1757,8 @@ def detect_datum():
     image_type = _request_text(data.get, "image_type")
     try:
         records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the clicks
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -1811,6 +1806,9 @@ def detect_datum():
 PREVIEW_FORMATS = ("jpeg", "png")
 PREVIEW_DEFAULT_FORMAT = "jpeg"
 PREVIEW_FORMAT_REFUSED = "format must be a preview format ({formats}), got {value!r}"
+PREVIEW_QUALITY_NOT_READ = (
+    "the preview is encoded at the encoder's one JPEG quality, which no request chooses"
+)
 
 
 @calibration_bp.route("/calibration/frame", methods=["GET"])
@@ -1827,9 +1825,12 @@ def frame_json():
     the config does not list is refused in the config's words (400), as on every route.
     The preview is encoded as the request's ``format``, one of :data:`PREVIEW_FORMATS`
     (JPEG when it names none); any other is refused by name (400), never served as
-    another. JPEG is encoded at the encoder's one quality; no request chooses it.
+    another. JPEG is encoded at the encoder's one quality; a request naming a
+    ``quality`` is refused by name (:data:`PREVIEW_QUALITY_NOT_READ`), never served at
+    another quality than it asked for.
     """
     _cfg()
+    _refuse_unread(request.args.get, "quality", PREVIEW_QUALITY_NOT_READ)
     try:
         camera = _require_camera(request.args.get)
     except CameraRefused as exc:
@@ -1946,6 +1947,8 @@ def detect_views():
         source_idx = _source_idx(data.get)
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app
     except RequestFieldRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
@@ -1954,6 +1957,8 @@ def detect_views():
         return jsonify({"success": False, "error": str(exc)}), 200
     try:
         stereo = _request_stereo(data.get)
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix (its calibration.active), answered by the app
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -1962,6 +1967,8 @@ def detect_views():
             if stereo
             else [_require_camera(data.get)]
         )
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's or the settings' to fix (the saved pair), by the app
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -2849,6 +2856,8 @@ def generate_model():
         source_idx = _source_idx(data.get)
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app
     except RequestFieldRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
@@ -2865,6 +2874,8 @@ def generate_model():
         try:
             model_type = _mono_model_type(data)
             camera = _require_camera(data.get)
+        except APP_ANSWERED_CONFIG_ERRORS:
+            raise  # the config's or the settings' to fix, answered by the app
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -3382,8 +3393,8 @@ def list_figures():
     """List the proof figures written beside a model."""
     try:
         fig_dir = _figures_dir(request.args.get)
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
     figs = _list_figures(fig_dir)
@@ -3398,8 +3409,8 @@ def get_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     path = (fig_dir / name).resolve()
@@ -3520,7 +3531,9 @@ def _global_chain(data):
     missing model or a broken chain, and ``RequestFieldRefused`` on a request field
     that is missing or malformed (answered 400 by the app, not by the route): the
     method, the source index, the datum camera, pixel and world point, the plane
-    terms, each overlap pair's cameras and pixels, and the model type.
+    terms, each overlap pair's cameras and pixels, and the model type. A source the
+    config does not list, a refused config and a settings file the app answers
+    (``APP_ANSWERED_CONFIG_ERRORS``) raise as themselves, never as a missing model.
     """
     method = _request_method(data.get)
     datum_camera = _require_camera(data.get, "datum_camera")
@@ -3534,14 +3547,9 @@ def _global_chain(data):
     for p in overlap_pairs:
         cams.update((p["camera_a"], p["camera_b"]))
     # A missing or malformed index is refused in the field's own words
-    # (RequestFieldRefused, answered by the app).
-    source_idx = _source_idx(data.get)
-    try:
-        source = _source_path(source_idx)
-    except ValueError as exc:
-        # A source the config does not name (unset, blank or past the list), named as
-        # the stepped generate names it: not a missing model.
-        raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
+    # (RequestFieldRefused), and a source the config does not name in the config's
+    # (CalibrationSourceError), each answered by the app.
+    source = _source_path(_source_idx(data.get))
     try:
         # The model type a request leaves out comes from the settings file, read
         # by the mono apply's rule (runio.apply_settings), never the template.
@@ -3554,9 +3562,8 @@ def _global_chain(data):
         )
         dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
         records = {cam: rec.load_mono(d, model_type=mtype) for cam, d in dirs.items()}
-    except cs.CalibrationSettingsRefused:
-        # A ValueError, answered CONFIG_REFUSED by the app's handler, naming the file.
-        raise
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
     except cs.CalibrationSettingsMissing as exc:
         raise _GlobalChainError(str(exc)) from exc
     except (FileNotFoundError, ValueError, IndexError) as exc:
@@ -3770,6 +3777,10 @@ BASE_PATH_IDX_OUT_OF_RANGE = (
 SET_DATUM_RUN_NOT_READ = (
     "the datum and offsets are applied to every run in the type's coordinates.mat"
 )
+DATUM_HALF_GIVEN = (
+    "a datum is a point: the request gives {given} without {missing}; send both, or "
+    "neither to apply only the offsets"
+)
 
 
 @calibration_bp.route("/calibration/set_datum", methods=["POST"])
@@ -3784,7 +3795,8 @@ def calibration_set_datum():
     viewer hides coordinate editing for mean-stats variables.
 
     JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``;
-    ``x``/``y`` (optional datum, both required together);
+    ``x``/``y`` (optional datum, both or neither: one alone is refused by name,
+    :data:`DATUM_HALF_GIVEN`);
     ``x_offset``/``y_offset`` (default 0); and the viewer's location (``camera``,
     ``merged``, ``is_uncalibrated``, ``type_name``, ``is_stereo``, ``camera_pair``),
     required, see ``utils.location_from_body``. A field of the wrong type (an index or
@@ -3804,6 +3816,9 @@ def calibration_set_datum():
     base_path = _request_text(data.get, "base_path")
     x0 = _request_number(data.get, "x", None)
     y0 = _request_number(data.get, "y", None)
+    if (x0 is None) != (y0 is None):
+        given, missing = ("x", "y") if y0 is None else ("y", "x")
+        raise RequestFieldRefused(DATUM_HALF_GIVEN.format(given=given, missing=missing))
     x_offset = _request_number(data.get, "x_offset", 0.0)
     y_offset = _request_number(data.get, "y_offset", 0.0)
     if not base_path:
@@ -3988,11 +4003,9 @@ def apply_model():
         if stereo and not interpolator:
             interpolator = stored["rig"]["interpolator"]
         units = _apply_units(requested, full_cfg, source, board, stereo, stored)
-    except RequestFieldRefused:
-        raise  # the request's to fix, answered 400 by the app
-    except cs.CalibrationSettingsRefused:
-        # A ValueError, but answered CONFIG_REFUSED by the app's handler, naming
-        # the file: never this route's plain error envelope.
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        # The request's or the config's to fix: ValueErrors each, answered by the app
+        # (a refused file as CONFIG_REFUSED naming it), never this route's envelope.
         raise
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
@@ -4220,11 +4233,11 @@ def apply_model():
                 frame_done=exc.done,
                 frame_total=exc.total,
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("apply job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
         finally:
             with _apply_lock:
                 _apply_cancel_events.pop(job_id, None)
@@ -4607,14 +4620,13 @@ def joint_inputs():
     ``origin_mm`` (the world X, Y mm of the origin for a datum without clicks), each null
     when not saved.
 
-    The Set-Global-Coordinates wizard restores its state from this.
+    The Set-Global-Coordinates wizard restores its state from this. A source index the
+    request cannot name, a source the config does not list and a refused config are the
+    app's answer, never nothing saved.
     """
     get = request.args.get
     board = _request_board(get)[0]
-    try:
-        source = _source_path(_source_idx(get))
-    except ValueError:
-        return jsonify({"coords": None, "origin_mm": None}), 200
+    source = _source_path(_source_idx(get))
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     return (
         jsonify(
@@ -4635,6 +4647,9 @@ def joint_inputs_save():
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
     refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    A ``global_grid`` for a ChArUco board is refused by name
+    (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`), as the joint solve refuses it, and nothing is
+    written: its coords block is the one the ChArUco generate stores.
     Answers the stored ``origin_mm``. A request field it cannot read, a source the config
     does not list or a refused config is the app's answer (400, or the refusal), never
     ``{success: false}``.
@@ -4648,6 +4663,8 @@ def joint_inputs_save():
     fields = {name: read() for key, (name, read) in readers.items() if key in data}
     try:
         board = _request_board(get)[0]
+        if board == "charuco":
+            _refuse_unread(get, "global_grid", CHARUCO_GLOBAL_GRID_NOT_READ)
         source = _source_path(_source_idx(get))
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields
@@ -5037,11 +5054,11 @@ def joint_generate():
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("joint generate job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"success": True, "job_id": job_id})
@@ -5544,8 +5561,10 @@ def self_cal_run():
                 figures=_list_figures(figdir),
             )
         except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("self-cal job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"success": True, "job_id": job_id})
@@ -5566,8 +5585,8 @@ def self_cal_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         _, _, _, _, _, figdir = _stereo_locators(request.args.get)
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:  # the source, board or camera pair names no model
         return jsonify({"error": str(exc)}), 400
     figdir_r = Path(figdir).resolve()

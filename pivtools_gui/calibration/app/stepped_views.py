@@ -19,12 +19,14 @@ model load, figure serving, and apply — is the SAME board-agnostic
 ``/calibration/*`` route in ``views.py`` driven with ``board="stepped"``; only the
 sequence detect, the datum clicks and the stepped fit live here.
 
-A settings.yaml the sidecar schema refuses (``CalibrationSettingsRefused``, a
+A fault the config, a calibration source or its settings file is to fix
+(``views.APP_ANSWERED_CONFIG_ERRORS``: a refused config.yaml or settings.yaml, a source
+the config does not list, a settings value its reader needs left unset; each a
 ``ValueError``) is never answered with a route's own error: each route re-raises it
-past its ``except ValueError``, so the app's handler answers the refused-file body
-naming the file. The settings gate has checked the request's source before the
-route runs; a sequence's own source, or a file edited while the route runs, is read
-by the route itself.
+past its ``except ValueError`` (:func:`_config_faults`), so the app's handler answers
+it (a refused file with the CONFIG_REFUSED body naming it). The settings gate has
+checked the request's source before the route runs; a sequence's own source, or a file
+edited while the route runs, is read by the route itself.
 
 Routes (prefix ``/calibration/stepped`` under the app's ``/backend``):
 - POST /detect_sequence              -> detect N poses for 1 (mono) or 2 (stereo) cameras (job)
@@ -166,9 +168,10 @@ def _source_idx(data: Mapping[str, Any]) -> int:
 
 def _settings(data: Mapping[str, Any]) -> dict:
     """Settings sidecar for the request's source, read as on the flat routes
-    (``views._settings_for``): the defaults template when the source is not set or has
-    no settings file. A sidecar that exists but fails validation raises, and so does a
-    malformed ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
+    (``views._settings_for``): the defaults template when the source has no settings
+    file. A sidecar that exists but fails validation raises, and so do a source the
+    config does not list (``CalibrationSourceError``) and a malformed
+    ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
     the template, so anything that truly needs them still fails loudly downstream
     (``board_params`` raises on missing geometry).
     """
@@ -669,15 +672,9 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
         source_idx = _source_idx(data)
     except RequestFieldRefused as exc:
         return None, None, None, (jsonify({"error": str(exc)}), 400)
-    try:
-        source = get_config().get_calibration_source(source_idx)
-    except ValueError as exc:
-        return (
-            None,
-            None,
-            None,
-            (jsonify({"error": f"calibration source not configured ({exc})"}), 400),
-        )
+    # A source the config does not list, or a refused config, is the app's answer
+    # (see the module docstring), never a sidecar not found.
+    source = get_config().get_calibration_source(source_idx)
     model_dir = _sidecar_model_dir(source, cameras)
     try:
         side = try_load_inputs(model_dir)
@@ -732,8 +729,8 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     settings = _settings(data)
     try:
         params = board_params(settings, "stepped")
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return None, None, None, (jsonify({"error": str(exc)}), 400)
     stale = _stale_reason(
@@ -881,8 +878,8 @@ def detect_sequence():
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
         params = board_params(_settings(data), "stepped")
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(data)
@@ -1219,8 +1216,8 @@ def stepped_inputs_save():
         request_stamp = _request_text(data.get, "detection_stamp")
         _request_mapping(data.get, "clicks")
         typed_origin = _request_origin_mm(data) if typed_given else None
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
     # A source index the request cannot name, or one the config does not list, is the
@@ -1246,8 +1243,8 @@ def stepped_inputs_save():
             cameras,
             [int(f) for f in seq.get("frame_indices", [])],
         )
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
 
@@ -1381,17 +1378,17 @@ def restore_sequence():
     """
     try:
         cameras = _request_cameras(request.args)
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
         # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
         # detections the current settings did not make are a stale sequence, with its
-        # reason. Every other refusal (source not configured, a damaged sequence
-        # descriptor, a datum outside the saved window) is a real error, returned with
-        # its status and message.
+        # reason. Every other refusal (a damaged sequence descriptor, a datum outside
+        # the saved window) is a real error, returned with its status and message; a
+        # source the config does not list is the app's answer, raised before this.
         message = err[0].get_json()["error"]
         if message == _NO_SAVED_DETECTIONS:
             return jsonify({"exists": False})
@@ -1685,6 +1682,8 @@ def generate_model():
     data = request.get_json() or {}
     try:
         stereo = _request_stereo(data)
+    except _config_faults():
+        raise  # the config's to fix (its calibration.active): see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     if "model_type" in data:
@@ -1715,8 +1714,8 @@ def generate_model():
         make_figs = not _request_flag(data, "no_figures", False)
         _request_dt(data.get)
         typed_origin = _request_origin_mm(data) if "origin_mm" in data else None
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1762,10 +1761,9 @@ def generate_model():
             )
         use_cams = [mono_cam]
 
-    try:
-        source = get_config().get_calibration_source(int(entry["source_idx"]))
-    except ValueError as exc:
-        return jsonify({"error": f"calibration source not configured ({exc})"}), 400
+    # A sequence source the config no longer lists, or a refused config, is the app's
+    # answer (see the module docstring).
+    source = get_config().get_calibration_source(int(entry["source_idx"]))
     # The model, the stereo configuration and the fit knobs come from the sequence's own
     # source file, refused when the file is absent (the settings gate checks the
     # request's source, so a refused file here is re-raised to be answered as one).
@@ -1801,9 +1799,9 @@ def generate_model():
             )
     try:
         gen_dt = _generate_dt(data.get, source)
-    except cs.CalibrationSettingsRefused:
+    except _config_faults():
         # The sequence's own source, which the settings gate (it checks the
-        # request's source) has not read: answered as the refused file.
+        # request's source) has not read: see the module docstring.
         raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1861,9 +1859,9 @@ def generate_model():
     if make_figs and _images_missing(entry):
         try:
             _reread_images(entry)
-        except (cs.CalibrationSettingsMissing, cs.CalibrationSettingsError) as exc:
-            # The sequence's own source has no settings file to read its frames
-            # with (a refused one reaches the app's handler, see the docstring).
+        except cs.CalibrationSettingsMissing as exc:
+            # The sequence's own source has no settings file to read its frames with;
+            # one refused or missing a value reaches the app (see the module docstring).
             return jsonify({"error": str(exc)}), 400
 
     job_id = job_manager.create_job(

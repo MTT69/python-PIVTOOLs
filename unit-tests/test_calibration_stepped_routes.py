@@ -2218,11 +2218,11 @@ def _source_request(route: str, source_path_idx: object) -> dict:
         if not route.endswith("detect_sequence")
     ],
 )
-def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
+def test_a_stepped_source_path_idx_past_the_list_is_answered_in_the_configs_words(
     client, monkeypatch, tmp_path, verb, route
 ):
-    """A whole number the config has no source for is refused naming the source: the
-    click save leaves the config's sentence to the app (400), the others wrap it."""
+    """A whole number the config has no source for is the config's to fix: every route
+    leaves the config's sentence to the app (400), never wrapped as its own error."""
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
@@ -2232,13 +2232,8 @@ def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    if route.endswith("inputs/save"):
-        assert r.status_code == 400, answer
-        assert answer["error"] == "no calibration source 3", answer
-    else:
-        assert answer["error"] == (
-            "calibration source not configured (no calibration source 3)"
-        ), answer
+    assert r.status_code == 400, answer
+    assert answer == {"success": False, "error": "no calibration source 3"}, answer
 
 
 class _OneSourceConfig(_FakeConfig):
