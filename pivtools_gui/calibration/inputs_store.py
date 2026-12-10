@@ -465,9 +465,12 @@ def _detection_from(obj) -> Tuple[int, int, DetectionResult]:
 # ---------------------------------------------------------------------------
 
 
-def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
-    """``{camera: {view: record}}`` with integer keys and checked records; ``ValueError``
-    naming the camera, view and field of the first malformed record."""
+def _checked_clicks(
+    clicks: Any, board_type: str
+) -> Dict[int, Dict[int, Dict[str, Any]]]:
+    """``{camera: {view: record}}`` with integer keys and records checked as a
+    ``board_type`` board's (``click_records.check_stored_record``); ``ValueError`` naming
+    the camera, view and field of the first malformed record."""
     if not isinstance(clicks, dict):
         raise ValueError(f"clicks must be a mapping of camera to views, got {clicks!r}")
     out: Dict[int, Dict[int, Dict[str, Any]]] = {}
@@ -478,7 +481,7 @@ def _checked_clicks(clicks: Any) -> Dict[int, Dict[int, Dict[str, Any]]]:
             )
         for view, record in views.items():
             try:
-                checked = check_stored_record(record)
+                checked = check_stored_record(record, board_type)
             except ValueError as exc:
                 raise ValueError(f"clicks of camera {cam} view {view}: {exc}") from exc
             out.setdefault(int(cam), {})[int(view)] = checked
@@ -546,10 +549,12 @@ def load_inputs(model_dir) -> InputsRecord:
         _str_field(_require(mat, "board_params_json", path), "board_params_json"),
         "board_params_json",
     )
+    board_type = _str_field(_require(mat, "board_type", path), "board_type")
     clicks = _checked_clicks(
         _loads_field(
             _str_field(_require(mat, "clicks_json", path), "clicks_json"), "clicks_json"
-        )
+        ),
+        board_type,
     )
     origin_mm = check_origin_mm(
         _loads_field(
@@ -585,7 +590,7 @@ def load_inputs(model_dir) -> InputsRecord:
 
     return InputsRecord(
         path_type=_str_field(_require(mat, "path_type", path), "path_type"),
-        board_type=_str_field(_require(mat, "board_type", path), "board_type"),
+        board_type=board_type,
         coords=coords,
         clicks=clicks,
         origin_mm=origin_mm,
@@ -869,7 +874,7 @@ def _write_merged(
     """Merge the given fields over ``prev`` and write atomically. Caller holds ``_write_lock``."""
     fin_coords = coords if coords is not _UNSET else (prev.coords if prev else None)
     fin_clicks = (
-        _checked_clicks(clicks)
+        _checked_clicks(clicks, board_type)
         if clicks is not _UNSET
         else (prev.clicks if prev else {})
     )

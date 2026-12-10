@@ -774,7 +774,7 @@ def test_a_malformed_typed_origin_mm_is_refused(tmp_path, value):
 def _reader_fault(monkeypatch, error: Exception) -> None:
     """Make the sidecar reader fail with ``error``, as a bug in it would."""
 
-    def _broken(clicks):
+    def _broken(clicks, board_type):
         raise error
 
     monkeypatch.setattr(INP, "_checked_clicks", _broken)
