@@ -4884,6 +4884,13 @@ def _finite_or_none(x) -> Optional[float]:
     return v if np.isfinite(v) else None
 
 
+# What loading a camera's views for the joint proof figures raises for images it cannot
+# read: the disk's error (OSError), or the reader's (ValueError, a settings value the
+# reader needs left unset among them). The camera's image figures are skipped and named
+# with the reason; any other error is a fault of the code and is raised.
+FIGURE_IMAGES_UNREAD = (OSError, ValueError)
+
+
 @calibration_bp.route("/calibration/joint/generate", methods=["POST"])
 def joint_generate():
     """Run the joint solve (pinhole) or per-camera polynomial as a background job.
@@ -4891,6 +4898,11 @@ def joint_generate():
     A request field of the wrong type (a model type that is not a planar one, a board
     release that is not text, a ``dt`` that is not a number above 0, or any field
     ``_joint_setup`` reads) is refused by name (400) before any job starts.
+
+    The completed job carries ``figures_skipped``, ``{"<camera>": "<Type>: <message>"}``:
+    each camera whose views the proof figures could not read again
+    (:data:`FIGURE_IMAGES_UNREAD`), so its detection overlay and dewarp figures were not
+    written; empty when every camera's were.
     """
     data = request.get_json() or {}
     get = data.get
@@ -4996,6 +5008,8 @@ def joint_generate():
                 rec.joint_model_dir_for_source(source, board).parent / "figures"
             )
             _img_cache: dict = {}
+            # Camera -> why its image figures were skipped, reported in the job.
+            figures_skipped: Dict[str, str] = {}
 
             def image_loader(cam, view):
                 if _img_cache.get("cam") != cam:
@@ -5004,14 +5018,17 @@ def joint_generate():
                         _img_cache["imgs"] = _load_views(
                             cam, n_views, source_idx, image_format, image_type
                         )
-                    except Exception:
-                        # Visible, not silent: the calibration is unaffected, but the
-                        # image-based figures (detection overlays, dewarp) are skipped for this
-                        # camera — say so once rather than returning blank frames quietly.
+                    except FIGURE_IMAGES_UNREAD as exc:
+                        # The calibration is unaffected, but the camera's image figures
+                        # (detection overlays, dewarp) are skipped: named with the
+                        # reason in the job's figures_skipped, never blank frames.
+                        reason = f"{type(exc).__name__}: {exc}"
+                        figures_skipped[str(cam)] = reason
                         logger.warning(
-                            "joint figures: could not load images for cam%s — its "
+                            "joint figures: could not load images for cam%s (%s); its "
                             "detection/dewarp figures are skipped",
                             cam,
+                            reason,
                         )
                         _img_cache["imgs"] = []
                 imgs = _img_cache.get("imgs") or []
@@ -5057,6 +5074,7 @@ def joint_generate():
                 pose_diversity=_pose_diversity_payload(res.pose_diversity),
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
+                figures_skipped=figures_skipped,
             )
         except Exception as exc:
             # The job's top level: it fails, recording the fault's type and message as
