@@ -62,7 +62,6 @@ from pivtools_core.image_handling.calibration_loader import (
     validate_calibration_images,
 )
 from pivtools_core.image_handling.path_utils import infer_image_type
-from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
 from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import boards
@@ -144,6 +143,7 @@ from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
     gate_blueprint,
 )
+from pivtools_gui.errors import BAD_INPUT_ERRORS
 from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
@@ -376,6 +376,12 @@ APP_ANSWERED_SETTINGS_ERRORS = (
 # before it takes an OSError or ValueError as its own refusal (a frame not read, a
 # save not made), so the user is sent to the config, never to the image or the clicks.
 APP_ANSWERED_CONFIG_ERRORS = (*APP_ANSWERED_SETTINGS_ERRORS, ConfigRefused)
+# Every error the app answers itself: the bad input it answers 400 in its own words
+# (``pivtools_gui.errors.BAD_INPUT_ERRORS``: among them a .pivraw run the reader refuses,
+# pairing strides the image type cannot be read with, a dataset selection naming no
+# dataset, a request field) and the config faults above. A route that reads the PIV
+# source's frame pairs re-raises them before it takes a ValueError as its own refusal.
+APP_ANSWERED_ERRORS = (*BAD_INPUT_ERRORS, *APP_ANSWERED_CONFIG_ERRORS)
 # What a generate refuses with its own sentence (``{success: false, error}``, 200): the
 # board, the views, the clicks or the solve, and an inputs.mat made by another PIVTOOLs
 # (ValueError); a damaged inputs.mat (InputsCorrupt); an image, sidecar or model file the
@@ -4003,17 +4009,15 @@ def apply_model():
         if stereo and not interpolator:
             interpolator = stored["rig"]["interpolator"]
         units = _apply_units(requested, full_cfg, source, board, stereo, stored)
-    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
-        # The request's or the config's to fix: ValueErrors each, answered by the app
-        # (a refused file as CONFIG_REFUSED naming it), never this route's envelope.
+    except APP_ANSWERED_ERRORS:
+        # The request's, the config's or the PIV source's to fix (the planner reads
+        # the frame-pair count: a run the reader refuses, strides it cannot pair):
+        # ValueErrors each, answered by the app (a refused file as CONFIG_REFUSED
+        # naming it), never this route's envelope.
         raise
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     except _ApplyRequestError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
-    except PivrawError as exc:
-        # The planner reads the frame-pair count: a run the reader refuses is
-        # refused here, with the reader's own text.
         return jsonify({"success": False, "error": str(exc)}), 400
     except (FileNotFoundError, ValueError, IndexError) as exc:
         # The planner's messages already name the camera / model / dataset; only a
@@ -5491,11 +5495,14 @@ def self_cal_run():
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    # A run the reader refuses is refused here, before any job, with the reader's text.
+    # A PIV source the job cannot read is refused here, before any job. What the app
+    # answers itself keeps its answer (a run the reader refuses or strides it cannot
+    # pair, 400 with the reader's text; a refused config); the check's own refusal, a
+    # base path index with no PIV source, is this route's, as its refusals above.
     try:
         c2sc.check_self_cal_source(full_cfg, base_idx)
-    except PivrawError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
+    except APP_ANSWERED_ERRORS:
+        raise
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
