@@ -6,9 +6,11 @@ Provides centralized coordinate handling used across calibration and plotting mo
 
 import warnings
 from dataclasses import dataclass
-from typing import Tuple
+from pathlib import Path
+from typing import Dict, Mapping, Tuple
 
 import numpy as np
+import scipy.io
 
 
 def extract_coordinates(coords: np.ndarray, run: int) -> Tuple[np.ndarray, np.ndarray]:
@@ -294,3 +296,107 @@ def camera_grid_permutation(
         flip_rows=_direction(dy_cols, "y along its columns", steps),
         flip_cols=not _direction(dx_rows, "x down its rows", steps),
     )
+
+
+# A calibrated mono run records, beside its coordinates, the permutation each pass was
+# laid out with: anything still in the camera's pixel order (the correlation-quality
+# channels, which only the uncalibrated files carry) is placed on the saved grid by
+# applying it. The variable sits next to ``coordinates`` in coordinates.mat, a struct
+# array with one element per pass, each field a 0/1 flag; a pass with no vectors has
+# empty fields.
+GRID_PERMUTATION_VARIABLE = "grid_permutation"
+_PERMUTATION_FLAGS = ("transpose", "flip_rows", "flip_cols")
+GRID_PERMUTATION_MISSING = (
+    "{path} was made by an older PIVTOOLs: it has no record ({variable}) of how the "
+    "calibration laid out the vector grid. Re-apply the calibration."
+)
+GRID_PERMUTATION_PASS_MISSING = (
+    "{path} records no grid layout for pass {pass_idx}, which holds vectors. "
+    "Re-apply the calibration."
+)
+
+
+def grid_permutation_record(
+    perms: Mapping[int, GridPermutation], n_passes: int
+) -> np.ndarray:
+    """The ``grid_permutation`` variable to save beside ``coordinates``.
+
+    Args:
+        perms: The permutation of each pass that holds vectors, by 0-based pass index.
+        n_passes: The number of passes ``coordinates`` holds; the others are empty.
+
+    Raises:
+        ValueError: a pass index is outside ``0 .. n_passes - 1``.
+    """
+    outside = sorted(i for i in perms if not 0 <= i < n_passes)
+    if outside:
+        raise ValueError(
+            f"grid permutations given for passes {outside}, outside the "
+            f"{n_passes} passes of the run"
+        )
+    rec = np.empty((n_passes,), dtype=[(f, object) for f in _PERMUTATION_FLAGS])
+    for i in range(n_passes):
+        for f in _PERMUTATION_FLAGS:
+            rec[f][i] = (
+                np.uint8(getattr(perms[i], f))
+                if i in perms
+                else np.empty((0, 0), dtype=np.uint8)
+            )
+    return rec
+
+
+def _flag(value: np.ndarray, path: Path, pass_idx: int, name: str) -> bool:
+    """One recorded 0/1 flag, or ValueError naming it."""
+    v = np.asarray(value).ravel()
+    if v.size != 1 or v[0] not in (0, 1):
+        raise ValueError(
+            f"{path}: {GRID_PERMUTATION_VARIABLE} pass {pass_idx} {name} must be 0 or "
+            f"1, got {np.asarray(value).tolist()}. Re-apply the calibration."
+        )
+    return bool(v[0])
+
+
+def read_grid_permutation(coords_path: Path) -> Dict[int, GridPermutation]:
+    """The recorded permutation of each pass of a calibrated mono run.
+
+    Returns ``{pass_idx: GridPermutation}`` (0-based) for every pass the record fills;
+    a pass with empty fields (no vectors) is absent.
+
+    Raises:
+        ValueError: the file has no ``grid_permutation`` (made before the record
+            existed, :data:`GRID_PERMUTATION_MISSING`), or a recorded flag is not 0 or 1.
+    """
+    coords_path = Path(coords_path)
+    mat = scipy.io.loadmat(str(coords_path), variable_names=[GRID_PERMUTATION_VARIABLE])
+    if GRID_PERMUTATION_VARIABLE not in mat:
+        raise ValueError(
+            GRID_PERMUTATION_MISSING.format(
+                path=coords_path, variable=GRID_PERMUTATION_VARIABLE
+            )
+        )
+    rec = mat[GRID_PERMUTATION_VARIABLE].reshape(-1)
+    missing = [f for f in _PERMUTATION_FLAGS if f not in (rec.dtype.names or ())]
+    if missing:
+        raise ValueError(
+            f"{coords_path}: {GRID_PERMUTATION_VARIABLE} has no field(s) "
+            f"{', '.join(missing)}. Re-apply the calibration."
+        )
+    out: Dict[int, GridPermutation] = {}
+    for i in range(rec.shape[0]):
+        if all(np.asarray(rec[f][i]).size == 0 for f in _PERMUTATION_FLAGS):
+            continue
+        out[i] = GridPermutation(
+            **{f: _flag(rec[f][i], coords_path, i, f) for f in _PERMUTATION_FLAGS}
+        )
+    return out
+
+
+def require_pass_permutation(
+    perms: Mapping[int, GridPermutation], pass_idx: int, coords_path: Path
+) -> GridPermutation:
+    """The recorded permutation of ``pass_idx``, or ValueError naming the pass."""
+    if pass_idx not in perms:
+        raise ValueError(
+            GRID_PERMUTATION_PASS_MISSING.format(path=coords_path, pass_idx=pass_idx)
+        )
+    return perms[pass_idx]

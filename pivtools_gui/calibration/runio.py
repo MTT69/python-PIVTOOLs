@@ -37,9 +37,11 @@ from pivtools_core.config_schema.spec import (
     STEREO_CALIBRATION_METHOD,
 )
 from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
     GridPermutation,
     camera_grid_permutation,
     grid_layout,
+    grid_permutation_record,
 )
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
@@ -1111,7 +1113,10 @@ def calibrate_mono_run(
 
     Reads ``<uncal_dir>/coordinates.mat`` and ``<uncal_dir>/<vector_glob>``; writes
     calibrated world-mm coordinates and m/s velocities to ``<out_dir>``, every pass in
-    the saved layout (:func:`mono_layouts`). ``vector_glob``
+    the saved layout (:func:`mono_layouts`). ``coordinates.mat`` also records each
+    pass's permutation from the camera's pixel order to the saved layout
+    (``coordinate_utils.GRID_PERMUTATION_VARIABLE``), so a reader holding a field in
+    pixel order (the correlation-quality maps) lays it out the same way. ``vector_glob``
     matches the per-frame vector files (default ``B*.mat``; PIV's ``vector_fmt`` may
     differ, e.g. ``[0-9]*.mat``). ``progress_cb(done, total)`` runs after each frame.
     A set ``cancel_event`` stops the run between frames (see ``_run_frame_tasks``).
@@ -1144,7 +1149,10 @@ def calibrate_mono_run(
     }
     scipy.io.savemat(
         str(out_dir / "coordinates.mat"),
-        {"coordinates": _coords_struct(cal_coords, n_passes)},
+        {
+            "coordinates": _coords_struct(cal_coords, n_passes),
+            GRID_PERMUTATION_VARIABLE: grid_permutation_record(layouts, n_passes),
+        },
         oned_as="row",
         do_compression=True,
     )
