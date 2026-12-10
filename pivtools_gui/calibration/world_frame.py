@@ -79,13 +79,19 @@ SNAP_FRACTION = 0.5
 
 # A clicked frame keeps the board frame's +Z (out of the front face, as DaVis has it), so
 # a click set whose labels turn +Z into the front face is a mirror of what the user means.
-MIRRORED_CLICKS = (
-    "the clicks make a mirrored frame: +X x +Y points into the board's front face, and "
-    "the world +Z leaves the front face as in DaVis; click +Y on the other side of the "
-    "origin"
-)
-# How +Y turns from +X on the screen of a camera that sees each face of the board.
+# How +Y turns from +X on the screen of a camera that sees each face of the board: the
+# world +Z leaves the front face, as in DaVis, so it points toward a camera on the front
+# and away from one on the back.
 _TURN_SEEN_FROM = {FRONT_SIDE: "counter-clockwise", BACK_SIDE: "clockwise"}
+
+
+def _turn_on_this_view(side: str) -> str:
+    """What the clicks must do on a view of ``side``, and why."""
+    return (
+        f"on this view +Y runs {_TURN_SEEN_FROM[side]} from +X because the camera sees "
+        f"the board's {side} face, and the world +Z leaves the front face as in DaVis"
+    )
+
 
 # Image-down unit vectors of the two image axes the default frame is anchored to.
 _IMAGE_RIGHT = np.array([1.0, 0.0])
@@ -166,7 +172,7 @@ def board_points(detection: DetectionResult, board_params: BoardParams) -> np.nd
     raise TypeError(f"no board frame for {type(board_params).__name__}")
 
 
-def _side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
+def side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     """The board face the camera sees: ``front`` or ``back``.
 
     A ChArUco board and a one-sided drawing are seen from the front. On a two-sided
@@ -556,7 +562,7 @@ def _clicked_frame(
                     f"the {_ROLE_NAMES[role]} click is on the other level of the board; "
                     "click a dot on the origin's level",
                 )
-    side = _side_seen(detection, board_params)
+    side = side_seen(detection, board_params)
     pitch = board_pitch(board_params)
     p = {role: _label_point(board_params, side, e) for role, e in entries.items()}
     ex = _axis((p["x_axis"] - p["origin"])[:2], "+X", pitch)
@@ -582,16 +588,19 @@ def _clicked_frame(
         )
     rotation = _rotation(ex, ey)
     if rotation[2, 2] < 0.0:
-        raise FrameError(REFUSED, MIRRORED_CLICKS)
+        raise FrameError(
+            REFUSED,
+            f"the clicks make a mirrored frame: {_turn_on_this_view(side)}; click +Y on "
+            "the other side of the origin",
+        )
     # Image-down pixels: +X x +Y points toward the camera when +Y turns counter-clockwise
     # from +X on the screen, i.e. their image-down cross product is negative. The
     # clicked +Z leaves the front face, so it points toward a camera on the front only.
     if (cross < 0.0) != (side == FRONT_SIDE):
         raise FrameError(
             REFUSED,
-            f"the clicks' turn on the image disagrees with the board face the camera "
-            f"sees (the {side} face): seen from the {side}, +Y turns "
-            f"{_TURN_SEEN_FROM[side]} from +X; check the clicked dots",
+            f"the clicks' turn on the image disagrees with their labels: "
+            f"{_turn_on_this_view(side)}; check the clicked dots",
         )
     return _frame(
         FRAME_CLICKS,

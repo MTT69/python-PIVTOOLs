@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -55,7 +55,7 @@ from .camera_model import (
     fit_intrinsics,
     opencv_refusal,
 )
-from .click_records import check_stereo_labelling
+from .click_records import StereoView, tie_stereo_labels
 from .detection.base import BoardDetector, DetectionResult
 from .pipeline import Calibrator, fit_views, not_detected, view_diagnostics_summary
 from .record import StereoRecord, WorldFrame
@@ -80,6 +80,22 @@ def compose_stereo(
     R_stereo = R2 @ R1.T
     T_stereo = t2 - R_stereo @ t1
     return R_stereo, T_stereo.reshape(3, 1)
+
+
+def _view_clicks(
+    records: Optional[Sequence[Optional[Mapping[str, Any]]]], n_views: int, camera: int
+) -> List[Optional[Mapping[str, Any]]]:
+    """A camera's click record of each view as a list (None for none), checked against its
+    view count."""
+    if records is None:
+        return [None] * n_views
+    out = list(records)
+    if len(out) != n_views:
+        raise ValueError(
+            f"camera {camera} has {n_views} views and {len(out)} click records; one "
+            "record (or None) per view"
+        )
+    return out
 
 
 def _views_share_object_points(objs: Sequence[np.ndarray]) -> bool:
@@ -234,16 +250,24 @@ class StereoCalibrator:
         origin_mm: Optional[Tuple[float, float]] = None,
         det1: Optional[Sequence[DetectionResult]] = None,
         det2: Optional[Sequence[DetectionResult]] = None,
+        view_clicks1: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        view_clicks2: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
     ) -> StereoRecord:
         """Calibrate a flat same-side stereo pair into one shared world frame.
 
         Camera 1's datum view defines the world frame (``world_frame.resolve_frame``
-        with ``clicks`` / ``origin_mm``). Both cameras' features carry board labels, so
-        camera 2's are placed in that frame directly. The cross-camera pose comes from
-        ``cv2.stereoCalibrate(CALIB_FIX_INTRINSIC)`` over ALL shared views (the
-        gold-standard joint estimate), and camera 2's world pose is composed onto camera
-        1's anchor. Raises if the pair shares no board features (not same-side;
-        transmission/opposite-face rigs belong to the stepped-board path).
+        with ``clicks`` / ``origin_mm``). Every view both cameras detect is matched dot
+        for dot by its labels, so the two cameras' labels are tied there first
+        (``click_records.tie_stereo_labels``, from ``view_clicks1`` / ``view_clicks2``,
+        each camera's saved click record of each view, None where it has none): a view
+        labelled by its clicks alone is relabelled into the other camera's board labels,
+        or the pair is refused before any solve. Without ``view_clicks1``, camera 1's
+        only record is ``clicks`` on its datum view; with it, ``clicks`` must be its datum
+        record (a relabelled datum's frame is read from the relabelled record). The
+        cross-camera pose comes from ``cv2.stereoCalibrate(CALIB_FIX_INTRINSIC)`` over
+        ALL shared views (the gold-standard joint estimate), and camera 2's world pose is
+        composed onto camera 1's anchor. Raises if the pair shares no board features (not
+        same-side; transmission/opposite-face rigs belong to the stepped-board path).
         """
         mono = self._mono()
 
@@ -257,17 +281,34 @@ class StereoCalibrator:
                 f"stereo pairs views by index, but camera {cam1} has {len(det1)} views "
                 f"and camera {cam2} has {len(det2)} -- the two view lists must match"
             )
-        # Every view both cameras detect is matched dot for dot by its labels, so both
-        # must carry the board's own labels there; refused before any solve.
-        check_stereo_labelling(
+        # Every view both cameras detect is matched dot for dot by its labels, so the
+        # two cameras' labels are tied there before any solve.
+        clicks1 = _view_clicks(view_clicks1, len(det1), cam1)
+        clicks2 = _view_clicks(view_clicks2, len(det2), cam2)
+        if view_clicks1 is None:
+            clicks1[datum_index] = clicks
+        elif clicks != clicks1[datum_index]:
+            raise ValueError(
+                f"the world-frame clicks are not camera {cam1}'s click record of the "
+                f"datum view (view {datum_index + 1})"
+            )
+        paired = [
+            n
+            for n, (d1, d2) in enumerate(zip(det1, det2, strict=True))
+            if d1.success and d2.success
+        ]
+        tied = tie_stereo_labels(
             [
-                (f"view {n + 1}", d1, d2)
-                for n, (d1, d2) in enumerate(zip(det1, det2, strict=True))
-                if d1.success and d2.success
+                StereoView(f"view {n + 1}", det1[n], clicks1[n], det2[n], clicks2[n])
+                for n in paired
             ],
             cam1,
             cam2,
+            self.detector.params,
         )
+        for n, view in zip(paired, tied, strict=True):
+            det1[n], det2[n], clicks1[n] = view.view1, view.view2, view.clicks1
+        clicks = clicks1[datum_index]
         for cam, dets in ((cam1, det1), (cam2, det2)):
             if not dets[datum_index].success:
                 raise ValueError(

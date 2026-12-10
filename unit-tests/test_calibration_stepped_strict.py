@@ -395,7 +395,9 @@ def test_restore_sequence_unconfigured_source_is_an_error(client, monkeypatch):
         "/calibration/stepped/restore_sequence",
         query_string={"camera_pair": "1,2", "source_path_idx": 3, "method": "stereo"},
     )
-    assert r.status_code == 400 and "not configured" in r.get_json()["error"]
+    # The config's to fix: the app answers it in the config's words.
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json() == {"success": False, "error": "no calibration source 3"}
 
 
 # ---------------------------------------------------------------------------

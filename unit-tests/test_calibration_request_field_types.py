@@ -525,8 +525,11 @@ def test_a_figure_request_naming_no_model_is_refused_by_name(
     never answered as a model with no figures or as a source not configured."""
     change, expected = _FIGURE_FAULTS[fault]
     if change is None:
+        # A settings file with no board is the settings' to fix: the app answers it
+        # (CalibrationSettingsError), never the route's figure envelope.
         cs.save_settings(tmp_path, {"board": None})
         change = {}
+        rest = {"success": False}
     r = backend.get("/backend" + path, query_string={**query, **change})
     answer = r.get_json()
     assert r.status_code == 400, answer

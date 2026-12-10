@@ -117,8 +117,8 @@ def test_a_refused_settings_file_reaches_the_refusal_handler(client, monkeypatch
 
 
 def test_a_source_the_config_does_not_name_is_reported_as_that(client, monkeypatch):
-    """A source index the config lists no source at is not a missing model: it is named
-    for what it is."""
+    """A source index the config lists no source at is not a missing model: the app
+    answers it in the config's words (400)."""
     error = CalibrationSourceError(
         CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=4, count=1)
     )
@@ -127,8 +127,9 @@ def test_a_source_the_config_does_not_name_is_reported_as_that(client, monkeypat
         raise error
 
     monkeypatch.setattr(V, "_source_path", unresolved)
-    body = client.post(ROUTE, json=REQUEST).get_json()
-    assert body == {"error": f"calibration source not configured ({error})"}
+    r = client.post(ROUTE, json=REQUEST)
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json() == {"success": False, "error": str(error)}
 
 
 @pytest.mark.parametrize("value", [True, [0], 0.5, "abc", -1, None, ""])

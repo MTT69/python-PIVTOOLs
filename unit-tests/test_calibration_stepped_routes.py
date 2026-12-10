@@ -20,9 +20,12 @@ What is asserted:
   that needs clicks from its stored record, and a datum that needs clicks without one is
   refused by name; a request carrying clicks in the old shape is refused by name;
 - a pose that is not ok is left out of the fit;
-- a stereo pair whose cameras label the datum view differently (one by clicks), or both
-  by clicks, is refused before any solve; a clicked pose other than the datum fits its own
-  camera only and the pair is solved;
+- a stereo pair whose datum one camera labels by clicks is solved to the truth rig when
+  the user clicked the same origin, +X and +Y dots in both cameras (both clicked, or one
+  clicked beside one labelled by fiducials), and refused before any solve, naming the
+  camera, when the other camera has no clicks there; clicks on either camera's
+  fiducial-labelled datum are kept as the dots the pair is tied by, and on another pose
+  refused; a clicked pose other than the datum fits its own camera only;
 - the sidecar keeps detections and clicks across a reload, stamped so stale clicks are
   never written over a re-detected set.
 """
@@ -56,6 +59,10 @@ from pivtools_gui.errors import REFUSED_FILE_STATUS
 
 # A fit on the renders (1 % noise, 1 px blur) reprojects well inside this.
 FIT_RMS_PX = 0.5
+# The stepped rig tolerances of the fiducial-labelled stepped stereo test
+# (test_calibration_stepped_stereo): a pair tied one pitch (15 mm) off misses them by far.
+ROTATION_TOL_DEG = 0.05
+BASELINE_REL_TOL = 0.005
 CAM1_TILTS, CAM1_SEED = S.FRONT_TILTS, 10
 CAM2_TILTS, CAM2_SEED = S.FRONT2_TILTS, 20
 FRAMES = list(range(1, len(CAM1_TILTS) + 1))
@@ -696,6 +703,7 @@ def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
     refused = _inputs_save(client, stamp, {1: {1: mirrored}}).get_json()
     view = refused["views"]["1"]["1"]
     assert view["status"] == REFUSED and "mirrored" in view["reason"], refused
+    assert "+Y runs clockwise from +X" in view["reason"], refused
 
     clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=-1), up=-1)
     saved = _inputs_save(client, stamp, {1: {1: clicks}}).get_json()
@@ -734,8 +742,13 @@ def test_clicks_on_a_fiducial_labelled_pose_that_is_not_the_datum_are_refused(
     assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
 
 
-def test_camera_2s_clicks_on_its_fiducial_labelled_datum_are_refused(client, scene):
-    """Only camera 1's datum sets a pair's world frame."""
+def test_camera_2s_clicks_on_its_fiducial_labelled_datum_keep_the_drawing_labels(
+    client, scene, tmp_path
+):
+    """A stereo pair is tied at the datum: camera 2's clicks there are the dots camera 1's
+    clicks are tied to (camera 1's datum alone sets the world frame)."""
+    from pivtools_gui.calibration.inputs_store import load_inputs
+
     _sid, detected = _detect(client, [1, 2])
     body = _inputs_save(
         client,
@@ -744,6 +757,28 @@ def test_camera_2s_clicks_on_its_fiducial_labelled_datum_are_refused(client, sce
         camera_pair="1,2",
     ).get_json()
     view = body["views"]["2"]["1"]
+    assert view["status"] == OK, view
+    assert [view["record"][r]["index"] for r in CR.CLICK_ROLES] == [
+        [0, 1],
+        [1, 1],
+        [0, 0],
+    ]
+    mdir = sv._sidecar_model_dir(tmp_path, [1, 2])
+    assert load_inputs(mdir).clicks == {2: {1: view["record"]}}
+
+
+def test_stereo_clicks_on_a_fiducial_labelled_pose_that_is_not_the_datum_are_refused(
+    client, scene
+):
+    """A stepped pair is tied at the datum alone."""
+    _sid, detected = _detect(client, [1, 2])
+    body = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {2: {2: _clicks(scene, 2, pose=1, at=_clickable(scene["views"][2][1], -1))}},
+        camera_pair="1,2",
+    ).get_json()
+    view = body["views"]["2"]["2"]
     assert view["status"] == REFUSED
     assert view["reason"] == sv.CR.LABELLED_VIEW_NOT_FRAME
 
@@ -894,30 +929,20 @@ def _spy_stepped_mono(monkeypatch) -> list:
 
 
 @pytest.mark.parametrize(
-    "clicked, problem",
-    [
-        (
-            [1],
-            CR.MIXED_LABELLING.format(where="the datum view", fiducial=2, clicked=1),
-        ),
-        (
-            [1, 2],
-            CR.CLICKED_PAIR_UNPROVEN.format(where="the datum view", first=1, second=2),
-        ),
-    ],
-    ids=["camera-1-clicked", "both-clicked"],
+    "clicked, other", [(1, 2), (2, 1)], ids=["camera-1-clicked", "camera-2-clicked"]
 )
-def test_a_stereo_datum_the_cameras_label_differently_is_refused_before_any_solve(
-    client, scene, monkeypatch, clicked, problem
+def test_a_stereo_datum_clicked_in_one_camera_only_is_refused_before_any_solve(
+    client, scene, monkeypatch, clicked, other
 ):
     """Camera 2's datum pose is solved in camera 1's frame from its labels: a datum view
-    labelled by clicks counts from its clicked origin, so the pair is refused."""
-    client.unlabelled.update((camera, 0) for camera in clicked)
+    labelled by clicks counts from its clicked origin until the same dots are clicked in
+    the other camera, so the pair is refused, naming the camera to click."""
+    client.unlabelled.add((clicked, 0))
     sid, detected = _detect(client, [1, 2])
     saved = _inputs_save(
         client,
         detected["detection_stamp"],
-        {camera: {1: _clicks(scene, camera)} for camera in clicked},
+        {clicked: {1: _clicks(scene, clicked)}},
         camera_pair="1,2",
     )
     assert saved.get_json()["saved"], saved.get_json()
@@ -927,9 +952,49 @@ def test_a_stereo_datum_the_cameras_label_differently_is_refused_before_any_solv
 
     assert done["status"] == "failed", done
     assert done["error"] == "ValueError: " + CR.STEREO_LABELLING_REFUSED.format(
-        problems=problem
+        problems=CR.CLICKS_MISSING.format(
+            where="the datum view", clicked=clicked, other=other
+        )
     )
     assert seen == []
+
+
+@pytest.mark.parametrize(
+    "clicked",
+    [(1,), (2,), (1, 2)],
+    ids=["camera-1-clicked", "camera-2-clicked", "both-clicked"],
+)
+def test_a_stereo_datum_tied_by_clicks_on_the_same_dots_recovers_the_rig(
+    client, scene, clicked
+):
+    """The user clicks the same origin, +X and +Y dots at the datum in both cameras; the
+    generate ties the clicked camera's labels to the other's and solves the truth rig."""
+    from pivtools_gui.calibration import record as REC
+
+    client.unlabelled.update((camera, 0) for camera in clicked)
+    sid, detected = _detect(client, [1, 2])
+    saved = _inputs_save(
+        client,
+        detected["detection_stamp"],
+        {camera: {1: _clicks(scene, camera)} for camera in (1, 2)},
+        camera_pair="1,2",
+    )
+    assert saved.get_json()["saved"], saved.get_json()
+
+    done = _generated(client, sid, True, no_figures=True)
+
+    assert done["status"] == "completed", done
+    assert done["datum_anchor"] == {
+        str(c): "clicks" if c in clicked else "fiducials" for c in (1, 2)
+    }
+    record = REC.load_stereo(done["model_path"])
+    t1, t2 = scene["views"][1][0].truth, scene["views"][2][0].truth
+    R_gt = t2.R @ t1.R.T
+    T_gt = t2.t - R_gt @ t1.t
+    angle = S.rotation_angle_deg(record.R_stereo, R_gt)
+    assert angle < ROTATION_TOL_DEG, f"R_stereo off by {angle:.4f} deg"
+    t_err = float(np.linalg.norm(np.ravel(record.T_stereo) - T_gt))
+    assert t_err < BASELINE_REL_TOL * np.linalg.norm(T_gt), f"T off by {t_err:.3f} mm"
 
 
 def test_a_stereo_pose_other_than_the_datum_labelled_by_clicks_fits_its_camera_only(
@@ -2153,11 +2218,11 @@ def _source_request(route: str, source_path_idx: object) -> dict:
         if not route.endswith("detect_sequence")
     ],
 )
-def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
+def test_a_stepped_source_path_idx_past_the_list_is_answered_in_the_configs_words(
     client, monkeypatch, tmp_path, verb, route
 ):
-    """A whole number the config has no source for is refused naming the source: the
-    click save leaves the config's sentence to the app (400), the others wrap it."""
+    """A whole number the config has no source for is the config's to fix: every route
+    leaves the config's sentence to the app (400), never wrapped as its own error."""
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
@@ -2167,13 +2232,8 @@ def test_a_stepped_source_path_idx_past_the_list_is_a_source_not_configured(
     else:
         r = client.get(route, query_string=body)
     answer = r.get_json()
-    if route.endswith("inputs/save"):
-        assert r.status_code == 400, answer
-        assert answer["error"] == "no calibration source 3", answer
-    else:
-        assert answer["error"] == (
-            "calibration source not configured (no calibration source 3)"
-        ), answer
+    assert r.status_code == 400, answer
+    assert answer == {"success": False, "error": "no calibration source 3"}, answer
 
 
 class _OneSourceConfig(_FakeConfig):
