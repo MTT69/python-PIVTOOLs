@@ -211,3 +211,34 @@ def test_a_refused_config_on_disk_answers_config_refused_and_imports_nothing(gui
     assert [issue["path"] for issue in body["issues"]] == ["images.treshold"]
     assert config_path.read_bytes() == before
     assert reloads == []
+
+
+def test_an_imported_config_the_schema_refuses_answers_a_refused_change(
+    gui, monkeypatch
+):
+    """The config an import would write failing the schema is a refused change: the
+    CONFIG_REFUSED body listing its issues, 400 (the GUI's own config.yaml, which reads,
+    is unchanged), never a plain 400 without the issues nor the 503 of a refused file."""
+    from pivtools_cli import run_import as RI
+
+    client, config_path, project, reloads = gui
+    run = copy_case(project, "df_2cam_clean")
+    template = RI.template_document
+
+    def refused_template():
+        doc = template()
+        doc["images"]["treshold"] = 0.2
+        return doc
+
+    monkeypatch.setattr(RI, "template_document", refused_template)
+    before = config_path.read_bytes()
+
+    r = _post(client, run_dir=str(run), force=True)
+
+    body = r.get_json()
+    assert r.status_code == 400, body
+    assert body["success"] is False
+    assert body["status"] == "CONFIG_REFUSED"
+    assert [issue["path"] for issue in body["issues"]] == ["images.treshold"]
+    assert config_path.read_bytes() == before
+    assert reloads == []
