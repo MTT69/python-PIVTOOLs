@@ -4230,11 +4230,11 @@ def apply_model():
                 frame_done=exc.done,
                 frame_total=exc.total,
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("apply job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
         finally:
             with _apply_lock:
                 _apply_cancel_events.pop(job_id, None)
@@ -5052,11 +5052,11 @@ def joint_generate():
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("joint generate job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"success": True, "job_id": job_id})
@@ -5564,8 +5564,10 @@ def self_cal_run():
                 figures=_list_figures(figdir),
             )
         except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("self-cal job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"success": True, "job_id": job_id, "warnings": frame_warnings})
