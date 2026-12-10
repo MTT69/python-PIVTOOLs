@@ -27,7 +27,7 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
     board_frame_points,
 )
-from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 
 BOARD = load_preset("lavision-qr7-560-21.2")
 PARAMS = DotBoardParams(BOARD)
@@ -150,6 +150,18 @@ def needs_clicks() -> DetectionResult:
         board_local_points=np.empty((0, 3)),
         status=NEEDS_CLICKS,
         reason="fiducials not found or not matching the drawing",
+    )
+
+
+def refused() -> DetectionResult:
+    """An image the detector refused: no board found, and clicks cannot label it."""
+    return DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        status=REFUSED,
+        reason="no dot lattice found",
     )
 
 

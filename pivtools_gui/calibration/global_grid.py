@@ -44,13 +44,15 @@ global indices follow from the datum view's frame applied to its corners.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
 import cv2
 import numpy as np
 
+from . import click_records as CR
 from .detection.base import DetectionResult
 from .detection.charuco import CharucoParams
+from .detection.dots import NEEDS_CLICKS, OK
 from .record import WorldFrame
 from .world_frame import (
     BoardParams,
@@ -59,6 +61,7 @@ from .world_frame import (
     FrameInputError,
     GridIndexError,
     frame_grid_index,
+    has_fiducials,
     label_clicks,
     resolve_frame,
 )
@@ -1036,3 +1039,217 @@ def first_view_orientation_candidates(
         )
     out.sort(key=lambda c: c["rms"])
     return out if len(out) > 1 else []
+
+
+# ---------------------------------------------------------------------------
+# Fiducial placement and the same-three-dots walk
+# ---------------------------------------------------------------------------
+
+# An image of a multi-camera calibration: (camera, frame), the frame 1-based as shown.
+ImageKey = Tuple[int, int]
+
+# What a walk step does: set the world frame on camera 1's datum image, tie an image to
+# another camera's at the same board position, or tie it to the same camera's image at
+# another board position (the board moved between them).
+WALK_DATUM = "datum"
+WALK_SAME_POSITION = "same_position"
+WALK_MOVED_BOARD = "moved_board"
+
+
+@dataclass(frozen=True)
+class WalkStep:
+    """One step of :func:`joint_walk`.
+
+    ``image`` is the image the step ties, ``kind`` one of :data:`WALK_DATUM`,
+    :data:`WALK_SAME_POSITION` and :data:`WALK_MOVED_BOARD`. ``partner`` is the image it is
+    tied to: its saved pairing's partner when it has one that is labelled or tied by then,
+    else the walk's proposal; None when it needs none (a datum the board or its clicks
+    label) or none can be proposed. ``candidates`` is every eligible partner: labelled or
+    tied images at the same board position (any camera), then the same camera's labelled or
+    tied images at other positions, nearest frame first.
+    """
+
+    step: int
+    image: ImageKey
+    kind: str
+    partner: Optional[ImageKey]
+    candidates: List[ImageKey]
+
+
+def _image_detection(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]], key: ImageKey
+) -> Optional[DetectionResult]:
+    """The detection of image ``key``, None when its camera has no such frame."""
+    views = detections_by_cam.get(key[0], ())
+    return views[key[1] - 1] if 1 <= key[1] <= len(views) else None
+
+
+def _labels_are_the_boards(board_params: BoardParams) -> bool:
+    """True when the global labels are the board's own: a ChArUco board's corner ids, or a
+    drawing with fiducials. False for a custom dot board, whose labels are the datum's,
+    counted from its clicked origin."""
+    if isinstance(board_params, CharucoParams):
+        return True
+    return has_fiducials(board_params.board)
+
+
+def _labelled_by_board(
+    det: Optional[DetectionResult], board_params: BoardParams
+) -> bool:
+    """True when the board labels the image by itself: a detected ChArUco view (its
+    corner ids), or a dot-board view its fiducials labelled. A view labelled by clicks, or
+    tied by them to another, is not."""
+    if det is None or det.status != OK:
+        return False
+    if isinstance(board_params, CharucoParams):
+        return True
+    return not CR.labelled_by_clicks(det) and det.anchored_by != CR.ANCHORED_BY_TIE
+
+
+def pairing_images(pairing: Mapping[str, Any]) -> Tuple[ImageKey, ImageKey]:
+    """The two images of a stored pairing ``{a: {camera, frame, clicks}, b: {...}}``."""
+    return tuple(
+        (int(pairing[side]["camera"]), int(pairing[side]["frame"]))
+        for side in ("a", "b")
+    )
+
+
+def joint_walk(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    datum_frame: int,
+    pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
+) -> List[WalkStep]:
+    """The order in which a multi-camera calibration's images are tied, with each step's
+    partner and its eligible partners.
+
+    Every image the board labels (its fiducials, or a ChArUco board's corner ids) is
+    placed with no clicks. Every other image is tied by clicking the same three dots in it
+    and in a partner that is labelled or already tied:
+
+    1. **The datum**: camera 1's (the rig's lowest camera's) image at ``datum_frame``
+       (1-based). The board or the datum's clicks label it; on a drawing with fiducials a
+       datum the fiducials miss is tied like any other image (to a labelled camera at its
+       position, else by a moved-board link from camera 1 at the nearest labelled position).
+    2. **The datum's board position**: each other camera there pairs with its anchor (the
+       datum, or the labelled camera the datum pairs with).
+    3. **Each remaining position**, nearest frame to the datum first (the lower frame
+       first at equal distance). Its anchor is the lowest camera the board labels there;
+       otherwise one moved-board link: a saved one, else the camera whose same-camera
+       labelled or tied image is nearest (then the lower camera, then the lower frame).
+       Every other camera there pairs with the anchor.
+
+    The walk assumes each earlier step done: a step's partner and candidates count every
+    image an earlier step ties. Skipped images (``[camera, frame]``) have no step, and a
+    skipped anchor skips the rest of its position. Images that were not detected (neither
+    ok nor needing clicks) have no step. A pure function of its arguments.
+    """
+    cams = sorted(int(c) for c in detections_by_cam)
+    datum = (cams[0], int(datum_frame))
+    n_frames = max(len(v) for v in detections_by_cam.values())
+    frames = range(1, n_frames + 1)
+    skip = {(int(c), int(f)) for c, f in skipped}
+    keys = [pairing_images(p) for p in pairings]
+
+    def eligible(k: ImageKey) -> bool:
+        det = _image_detection(detections_by_cam, k)
+        return det is not None and det.status in (OK, NEEDS_CLICKS)
+
+    placed = {
+        (c, f)
+        for c in cams
+        for f in frames
+        if (c, f) not in skip
+        and _labelled_by_board(
+            _image_detection(detections_by_cam, (c, f)), board_params
+        )
+    }
+    if not _labels_are_the_boards(board_params):
+        placed.add(datum)
+
+    def candidates(k: ImageKey) -> List[ImageKey]:
+        c, f = k
+        same_position = [(c2, f) for c2 in cams if c2 != c and (c2, f) in placed]
+        moved = [(c, g) for g in frames if g != f and (c, g) in placed]
+        return same_position + sorted(moved, key=lambda m: (abs(m[1] - f), m[1]))
+
+    def saved_partner(k: ImageKey) -> Optional[ImageKey]:
+        for a, b in keys:
+            if k == a and b in placed:
+                return b
+            if k == b and a in placed:
+                return a
+        return None
+
+    steps: List[WalkStep] = []
+
+    def add(k: ImageKey, role: str, proposal: Optional[ImageKey], datum_step=False):
+        settled = datum_step and k in placed  # a datum the board or its clicks label
+        partner = None if settled else (saved_partner(k) or proposal)
+        if datum_step:
+            kind = WALK_DATUM
+        elif partner is None:
+            kind = role
+        else:
+            kind = WALK_MOVED_BOARD if partner[1] != k[1] else WALK_SAME_POSITION
+        cands = [] if settled else candidates(k)
+        steps.append(WalkStep(len(steps) + 1, k, kind, partner, cands))
+        placed.add(k)
+
+    def nearest_same_camera(k: ImageKey) -> Optional[ImageKey]:
+        same = [(k[0], g) for g in frames if g != k[1] and (k[0], g) in placed]
+        return min(same, key=lambda m: (abs(m[1] - k[1]), m[1])) if same else None
+
+    def moved_board_anchor(
+        f: int, members: List[ImageKey]
+    ) -> Tuple[Optional[ImageKey], Optional[ImageKey]]:
+        for a, b in keys:
+            for x, y in ((a, b), (b, a)):
+                if x in members and y[0] == x[0] and y[1] != f and y in placed:
+                    return x, y
+        best = None
+        for m in members:
+            near = nearest_same_camera(m)
+            if near is not None:
+                score = (abs(near[1] - f), m[0], near[1])
+                if best is None or score < best[0]:
+                    best = (score, m, near)
+        if best is not None:
+            return best[1], best[2]
+        return (members[0], None) if members else (None, None)
+
+    def members(f: int) -> List[ImageKey]:
+        return [(c, f) for c in cams if eligible((c, f))]
+
+    def pair_with_anchor(f: int, anchor: ImageKey) -> None:
+        for m in members(f):
+            if m != anchor and m not in placed and m not in skip:
+                add(m, WALK_SAME_POSITION, anchor)
+
+    # 1-2. The datum, then the rest of its board position.
+    if datum in placed:
+        anchor = datum
+        add(datum, WALK_DATUM, None, datum_step=True)
+    else:
+        labelled_here = [m for m in members(datum[1]) if m in placed]
+        anchor = labelled_here[0] if labelled_here else datum
+        proposal = anchor if labelled_here else nearest_same_camera(datum)
+        add(datum, WALK_DATUM, proposal, datum_step=True)
+    pair_with_anchor(datum[1], anchor)
+
+    # 3. Every other board position, nearest the datum first.
+    for f in sorted(
+        (g for g in frames if g != datum[1]), key=lambda g: (abs(g - datum[1]), g)
+    ):
+        here = members(f)
+        labelled_here = [m for m in here if m in placed]
+        if labelled_here:
+            anchor = labelled_here[0]
+        else:
+            anchor, link = moved_board_anchor(f, here)
+            if anchor is None or anchor in skip:
+                continue
+            add(anchor, WALK_MOVED_BOARD, link)
+        pair_with_anchor(f, anchor)
+    return steps

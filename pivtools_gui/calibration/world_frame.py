@@ -190,7 +190,7 @@ def side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     return BACK_SIDE if bool(np.any(z < -step - AXIS_TOL_PITCH * pitch)) else FRONT_SIDE
 
 
-def _has_fiducials(board: Mapping[str, Any]) -> bool:
+def has_fiducials(board: Mapping[str, Any]) -> bool:
     """Whether the drawing has fiducials (a LaVision preset) on any level of any side."""
     return any(
         lv.get("fiducials") for side in board["sides"].values() for lv in side["levels"]
@@ -294,7 +294,7 @@ def resolve_frame(
         )
     om = _origin_mm(origin_mm)
     if isinstance(board_params, DotBoardParams):
-        if _has_fiducials(board_params.board):
+        if has_fiducials(board_params.board):
             return _drawing_frame(detection, board_params, om)
         raise FrameError(
             NEEDS_CLICKS,
