@@ -6,6 +6,11 @@ Contains endpoints for:
 - Data inspection (check_vars, check_limits, check_runs, check_available_data)
 - Interactive queries (get_vector_at_position, get_stats_value_at_position)
 - Uncalibrated data (get_uncalibrated_image)
+
+Each route answers its own refusals by name: a request it cannot use (400) and a
+result file that is not there or not yet readable (404). Everything else reaches the
+app's JSON error handlers (``pivtools_gui.errors``): a refused config.yaml answers the
+refusal body, and a fault answers 500 with its type and message.
 """
 
 import random
@@ -18,6 +23,7 @@ from loguru import logger
 from scipy.io import loadmat
 
 from pivtools_core.config import get_config
+from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.run_manifest import require_finished_run, unfinished_run_reason
@@ -28,6 +34,7 @@ from pivtools_core.vector_loading import (
     load_result_mat,
 )
 from pivtools_gui.config_gate import gate_blueprint
+from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.vector_statistics.correlation_quality import (
     load_timeseries_mat,
     plot_nan_reasons,
@@ -39,6 +46,7 @@ from ..plot_maker import field_axis_limits, field_axis_order, make_scalar_settin
 from .shared_utils import (
     apply_wall_units,
     b_mask_for,
+    base_path_at,
     build_response_meta,
     create_and_return_plot,
     length_units_for,
@@ -175,15 +183,14 @@ def plot_vector():
         )
         meta = build_response_meta(effective_run, raw_var, W, H, extra)
         return jsonify({"success": True, "image": b64_img, "meta": meta})
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"plot_vector: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
     except FileNotFoundError as e:
         logger.warning(f"plot_vector: file not found: {e}")
-        return jsonify({"success": False, "error": "File not found"}), 404
-    except Exception:
-        logger.exception("plot_vector: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+        return jsonify({"success": False, "error": str(e)}), 404
 
 
 @vector_plot_bp.route("/plot_stats", methods=["GET"])
@@ -217,12 +224,14 @@ def plot_stats():
         )
         meta = build_response_meta(params["run"], params["var"], W, H, extra)
         return jsonify({"success": True, "image": b64_img, "meta": meta})
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"plot_stats: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("plot_stats: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+    except FileNotFoundError as e:
+        logger.warning(f"plot_stats: file not found: {e}")
+        return jsonify({"success": False, "error": str(e)}), 404
 
 
 @vector_plot_bp.route("/plot_corr_quality", methods=["GET"])
@@ -290,12 +299,11 @@ def plot_corr_quality():
             "n_frames": int(agg.frames.size),
         }
         return jsonify({"success": True, "image": b64_img, "meta": meta})
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"plot_corr_quality: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("plot_corr_quality: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 @vector_plot_bp.route("/plot_ensemble", methods=["GET"])
@@ -401,15 +409,14 @@ def plot_ensemble():
 
         return jsonify({"success": True, "image": b64_img, "meta": meta})
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"plot_ensemble: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
     except FileNotFoundError as e:
         logger.warning(f"plot_ensemble: file not found: {e}")
         return jsonify({"success": False, "error": str(e)}), 404
-    except Exception:
-        logger.exception("plot_ensemble: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 # =============================================================================
@@ -443,12 +450,11 @@ def check_vars():
         plottable_vars = get_plottable_vars(mat_path, include_peak_stack=True)
         return jsonify({"success": True, "vars": plottable_vars})
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"check_vars: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("check_vars: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 def _camera_pair_arg(name: str) -> Tuple[int, int]:
@@ -566,12 +572,11 @@ def check_all_vars():
 
         return jsonify({"success": True, **result})
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"check_all_vars: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("check_all_vars: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 def _is_numeric(arr: np.ndarray) -> bool:
@@ -738,12 +743,11 @@ def check_limits():
             }
         )
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"check_limits: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("check_limits: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 @vector_plot_bp.route("/check_runs", methods=["GET"])
@@ -848,12 +852,14 @@ def check_runs():
 
         return jsonify({"success": True, "runs": runs})
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"check_runs: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("check_runs: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+    except FileNotFoundError as e:
+        logger.warning(f"check_runs: file not found: {e}")
+        return jsonify({"success": False, "error": str(e)}), 404
 
 
 @vector_plot_bp.route("/check_available_data", methods=["GET"])
@@ -870,12 +876,7 @@ def check_available_data():
         cfg = get_config()
 
         if not base_path:
-            try:
-                base_path = cfg.base_paths[base_idx]
-            except Exception as err:
-                raise ValueError(
-                    "Invalid base_path and base_path_idx fallback failed"
-                ) from err
+            base_path = base_path_at(cfg, base_idx)
 
         camera = camera_number(request.args.get("camera", default=1))
         base_path = Path(base_path)
@@ -1181,12 +1182,11 @@ def check_available_data():
             }
         )
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"check_available_data: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("check_available_data: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
 
 
 # =============================================================================
@@ -1240,15 +1240,14 @@ def get_uncalibrated_image():
         meta = build_response_meta(effective_run, params["var"], W, H, extra)
         return jsonify({"success": True, "image": b64_img, "meta": meta})
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"get_uncalibrated_image: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
     except FileNotFoundError as e:
         logger.info(f"get_uncalibrated_image: file not found: {e}")
-        return jsonify({"success": False, "error": "File not yet available"}), 404
-    except Exception:
-        logger.exception("get_uncalibrated_image: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+        return jsonify({"success": False, "error": str(e)}), 404
 
 
 # =============================================================================
@@ -1256,13 +1255,28 @@ def get_uncalibrated_image():
 # =============================================================================
 
 
+def _cursor_fraction_arg(name: str) -> float:
+    """A required cursor-position request argument, the cursor's fraction of the axes.
+
+    Raises:
+        RequestFieldRefused: ``name`` is absent or not a number; the message names it.
+    """
+    raw = request.args.get(name)
+    try:
+        return float(raw)
+    except (TypeError, ValueError) as err:
+        raise RequestFieldRefused(
+            f"{name} must be a number, the cursor's fraction of the axes (got {raw!r})"
+        ) from err
+
+
 @vector_plot_bp.route("/get_vector_at_position", methods=["GET"])
 def get_vector_at_position():
     """Return physical coordinate and values at a given image position."""
     try:
         params = parse_plot_params(request)
-        x_percent = float(request.args.get("x_percent"))
-        y_percent = float(request.args.get("y_percent"))
+        x_percent = _cursor_fraction_arg("x_percent")
+        y_percent = _cursor_fraction_arg("y_percent")
 
         # Determine data source - must be done BEFORE path resolution
         var_source = request.args.get("var_source", default="inst", type=str)
@@ -1387,12 +1401,14 @@ def get_vector_at_position():
             }
         )
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"get_vector_at_position: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("get_vector_at_position: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+    except FileNotFoundError as e:
+        logger.warning(f"get_vector_at_position: file not found: {e}")
+        return jsonify({"success": False, "error": str(e)}), 404
 
 
 @vector_plot_bp.route("/get_stats_value_at_position", methods=["GET"])
@@ -1400,8 +1416,8 @@ def get_stats_value_at_position():
     """Return values at a position in mean statistics."""
     try:
         params = parse_plot_params(request)
-        x_percent = float(request.args.get("x_percent"))
-        y_percent = float(request.args.get("y_percent"))
+        x_percent = _cursor_fraction_arg("x_percent")
+        y_percent = _cursor_fraction_arg("y_percent")
 
         paths = validate_and_get_paths(params)
         mean_stats_dir = Path(paths["stats_dir"]) / "mean_stats"
@@ -1496,9 +1512,11 @@ def get_stats_value_at_position():
             }
         )
 
+    except ConfigRefused:
+        raise  # the config's to fix: the app answers the refusal body
     except ValueError as e:
         logger.warning(f"get_stats_value_at_position: validation error: {e}")
         return jsonify({"success": False, "error": str(e)}), 400
-    except Exception:
-        logger.exception("get_stats_value_at_position: unexpected error")
-        return jsonify({"success": False, "error": "Internal server error"}), 500
+    except FileNotFoundError as e:
+        logger.warning(f"get_stats_value_at_position: file not found: {e}")
+        return jsonify({"success": False, "error": str(e)}), 404
