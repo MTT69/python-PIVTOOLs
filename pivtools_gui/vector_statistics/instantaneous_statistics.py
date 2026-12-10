@@ -412,11 +412,13 @@ class VectorStatisticsProcessor:
         "inst_gamma": ["gamma1", "gamma2"],
     }
 
-    # Statistics computable from an UNCALIBRATED run. The quality channels
-    # (peak_mag, peak_ratio, nan_mask, nan_reason) survive only in uncalibrated
-    # vector files — calibration-apply writes ux/uy/b_mask alone — so these are
-    # the only statistics an uncalibrated target may request, and conversely
-    # they cannot be computed from a calibrated one.
+    # Statistics computable from an UNCALIBRATED run: the only ones an uncalibrated
+    # target may request. They read the quality channels (peak_mag, peak_ratio,
+    # nan_mask, nan_reason), which survive only in uncalibrated vector files
+    # (calibration-apply writes ux/uy/b_mask alone). They are measured per camera:
+    # a calibrated mono run reads its camera's uncalibrated files and places the
+    # maps on its own grid (_corr_quality_layouts); merged and stereo targets are
+    # refused (CORR_QUALITY_NOT_PER_CAMERA).
     DIAGNOSTIC_STATISTICS = {"correlation_quality"}
 
     def __init__(
@@ -862,8 +864,7 @@ class VectorStatisticsProcessor:
                 f"[Statistics] Processing run {run_num} ({idx + 1}/{total_runs})"
             )
 
-            cx = coords_x_list[idx] if idx < len(coords_x_list) else None
-            cy = coords_y_list[idx] if idx < len(coords_y_list) else None
+            cx, cy = coords_x_list[idx], coords_y_list[idx]
 
             run_result = self._process_single_run(run_num, config, cx, cy, calc_flags)
             results[run_num] = run_result
@@ -1049,10 +1050,10 @@ class VectorStatisticsProcessor:
 
         # Build coords dict for parallel workers (per-run coordinates)
         # Different runs may have different grid sizes (especially for stereo data)
-        coords_dict = {}
-        for idx, run_num in enumerate(valid_runs):
-            if idx < len(coords_x_list) and idx < len(coords_y_list):
-                coords_dict[run_num] = (coords_x_list[idx], coords_y_list[idx])
+        coords_dict = {
+            run_num: (coords_x_list[idx], coords_y_list[idx])
+            for idx, run_num in enumerate(valid_runs)
+        }
 
         n_frames = len(frame_files)
         logger.info(f"[Statistics] Processing {n_frames} frames with parallelism...")
@@ -1323,8 +1324,8 @@ class VectorStatisticsProcessor:
             units: str,
             *,
             run_num: int,
-            cx: Optional[np.ndarray],
-            cy: Optional[np.ndarray],
+            cx: np.ndarray,
+            cy: np.ndarray,
             mask: np.ndarray,
             cmap: Optional[str] = None,
             symmetric: bool = True,
@@ -1337,8 +1338,8 @@ class VectorStatisticsProcessor:
                 var_name: Figure name and plot label, e.g. ``"Mean_Ux"``
                 units: Colour-bar units
                 run_num: 1-based run (pass) number, in the file name and title
-                cx: x coordinates of the run's grid, or ``None`` for indices
-                cy: y coordinates of the run's grid, or ``None`` for indices
+                cx: x coordinates of the run's grid
+                cy: y coordinates of the run's grid
                 mask: Boolean ``b_mask`` of the run; masked vectors are not drawn
                 cmap: Colormap name, or ``None`` for the plot default
                 symmetric: Centre the colour range on zero
@@ -1369,8 +1370,7 @@ class VectorStatisticsProcessor:
             if not res:
                 continue
 
-            cx = coords_x_list[idx] if idx < len(coords_x_list) else None
-            cy = coords_y_list[idx] if idx < len(coords_y_list) else None
+            cx, cy = coords_x_list[idx], coords_y_list[idx]
             mask = np.asarray(res["b_mask"]).astype(bool)
             # Bind this run's values as arguments; a closure here would capture the loop variables.
             save_field = partial(
@@ -1580,9 +1580,8 @@ class VectorStatisticsProcessor:
 
         for list_idx, run_num in enumerate(valid_runs):
             idx = run_num - 1
-            if list_idx < len(coords_x_list):
-                coordinates[idx]["x"] = coords_x_list[list_idx]
-                coordinates[idx]["y"] = coords_y_list[list_idx]
+            coordinates[idx]["x"] = coords_x_list[list_idx]
+            coordinates[idx]["y"] = coords_y_list[list_idx]
 
         # Build metadata
         meta_dict = {
