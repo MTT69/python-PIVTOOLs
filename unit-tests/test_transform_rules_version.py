@@ -418,3 +418,50 @@ def test_a_fresh_config_records_the_rules_version():
         template_document()["transforms"][TRANSFORMS_RULES_VERSION_KEY]
         == TRANSFORM_RULES_VERSION
     )
+
+
+# ---------------------------------------------------------------------------
+# The refusal names its cause: older, newer or a damaged record
+# ---------------------------------------------------------------------------
+
+
+def _record_rules(base: Path, value) -> None:
+    """Frame 1 of camera 1, transformed and then re-saved recording ``value`` as its
+    rules (as MATLAB re-saves a number: a double)."""
+    assert _click(base, "flip_ud")["success"]
+    frame_file = _cam_dir(base, 1) / (VECTOR_FORMAT % 1)
+    mat = scipy.io.loadmat(str(frame_file))
+    mat[TRANSFORM_RULES_KEY] = value
+    scipy.io.savemat(
+        str(frame_file), {k: v for k, v in mat.items() if not k.startswith("__")}
+    )
+
+
+def test_a_frame_recording_newer_rules_is_refused_as_newer(tree):
+    _record_rules(tree, np.int32(TRANSFORM_RULES_VERSION + 1))
+    res = _click(tree, "flip_ud")
+    assert not res["success"]
+    assert "transformed by a newer PIVTOOLs" in res["error"]
+    assert OLDER_RULES not in res["error"]
+
+
+def test_the_current_rules_resaved_as_a_double_are_accepted(tree):
+    _record_rules(tree, np.float64(TRANSFORM_RULES_VERSION))
+    assert _click(tree, "flip_ud")["success"]
+
+
+@pytest.mark.parametrize("value", [TRANSFORM_RULES_VERSION + 0.5, np.nan])
+def test_a_rules_record_that_is_no_version_is_refused_as_damaged(tree, value):
+    _record_rules(tree, np.float64(value))
+    res = _click(tree, "flip_ud")
+    assert not res["success"]
+    assert "is not a whole number" in res["error"]
+    assert OLDER_RULES not in res["error"]
+
+
+def test_older_coordinates_are_refused_naming_the_frame_holding_the_transform(tree):
+    _leave_mid_transform_by_older_rules(tree, frame=2)
+    res = _click(tree, "flip_ud", frame=1)
+    assert not res["success"]
+    assert OLDER_RULES in res["error"]
+    assert "B00002.mat" in res["error"]

@@ -60,7 +60,7 @@ from typing import (
 
 import numpy as np
 from loguru import logger
-from scipy.io import loadmat, savemat
+from scipy.io import loadmat, savemat, whosmat
 
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import (
@@ -118,6 +118,14 @@ TRANSFORM_RULES_KEY = "transform_rules"
 OLDER_TRANSFORM_RULES = (
     "{path}: transformed by an older PIVTOOLs: clear the transforms and apply them "
     "again."
+)
+NEWER_TRANSFORM_RULES = (
+    "{path}: transformed by a newer PIVTOOLs (transform rules {recorded}, this one "
+    "follows {current}): update PIVTOOLs to transform it further."
+)
+DAMAGED_TRANSFORM_RULES = (
+    "{path}: its record of the transform rules ({recorded!r}) is not a whole number, "
+    "so the rules it was transformed by are unknown: re-run the step that made it."
 )
 GRID_RECORD_PASS_MISSING = (
     "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
@@ -256,33 +264,73 @@ def require_current_transform_rules(mat: Mapping, path: Path) -> None:
     """Refuse a file holding a transform made by other rules than the current ones.
 
     A file records the rules of the transform that wrote it (:data:`TRANSFORM_RULES_KEY`).
-    One without the record but holding a transform's pending list or backups was left
-    mid-transform by an earlier PIVTOOLs, whose flips and rotations moved the arrays and
-    not the vectors; composing the current rules on it would mix the two. A file with
-    neither is untransformed, or was transformed whole by an earlier PIVTOOLs, which left
-    nothing to tell it by.
+    The record is read as a whole number, so the current version re-saved as a double
+    (as MATLAB saves a number) is accepted. One without the record but holding a
+    transform's pending list or backups was left mid-transform by an earlier PIVTOOLs,
+    whose flips and rotations moved the arrays and not the vectors; composing the
+    current rules on it would mix the two. A file with neither is untransformed, or was
+    transformed whole by an earlier PIVTOOLs, which left nothing to tell it by.
 
     Args:
         mat: The file's contents (:func:`load_mat_for_transform`).
         path: The file, for the message.
 
     Raises:
-        ValueError: :data:`OLDER_TRANSFORM_RULES`, naming the file.
+        ValueError: naming the file and the cause: :data:`OLDER_TRANSFORM_RULES` (for
+            coordinates.mat, also naming the frames in its folder holding that
+            transform), :data:`NEWER_TRANSFORM_RULES` or
+            :data:`DAMAGED_TRANSFORM_RULES`.
     """
     if TRANSFORM_RULES_KEY in mat:
         recorded = np.asarray(mat[TRANSFORM_RULES_KEY])
+        value = recorded.item() if recorded.size == 1 else recorded
         if (
-            recorded.size == 1
-            and recorded.dtype.kind in "iu"
-            and int(recorded.item()) == TRANSFORM_RULES_VERSION
+            recorded.size != 1
+            or recorded.dtype.kind not in "iuf"
+            or not np.isfinite(value)
+            or value != int(value)
         ):
+            raise ValueError(DAMAGED_TRANSFORM_RULES.format(path=path, recorded=value))
+        version = int(value)
+        if version == TRANSFORM_RULES_VERSION:
             return
+        if version > TRANSFORM_RULES_VERSION:
+            raise ValueError(
+                NEWER_TRANSFORM_RULES.format(
+                    path=path, recorded=version, current=TRANSFORM_RULES_VERSION
+                )
+            )
         raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
     holds_transform = any(key in mat for key in _TRANSFORM_BACKUP_KEYS) or (
         PENDING_KEY in mat and bool(_pending_names(mat[PENDING_KEY], path))
     )
     if holds_transform:
-        raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
+        message = OLDER_TRANSFORM_RULES.format(path=path)
+        if Path(path).name == COORDINATES_FILENAME:
+            message += " " + _frames_holding_transform_text(Path(path).parent)
+        raise ValueError(message)
+
+
+def _frames_holding_transform_text(data_dir: Path) -> str:
+    """Which frames of ``data_dir`` hold a transform (a backup, or a non-empty pending
+    list), for the refusal of its coordinates.mat: the frames to clear. Read with
+    ``scipy.io.whosmat``, which lists a file's variables without loading them."""
+    holding = []
+    for frame_file in sorted(data_dir.glob("*.mat")):
+        if frame_file.name == COORDINATES_FILENAME:
+            continue
+        for name, shape, _ in whosmat(str(frame_file)):
+            if name in _TRANSFORM_BACKUP_KEYS or (
+                name == PENDING_KEY and int(np.prod(shape)) > 0
+            ):
+                holding.append(frame_file.name)
+                break
+    if not holding:
+        return (
+            "No frame in its folder holds that transform, so it cannot be cleared: "
+            "re-run the step that made the run."
+        )
+    return f"The transform is held by {', '.join(holding)}: clear it there."
 
 
 def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
