@@ -552,21 +552,45 @@ def apply_clicks(
     out = list(detections)
     for n, frame in enumerate(frames):
         record = records.get(int(frame))
-        if record is None or out[n].status not in (NEEDS_CLICKS, OK):
+        if record is None:
             continue
-        if out[n].status == OK:
-            out[n] = check_labelled_record(out[n], record)
-            continue
-        request = request_from_record(record, board)
-        try:
-            det = detect_clicked(load_image(int(frame)), board, request)
-            fresh = clicked_record(request, det)
-        except ClicksRefused as exc:
-            out[n] = _refused(_dot_board_type(board), str(exc))
-            continue
-        refusal = relabel_refusal(record, fresh, _dot_board_type(board))
-        out[n] = det if refusal is None else _refused(_dot_board_type(board), refusal)
+        out[n] = labelled_from_record(
+            out[n],
+            record,
+            lambda request, frame=frame: detect_clicked(
+                load_image(int(frame)), board, request
+            ),
+            board,
+        )
     return out
+
+
+def labelled_from_record(
+    detection: DetectionResult,
+    record: Mapping[str, Any],
+    detect: Callable[[Mapping[str, Any]], DetectionResult],
+    board: Mapping[str, Any],
+) -> DetectionResult:
+    """One dot-board view with its stored click record applied (:func:`apply_clicks`).
+
+    A view that needs clicks is detected from them (``detect(request)``, the click request
+    the record gives), and the labels its clicks land on must be the stored ones, else it
+    is refused naming the click. A view the fiducials labelled keeps its labels, and its
+    stored clicks must still snap to the dots they were saved on
+    (:func:`check_labelled_record`). Any other view is returned as it is.
+    """
+    if detection.status == OK:
+        return check_labelled_record(detection, record)
+    if detection.status != NEEDS_CLICKS:
+        return detection
+    request = request_from_record(record, board)
+    try:
+        det = detect(request)
+        fresh = clicked_record(request, det)
+    except ClicksRefused as exc:
+        return _refused(_dot_board_type(board), str(exc))
+    refusal = relabel_refusal(record, fresh, _dot_board_type(board))
+    return det if refusal is None else _refused(_dot_board_type(board), refusal)
 
 
 def with_stored_clicks(

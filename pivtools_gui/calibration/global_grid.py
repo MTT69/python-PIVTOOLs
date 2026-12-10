@@ -601,7 +601,7 @@ def resolve_joint_grid(
 def detect_paired_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
-    load_image: Callable[[int, int], np.ndarray],
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
     datum_frame: int,
     datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
@@ -613,11 +613,12 @@ def detect_paired_images(
     The rig's lowest camera's image at ``datum_frame`` is detected from ``datum_clicks``,
     and every other image that needs clicks from its first pairing's clicks on it, a
     pairing with a skipped image (``[camera, frame]``) not counted, as it ties nothing
-    (``click_records.apply_clicks``, ``load_image(camera, frame)`` giving its image, frames
-    1-based); a click that now lands on another dot refuses the image, naming the click.
-    A datum the board labels keeps its labels, and its clicks must still snap to the dots
-    they were saved on (``click_records.check_labelled_record``). Every other image is
-    returned as it is, and only the images detected are loaded.
+    (``click_records.labelled_from_record``, ``detect_clicked(camera, frame, request)``
+    detecting image ``(camera, frame)``, frame 1-based, from a click request); a click that
+    now lands on another dot refuses the image, naming the click. A datum the board labels
+    keeps its labels, and its clicks must still snap to the dots they were saved on
+    (``click_records.check_labelled_record``). Every other image is returned as it is,
+    and only the images that need clicks are detected.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     records: Dict[int, Dict[int, Mapping[str, Any]]] = {}
@@ -645,11 +646,15 @@ def detect_paired_images(
                 for det, f in zip(dets, frames, strict=True)
             ]
             continue
-        out[cam] = CR.apply_clicks(
-            dets,
-            frames,
-            recs,
-            lambda frame, cam=cam: load_image(cam, frame),
-            board_params.board,
-        )
+        out[cam] = [
+            CR.labelled_from_record(
+                det,
+                recs[f],
+                lambda request, cam=cam, f=f: detect_clicked(cam, f, request),
+                board_params.board,
+            )
+            if f in recs
+            else det
+            for det, f in zip(dets, frames, strict=True)
+        ]
     return out

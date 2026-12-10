@@ -28,7 +28,7 @@ from pivtools_gui.calibration.detection.dot_board import (
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.joint import run_joint
-from pivtools_gui.calibration.joint_driver import image_rows
+from pivtools_gui.calibration.joint_driver import clicked_detector, image_rows
 from pivtools_gui.calibration.record import IMAGE_ROW_KEYS
 
 # The three dots clicked on the datum, and the dots each pairing clicks in both images.
@@ -624,7 +624,7 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
     out = GG.detect_paired_images(
         dets,
         J.PARAMS,
-        load,
+        clicked_detector(load, J.PARAMS),
         datum_frame=1,
         datum_clicks=None,
         pairings=[pairing],
@@ -663,7 +663,7 @@ def test_a_pairing_with_a_skipped_image_is_not_the_one_an_image_is_detected_from
     out = GG.detect_paired_images(
         dets,
         J.PARAMS,
-        lambda camera, frame: imgs[(camera, frame)],
+        clicked_detector(lambda camera, frame: imgs[(camera, frame)], J.PARAMS),
         datum_frame=1,
         datum_clicks=None,
         pairings=pairings,
