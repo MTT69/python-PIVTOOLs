@@ -227,7 +227,10 @@ _JOINT_META = {
     "converged": 1,
     "cross_camera_board_agreement_mm": 0.01,
     "n_board_dots": 2,
+    "image_rows": rec.format_image_rows([]),
 }
+# Every joint model reply carries the saved multi-camera inputs: none are saved here.
+_NO_INPUTS = {"datum_clicks": None, "origin_mm": None, "pairings": [], "skipped": []}
 
 
 def _save_joint(model_dir: Path, meta: dict) -> Path:
@@ -284,6 +287,21 @@ def test_a_joint_model_without_its_board_geometry_is_refused(joint_env):
 
     assert m["exists"] is False
     assert m["error"] == rec.GEOMETRY_NOT_RECORDED.format(path=path)
+
+
+def test_a_joint_model_without_its_image_rows_is_refused(joint_env):
+    """A record made before the per-image rows were saved is named as such, never shown without them."""
+    client, base = joint_env
+    meta = {k: v for k, v in _JOINT_META.items() if k != "image_rows"}
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**meta, "geometry": _JOINT_GEOMETRY},
+    )
+
+    m = _joint_model(client, "pinhole")
+
+    assert m["exists"] is False
+    assert m["error"] == rec.IMAGE_ROWS_MISSING.format(path=path)
 
 
 def _save_polynomial(model_dir: Path, camera: int, meta: dict) -> Path:
@@ -376,6 +394,7 @@ def test_a_settings_model_type_the_joint_model_does_not_serve_is_named(
         "error": V.JOINT_STORED_MODEL_TYPE_REFUSED.format(
             known="pinhole, polynomial", value="polynomial3d"
         ),
+        **_NO_INPUTS,
     }
 
 
@@ -414,6 +433,7 @@ def test_a_joint_pinhole_model_of_other_cameras_is_not_answered_as_these(
         "error": V.JOINT_CAMERAS_DIFFER.format(
             path=path, solved=[1, 2], requested=requested
         ),
+        **_NO_INPUTS,
     }
 
 

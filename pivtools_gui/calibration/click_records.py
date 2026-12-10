@@ -135,6 +135,9 @@ CLICK_RECORD_MISSING = (
     "at {where}, camera {camera} is labelled by clicks that are no longer saved; detect "
     "the view again and click it"
 )
+# The detector labels every dot from the clicks, then its quality check may drop a dot,
+# a clicked one among them: the click is on a dot, but on none the view returns.
+CLICKED_DOT_DROPPED = "the clicked {role} dot was dropped by the detector's quality check: click another dot"
 # Two images tied by clicks on the same three dots (:func:`tie_pair`) are named in full
 # ("camera 2 image 4"); a stereo pair's two cameras are named by number at a named view,
 # so each stereo sentence is the pair sentence with "camera" before each number.
@@ -549,21 +552,45 @@ def apply_clicks(
     out = list(detections)
     for n, frame in enumerate(frames):
         record = records.get(int(frame))
-        if record is None or out[n].status not in (NEEDS_CLICKS, OK):
+        if record is None:
             continue
-        if out[n].status == OK:
-            out[n] = check_labelled_record(out[n], record)
-            continue
-        request = request_from_record(record, board)
-        try:
-            det = detect_clicked(load_image(int(frame)), board, request)
-            fresh = clicked_record(request, det)
-        except ClicksRefused as exc:
-            out[n] = _refused(_dot_board_type(board), str(exc))
-            continue
-        refusal = relabel_refusal(record, fresh, _dot_board_type(board))
-        out[n] = det if refusal is None else _refused(_dot_board_type(board), refusal)
+        out[n] = labelled_from_record(
+            out[n],
+            record,
+            lambda request, frame=frame: detect_clicked(
+                load_image(int(frame)), board, request
+            ),
+            board,
+        )
     return out
+
+
+def labelled_from_record(
+    detection: DetectionResult,
+    record: Mapping[str, Any],
+    detect: Callable[[Mapping[str, Any]], DetectionResult],
+    board: Mapping[str, Any],
+) -> DetectionResult:
+    """One dot-board view with its stored click record applied (:func:`apply_clicks`).
+
+    A view that needs clicks is detected from them (``detect(request)``, the click request
+    the record gives), and the labels its clicks land on must be the stored ones, else it
+    is refused naming the click. A view the fiducials labelled keeps its labels, and its
+    stored clicks must still snap to the dots they were saved on
+    (:func:`check_labelled_record`). Any other view is returned as it is.
+    """
+    if detection.status == OK:
+        return check_labelled_record(detection, record)
+    if detection.status != NEEDS_CLICKS:
+        return detection
+    request = request_from_record(record, board)
+    try:
+        det = detect(request)
+        fresh = clicked_record(request, det)
+    except ClicksRefused as exc:
+        return _refused(_dot_board_type(board), str(exc))
+    refusal = relabel_refusal(record, fresh, _dot_board_type(board))
+    return det if refusal is None else _refused(_dot_board_type(board), refusal)
 
 
 def with_stored_clicks(
@@ -613,6 +640,29 @@ def relabel_refusal(
                 f"the {ROLE_NAMES[role]} click now lands on a different "
                 f"{_point_noun(board_type)}; re-click"
             )
+    return None
+
+
+def dropped_click_refusal(
+    detection: DetectionResult, record: Mapping[str, Any]
+) -> Optional[str]:
+    """:data:`CLICKED_DOT_DROPPED` naming the first click of a dot-board ``record``
+    whose labelled dot ``detection`` does not return, or None when it returns all three.
+
+    The labels of a detection from clicks are read before the detector's quality check
+    (:func:`clicked_record`), so a clicked dot the check dropped keeps its label in the
+    record but has no point in the view.
+    """
+    index = np.asarray(detection.grid_indices).reshape(-1, 2)
+    for role in CLICK_ROLES:
+        entry = record[role]
+        here = np.all(index == np.asarray(entry["index"]), axis=1)
+        if detection.lattice is not None:
+            here &= np.asarray(detection.lattice) == str(entry["lattice"])
+        if detection.level is not None:
+            here &= np.asarray(detection.level) == int(entry["level"])
+        if not here.any():
+            return CLICKED_DOT_DROPPED.format(role=ROLE_NAMES[role])
     return None
 
 

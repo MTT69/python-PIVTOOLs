@@ -55,7 +55,7 @@ def test_an_apply_job_that_fails_records_the_faults_type(route, monkeypatch, tmp
 def test_a_joint_generate_job_that_fails_records_the_faults_type(tmp_path, monkeypatch):
     client, body = _joint_route(tmp_path, monkeypatch)
     fault = np.linalg.LinAlgError("singular matrix")
-    monkeypatch.setattr(V, "run_joint_from_spec", _raiser(fault))
+    monkeypatch.setattr(V, "run_joint_from_inputs", _raiser(fault))
 
     start = client.post("/calibration/joint/generate", json=body).get_json()
     status = _wait_joint(client, start["job_id"])

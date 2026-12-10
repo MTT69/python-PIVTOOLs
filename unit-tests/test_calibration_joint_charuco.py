@@ -7,8 +7,8 @@ manual anchors/bridges and no clicks. This locks in what
 (synthetic detections projected through known intrinsics — no image fixtures, no /Volumes).
 
 The solver itself is board-agnostic (the same r0 bundle the dotboard uses); what these tests
-exercise is that ``resolve_global_grid`` builds the grid from the corner ids under the datum
-view's image-anchored frame (no clicks) and the downstream solve recovers the rig.
+exercise is that ``resolve_joint_grid`` builds the grid from the corner ids under the datum
+image's frame (no clicks) and the downstream solve recovers the rig.
 """
 
 from __future__ import annotations
@@ -19,9 +19,9 @@ import pytest
 
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.charuco import CharucoParams
-from pivtools_gui.calibration.global_grid import GlobalGridSpec, resolve_global_grid
+from pivtools_gui.calibration.global_grid import resolve_joint_grid
 from pivtools_gui.calibration.joint import _kabsch, run_joint, run_joint_polynomial
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import JointInputs, run_joint_from_inputs
 
 SPACING = 20.0
 COLS, ROWS = 14, 9  # interior corner grid (a 15x10-square board)
@@ -41,7 +41,19 @@ _N_VIEWS = 6
 # (camera 1 sees columns right and rows down), so corner (gx, gy) is global
 # (gx, ROWS - 1 - gy): +Y up the board, origin at its bottom-left corner.
 CHARUCO = CharucoParams(COLS + 1, ROWS + 1, SPACING / 1000.0, 0.5, "DICT_4X4_1000", 6)
-CHARUCO_SPEC = GlobalGridSpec(datum_camera=1, datum_view=0, datum_clicks=None)
+
+
+def charuco_grid(detections, params: CharucoParams = CHARUCO) -> dict:
+    """The global index of every detected view: the corner ids under camera 1's first image's frame, no clicks."""
+    return resolve_joint_grid(
+        detections,
+        params,
+        datum_frame=1,
+        datum_clicks=None,
+        origin_mm=None,
+        pairings=[],
+        skipped=[],
+    ).index
 
 
 def _K(cam):
@@ -63,7 +75,7 @@ def _dataset(
     """Synthetic charuco detections for a fixed 3-camera rig over several board poses.
 
     Each detection carries the board's ``grid_indices`` AND ``point_ids`` (corner ids), so
-    ``resolve_global_grid`` builds the grid with no clicks.
+    ``resolve_joint_grid`` builds the grid with no clicks.
 
     The rig is RIGID by construction: ``Rc``/``tc`` are fixed per camera and the board poses
     are shared across cameras, so ``pose(cam, view) = rig_cam ∘ board_view`` exactly. That
@@ -186,7 +198,7 @@ def test_charuco_joint_recovers_camera_positions(
     from sd 6.7 mm to sd 0.018 mm.
     """
     detections = _dataset(seed=1, flat=False, noise_px=noise_px, n_views=n_views)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -241,7 +253,7 @@ def test_charuco_joint_model_world_frame_is_the_board_plane():
     calibrated vector field. This test is how that failure becomes visible.
     """
     detections = _dataset(seed=1, flat=False)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -299,7 +311,7 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
     solved pose co-adapts with the solved ``fx`` and the mixed model is off by >10 mm.
     """
     detections = _dataset(seed=1, flat=False, noise_px=noise_px)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -343,7 +355,7 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
 def test_charuco_resolve_grid_is_automatic():
     """With no clicks the global grid follows from the corner ids in the datum's image frame."""
     detections = _dataset(seed=0)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     # one entry per (cam, view): the corners' board indices with +Y up the board.
     assert set(grid) == {(c, v) for c in (1, 2, 3) for v in range(_N_VIEWS)}
     for (cam, v), gi in grid.items():
@@ -355,7 +367,7 @@ def test_charuco_resolve_grid_is_automatic():
 def test_charuco_joint_pinhole_recovers_intrinsics():
     """The r0 (full3d) solve over the auto grid recovers each camera's intrinsics."""
     detections = _dataset(seed=1, flat=False)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -385,7 +397,7 @@ def test_charuco_joint_pinhole_recovers_intrinsics():
 def test_charuco_joint_polynomial_shares_one_frame():
     """Per-camera polynomials fitted in the shared corner-id frame agree on a shared corner."""
     detections = _dataset(seed=2, flat=True)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     polys = run_joint_polynomial(
         detections,
         grid,
@@ -421,7 +433,7 @@ def test_charuco_joint_drops_failed_view(tmp_path):
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
     )
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     assert (2, 3) not in grid  # the bad view is gone
     assert (2, 0) in grid and (1, 0) in grid  # the rest remain
     res = run_joint(
@@ -437,16 +449,17 @@ def test_charuco_joint_drops_failed_view(tmp_path):
     for cam in (1, 2, 3):
         assert abs(res.models[cam].K[0, 0] - _FX[cam]) / _FX[cam] < 0.02
 
-    driven = run_joint_from_spec(
+    driven = run_joint_from_inputs(
         detections,
         _IMG_SIZES,
+        inputs=JointInputs(),
+        datum_frame=1,
+        detect_clicked=None,
         source=tmp_path,
         board="charuco",
         model_type="pinhole",
         spacing_mm=SPACING,
         dt=1.0,
-        datum_camera=1,
-        datum_view=0,
         cameras=[1, 2, 3],
         n_views=_N_VIEWS,
         board_params=CHARUCO,

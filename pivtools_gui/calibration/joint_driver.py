@@ -6,7 +6,9 @@ LOADING legitimately differs (argparse + the CLI loader vs request JSON + the ap
 but the CORE — resolve the global grid, run the joint/polynomial solve, assemble and save the
 record — must not drift between the two front-ends (this codebase has been bitten by replay
 drift before). That core lives here; both callers build ``detections_by_cam`` +
-``image_size_by_cam`` their own way, then hand off to ``run_joint_from_spec``.
+``image_size_by_cam`` their own way and read the saved inputs (:class:`JointInputs`), then
+hand off to :func:`run_joint_from_inputs`. The GUI's live overlay labels the same way
+(:func:`label_joint_images`).
 """
 
 from __future__ import annotations
@@ -17,10 +19,17 @@ from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
+from . import click_records as CR
 from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
-from .global_grid import GlobalGridSpec, ImageLabel, resolve_global_grid
+from .global_grid import (
+    ImageLabel,
+    JointGrid,
+    detect_paired_images,
+    resolve_joint_grid,
+)
+from .inputs_store import InputsRecord
 from .joint import (
     PoseDiversity,
     pose_diversity_to_meta,
@@ -66,19 +75,111 @@ class JointDriverResult:
     # pinhole reprojection rms of every view in the solve (px), or the polynomial's
     # in-plane fit residual of each camera's datum view, the only view it fits (mm).
     view_rms: Dict[ViewKey, float] = field(default_factory=dict)
+    # One row per image (:func:`image_rows`), as the saved records hold them.
+    images: List[Dict[str, Any]] = field(default_factory=list)
 
 
-# The per-image row keys of a joint result (:func:`image_rows`).
-IMAGE_ROW_KEYS = (
-    "camera",
-    "frame",
-    "labelled_by",
-    "partner",
-    "moved_board",
-    "n",
-    "rms_px",
-    "rms_mm",
+# Datum clicks belong to the image they were clicked on: clicks made on another image than
+# camera 1's at the Datum view are never applied to it.
+DATUM_CLICKS_ON_ANOTHER_IMAGE = (
+    "the datum clicks were made on image {clicked}, the Datum view is now {now}: clear "
+    "them or click again"
 )
+# A solve from saved inputs any one of which is refused: nothing is solved, so no saved
+# click or pairing is silently left out of a calibration.
+LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
+
+
+@dataclass(frozen=True)
+class JointInputs:
+    """A multi-camera calibration's saved inputs (the joint ``inputs.mat``).
+
+    ``datum_clicks`` is camera 1's click record on the datum image with the 1-based
+    ``frame`` it was clicked on (None when not clicked), ``origin_mm`` the typed world X, Y
+    of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]`` and
+    ``skipped`` ``[[camera, frame]]``, frames 1-based.
+    """
+
+    datum_clicks: Optional[Dict[str, Any]] = None
+    origin_mm: Optional[List[float]] = None
+    pairings: List[Dict[str, Any]] = field(default_factory=list)
+    skipped: List[List[int]] = field(default_factory=list)
+
+    @classmethod
+    def of(cls, side: Optional[InputsRecord]) -> "JointInputs":
+        """The joint inputs a sidecar holds; none saved when there is no sidecar."""
+        if side is None:
+            return cls()
+        return cls(
+            side.datum_clicks, side.origin_mm, list(side.pairings), list(side.skipped)
+        )
+
+    def datum_clicks_at(
+        self, datum_frame: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """``(clicks, refusal)``: the datum click record without its ``frame`` when it was
+        clicked on the 1-based ``datum_frame``; else no clicks, and when they were made on
+        another image the refusal :data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`."""
+        if self.datum_clicks is None:
+            return None, None
+        clicked = int(self.datum_clicks["frame"])
+        if clicked != int(datum_frame):
+            return None, DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
+                clicked=clicked, now=int(datum_frame)
+            )
+        return {k: v for k, v in self.datum_clicks.items() if k != "frame"}, None
+
+
+def clicked_detector(
+    load_image: Callable[[int, int], np.ndarray], board_params: BoardParams
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """``detect_clicked(camera, frame, request)``: image ``(camera, frame)`` (frame
+    1-based, ``load_image(camera, frame)``) detected from a click request on the dot board
+    (``click_records.detect_clicked``). Only a dot board's images are detected from
+    clicks."""
+    return lambda camera, frame, request: CR.detect_clicked(
+        load_image(camera, frame), board_params.board, request
+    )
+
+
+def label_joint_images(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
+    datum_frame: int,
+    inputs: JointInputs,
+) -> JointGrid:
+    """Every image of a multi-camera calibration labelled from the saved inputs.
+
+    The images that need clicks are detected from the clicks that label them
+    (``global_grid.detect_paired_images``, ``detect_clicked(camera, frame, request)``
+    detecting an image, frames 1-based, :func:`clicked_detector`), then labelled and placed under camera 1's world frame at the 1-based
+    ``datum_frame`` (``global_grid.resolve_joint_grid``). Datum clicks made on another
+    image than ``datum_frame`` are not applied, and their refusal
+    (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``.
+    """
+    datum_clicks, moved = inputs.datum_clicks_at(datum_frame)
+    paired = detect_paired_images(
+        detections_by_cam,
+        board_params,
+        detect_clicked,
+        datum_frame,
+        datum_clicks,
+        inputs.pairings,
+        inputs.skipped,
+    )
+    grid = resolve_joint_grid(
+        paired,
+        board_params,
+        datum_frame,
+        datum_clicks,
+        inputs.origin_mm,
+        inputs.pairings,
+        inputs.skipped,
+    )
+    if moved is not None:
+        grid.errors.insert(0, moved)
+    return grid
 
 
 def image_rows(
@@ -92,7 +193,8 @@ def image_rows(
     ``rms_units``: ``px`` (pinhole reprojection) fills ``rms_px``, ``mm`` (the polynomial's
     in-plane fit) fills ``rms_mm``. An image the solve did not use (skipped, unlabelled,
     or outside the polynomial's datum position) has neither. ``partner`` is ``[camera,
-    frame]`` or None.
+    frame]`` or None, and ``reason`` why the image is left out (None when it is placed).
+    The keys are ``record.IMAGE_ROW_KEYS``.
     """
     if rms_units not in ("px", "mm"):
         raise ValueError(f"rms_units must be px or mm, got {rms_units!r}")
@@ -109,6 +211,7 @@ def image_rows(
                 "n": img.n,
                 "rms_px": rms if rms_units == "px" else None,
                 "rms_mm": rms if rms_units == "mm" else None,
+                "reason": img.reason or None,
             }
         )
     return rows
@@ -150,7 +253,7 @@ def _excluded_views(
 ) -> List[ViewKey]:
     """``(camera, 1-based frame)`` for every expected view with no entry in ``global_index``.
 
-    Frames are 1-based to match the ``global_grid: camera {cam} frame {view+1}`` messages.
+    Frames are 1-based, as the GUI numbers them.
     """
     return [
         (int(cam), v + 1)
@@ -160,41 +263,48 @@ def _excluded_views(
     ]
 
 
-def run_joint_from_spec(
+def run_joint_from_inputs(
     detections_by_cam: Dict[int, List[DetectionResult]],
     image_size_by_cam: Dict[int, Tuple[int, int]],
     *,
+    inputs: JointInputs,
+    datum_frame: int,
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
     source: Path,
     board: str,
     model_type: str,
     spacing_mm: float,
     dt: float,
-    datum_camera: int,
-    datum_view: int,
+    cameras: Sequence[int],
+    n_views: int,
+    board_params: BoardParams,
     board_release: str = "full3d",
-    origin_mm: Tuple[float, float] = (0.0, 0.0),
-    spec: Optional[GlobalGridSpec] = None,
-    cameras: Optional[Sequence[int]] = None,
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     fix_aspect_ratio: bool = True,
-    n_views: Optional[int] = None,
     figure_dir: Optional[Path] = None,
     image_loader: Optional[Callable[[int, int], Optional[np.ndarray]]] = None,
-    board_params: BoardParams,
 ) -> JointDriverResult:
-    """Resolve the global grid, run the joint/polynomial solve, save, and report.
+    """Label every image from the saved inputs, run the joint/polynomial solve, save, and
+    report.
 
-    ``spec`` is the dotboard click record (``None`` for ChArUco, whose corner ids give the grid
-    directly; its world frame is the image-anchored frame of the datum view). The record's
-    world frame is the one the global grid resolves on the datum view, offset by ``origin_mm``. ``cameras`` is the EXPECTED camera set (defaults to the cameras present in
-    ``image_size_by_cam``); it is asserted against the cameras the grid actually resolves so a
-    silently-dropped camera fails loudly rather than calibrating a subset. Individual failed views
-    are skipped (see :func:`_check_some_detected`); raises ``ValueError`` when a camera detected
-    nothing, on an unresolvable grid, or on a camera/board mismatch. The datum-view requirement
-    differs by model: the pinhole solve is a rigid rig and needs only a connected chain of shared
+    ``detections_by_cam`` are the images as detected without clicks, ``inputs`` the saved
+    datum clicks, typed origin, pairings and skips, and ``datum_frame`` the settings' Datum
+    view (1-based): the world frame is set on the rig's lowest camera's image there.
+    :func:`label_joint_images` labels them (``detect_clicked(camera, frame, request)``
+    detects an image from its clicks, :func:`clicked_detector`). Any refusal of the labelling (a pairing refused, datum clicks
+    made on another image, a datum that cannot set the frame) refuses the solve whole
+    (:data:`LABELS_REFUSED`) and nothing is saved. ``cameras`` is the expected camera set,
+    asserted against the cameras the solve resolves so a silently-dropped camera fails
+    loudly rather than calibrating a subset. Individual failed views are skipped (see
+    :func:`_check_some_detected`); raises ``ValueError`` when a camera detected nothing, on
+    a refused labelling, or on a camera/board mismatch. The datum-view requirement differs
+    by model: the pinhole solve is a rigid rig and needs only a connected chain of shared
     views across the cameras (a camera may miss the datum view -- traverse rigs), whereas the
-    polynomial solve fits each camera on its own datum image and raises for a camera that missed
-    it. Callers translate ``ValueError`` to their own error surface (CLI ``SystemExit`` / route JSON).
+    polynomial solve fits each camera on its own datum image and raises for a camera that
+    missed it. Callers translate ``ValueError`` to their own error surface (CLI
+    ``SystemExit`` / route JSON). Every record saved carries the per-image rows
+    (:func:`image_rows`, ``record.format_image_rows``): the joint record all of them, each
+    polynomial record its camera's.
 
     ``figure_dir`` writes the proof-figure suite beside the record — the pinhole bundle for a
     pinhole solve, the per-camera polynomial figures (detection, fit residual, dewarped board,
@@ -205,7 +315,7 @@ def run_joint_from_spec(
     leaves the calibration complete and is named in ``figures_unwritten``; any other error
     from the figure writers is a fault of the code and propagates.
     """
-    dt = require_positive_dt(dt, "run_joint_from_spec")
+    dt = require_positive_dt(dt, "run_joint_from_inputs")
     if board not in ("dotboard", "charuco"):
         raise ValueError(f"joint: board must be dotboard|charuco, got {board!r}")
     if model_type not in ("pinhole", "polynomial"):
@@ -216,29 +326,28 @@ def run_joint_from_spec(
         raise ValueError(
             f"joint: board_release must be full3d|z_only|none, got {board_release!r}"
         )
-    if board == "dotboard" and spec is None:
-        raise ValueError("joint: a GlobalGridSpec is required for a dotboard solve")
 
     _check_some_detected(detections_by_cam)
 
-    cams = sorted(
-        int(c) for c in (cameras if cameras is not None else image_size_by_cam.keys())
-    )
+    cams = sorted(int(c) for c in cameras)
     if not cams:
         raise ValueError("joint: no cameras to calibrate")
-    # n_views is the per-camera view count stamped into board_meta; require it rather than infer
-    # (inferring max(len) could diverge from the CLI's value — the very drift this driver prevents).
-    if n_views is None:
-        raise ValueError("joint: n_views is required")
     n_views = int(n_views)
-    origin_mm = (float(origin_mm[0]), float(origin_mm[1]))
 
-    if spec is None:
-        spec = GlobalGridSpec(
-            datum_camera=datum_camera, datum_view=datum_view, datum_clicks=None
-        )
-    grid = resolve_global_grid(detections_by_cam, spec, board_params, origin_mm)
+    grid = label_joint_images(
+        detections_by_cam, board_params, detect_clicked, datum_frame, inputs
+    )
+    if grid.errors:
+        raise ValueError(LABELS_REFUSED.format(errors="; ".join(grid.errors)))
+    # With no refusal the datum set the frame (resolve_joint_grid names every reason it
+    # cannot). Its typed or clicked origin is baked into the global index and the poses.
+    origin_mm = (float(grid.frame.origin_mm[0]), float(grid.frame.origin_mm[1]))
+    detections_by_cam = grid.detections_by_cam
     global_index = grid.index
+    # The world frame is set on the rig's lowest camera, as the labelling sets it; the
+    # joint solve numbers views from 0.
+    datum_camera = min(int(c) for c in detections_by_cam)
+    datum_view = int(datum_frame) - 1
     # The solve uses only global_index keys, so exclusion is read from it, not from
     # det.success: a dotboard view can detect and still never be anchored to the grid.
     excluded_views = _excluded_views(global_index, cams, n_views)
@@ -246,10 +355,6 @@ def run_joint_from_spec(
     # Board geometry stamped into every record so the joint model is self-describing (the
     # GUI/CLI read it back instead of config).
     geo = rec.geometry_meta(board, board_params, model_type=model_type)
-    # The view the world frame was set on, as every record names it
-    # (``record.stamp_datum_view``): the GUI numbers frames from 1, the joint solve
-    # numbers views from 0.
-    datum_frame = datum_view + 1
 
     if model_type == "polynomial":
         # board_release is pinhole-only (the polynomial map has no released board), so it is
@@ -265,14 +370,18 @@ def run_joint_from_spec(
             origin_mm=origin_mm,
             image_size_by_cam=image_size_by_cam,
         )
+        per_cam_rms: Dict[int, float] = {
+            # per_view_rms for a polynomial record is the combined in-plane fit residual in
+            # mm (per-axis rms_x/rms_y live on the model); a pinhole record's per_view_rms
+            # is reprojection px — different units, never compare across model types.
+            cam: float(np.hypot(poly[cam].rms_x_mm, poly[cam].rms_y_mm))
+            for cam in cams
+        }
+        poly_view_rms = {(cam, datum_view): per_cam_rms[cam] for cam in cams}
+        rows = image_rows(grid.images, poly_view_rms, "mm")
         paths: List[Path] = []
-        per_cam_rms: Dict[int, float] = {}
         for cam in cams:
             m = poly[cam]
-            # per_view_rms for a polynomial record is the combined in-plane fit residual in mm
-            # (per-axis rms_x/rms_y live on the model); a pinhole record's per_view_rms is
-            # reprojection px — different units, never compare across model types.
-            per_cam_rms[cam] = float(np.hypot(m.rms_x_mm, m.rms_y_mm))
             mono = rec.MonoRecord(
                 camera=cam,
                 board_type=board,
@@ -292,6 +401,9 @@ def run_joint_from_spec(
                         detections_by_cam[cam]
                     ),
                     "geometry": dict(geo),
+                    "image_rows": rec.format_image_rows(
+                        [r for r in rows if r["camera"] == cam]
+                    ),
                 },
             )
             rec.stamp_datum_view(
@@ -332,8 +444,9 @@ def run_joint_from_spec(
             n_board_dots=0,
             info={"datum_view": datum_view},
             excluded_views=excluded_views,
-            view_rms={(cam, int(datum_view)): per_cam_rms[cam] for cam in cams},
+            view_rms=poly_view_rms,
             figures_unwritten=figures_unwritten,
+            images=rows,
         )
 
     result = run_joint(
@@ -349,6 +462,7 @@ def run_joint_from_spec(
         distortion_model=distortion_model,
         fix_aspect_ratio=fix_aspect_ratio,
     )
+    rows = image_rows(grid.images, result.pose_diversity.view_rms_px, "px")
 
     record = rec.JointRecord(
         cameras=result.cameras,
@@ -378,6 +492,7 @@ def run_joint_from_spec(
                 for cam in cams
             },
             "geometry": geo,
+            "image_rows": rec.format_image_rows(rows),
         },
     )
     rec.stamp_datum_view(
@@ -430,4 +545,5 @@ def run_joint_from_spec(
         excluded_views=excluded_views,
         view_rms=dict(result.pose_diversity.view_rms_px),
         figures_unwritten=figures_unwritten,
+        images=rows,
     )

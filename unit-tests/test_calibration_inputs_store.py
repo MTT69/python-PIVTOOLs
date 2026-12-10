@@ -3,8 +3,7 @@
 The sidecar holds the calibration INPUTS beside the solved model. These tests pin the two
 contracts that matter: a ``DetectionResult`` (including a failed view and the None-typed
 optional arrays) survives ``save_inputs`` -> ``load_inputs`` byte-for-byte, and a joint
-``coords`` block with ragged ``anchors`` / mixed ``same_as`` round-trips through the JSON
-string field. The merge semantics (detections and coords written independently) are pinned
+file's datum clicks, pairings and skips round-trip through their JSON string fields. The merge semantics (detections and coords written independently) are pinned
 too — that is what lets a detect run and a click commit update the same file without
 clobbering each other.
 """
@@ -20,7 +19,6 @@ import numpy as np
 import pytest
 
 from pivtools_gui.calibration import inputs_store as INP
-from pivtools_gui.calibration.click_records import ClicksRefused
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
@@ -106,43 +104,148 @@ def test_charuco_point_ids_survive(tmp_path):
     assert rec.detections[1][0].point_ids is not None
 
 
-def test_joint_coords_with_anchors_round_trip(tmp_path):
-    coords = {
-        "datum_camera": 1,
-        "datum_view": 0,
-        "datum_clicks": {
-            "origin": [10.0, 20.0],
-            "x_axis": [110.0, 20.0],
-            "y_axis": [10.0, 120.0],
-            "origin_mm": [5.0, -3.0],
+def _click_record(x0: float) -> dict:
+    """A stored click record of a dot board: each click's pixel and the label of its dot."""
+    return {
+        "origin": {"px": [x0, 20.0], "index": [0, 0], "lattice": "A", "level": 0},
+        "x_axis": {
+            "px": [x0 + 100.0, 20.0],
+            "index": [1, 0],
+            "lattice": "A",
+            "level": 0,
         },
-        "anchors": [
-            {
-                "camera": 2,
-                "view": 0,
-                "correspondences": [
-                    {
-                        "pixel": [50.0, 60.0],
-                        "same_as": [1, 0],
-                        "ref_pixel": [200.0, 210.0],
-                    },
-                ],
-            },
-            {
-                "camera": 1,
-                "view": 1,
-                "correspondences": [
-                    {"pixel": [7.0, 8.0], "same_as": "origin", "ref_pixel": None},
-                ],
-            },
-        ],
-        "camera_extends": {"2": [3.97, -0.03]},
-        "cameras": [1, 2],
-        "board_release": "full3d",
+        "y_axis": {"px": [x0, 120.0], "index": [0, 1], "lattice": "A", "level": 0},
+        "origin_mm": None,
     }
-    save_inputs(tmp_path, path_type="joint", board_type="dotboard", coords=coords)
+
+
+def _joint_inputs() -> dict:
+    """Camera 1's datum clicks on image 2, one pairing and one skip."""
+    return {
+        "datum_clicks": {**_click_record(10.0), "origin_mm": [5.0, -3.0], "frame": 2},
+        "pairings": [
+            {
+                "a": {"camera": 1, "frame": 2, "clicks": _click_record(30.0)},
+                "b": {"camera": 2, "frame": 2, "clicks": _click_record(40.0)},
+            }
+        ],
+        "skipped": [[2, 3]],
+    }
+
+
+def test_the_joint_datum_clicks_pairings_and_skips_round_trip(tmp_path):
+    joint = _joint_inputs()
+    save_inputs(tmp_path, path_type="joint", board_type="dotboard", **joint)
     rec = load_inputs(tmp_path)
-    assert rec.coords == coords  # JSON round-trip is exact for plain nested data
+    assert (rec.datum_clicks, rec.pairings, rec.skipped) == (
+        joint["datum_clicks"],
+        joint["pairings"],
+        joint["skipped"],
+    )
+
+
+def test_a_sidecar_without_joint_inputs_reads_them_as_none_stored(tmp_path):
+    save_inputs(tmp_path, path_type="mono", board_type="dotboard")
+    rec = load_inputs(tmp_path)
+    assert (rec.datum_clicks, rec.pairings, rec.skipped) == (None, [], [])
+
+
+def test_writing_detections_keeps_the_joint_inputs(tmp_path):
+    save_inputs(tmp_path, path_type="joint", board_type="dotboard", **_joint_inputs())
+    save_inputs(
+        tmp_path,
+        path_type="joint",
+        board_type="dotboard",
+        detections={1: [_good_detection(charuco=False)]},
+    )
+    rec = load_inputs(tmp_path)
+    assert rec.pairings == _joint_inputs()["pairings"]
+    assert rec.datum_clicks == _joint_inputs()["datum_clicks"]
+
+
+@pytest.mark.parametrize(
+    "field, value, says",
+    [
+        ("datum_clicks", {**_click_record(1.0), "frame": 0}, "datum_clicks.frame"),
+        ("datum_clicks", _click_record(1.0), "datum_clicks.frame"),
+        ("pairings", [{"a": {"camera": 1, "frame": 1}}], "pairings[0]"),
+        (
+            "pairings",
+            [
+                {
+                    "a": {"camera": 1, "frame": 1, "clicks": _click_record(1.0)},
+                    "b": {"camera": 1, "frame": 1, "clicks": _click_record(2.0)},
+                }
+            ],
+            "pairings[0]",
+        ),
+        ("skipped", [[1]], "skipped[0]"),
+        ("skipped", [[1, 2], [1, 2]], "skipped[1]"),
+    ],
+)
+def test_malformed_joint_inputs_are_refused_naming_the_field(
+    tmp_path, field, value, says
+):
+    with pytest.raises(ValueError) as info:
+        save_inputs(
+            tmp_path, path_type="joint", board_type="dotboard", **{field: value}
+        )
+    assert says in str(info.value)
+    assert not inputs_path(tmp_path).exists()
+
+
+@pytest.mark.parametrize(
+    "field", ["datum_clicks_json", "pairings_json", "skipped_json"]
+)
+def test_a_stored_joint_field_that_does_not_hold_joint_inputs_is_damage(
+    tmp_path, field
+):
+    from scipy.io import loadmat, savemat
+
+    save_inputs(tmp_path, path_type="joint", board_type="dotboard", **_joint_inputs())
+    path = inputs_path(tmp_path)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat[field] = '{"x": 1}'
+    savemat(str(path), mat, oned_as="row")
+    with pytest.raises(InputsCorrupt) as info:
+        try_load_inputs(tmp_path)
+    assert field.removesuffix("_json") in str(info.value)
+
+
+def test_a_joint_file_from_the_previous_schema_is_refused_asking_for_new_clicks(
+    tmp_path,
+):
+    """A joint inputs file of the previous schema holds the old link wizard's coordinates, which this build does not
+    read: the user clicks the views again."""
+    save_inputs(tmp_path, path_type="joint", board_type="dotboard", coords={"a": 1})
+    _rewrite_version(tmp_path, INP.SCHEMA_VERSION - 1)
+    with pytest.raises(OutdatedRecordError) as info:
+        try_load_inputs(tmp_path)
+    assert str(info.value) == INP.OUTDATED_JOINT_INPUTS.format(
+        path=inputs_path(tmp_path)
+    )
+    assert str(info.value) == (
+        f"{inputs_path(tmp_path)} was made by an older PIVTOOLs, please click the views "
+        "again; a Detect, or a Clear of the datum clicks, replaces it"
+    )
+
+
+def test_update_inputs_replacing_an_outdated_file_still_refuses_a_damaged_one(tmp_path):
+    """A Clear replaces an outdated file; a damaged one is not the Clear's to replace."""
+    save_inputs(tmp_path, path_type="joint", board_type="dotboard")
+    _rewrite_version(tmp_path, INP.SCHEMA_VERSION - 1)
+    seen: list = []
+
+    def mutate(prev):
+        seen.append(prev)
+        return {"path_type": "joint", "board_type": "dotboard", "origin_mm": [1.0, 2.0]}
+
+    written = update_inputs(tmp_path, mutate, replace_outdated=True)
+    assert seen == [None] and written.origin_mm == [1.0, 2.0]
+    assert load_inputs(tmp_path).origin_mm == [1.0, 2.0]
+    inputs_path(tmp_path).write_bytes(b"garbage")
+    with pytest.raises(InputsCorrupt):
+        update_inputs(tmp_path, mutate, replace_outdated=True)
 
 
 def test_merge_preserves_other_field(tmp_path):
@@ -324,9 +427,9 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
     assert str(info.value).endswith("please update PIVTOOLs")
 
 
-def test_the_inputs_schema_is_version_4():
-    """4: each stored detection's labels carry the label of each clicked dot."""
-    assert INP.SCHEMA_VERSION == 4
+def test_the_inputs_schema_is_version_5():
+    """5: a joint file holds the datum clicks, pairings and skips of the multi-camera calibration."""
+    assert INP.SCHEMA_VERSION == 5
 
 
 def test_the_labels_of_a_clicked_detections_clicks_round_trip(tmp_path):
@@ -832,86 +935,23 @@ def test_a_stored_detection_without_its_camera_is_damage(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The joint datum clicks carry their origin_mm: checked on save, required on read
+# The joint datum clicks carry their origin_mm: checked on save
 # ---------------------------------------------------------------------------
 
 
-def _joint_coords(**datum_extra) -> dict:
-    datum = {"origin": [10.0, 40.0], "x_axis": [14.0, 40.0], "y_axis": [10.0, 36.0]}
-    datum.update(datum_extra)
-    return {"cameras": [1, 2], "datum_clicks": datum}
-
-
 @pytest.mark.parametrize(
-    "coords",
-    [_joint_coords(), _joint_coords(origin_mm=[1.0]), _joint_coords(origin_mm="0,0")],
-    ids=["absent", "one-number", "string"],
+    "origin_mm", [..., [1.0], "0,0"], ids=["absent", "one-number", "string"]
 )
 def test_joint_datum_clicks_without_a_valid_origin_mm_are_refused_on_save(
-    tmp_path, coords
+    tmp_path, origin_mm
 ):
-    with pytest.raises(ValueError, match="datum_clicks.origin_mm"):
-        INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
+    datum = {**_click_record(10.0), "frame": 1}
+    if origin_mm is ...:
+        del datum["origin_mm"]
+    else:
+        datum["origin_mm"] = origin_mm
+    with pytest.raises(ValueError, match="datum_clicks: .*origin_mm"):
+        save_inputs(
+            tmp_path, path_type="joint", board_type="dotboard", datum_clicks=datum
+        )
     assert not inputs_path(tmp_path).exists()
-
-
-def test_a_joint_datum_without_origin_mm_is_refused_on_read(tmp_path):
-    """Only a hand-edited file lacks it; it is not read as an origin at (0, 0)."""
-    save_inputs(
-        tmp_path, path_type="joint", board_type="dotboard", coords=_joint_coords()
-    )
-    with pytest.raises(ValueError, match="datum_clicks.origin_mm"):
-        INP.joint_origin_mm(load_inputs(tmp_path))
-
-
-@pytest.mark.parametrize(
-    "origin_mm, expected", [([30.0, -90.0], (30.0, -90.0)), (None, (0.0, 0.0))]
-)
-def test_the_joint_origin_is_the_datum_clicks_origin_mm(tmp_path, origin_mm, expected):
-    """Null names the world origin on the origin dot, as in a click request."""
-    INP.save_joint_inputs(
-        tmp_path, board_type="dotboard", coords=_joint_coords(origin_mm=origin_mm)
-    )
-    assert INP.joint_origin_mm(load_inputs(tmp_path)) == expected
-
-
-# ---------------------------------------------------------------------------
-# Joint datum clicks only on a datum view its detection labelled
-# ---------------------------------------------------------------------------
-
-
-def _joint_detections_saved(model_dir) -> None:
-    """Camera 1's stored joint detections: view 0 labelled by its fiducials, view 1
-    waiting for clicks."""
-    save_inputs(
-        model_dir,
-        path_type="joint",
-        board_type="dotboard",
-        detections={1: [_labelled_dot_detection(), _needs_clicks_detection()]},
-    )
-
-
-def test_joint_datum_clicks_on_a_view_its_detection_did_not_label_are_refused(
-    tmp_path,
-):
-    """The joint detection applies no click records, so clicks saved on such a datum
-    would never be used: refused by name, and nothing is written."""
-    _joint_detections_saved(tmp_path)
-    coords = {**_joint_coords(origin_mm=None), "datum_camera": 1, "datum_view": 1}
-
-    with pytest.raises(ClicksRefused) as refused:
-        INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
-
-    assert str(refused.value) == INP.JOINT_DATUM_NOT_LABELLED.format(
-        camera=1, frame=2, status="needs_clicks"
-    )
-    assert load_inputs(tmp_path).coords is None
-
-
-def test_joint_datum_clicks_on_a_view_its_fiducials_labelled_are_saved(tmp_path):
-    _joint_detections_saved(tmp_path)
-    coords = {**_joint_coords(origin_mm=None), "datum_camera": 1, "datum_view": 0}
-
-    INP.save_joint_inputs(tmp_path, board_type="dotboard", coords=coords)
-
-    assert load_inputs(tmp_path).coords == coords
