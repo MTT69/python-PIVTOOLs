@@ -3,8 +3,9 @@
 A rigid rig of cameras with known poses images the board at several board positions
 (``fixtures.rig_render``). Every image goes through the dot detector, then
 ``global_grid.detect_paired_images`` (each image that needs clicks detected from its pairing's
-clicks), ``global_grid.resolve_joint_grid`` (the global labels) and ``joint.run_joint`` (the
-rigid-rig solve). Ties are scripted from the truth (``fixtures.tie_clicks``): each image that
+clicks), ``global_grid.resolve_joint_grid`` (the global labels) and the rigid-rig solve:
+the production driver from the saved pairings (``joint_driver.run_joint_from_inputs``), or
+``joint.run_joint`` directly where a test reads the released board. Ties are scripted from the truth (``fixtures.tie_clicks``): each image that
 needs clicks is tied to a labelled image on the same three dots, as a user ties them.
 
 Checked against the truth:
@@ -25,9 +26,14 @@ import pytest
 from fixtures import rig_render as RR
 
 from pivtools_gui.calibration import global_grid as GG
+from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.joint import _kabsch, run_joint
-from pivtools_gui.calibration.joint_driver import image_rows
+from pivtools_gui.calibration.joint_driver import (
+    JointInputs,
+    image_rows,
+    run_joint_from_inputs,
+)
 
 pytestmark = pytest.mark.slow
 
@@ -59,6 +65,37 @@ def _solve(rig, grid):
         datum_view=0,
         image_size_by_cam=rig.image_size_by_cam(),
     )
+
+
+def _drive(rig, dets, tmp_path, pairings=(), datum_clicks=None):
+    """The production solve from saved inputs (``joint_driver.run_joint_from_inputs``), datum
+    at position 1; returns the saved record (its ``models`` and ``rms_px``)."""
+    inputs = JointInputs(
+        datum_clicks=None if datum_clicks is None else {**datum_clicks, "frame": 1},
+        pairings=list(pairings),
+    )
+    driven = run_joint_from_inputs(
+        dets,
+        rig.image_size_by_cam(),
+        inputs=inputs,
+        datum_frame=1,
+        load_image=rig.load,
+        source=tmp_path,
+        board="dotboard",
+        model_type="pinhole",
+        spacing_mm=rig.pitch_mm,
+        dt=1.0,
+        cameras=rig.camera_ids,
+        n_views=rig.n_frames,
+        board_params=rig.params,
+    )
+    assert driven.excluded_views == [
+        (c, f)
+        for c in rig.camera_ids
+        for f in range(1, rig.n_frames + 1)
+        if dets[c][f - 1].status not in (OK, NEEDS_CLICKS)
+    ]
+    return rec.load_joint(driven.paths[0])
 
 
 def _rig_errors(rig, result) -> dict:
@@ -130,11 +167,11 @@ def labelled_rig():
 
 
 def test_a_three_camera_rig_its_fiducials_label_needs_no_clicks_and_solves_to_the_true_rig(
-    labelled_rig,
+    labelled_rig, tmp_path
 ):
     rig, dets = labelled_rig
     assert all(d.status == OK for c in dets for d in dets[c])
-    assert RR.rig_ties(rig, dets).tie_all() == []
+    assert RR.rig_ties(rig, dets).tie_all(rig.params) == []
 
     grid = _resolve(rig, dets)
 
@@ -143,7 +180,7 @@ def test_a_three_camera_rig_its_fiducials_label_needs_no_clicks_and_solves_to_th
     assert {r.labelled_by for r in grid.images} == {GG.LABELLED_BY_FIDUCIALS}
     assert len(grid.index) == 15
     _assert_truth_labels(rig, grid)
-    _assert_rig(rig, _solve(rig, grid))
+    _assert_rig(rig, _drive(rig, dets, tmp_path))
 
 
 # ---------------------------------------------------------------------------
@@ -151,7 +188,9 @@ def test_a_three_camera_rig_its_fiducials_label_needs_no_clicks_and_solves_to_th
 # ---------------------------------------------------------------------------
 
 
-def test_b_a_chain_rig_with_no_position_seen_by_every_camera_solves_to_the_true_rig():
+def test_b_a_chain_rig_with_no_position_seen_by_every_camera_solves_to_the_true_rig(
+    tmp_path,
+):
     """Cameras 1 and 2 see positions 1-3, cameras 2 and 3 positions 4-6. Only camera 1 of
     the outer cameras sees the datum position; camera 3 is placed through camera 2."""
     rig = RR.chain_rig(3)
@@ -173,7 +212,7 @@ def test_b_a_chain_rig_with_no_position_seen_by_every_camera_solves_to_the_true_
     assert grid.errors == []
     assert set(grid.index) == {(c, f - 1) for f in seen for c in seen[f]}
     _assert_truth_labels(rig, grid)
-    _assert_rig(rig, _solve(rig, grid))
+    _assert_rig(rig, _drive(rig, dets, tmp_path))
 
 
 # ---------------------------------------------------------------------------
@@ -211,7 +250,7 @@ def test_c_images_tied_by_scripted_clicks_get_the_labels_their_fiducials_give(
     } == set(HIDDEN[hidden])
     assert all(dets[c][f - 1].status == NEEDS_CLICKS for c, f in HIDDEN[hidden])
 
-    pairings = RR.rig_ties(rig, dets).tie_all()
+    pairings = RR.rig_ties(rig, dets).tie_all(rig.params)
     ties = {(p["b"]["camera"], p["b"]["frame"]): p["a"]["frame"] for p in pairings}
     assert sorted(ties) == sorted(HIDDEN[hidden])
     moved = [k for k, partner_frame in ties.items() if partner_frame != k[1]]
@@ -241,7 +280,7 @@ def test_c_images_tied_by_scripted_clicks_get_the_labels_their_fiducials_give(
 # ---------------------------------------------------------------------------
 
 
-def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig():
+def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig(tmp_path):
     board = RR.custom_board(21.2, 10.6)
     rig = RR.convergent_rig(board, 4, extent=RR.CUSTOM_EXTENT)
     dets = rig.detect()
@@ -250,7 +289,7 @@ def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig():
     script = RR.rig_ties(rig, dets)
     datum_dots = RR.shared_dots(rig.images[(1, 1)], rig.images[(1, 1)])
     datum_clicks = script.datum_clicks((1, 1), datum_dots)
-    pairings = script.tie_all(labelled=[(1, 1)])
+    pairings = script.tie_all(rig.params, datum_clicks=datum_clicks)
     assert len(pairings) == len(rig.images) - 1
 
     grid = _resolve(rig, dets, pairings, datum_clicks=datum_clicks)
@@ -259,7 +298,7 @@ def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig():
     assert grid.frame.mode == "clicks"
     assert len(grid.index) == len(rig.images)
     _assert_truth_labels(rig, grid, origin_ij=datum_dots[0])
-    _assert_rig(rig, _solve(rig, grid))
+    _assert_rig(rig, _drive(rig, dets, tmp_path, pairings, datum_clicks))
 
 
 # ---------------------------------------------------------------------------
@@ -323,7 +362,7 @@ def _wrong_tie_solve(case: str, wrong: bool, relief_mm=None):
             return None if d is None else (d, d)
         return d, tuple((i + 1, j) for i, j in d)
 
-    pairings = RR.rig_ties(rig, dets, dots).tie_all(partners=partners)
+    pairings = RR.rig_ties(rig, dets, dots).tie_all(rig.params, partners=partners)
     grid = _resolve(rig, dets, pairings)
     assert grid.errors == []
     result = _solve(rig, grid)

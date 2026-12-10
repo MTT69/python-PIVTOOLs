@@ -3,7 +3,7 @@
 Every image goes through the production dot detector at native bit depth, then the
 multi-camera labelling (``global_grid.detect_paired_images`` and
 ``global_grid.resolve_joint_grid``) and, where the board allows it, the rigid-rig solve
-(``joint.run_joint``). DaVis's ``MarkPositionTable.xml`` is the comparison for the labels and
+(``joint_driver.run_joint_from_inputs``, from the saved pairings). DaVis's ``MarkPositionTable.xml`` is the comparison for the labels and
 its ``Calibration.xml`` for the camera positions: a second, closed calibration, not truth.
 
 * Stepped boards (Andre's three projects and Zefanya on the 309-15-3, a two-camera Type 11
@@ -38,14 +38,14 @@ from davis_compare import (
 from fixtures.tie_clicks import TieScript
 
 from pivtools_gui.calibration import global_grid as GG
+from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
-from pivtools_gui.calibration.joint import run_joint
-from pivtools_gui.calibration.joint_driver import image_rows
+from pivtools_gui.calibration.joint_driver import JointInputs, run_joint_from_inputs
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
@@ -227,7 +227,7 @@ def bailey(real_calibration_data):
     """Bailey with every image that needs clicks tied: ``(run, detections, pairings, grid)``."""
     run = RealRun(real_calibration_data, BAILEY)
     dets = run.detect()
-    pairings = _davis_ties(run, dets).tie_all()
+    pairings = _davis_ties(run, dets).tie_all(run.params)
     paired = GG.detect_paired_images(dets, run.params, run.load, 1, None, pairings)
     grid = GG.resolve_joint_grid(paired, run.params, 1, None, None, pairings, [])
     return run, dets, pairings, grid
@@ -326,12 +326,12 @@ def _datum_to_davis(run: RealRun, grid, relation) -> Tuple[np.ndarray, np.ndarra
     ),
 )
 def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
-    bailey, single_opencv_thread, make_figures
+    bailey, single_opencv_thread, make_figures, tmp_path
 ):
-    """Solve the rig from the tied labels and compare where it puts the cameras with
+    """Solve the rig from the saved ties with the production driver and compare where it puts the cameras with
     DaVis's six-view pinhole calibration: camera 2's position in camera 1's frame (no world
     frame involved) and each camera's centre in DaVis's world (the board at position 1)."""
-    run, _, pairings, grid = bailey
+    run, dets, pairings, grid = bailey
     relation = _assert_one_relation_with_davis(
         run,
         {
@@ -339,15 +339,24 @@ def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
             for (c, v), idx in grid.index.items()
         },
     )
-    result = run_joint(
-        grid.detections_by_cam,
-        grid.index,
-        float(run.board["pitch_mm"]),
-        datum_camera=1,
-        datum_view=0,
-        image_size_by_cam=run.image_size_by_cam(),
+    driven = run_joint_from_inputs(
+        dets,
+        run.image_size_by_cam(),
+        inputs=JointInputs(pairings=list(pairings)),
+        datum_frame=1,
+        load_image=run.load,
+        source=tmp_path,
+        board="dotboard",
+        model_type="pinhole",
+        spacing_mm=float(run.board["pitch_mm"]),
+        dt=1.0,
+        cameras=list(run.run.cameras),
+        n_views=run.n_frames,
+        board_params=run.params,
     )
-    rows = image_rows(grid.images, result.pose_diversity.view_rms_px, "px")
+    assert driven.excluded_views == []
+    result = rec.load_joint(driven.paths[0])
+    rows = driven.images
     if make_figures:
         path = _bailey_figure(run, grid, pairings, rows)
         print(f"\nfigure: {path}")

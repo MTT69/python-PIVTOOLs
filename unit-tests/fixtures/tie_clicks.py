@@ -20,7 +20,6 @@ from typing import (
     Any,
     Callable,
     Dict,
-    Iterable,
     List,
     Mapping,
     Optional,
@@ -31,6 +30,7 @@ from typing import (
 import numpy as np
 
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.world_frame import label_clicks
@@ -97,47 +97,49 @@ class TieScript:
 
     def tie_all(
         self,
-        labelled: Iterable[ImageKey] = (),
+        board_params,
+        datum_frame: int = 1,
+        datum_clicks: Optional[Mapping[str, Any]] = None,
         partners: Optional[Mapping[ImageKey, ImageKey]] = None,
     ) -> List[dict]:
-        """Tie every image that needs clicks, in passes until none is left; returns the
-        pairings in the order saved.
+        """Tie images one at a time until ``global_grid.tie_candidates`` lists none needing a
+        tie, as a user does with the list refreshed after each tie; returns the pairings in
+        the order saved.
 
-        Labelled at the start: every image the detector labelled, and ``labelled`` (a datum
-        labelled by its clicks). Each pass takes the untied images in (camera, frame) order and
-        ties each to ``partners[image]`` when that is labelled by then, else (when the image has
-        no entry there) to the first labelled image sharing three dots: those at its position
-        first, then the rest, each in (camera, frame) order. A tied image is labelled for the
-        rest of the pass. A pass that ties nothing while images are left raises.
+        Each tie takes the first listed image, in (camera, frame) order, that can be tied
+        now: to ``partners[image]`` once that is among its candidates, else (when the image
+        has no entry there) to its first candidate sharing three dots, those at its own
+        position first. Raises when no listed image can be tied.
         """
         partners = dict(partners or {})
-        keys = [
-            (c, f + 1)
-            for c in sorted(self.detections)
-            for f in range(len(self.detections[c]))
-        ]
-        done = {k for k in keys if self._status(k) == OK} | set(labelled)
-        todo = [k for k in keys if self._status(k) == NEEDS_CLICKS and k not in done]
         pairings: List[dict] = []
-        while todo:
-            left = []
-            for image in todo:
-                partner = self._partner(image, done, partners)
-                if partner is None:
-                    left.append(image)
-                    continue
-                pairings.append(self.tie(image, partner))
-                done.add(image)
-            assert len(left) < len(todo), (
-                f"no labelled image shares three dots with {left}"
+        while True:
+            candidates = GG.tie_candidates(
+                self.detections, board_params, datum_frame, datum_clicks, pairings, []
             )
-            todo = left
-        return pairings
+            if not candidates:
+                return pairings
+            tie = next(
+                (
+                    (image, partner)
+                    for image in sorted(candidates)
+                    if (partner := self._partner(image, candidates[image], partners))
+                    is not None
+                ),
+                None,
+            )
+            assert tie is not None, (
+                f"no image labelled now shares three dots with any of {sorted(candidates)}"
+            )
+            pairings.append(self.tie(*tie))
 
     def _partner(
-        self, image: ImageKey, done: set, partners: Mapping[ImageKey, ImageKey]
+        self,
+        image: ImageKey,
+        candidates: Sequence[ImageKey],
+        partners: Mapping[ImageKey, ImageKey],
     ) -> Optional[ImageKey]:
         if image in partners:
-            return partners[image] if partners[image] in done else None
-        order = sorted(done, key=lambda k: (k[1] != image[1], k))
+            return partners[image] if partners[image] in candidates else None
+        order = sorted(candidates, key=lambda k: k[1] != image[1])
         return next((p for p in order if self.shared(image, p) is not None), None)
