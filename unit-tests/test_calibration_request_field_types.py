@@ -259,7 +259,7 @@ def test_a_field_refusal_no_route_answers_is_bad_input_not_a_server_error(
 # is refused by name, never answered as nothing saved. Each with the rest of its answer.
 _NOTHING_SAVED_ROUTES = [
     ("GET", "/calibration/model", {"method": "planar", "camera": 1}, 400, {}),
-    ("GET", "/calibration/joint/inputs", {"method": "planar"}, 400, {}),
+    ("GET", "/calibration/joint/model", {"method": "planar"}, 400, {}),
     (
         "POST",
         "/calibration/restore_detections",
@@ -547,7 +547,23 @@ _SOURCE_READERS = [
     ("GET", "/calibration/figures", {"method": "planar", "camera": 1}),
     ("GET", "/calibration/settings", {}),
     ("GET", "/calibration/joint/model", {"method": "planar"}),
-    ("GET", "/calibration/joint/inputs", {"method": "planar"}),
+    ("POST", "/calibration/joint/resolve_grid", {"method": "planar"}),
+    (
+        "POST",
+        "/calibration/joint/datum/save",
+        {"method": "planar", "clicks": None, "origin_mm": None},
+    ),
+    (
+        "POST",
+        "/calibration/joint/skip",
+        {"method": "planar", "camera": 1, "frame": 1, "skipped": True},
+    ),
+    (
+        "POST",
+        "/calibration/joint/pairing/remove",
+        {"method": "planar", "a": [1, 1], "b": [2, 1]},
+    ),
+    ("POST", "/calibration/joint/generate", {"method": "planar"}),
     ("GET", "/calibration/self_cal/result", {"method": "stereo", "camera_pair": "1,2"}),
     ("POST", "/calibration/validate", {"camera": 1}),
     ("POST", "/calibration/detect_datum", {"method": "planar", "camera": 1}),
@@ -669,20 +685,20 @@ _FIELD_REFUSALS = [
     ),
     (
         "POST",
-        "/calibration/joint/inputs/save",
-        {"method": "planar", "origin_mm": None},
+        "/calibration/joint/datum/save",
+        {"method": "planar", "clicks": None, "origin_mm": None},
         lambda: _SOURCE_REQUIRED,
     ),
     (
         "POST",
-        "/calibration/joint/inputs/save",
-        {"method": "planar", "source_path_idx": 5, "origin_mm": None},
+        "/calibration/joint/datum/save",
+        {"method": "planar", "source_path_idx": 5, "clicks": None, "origin_mm": None},
         lambda: _OUT_OF_RANGE,
     ),
     (
         "POST",
-        "/calibration/joint/inputs/save",
-        {"method": 3, "source_path_idx": 0, "origin_mm": None},
+        "/calibration/joint/datum/save",
+        {"method": 3, "source_path_idx": 0, "clicks": None, "origin_mm": None},
         lambda: V.TEXT_REFUSED.format(field="method", value=3),
     ),
 ]

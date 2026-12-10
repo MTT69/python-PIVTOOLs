@@ -97,12 +97,6 @@ def _saved_stepped_sequence(monkeypatch) -> None:
     monkeypatch.setattr(S, "stamp_refusal", lambda side, stamp: None)
 
 
-def _board_read(monkeypatch) -> None:
-    """The board resolved without reading the source, so the source read under test is
-    the route's first."""
-    monkeypatch.setattr(V, "_request_board", lambda get: ("dotboard", False))
-
-
 def _live_stepped_sequence(monkeypatch) -> None:
     """A detected stepped sequence in the session cache, its images not held."""
     entry = {
@@ -131,6 +125,13 @@ class Site:
 
 _STEPPED_GENERATE = {**_STEPPED, "sequence_id": SEQUENCE_ID, "dt": 1.0}
 _SOURCE_READ = (_FakeConfig, "get_calibration_source")
+_JOINT_DATUM_CLEAR = {**_FLAT, "method": "planar", "clicks": None, "origin_mm": None}
+_JOINT_CLICKS = {
+    "origin": {"px": [100.0, 100.0]},
+    "x_axis": {"px": [140.0, 100.0]},
+    "y_axis": {"px": [100.0, 60.0]},
+    "origin_mm": None,
+}
 
 SITES: Dict[str, Site] = {
     "settings read": Site("GET", "/calibration/settings", _FLAT, (V, "_source_path")),
@@ -221,12 +222,49 @@ SITES: Dict[str, Site] = {
         {**_FLAT, "method": "planar", "type_name": "instantaneous"},
         (V.c2runio, "apply_settings"),
     ),
-    "joint inputs": Site(
-        "GET",
-        "/calibration/joint/inputs",
-        {**_FLAT, "method": "planar"},
+    "joint resolve_grid source": Site(
+        "POST",
+        "/calibration/joint/resolve_grid",
+        {**_FLAT, "method": "planar", "cached_only": True},
         (V, "_source_path"),
-        (_board_read,),
+    ),
+    "joint datum save source": Site(
+        "POST",
+        "/calibration/joint/datum/save",
+        _JOINT_DATUM_CLEAR,
+        (V, "_source_path"),
+    ),
+    "joint datum save rig": Site(
+        "POST", "/calibration/joint/datum/save", _JOINT_DATUM_CLEAR, (V, "_rig")
+    ),
+    "joint skip source": Site(
+        "POST",
+        "/calibration/joint/skip",
+        {**_FLAT, "method": "planar", "camera": 2, "frame": 1, "skipped": True},
+        (V, "_source_path"),
+    ),
+    "joint pairing save settings": Site(
+        "POST",
+        "/calibration/joint/pairing/save",
+        {
+            **_FLAT,
+            "method": "planar",
+            "a": {"camera": 1, "frame": 1, "clicks": _JOINT_CLICKS},
+            "b": {"camera": 2, "frame": 1, "clicks": _JOINT_CLICKS},
+        },
+        (V, "_settings_idx"),
+    ),
+    "joint pairing remove source": Site(
+        "POST",
+        "/calibration/joint/pairing/remove",
+        {**_FLAT, "method": "planar", "a": [1, 1], "b": [2, 1]},
+        (V, "_source_path"),
+    ),
+    "joint generate dt": Site(
+        "POST",
+        "/calibration/joint/generate",
+        {**_FLAT, "method": "planar"},
+        (V, "_generate_dt"),
     ),
     "stepped detect_sequence board": Site(
         "POST",

@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 from dot_board_render import render_board
 from fixtures.backend_app import backend_client
-from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
+from fixtures.calibration_boards import dot_board, stepped_board
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -43,7 +43,6 @@ TILTS = ((12.0, -15.0, 4.0), (-14.0, 10.0, -6.0), (6.0, 20.0, 9.0))
 N_VIEWS = len(TILTS)
 FLAT_SOURCE = 0
 STEPPED_SOURCE = 1
-CHARUCO_SOURCE = 2
 
 # The kinds of value a request field expects. Each names the values of the wrong kind a
 # case sends in its place: in a JSON body, and in a query string (where every value is
@@ -65,6 +64,7 @@ PAIR = "a camera pair"
 MAPPING = "a mapping"
 WHOLE_LIST = "a list of whole numbers"
 LIST = "a list"
+IMAGE = "an image [camera, frame]"
 
 _JSON_BAD: Dict[str, Tuple[Any, ...]] = {
     WHOLE: (True, "abc", [1], 2.5),
@@ -81,6 +81,7 @@ _JSON_BAD: Dict[str, Tuple[Any, ...]] = {
     MAPPING: (True, "abc", [1], 2.5),
     WHOLE_LIST: (True, "abc", [True], [2.5]),
     LIST: (True, "abc", 2.5),
+    IMAGE: (True, "abc", [1], [1, 2.5], [0, 1], [1, 2, 3]),
 }
 _QUERY_BAD: Dict[str, Tuple[str, ...]] = {
     WHOLE: ("true", "abc", "[1]", "2.5"),
@@ -139,8 +140,6 @@ _JOINT = {
     "method": "planar",
     "cameras": [1, 2],
     "n_views": N_VIEWS,
-    "datum_camera": 1,
-    "datum_view": 0,
     "image_format": FMT,
     "image_type": "standard",
 }
@@ -161,9 +160,12 @@ _JOINT_FIELDS = {
     "cameras": WHOLE_LIST,
     "n_views": WHOLE,
     "frame_total": WHOLE,
-    "datum_camera": WHOLE,
-    "datum_view": WHOLE,
-    "global_grid": MAPPING,
+}
+_CLICKS = {
+    "origin": {"px": [100.0, 100.0]},
+    "x_axis": {"px": [140.0, 100.0]},
+    "y_axis": {"px": [100.0, 60.0]},
+    "origin_mm": None,
 }
 
 ROWS: List[Row] = [
@@ -426,13 +428,6 @@ ROWS: List[Row] = [
     ),
     Row("GET", "/calibration/apply/status/<job_id>", {}),
     Row("POST", "/calibration/apply/cancel/<job_id>", {}),
-    Row("GET", "/calibration/joint/inputs", {**_FLAT, "method": "planar"}, _BOARD),
-    Row(
-        "POST",
-        "/calibration/joint/inputs/save",
-        {**_FLAT, "method": "planar", "origin_mm": None},
-        {**_BOARD, "origin_mm": POINT, "global_grid": MAPPING},
-    ),
     Row(
         "POST",
         "/calibration/joint/resolve_grid",
@@ -441,14 +436,38 @@ ROWS: List[Row] = [
     ),
     Row(
         "POST",
-        "/calibration/joint/generate",
-        {**_JOINT, "dt": 1.0},
+        "/calibration/joint/datum/save",
+        {**_FLAT, "method": "planar", "clicks": None, "origin_mm": None},
+        {**_BOARD, "clicks": MAPPING, "origin_mm": POINT},
+    ),
+    Row(
+        "POST",
+        "/calibration/joint/skip",
+        {**_FLAT, "method": "planar", "camera": 2, "frame": 1, "skipped": True},
+        {**_BOARD, "camera": WHOLE, "frame": WHOLE, "skipped": FLAG},
+    ),
+    Row(
+        "POST",
+        "/calibration/joint/pairing/save",
         {
-            **_JOINT_FIELDS,
-            "model_type": PLANAR_MODEL_TYPE,
-            "board_release": TEXT,
-            "dt": NUMBER,
+            **_FLAT,
+            "method": "planar",
+            "a": {"camera": 1, "frame": 1, "clicks": _CLICKS},
+            "b": {"camera": 2, "frame": 1, "clicks": _CLICKS},
         },
+        {**_BOARD, "a": MAPPING, "b": MAPPING},
+    ),
+    Row(
+        "POST",
+        "/calibration/joint/pairing/remove",
+        {**_FLAT, "method": "planar", "a": [1, 1], "b": [2, 1]},
+        {**_BOARD, "a": IMAGE, "b": IMAGE},
+    ),
+    Row(
+        "POST",
+        "/calibration/joint/generate",
+        {**_FLAT, "method": "planar"},
+        _BOARD,
     ),
     Row("GET", "/calibration/joint/generate/status/<job_id>", {}),
     Row(
@@ -597,8 +616,28 @@ ROWS: List[Row] = [
 # ``camera_pair`` and their source by ``source_path_idx`` alone; the frame preview is
 # encoded at one JPEG quality, which no request chooses.
 _STEPPED_UNREAD = ("cameras", "source_idx")
+# No multi-camera request names the datum or the links between images: the datum is the
+# settings' Datum view and the links are the saved pairings. A generate reads everything
+# else from the settings, as the CLI does.
+_JOINT_UNREAD = ("datum_camera", "datum_view", "datum_frame", "global_grid")
+_JOINT_GENERATE_UNREAD = (
+    "cameras",
+    "n_views",
+    "frame_total",
+    "image_format",
+    "image_type",
+    "model_type",
+    "board_release",
+    "dt",
+)
 UNREAD: Dict[str, Tuple[str, ...]] = {
     "GET /calibration/frame": ("quality",),
+    "POST /calibration/joint/resolve_grid": _JOINT_UNREAD,
+    "POST /calibration/joint/datum/save": _JOINT_UNREAD,
+    "POST /calibration/joint/skip": _JOINT_UNREAD,
+    "POST /calibration/joint/pairing/save": _JOINT_UNREAD,
+    "POST /calibration/joint/pairing/remove": _JOINT_UNREAD,
+    "POST /calibration/joint/generate": _JOINT_UNREAD + _JOINT_GENERATE_UNREAD,
     "POST /calibration/restore_detections": ("image_type",),
     "POST /calibration/restore_detections stereo": ("image_type",),
     "POST /calibration/set_datum": ("run",),
@@ -620,7 +659,7 @@ class _JobReached(Exception):
 
 
 class _FakeConfig:
-    """Three calibration sources and one PIV base path, as the routes read them."""
+    """Two calibration sources and one PIV base path, as the routes read them."""
 
     camera_count = 2
     camera_numbers = [1, 2]
@@ -654,10 +693,9 @@ def renders():
 @pytest.fixture
 def backend(tmp_path, monkeypatch, renders):
     """Both calibration blueprints under ``/backend`` with the app's error handlers, on a
-    flat dot-board source, a stepped-board source and a ChArUco source."""
+    flat dot-board source and a stepped-board source."""
     flat, stepped, piv = tmp_path / "flat", tmp_path / "stepped", tmp_path / "piv"
-    charuco = tmp_path / "charuco"
-    for folder in (flat, stepped, piv, charuco):
+    for folder in (flat, stepped, piv):
         folder.mkdir()
     rig = {"camera": 1, "camera_pair": [1, 2], "dt": 1.0}
     image = {"image_format": FMT, "image_type": "standard"}
@@ -671,8 +709,7 @@ def backend(tmp_path, monkeypatch, renders):
         },
     )
     cs.save_settings(stepped, {"image": image, "board": stepped_board(), "rig": rig})
-    cs.save_settings(charuco, {"image": image, "board": charuco_board(), "rig": rig})
-    config = _FakeConfig([flat, stepped, charuco], piv)
+    config = _FakeConfig([flat, stepped], piv)
     count = FrameCount(N_VIEWS, "files")
 
     def _job(*args, **kwargs):
@@ -812,33 +849,6 @@ def test_a_field_the_route_does_not_read_is_refused_by_name(backend, row, name, 
     assert r.status_code == 400, answer
     assert answer["error"].startswith(f"{name} is not read by this route"), answer
     assert repr(value) in answer["error"], answer
-
-
-_JOINT_CHARUCO = {**_JOINT, "source_path_idx": CHARUCO_SOURCE}
-
-
-@pytest.mark.parametrize(
-    "rule",
-    [
-        "/calibration/joint/resolve_grid",
-        "/calibration/joint/generate",
-        "/calibration/joint/inputs/save",
-    ],
-)
-def test_a_charuco_joint_request_refuses_a_global_grid_by_name(backend, rule):
-    """A ChArUco board labels its own corners, so the dot board's ``global_grid`` is not
-    read, nor stored for a later solve: one sent is refused, never dropped or saved.
-    Without it the request goes on."""
-    grid = {"datum": [0, 0]}
-
-    refused = backend.post(rule, json={**_JOINT_CHARUCO, "global_grid": grid})
-    answered = backend.post(rule, json={**_JOINT_CHARUCO, "dt": 1.0})
-
-    answer = refused.get_json()
-    assert refused.status_code == 400, answer
-    assert answer["error"].startswith("global_grid is not read by this route"), answer
-    assert repr(grid) in answer["error"], answer
-    assert answered.status_code != 400, answered.get_json()
 
 
 @pytest.mark.parametrize(

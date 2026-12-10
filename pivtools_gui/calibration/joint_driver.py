@@ -234,7 +234,7 @@ def _excluded_views(
 ) -> List[ViewKey]:
     """``(camera, 1-based frame)`` for every expected view with no entry in ``global_index``.
 
-    Frames are 1-based to match the ``global_grid: camera {cam} frame {view+1}`` messages.
+    Frames are 1-based, as the GUI numbers them.
     """
     return [
         (int(cam), v + 1)

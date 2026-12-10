@@ -1,7 +1,7 @@
 """calibration.joint — joint multi-camera calibration over one shared released board.
 
 This is the DaVis-matching solve. Every camera observes the SAME rigid board (each its own
-part), tied together by the global grid (``global_grid.resolve_global_grid``). We solve, in
+part), tied together by the global grid (``global_grid.resolve_joint_grid``). We solve, in
 one shared world frame: per-camera intrinsics ``(K_c, dist_c)``, ONE rigid-rig pose per camera,
 ONE board pose per view, and ONE released board ``{P_g}`` that all cameras agree on.
 
@@ -14,7 +14,7 @@ baseline scatter at 0.3 px noise on a 3-camera rig, 389x the rigid-rig value at 
 Gauge: the factorisation is ambiguous under ``rig_c -> rig_c o G``, ``board_v -> G^-1 o board_v``.
 It is pinned by ``board_pose[datum_view] = (I, 0)`` and excluding that pose from the parameter
 vector, so the world frame IS the datum board plane -- the frame ``apply.py`` back-projects onto
-at ``z_world = 0``, the wizard's clicked origin, and ``stereo_model``'s camera-height sign test.
+at ``z_world = 0``, the datum's clicked origin, and ``stereo_model``'s camera-height sign test.
 Under that pin ``pose(c, datum) = rig_c``, so the per-camera model is the rig pose itself. The
 datum view only has to exist in the grid; every camera need not observe it, which is what lets a
 traverse chain (no view common to all cameras) solve. What IS required is that the camera graph
@@ -1259,7 +1259,8 @@ def run_joint(
             raise ValueError(
                 f"run_joint: the resolved global grid covers cameras {cams} but {exp} were "
                 f"expected — a camera was dropped from the grid (no observations resolved for "
-                f"it); fix its anchors/links rather than calibrate a silent subset"
+                f"it); label its images (pair them with labelled ones) rather than "
+                f"calibrate a silent subset"
             )
     view_keys = sorted(global_index.keys())
     if (datum_camera, datum_view) not in view_keys:
@@ -1579,8 +1580,8 @@ def run_joint_polynomial(
         if key not in global_index:
             raise ValueError(
                 f"run_joint_polynomial: no resolved global grid for camera {cam} view "
-                f"{datum_view} — the polynomial datum view must be in the global grid (add an "
-                f"anchor for it, or pick a datum_view every camera shares)"
+                f"{datum_view} — the polynomial datum view must be in the global grid (pair "
+                f"that image with a labelled one, or pick a Datum view every camera shares)"
             )
         if cam not in image_size_by_cam:
             raise ValueError(

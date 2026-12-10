@@ -14,6 +14,7 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
+import pytest
 from dot_board_render import render_board
 from fixtures import joint_views as J
 from fixtures.frames import custom_dot_params
@@ -445,6 +446,101 @@ def _as_charuco(det):
         level=None,
         anchored_by=None,
     )
+
+
+def _charuco_rig(cameras=(1, 2)):
+    imgs = J.rig(2, cameras)
+    params = CharucoParams(22, 16, J.PITCH_MM / 1000.0)
+    dets = {c: [_as_charuco(J.labelled(imgs[(c, f)])) for f in (1, 2)] for c in cameras}
+    return dets, params
+
+
+def _failed_charuco_view():
+    return dataclasses.replace(
+        J.refused(), board_type="charuco", reason="too few ChArUco corners"
+    )
+
+
+def test_a_charuco_view_that_was_not_detected_is_left_out_naming_why():
+    """One bad view never aborts the labelling: the rest is placed and the failed view's row says why."""
+    dets, params = _charuco_rig()
+    dets[2][1] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == []
+    assert set(grid.index) == {(1, 0), (1, 1), (2, 0)}
+    row = _row(grid, (2, 2))
+    assert (row.labelled_by, row.reason) == (
+        GG.LABELLED_BY_NONE,
+        "too few ChArUco corners",
+    )
+
+
+def test_a_charuco_datum_that_was_not_detected_is_refused_naming_it():
+    """The world frame needs the datum image: nothing is placed without it."""
+    dets, params = _charuco_rig()
+    dets[1][0] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_a_rig_without_camera_1_takes_its_frame_from_its_lowest_camera():
+    dets, params = _charuco_rig(cameras=(2, 3))
+    dets[2][0] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=2, frame=1)]
+
+
+def test_a_datum_frame_the_rig_does_not_have_is_refused_naming_it():
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    grid = _resolve(dets, datum_frame=3)
+    assert grid.errors == [GG.DATUM_MISSING.format(camera=1, frame=3)]
+    assert grid.index == {}
+
+
+def test_a_malformed_typed_origin_is_the_datums_refusal():
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    grid = _resolve(dets, origin_mm=[1.0])
+    assert len(grid.errors) == 1
+    assert grid.errors[0].startswith(
+        GG.DATUM_FRAME_REFUSED.format(camera=1, frame=1, why="")
+    )
+    assert "origin_mm" in grid.errors[0]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_an_image_whose_dots_are_not_whole_pitches_is_left_out_naming_it():
+    """A board whose features are not on one lattice cannot be placed on the joint grid."""
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    det = dets[2][1]
+    off = np.asarray(det.board_local_points, dtype=np.float64).copy()
+    off[-1, 0] += J.PITCH_MM / 2
+    dets[2][1] = dataclasses.replace(det, board_local_points=off)
+    grid = _resolve(dets)
+    assert len(grid.errors) == 1 and grid.errors[0].startswith("camera 2 image 2: ")
+    assert (2, 1) not in grid.index and (1, 1) in grid.index
+    assert _row(grid, (2, 2)).reason == grid.errors[0][len("camera 2 image 2: ") :]
+
+
+@pytest.mark.parametrize(
+    "target, error",
+    [
+        ("resolve_frame", KeyError("a programming error")),
+        ("frame_grid_index", ValueError("operands could not be broadcast together")),
+    ],
+)
+def test_a_bug_under_the_world_frame_is_raised_not_shown_as_the_users_to_fix(
+    monkeypatch, target, error
+):
+    """Only a refusal of the user's inputs is reported as one: any other error out of the frame code is a bug."""
+
+    def _raise(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(GG, target, _raise)
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    with pytest.raises(type(error), match=str(error.args[0])):
+        _resolve(dets)
 
 
 # ---------------------------------------------------------------------------
