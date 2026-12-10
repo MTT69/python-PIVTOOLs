@@ -8,9 +8,10 @@ the camera and the reason, ``{"<camera>": "<Type>: <message>"}``, so the GUI can
 Any other error is a fault of the code, raised out of the image loader, never recorded as
 an unreadable image.
 
-A figure folder that cannot be written (an ``OSError``, here a file where the folder goes)
-leaves the calibration saved and the job completed, with ``figures_unwritten`` giving
-``"<Type>: <message>"`` (null when the figures were written). Any other error from the
+A figure, or the figure folder, that cannot be written (an ``OSError``: here a file where
+the folder goes, or a folder where a figure goes) leaves the calibration saved and the job
+completed, with ``figures_unwritten`` giving ``{"<figure file name or folder path>":
+"<Type>: <message>"}`` (empty when every figure was written). Any other error from the
 figure writers is a fault of the code and fails the job by name.
 
 The job runs on the real joint routes over the synthetic ChArUco rig (``_joint_route``);
@@ -42,6 +43,9 @@ UNREADABLE = {
         "the source's settings.yaml names no image format"
     ),
 }
+# The real figure writers, which ``_joint_route`` replaces with a stand-in that writes nothing.
+REAL_JOINT_FIGURES = FIG.write_joint_figures
+REAL_JOINT_POLYNOMIAL_FIGURES = FIG.write_joint_polynomial_figures
 
 
 def _figures_loading_each_datum(
@@ -68,6 +72,7 @@ def _figures_loading_each_datum(
             except Exception as exc:
                 raised.setdefault(int(cam), []).append(type(exc).__name__)
                 raise
+        return {}
 
     monkeypatch.setattr(FIG, "write_joint_figures", write_joint_figures)
     return raised
@@ -88,7 +93,7 @@ def test_a_job_whose_images_all_read_skips_no_figures(tmp_path, monkeypatch):
     status = _completed(client, body)
 
     assert status["figures_skipped"] == {}
-    assert status["figures_unwritten"] is None
+    assert status["figures_unwritten"] == {}
     assert raised == {}
 
 
@@ -143,6 +148,74 @@ def test_a_figure_folder_that_cannot_be_written_is_named_in_the_job(
 
     status = _completed(client, {**body, "model_type": model_type})
 
-    assert status["figures_unwritten"].startswith("FileExistsError: "), status
-    assert repr(str(figure_dir)) in status["figures_unwritten"]  # as OSError quotes it
+    assert list(status["figures_unwritten"]) == [str(figure_dir)], status
+    reason = status["figures_unwritten"][str(figure_dir)]
+    assert reason.startswith("FileExistsError: "), status
+    assert repr(str(figure_dir)) in reason  # as OSError quotes it
     assert status["paths"] and all(Path(p).is_file() for p in status["paths"])
+
+
+@pytest.mark.parametrize(
+    "model_type, blocked",
+    [
+        # Pinhole: the rig scene; polynomial: the shared dot-agreement scatter.
+        ("pinhole", "boards_3d.png"),
+        ("polynomial", "dewarp_dots.png"),
+    ],
+)
+def test_a_figure_that_cannot_be_written_is_named_in_the_job_and_the_others_written(
+    tmp_path, monkeypatch, model_type, blocked
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    monkeypatch.setattr(FIG, "write_joint_figures", REAL_JOINT_FIGURES)
+    monkeypatch.setattr(
+        FIG, "write_joint_polynomial_figures", REAL_JOINT_POLYNOMIAL_FIGURES
+    )
+    figure_dir = rec.joint_model_dir_for_source(tmp_path, "charuco").parent / "figures"
+    (figure_dir / blocked).mkdir(parents=True)
+    (figure_dir / blocked / "keep.txt").write_text("a folder where a figure goes")
+
+    status = _completed(client, {**body, "model_type": model_type})
+
+    assert list(status["figures_unwritten"]) == [blocked], status
+    written = {p.name for p in figure_dir.glob("*.png") if p.is_file()}
+    assert any(n.startswith("detection_cam") for n in written), written
+
+
+def test_a_stale_dewarp_panel_that_cannot_be_removed_is_named_in_the_job(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        FIG, "write_joint_polynomial_figures", REAL_JOINT_POLYNOMIAL_FIGURES
+    )
+    figure_dir = rec.joint_model_dir_for_source(tmp_path, "charuco").parent / "figures"
+    stale = figure_dir / "dewarp_cam1.png"
+    stale.mkdir(parents=True)
+    (stale / "keep.txt").write_text("a folder that cannot be removed as a file")
+
+    status = _completed(client, {**body, "model_type": "polynomial"})
+
+    assert list(status["figures_unwritten"]) == ["dewarp_cam1.png"], status
+    assert status["figures_unwritten"]["dewarp_cam1.png"].startswith(
+        FIG.STALE_NOT_REMOVED
+    )
+
+
+def test_a_fault_of_the_code_inside_a_figure_fails_the_job_by_name(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    monkeypatch.setattr(FIG, "write_joint_figures", REAL_JOINT_FIGURES)
+
+    def broken(*args, **kwargs):
+        raise TypeError("a coding fault in the rig scene")
+
+    monkeypatch.setattr(FIG, "_draw_cameras_scene", broken)
+
+    start = client.post("/calibration/joint/generate", json=body).get_json()
+    assert start["success"] is True, start
+    status = _wait_joint(client, start["job_id"])
+
+    assert status["status"] == "failed", status
+    assert status["error"] == "TypeError: a coding fault in the rig scene"

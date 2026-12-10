@@ -319,6 +319,12 @@ def _generate_dt_cli(args, source: Path) -> float:
         raise SystemExit(f"calibration: {exc}") from None
 
 
+def _print_figures_unwritten(figures_unwritten: Dict[str, str]) -> None:
+    """Name each proof figure that could not be written; the calibration is saved."""
+    for name, reason in figures_unwritten.items():
+        print(f"[calibration] proof figure not written: {name}: {reason}")
+
+
 def _model_rms_str(cm) -> str:
     """One-line RMS summary for the console.
 
@@ -606,6 +612,7 @@ def detect_mono_command(args):
         model_type=model_type,
         **knobs,
     )
+    figures_unwritten: Dict[str, str] = {}
     record = calr.run_mono(
         images,
         camera=camera,
@@ -615,6 +622,7 @@ def detect_mono_command(args):
         figure_dir=fig_dir,
         origin_mm=origin_mm,
         detections=dets,
+        figures_unwritten=figures_unwritten,
     )
     rec.stamp_datum_view(
         record.board_meta,
@@ -641,6 +649,7 @@ def detect_mono_command(args):
         f"[calibration] {board} cam{camera} {_model_rms_str(record.camera_model)} "
         f"-> {path}{figmsg}"
     )
+    _print_figures_unwritten(figures_unwritten)
     return path
 
 
@@ -748,6 +757,7 @@ def detect_stereo_command(args):
         if stored
         else (None, None)
     )
+    figures_unwritten: Dict[str, str] = {}
     record = sc.run_stereo(
         imgs1,
         imgs2,
@@ -763,6 +773,7 @@ def detect_stereo_command(args):
         # Each camera's saved clicks per view tie the two cameras' labels.
         view_clicks1=[records.get(cam1, {}).get(f) for f in frames],
         view_clicks2=[records.get(cam2, {}).get(f) for f in frames],
+        figures_unwritten=figures_unwritten,
     )
     rec.stamp_datum_view(
         record.board_meta,
@@ -792,6 +803,7 @@ def detect_stereo_command(args):
         f"rms=({record.model1.rms:.4f},{record.model2.rms:.4f})px "
         f"stereo_angle={ang:.3f}deg |T|={np.linalg.norm(record.T_stereo):.2f}mm -> {path}"
     )
+    _print_figures_unwritten(figures_unwritten)
     return path
 
 
@@ -1518,13 +1530,14 @@ def scale_factor_command(args):
         if (getattr(args, "no_figures", False) or image is None)
         else model_dir.parent / "figures"
     )
+    figures_unwritten: Dict[str, str] = {}
     if fig_dir is not None:
         from pivtools_gui.calibration import figures as c2figs
 
         sf = record.camera_model
         # Draw at the PICKED origin (world_frame) — the model's own origin_px is the
         # world-zero pixel, off the picked point when origin_mm != 0.
-        c2figs.write_scale_factor_figure(
+        figures_unwritten = c2figs.write_scale_factor_figure(
             fig_dir,
             image=image,
             origin_px=record.world_frame.origin_px,
@@ -1542,6 +1555,7 @@ def scale_factor_command(args):
         f"+X={x_dir} +Y={y_dir} dt={dt:g}s "
         f"-> {path}{figmsg}"
     )
+    _print_figures_unwritten(figures_unwritten)
     return path
 
 

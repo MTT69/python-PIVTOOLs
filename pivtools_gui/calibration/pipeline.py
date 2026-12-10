@@ -129,6 +129,7 @@ class Calibrator:
         figure_prefix: str = "",
         origin_mm: Optional[Tuple[float, float]] = None,
         detections: Optional[Sequence[DetectionResult]] = None,
+        figures_unwritten: Optional[Dict[str, str]] = None,
     ) -> MonoRecord:
         """Calibrate one camera; the world frame comes from the datum view.
 
@@ -136,7 +137,16 @@ class Calibrator:
         view, or None; ``origin_mm`` is the origin's world X, Y when there are no
         clicks. ``world_frame.FrameError`` says when the view needs clicks or they
         are refused.
+
+        ``figure_dir`` writes the proof figures, drawn while the per-view poses are
+        live. Each figure that could not be written is added to ``figures_unwritten``
+        (required with ``figure_dir``; ``figures.FIGURES_UNWRITABLE``), the others
+        are written; any other error from a figure propagates.
         """
+        if figure_dir is not None:
+            from . import figures
+
+            figures.require_figures_unwritten(figure_dir, figures_unwritten)
         # ``detections`` lets a caller reuse a detection pass it already ran (e.g. the
         # stereo driver, which needs both cameras' detections for correspondence) instead
         # of re-detecting. Default ``None`` preserves the detect-internally behaviour.
@@ -186,15 +196,17 @@ class Calibrator:
             if figure_dir is not None:
                 from . import figures
 
-                figures.write_polynomial_figures(
-                    figure_dir,
-                    image=images[datum_index],
-                    detection=datum,
-                    world_pts=world_pts,
-                    model=model,
-                    wf=wf,
-                    spacing=sp,
-                    prefix=figure_prefix,
+                figures_unwritten.update(
+                    figures.write_polynomial_figures(
+                        figure_dir,
+                        image=images[datum_index],
+                        detection=datum,
+                        world_pts=world_pts,
+                        model=model,
+                        wf=wf,
+                        spacing=sp,
+                        prefix=figure_prefix,
+                    )
                 )
             return MonoRecord(
                 camera=camera,
@@ -242,28 +254,30 @@ class Calibrator:
 
         if figure_dir is not None:
             # Drawn while detections + per-view poses are live; never persisted to the
-            # record. Each figure swallows its own errors, so this cannot abort the fit.
+            # record.
             from . import figures
 
-            figures.write_mono_figures(
-                figure_dir,
-                images=images,
-                detections=detections,
-                used=used,
-                K=K,
-                dist=dist,
-                rvecs=rvecs,
-                tvecs=tvecs,
-                per_view=per_view,
-                rms=rms,
-                cam=cam,
-                wf=wf,
-                spacing=sp,
-                board_type=self.board_type,
-                datum_index=datum_index,
-                board_meta=meta,
-                prefix=figure_prefix,
-                world_pts=world_pts,
+            figures_unwritten.update(
+                figures.write_mono_figures(
+                    figure_dir,
+                    images=images,
+                    detections=detections,
+                    used=used,
+                    K=K,
+                    dist=dist,
+                    rvecs=rvecs,
+                    tvecs=tvecs,
+                    per_view=per_view,
+                    rms=rms,
+                    cam=cam,
+                    wf=wf,
+                    spacing=sp,
+                    board_type=self.board_type,
+                    datum_index=datum_index,
+                    board_meta=meta,
+                    prefix=figure_prefix,
+                    world_pts=world_pts,
+                )
             )
 
         return MonoRecord(

@@ -252,6 +252,7 @@ class StereoCalibrator:
         det2: Optional[Sequence[DetectionResult]] = None,
         view_clicks1: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
         view_clicks2: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        figures_unwritten: Optional[Dict[str, str]] = None,
     ) -> StereoRecord:
         """Calibrate a flat same-side stereo pair into one shared world frame.
 
@@ -268,7 +269,16 @@ class StereoCalibrator:
         ALL shared views (the gold-standard joint estimate), and camera 2's world pose is
         composed onto camera 1's anchor. Raises if the pair shares no board features (not
         same-side; transmission/opposite-face rigs belong to the stepped-board path).
+
+        ``figure_dir`` writes both cameras' proof figures and the stereo pair's. Each
+        figure that could not be written is added to ``figures_unwritten`` (required with
+        ``figure_dir``; ``figures.FIGURES_UNWRITABLE``), the others are written; any
+        other error from a figure propagates.
         """
+        if figure_dir is not None:
+            from . import figures
+
+            figures.require_figures_unwritten(figure_dir, figures_unwritten)
         mono = self._mono()
 
         # Detect both cameras up front: cam1's detections seed run_mono (no re-detect),
@@ -348,6 +358,7 @@ class StereoCalibrator:
             figure_prefix=cam1_fig_prefix,
             origin_mm=origin_mm,
             detections=det1,
+            figures_unwritten=figures_unwritten,
         )
         wf = rec1.world_frame  # the one frame both cameras' features are placed in
         sp = spacing_mm if spacing_mm is not None else rec1.board_meta["spacing_mm"]
@@ -437,43 +448,47 @@ class StereoCalibrator:
             # while cam2's per-view poses are live; nothing here reaches the record.
             from . import figures
 
-            figures.write_mono_figures(
-                figure_dir,
-                images=images2,
-                detections=det2,
-                used=used2,
-                K=K2,
-                dist=dist2,
-                rvecs=rv2,
-                tvecs=tv2,
-                per_view=pv2,
-                rms=rms2,
-                cam=model2,
-                wf=wf,
-                spacing=sp,
-                board_type=self.board_type,
-                datum_index=datum_index,
-                board_meta=meta,
-                prefix="cam2_",
-                frame_arrows_px=model2.project(frame_axes_world(wf, sp)),
+            figures_unwritten.update(
+                figures.write_mono_figures(
+                    figure_dir,
+                    images=images2,
+                    detections=det2,
+                    used=used2,
+                    K=K2,
+                    dist=dist2,
+                    rvecs=rv2,
+                    tvecs=tv2,
+                    per_view=pv2,
+                    rms=rms2,
+                    cam=model2,
+                    wf=wf,
+                    spacing=sp,
+                    board_type=self.board_type,
+                    datum_index=datum_index,
+                    board_meta=meta,
+                    prefix="cam2_",
+                    frame_arrows_px=model2.project(frame_axes_world(wf, sp)),
+                )
             )
             # Reuse the datum detection the calibration ran on (may be cached) rather than
             # re-detecting, so the stereo figure's board overlay matches the solve exactly.
             datum_board_world = world_points(
                 wf, det1[datum_index], self.detector.params
             )
-            figures.write_stereo_figures(
-                figure_dir,
-                model1=rec1.camera_model,
-                model2=model2,
-                R_stereo=R_stereo,
-                T_stereo=T_stereo,
-                img1=images1[datum_index],
-                img2=images2[datum_index],
-                datum_board_world=datum_board_world,
-                spacing=sp,
-                cam1_num=cam1,
-                cam2_num=cam2,
+            figures_unwritten.update(
+                figures.write_stereo_figures(
+                    figure_dir,
+                    model1=rec1.camera_model,
+                    model2=model2,
+                    R_stereo=R_stereo,
+                    T_stereo=T_stereo,
+                    img1=images1[datum_index],
+                    img2=images2[datum_index],
+                    datum_board_world=datum_board_world,
+                    spacing=sp,
+                    cam1_num=cam1,
+                    cam2_num=cam2,
+                )
             )
 
         return StereoRecord(

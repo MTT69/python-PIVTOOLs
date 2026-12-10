@@ -887,7 +887,7 @@ def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
 
     ``_joint_env`` supplies the source path and the per-(frame, camera) tagged images;
     ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
-    Figure writing is stubbed (it is guarded and orthogonal to the reported fields).
+    Figure writing is stubbed to write nothing (it is orthogonal to the reported fields).
     """
     from test_calibration_joint_charuco import _N_VIEWS as CH_VIEWS
     from test_calibration_joint_charuco import SPACING as CH_SPACING
@@ -923,7 +923,7 @@ def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
             dets[int(i[0, 1])][int(i[0, 0]) - 1] for i in imgs
         ],
     )
-    monkeypatch.setattr(FIG, "write_joint_figures", lambda *a, **k: None)
+    monkeypatch.setattr(FIG, "write_joint_figures", lambda *a, **k: {})
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
     body = {

@@ -16,7 +16,6 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
-from loguru import logger
 
 from . import record as rec
 from .camera_model import DistortionModel
@@ -33,20 +32,6 @@ from .runio import require_positive_dt
 from .world_frame import BoardParams
 
 ViewKey = Tuple[int, int]
-
-# What writing the proof figures raises when their folder cannot be written (no
-# permission, a full disk, a file where the folder goes). The calibration is already
-# saved, so the job completes and names it; any other error is a fault of the code.
-FIGURES_UNWRITABLE = (OSError,)
-
-
-def _figures_unwritten(exc: OSError, figure_dir: Path) -> str:
-    """``"<Type>: <message>"`` of a figure folder that could not be written, logged."""
-    reason = f"{type(exc).__name__}: {exc}"
-    logger.warning(
-        "joint figures not written to {} (calibration kept): {}", figure_dir, reason
-    )
-    return reason
 
 
 @dataclass
@@ -73,9 +58,10 @@ class JointDriverResult:
     # (camera, 1-based frame) of every view absent from the global grid, so outside the solve:
     # either the detection failed or (dotboard) it detected but was never anchored.
     excluded_views: List[ViewKey] = field(default_factory=list)
-    # "<Type>: <message>" when the proof figures could not be written to their folder
-    # (FIGURES_UNWRITABLE); None when they were, or when none were asked for.
-    figures_unwritten: Optional[str] = None
+    # {"<figure>": "<Type>: <message>"}: each proof figure that could not be written
+    # (``figures.FIGURES_UNWRITABLE``), by file name, or the figure folder by its path;
+    # empty when every figure was written, or when none were asked for.
+    figures_unwritten: Dict[str, str] = field(default_factory=dict)
 
 
 def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) -> None:
@@ -165,9 +151,9 @@ def run_joint_from_spec(
     dot-agreement scatter) for a polynomial solve. ``image_loader(cam, view) -> ndarray`` supplies
     raw images for the image-based figures (detection overlays + dewarp) and may be ``None``
     (geometry figures still write). The figures are written after the record is saved. A
-    folder they cannot be written to (:data:`FIGURES_UNWRITABLE`) leaves the calibration
-    complete and is named in ``figures_unwritten``; any other error from the figure writers
-    is a fault of the code and propagates.
+    figure, or the figure folder, that cannot be written (``figures.FIGURES_UNWRITABLE``)
+    leaves the calibration complete and is named in ``figures_unwritten``; any other error
+    from the figure writers is a fault of the code and propagates.
     """
     dt = require_positive_dt(dt, "run_joint_from_spec")
     if board not in ("dotboard", "charuco"):
@@ -265,26 +251,23 @@ def run_joint_from_spec(
                 rec.save_mono(mono, rec.mono_model_dir_for_source(source, cam, board))
             )
 
-        figures_unwritten = None
+        figures_unwritten: Dict[str, str] = {}
         if figure_dir is not None:
             # Proof figures beside the per-camera records: detection overlay, polynomial-fit
             # residual (the reprojection analogue), the dewarped board, and a back-projected-dots
             # agreement scatter for >=2 cameras.
-            try:
-                from . import figures
+            from . import figures
 
-                figures.write_joint_polynomial_figures(
-                    figure_dir,
-                    models_by_cam=poly,
-                    detections_by_cam=detections_by_cam,
-                    global_index=global_index,
-                    spacing=spacing_mm,
-                    origin_mm=origin_mm,
-                    datum_view=datum_view,
-                    image_loader=image_loader,
-                )
-            except FIGURES_UNWRITABLE as exc:
-                figures_unwritten = _figures_unwritten(exc, figure_dir)
+            figures_unwritten = figures.write_joint_polynomial_figures(
+                figure_dir,
+                models_by_cam=poly,
+                detections_by_cam=detections_by_cam,
+                global_index=global_index,
+                spacing=spacing_mm,
+                origin_mm=origin_mm,
+                datum_view=datum_view,
+                image_loader=image_loader,
+            )
 
         return JointDriverResult(
             board_type=board,
@@ -351,26 +334,23 @@ def run_joint_from_spec(
     )
     path = rec.save_joint(record, rec.joint_model_dir_for_source(source, board))
 
-    figures_unwritten = None
+    figures_unwritten: Dict[str, str] = {}
     if figure_dir is not None:
         # Proof figures beside the record: detection overlays, per-camera reprojection, the
         # cameras-relative-to-board scene, and the dewarp agreement figure. Drawn from the
         # in-memory result (the record drops per-view poses).
-        try:
-            from . import figures
+        from . import figures
 
-            figures.write_joint_figures(
-                figure_dir,
-                result=result,
-                detections_by_cam=detections_by_cam,
-                global_index=global_index,
-                spacing=spacing_mm,
-                board_type=board,
-                datum_view=datum_view,
-                image_loader=image_loader,
-            )
-        except FIGURES_UNWRITABLE as exc:
-            figures_unwritten = _figures_unwritten(exc, figure_dir)
+        figures_unwritten = figures.write_joint_figures(
+            figure_dir,
+            result=result,
+            detections_by_cam=detections_by_cam,
+            global_index=global_index,
+            spacing=spacing_mm,
+            board_type=board,
+            datum_view=datum_view,
+            image_loader=image_loader,
+        )
 
     return JointDriverResult(
         board_type=board,

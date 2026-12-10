@@ -489,6 +489,24 @@ def test_mono_generate_end_to_end(client, scene, tmp_path):
     assert float(REC.load_mono(done["model_path"]).board_meta["dt"]) == 1.0
 
 
+def test_a_proof_figure_that_cannot_be_written_is_named_in_the_job(client, tmp_path):
+    """A figure whose output cannot be written (here a folder where the file goes) is
+    named in the completed job's ``figures_unwritten`` with its reason; the calibration
+    is saved and the other figures are written."""
+    from pivtools_gui.calibration import record as REC
+
+    figd = REC.mono_model_dir_for_source(tmp_path, 1, "stepped").parent / "figures"
+    (figd / "reprojection.png").mkdir(parents=True)
+    (figd / "reprojection.png" / "keep.txt").write_text("a folder where a figure goes")
+    sid, _ = _detect(client, [1])
+
+    done = _generated(client, sid, False)
+
+    assert done["status"] == "completed", done
+    assert list(done["figures_unwritten"]) == ["reprojection.png"], done
+    assert "world_frame.png" in done["figures"], done["figures"]
+
+
 def test_mono_model_type_is_the_settings_planar_model(client, tmp_path):
     """The settings' polynomial is the 3D polynomial on a stepped board."""
     cs.save_settings(tmp_path, {"methods": {"planar": {"model_type": "polynomial"}}})

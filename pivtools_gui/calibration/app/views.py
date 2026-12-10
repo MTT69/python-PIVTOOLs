@@ -2759,6 +2759,7 @@ def _generate_mono_camera(
             side.clicks.get(camera, {}) if side else {},
         )
     )
+    figures_unwritten: Dict[str, str] = {}
     record = calr.run_mono(
         imgs,
         camera=camera,
@@ -2769,6 +2770,7 @@ def _generate_mono_camera(
         image_size=cached_size,
         figure_dir=fig_dir,
         detections=dets,
+        figures_unwritten=figures_unwritten,
     )
     rec.stamp_datum_view(
         record.board_meta, datum_frame=datum_frame, datum_camera=camera
@@ -2805,6 +2807,7 @@ def _generate_mono_camera(
         "frame_total_source": frame_total_source,
         "views_by_camera": {str(camera): _view_statuses(dets)},
         "figures": _list_figures(fig_dir),
+        "figures_unwritten": figures_unwritten,
         "detection_stamp": detection_stamp,
     }
     if isinstance(cm, PolynomialModel):
@@ -2845,6 +2848,12 @@ def generate_model():
     ``REQUEST_FRAME_INPUT_REFUSED``), and the typed origin_mm, which a request's
     ``origin_mm`` replaces there before the solve (refused beside camera 1's datum clicks,
     ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``).
+
+    The answer carries ``figures_unwritten``, ``{"<figure>": "<Type>: <message>"}``: each
+    proof figure that could not be written (``figures.FIGURES_UNWRITABLE``; the
+    calibration is saved), by file name, or the figure folder by its path; empty when
+    every figure was written. Any other error from the figure writers is a fault of the
+    code and fails the request.
     """
     data = request.get_json() or {}
     if "origin_mm" in data:
@@ -2981,6 +2990,7 @@ def generate_model():
                 board_type=board,
                 **_fit_knobs(source_idx),
             )
+            figures_unwritten: Dict[str, str] = {}
             record = sc.run_stereo(
                 imgs1,
                 imgs2,
@@ -2996,6 +3006,7 @@ def generate_model():
                 # Each camera's saved clicks per view tie the two cameras' labels.
                 view_clicks1=[stored.get(cam1, {}).get(f) for f in frames],
                 view_clicks2=[stored.get(cam2, {}).get(f) for f in frames],
+                figures_unwritten=figures_unwritten,
             )
             method = _require_meta(record.board_meta, "stereo_method", "stereo solve")
             n_pairs = int(
@@ -3064,6 +3075,7 @@ def generate_model():
                         str(cam2): _view_statuses(list(det2)),
                     },
                     "figures": _list_figures(fig_dir),
+                    "figures_unwritten": figures_unwritten,
                 }
             )
 
@@ -3101,7 +3113,8 @@ def scale_factor_generate():
     No detection, no fit — a direct uniform pixel->mm map. One frame is loaded only to
     draw the proof figure; the model itself needs no image. An explicit
     ``use_image: false`` (the GUI's "Use calibration images" toggle off) skips the
-    frame entirely and no figure is drawn.
+    frame entirely and no figure is drawn. ``figures_unwritten`` names the proof figure
+    if it could not be written (as ``generate_model``'s); empty otherwise.
     """
     data = request.get_json() or {}
     try:
@@ -3163,13 +3176,14 @@ def scale_factor_generate():
         )
         path = rec.save_mono(record, model_dir)
         fig_dir = model_dir.parent / "figures"
+        figures_unwritten: Dict[str, str] = {}
         if make_figs and image is not None:
             from pivtools_gui.calibration import figures as c2figs
 
             sf = record.camera_model
             # Draw at the PICKED origin (world_frame) — the model's own origin_px is the
             # world-zero pixel, off the picked point (possibly off-image) when origin_mm != 0.
-            c2figs.write_scale_factor_figure(
+            figures_unwritten = c2figs.write_scale_factor_figure(
                 fig_dir,
                 image=image,
                 origin_px=record.world_frame.origin_px,
@@ -3193,6 +3207,7 @@ def scale_factor_generate():
         resp["figures"] = (
             _list_figures(fig_dir) if (make_figs and image is not None) else []
         )
+        resp["figures_unwritten"] = figures_unwritten
         return jsonify(resp)
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
@@ -4918,9 +4933,10 @@ def joint_generate():
     each camera whose views the proof figures could not read again
     (:data:`FIGURE_IMAGES_UNREAD`), so its detection overlay and dewarp figures were not
     written; empty when every camera's were. It also carries ``figures_unwritten``,
-    ``"<Type>: <message>"`` when the figure folder could not be written
-    (``joint_driver.FIGURES_UNWRITABLE``; the calibration is saved), else null. Any other
-    error from the figure writers fails the job by name.
+    ``{"<figure>": "<Type>: <message>"}``: each proof figure that could not be written
+    (``figures.FIGURES_UNWRITABLE``; the calibration is saved), by file name, or the figure
+    folder by its path; empty when every figure was written. Any other error from the
+    figure writers fails the job by name.
     """
     data = request.get_json() or {}
     get = data.get
