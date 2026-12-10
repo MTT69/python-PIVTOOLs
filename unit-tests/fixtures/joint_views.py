@@ -90,17 +90,24 @@ def _board_pose(frame: int, rng: np.random.Generator) -> Tuple[np.ndarray, np.nd
 
 
 def rig(
-    n_frames: int, cameras: Sequence[int] = (1, 2), seed: int = 0
+    n_frames: int,
+    cameras: Sequence[int] = (1, 2),
+    seed: int = 0,
+    columns: Optional[Dict[int, range]] = None,
 ) -> Dict[Tuple[int, int], Image]:
-    """Every camera's image at every board position, keyed ``(camera, frame)``, frames 1-based."""
+    """Every camera's image at every board position, keyed ``(camera, frame)``, frames 1-based.
+
+    ``columns`` gives the drawing columns each camera sees (default :data:`CAMERA_COLUMNS`,
+    overlapping windows); windows that do not overlap make a side-by-side rig, whose
+    cameras share no dot.
+    """
     rng = np.random.default_rng(seed)
     poses = {f: _board_pose(f, rng) for f in range(1, n_frames + 1)}
+    seen = CAMERA_COLUMNS if columns is None else columns
     out = {}
     for cam in cameras:
         rvec, tvec = _camera_pose(cam)
-        ij = np.array(
-            [(i, j) for i in CAMERA_COLUMNS[cam] for j in ROWS], dtype=np.int64
-        )
+        ij = np.array([(i, j) for i in seen[cam] for j in ROWS], dtype=np.int64)
         board_mm = drawing_mm(ij)
         for f, (R, t) in poses.items():
             world = board_mm @ R.T + t
@@ -215,6 +222,17 @@ def pairing(a: Tuple[int, int], a_clicks: dict, b: Tuple[int, int], b_clicks: di
     return {
         "a": {"camera": a[0], "frame": a[1], "clicks": a_clicks},
         "b": {"camera": b[0], "frame": b[1], "clicks": b_clicks},
+    }
+
+
+def placement(image: Tuple[int, int], clicks: dict, index: Sequence[int]) -> dict:
+    """A stored placement: an image, its click record and its clicked origin dot's index
+    from the world origin dot."""
+    return {
+        "camera": image[0],
+        "frame": image[1],
+        "clicks": clicks,
+        "index": [int(v) for v in index],
     }
 
 

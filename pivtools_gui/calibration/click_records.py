@@ -174,10 +174,19 @@ CHARUCO_NOT_PAIRED = (
     "a ChArUco board's corners are labelled by their ids on every image, so its images "
     "are not tied by clicks"
 )
+# Nor anything for an index to place.
+CHARUCO_NOT_PLACED = (
+    "a ChArUco board's corners are labelled by their ids on every image, so its images "
+    "are not placed by an index"
+)
 # What labelled the dots of an image tied to another by clicks on the same three dots
 # (``DetectionResult.anchored_by``): its labels are the other image's, so it counts as
 # labelled and can be the labelled side of a later tie.
 ANCHORED_BY_TIE = "tied"
+
+# The detector labels the clicked dots before its quality gate, so a clicked dot the gate
+# then drops keeps its label in the click record and has no pixel in the detection.
+CLICKED_DOT_DROPPED = "the clicked {role} dot was dropped by the detector's quality check: click another dot"
 
 # The status a click-save route answers for a view whose record it cleared.
 VIEW_CLEARED = "cleared"
@@ -616,6 +625,31 @@ def relabel_refusal(
     return None
 
 
+def check_clicked_dots_kept(
+    detection: DetectionResult, record: Mapping[str, Any]
+) -> None:
+    """Refuse a dot-board ``detection`` that dropped a dot ``record`` clicked.
+
+    ``record`` is the click record the detection was made from, each click with the label
+    the detector gave its dot (``click_labels``, read before the quality gate). A dot the
+    gate then dropped keeps that label but has no pixel in the detection, so the click
+    cannot be read on it: ``ClicksRefused`` (:data:`CLICKED_DOT_DROPPED`) names the first
+    such click.
+    """
+    index = np.asarray(detection.grid_indices, dtype=np.int64).reshape(-1, 2)
+    for role in CLICK_ROLES:
+        entry = record[role]
+        hit = (index[:, 0] == int(entry["index"][0])) & (
+            index[:, 1] == int(entry["index"][1])
+        )
+        if detection.lattice is not None:
+            hit &= np.asarray(detection.lattice) == entry["lattice"]
+        if detection.level is not None:
+            hit &= np.asarray(detection.level) == entry["level"]
+        if not hit.any():
+            raise ClicksRefused(CLICKED_DOT_DROPPED.format(role=ROLE_NAMES[role]))
+
+
 def labelled_by_clicks(detection: DetectionResult) -> bool:
     """True when a detected view's labels come from its clicks alone, so they count from
     its clicked origin; False when they are the board's own (fiducials, clicks that agree
@@ -687,22 +721,31 @@ class _LabelMap:
         board, side = self.board, self.side
         xy = board_frame_points(board, side, index, lattice, level)[:, :2]
         xy = xy @ self.rotation.T + self.shift_mm
-        pitch = float(board["pitch_mm"])
-        ox, oy = (float(v) for v in board.get("origin_index") or (0, 0))
         levels = board["sides"][side]["levels"]
         offsets = np.array(
             [levels[lv].get("offset_mm") or (0.0, 0.0) for lv in level],
             dtype=np.float64,
         ).reshape(-1, 2)
-        # Inverse of board_frame_points: x = off_x + i p - ox p, y = oy p - (off_y + j p).
-        i = (xy[:, 0] - offsets[:, 0]) / pitch + ox
-        j = oy - (xy[:, 1] + offsets[:, 1]) / pitch
-        ij = np.column_stack([i, j])
+        ij = _drawing_index(board, xy, offsets)
         whole = np.rint(ij)
         if not np.allclose(ij, whole, rtol=0.0, atol=WF.AXIS_TOL_PITCH):
             return None
         names = np.array([levels[lv]["lattice"] for lv in level], dtype="<U1")
         return whole.astype(np.int64), names
+
+
+def _drawing_index(
+    board: Mapping[str, Any], xy: np.ndarray, offsets: np.ndarray
+) -> np.ndarray:
+    """The drawing index (N, 2), as floats, of board-frame (x, y) mm on lattices offset by
+    ``offsets`` (N, 2) mm: the inverse of ``board_frame_points``, x = off_x + i p - ox p,
+    y = oy p - (off_y + j p)."""
+    pitch = float(board["pitch_mm"])
+    ox, oy = (float(v) for v in board.get("origin_index") or (0, 0))
+    xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+    i = (xy[:, 0] - offsets[:, 0]) / pitch + ox
+    j = oy - (xy[:, 1] + offsets[:, 1]) / pitch
+    return np.column_stack([i, j])
 
 
 def _record_xy(record: Mapping[str, Any], board: Mapping[str, Any], side: str) -> dict:
@@ -1010,6 +1053,156 @@ def tie_pair(labelled: PairImage, clicked: PairImage, params: BoardParams) -> Ti
         raise TieRefused(refusal)
     views, records, lmap = tied
     return Tie(PairImage(clicked.name, views[1], records[1]), lmap)
+
+
+# A placement's index: the clicked origin dot's column and row from the world origin dot.
+PLACEMENT_INDEX_REFUSED = (
+    "index must be two whole numbers [column, row], the clicked origin dot counted from "
+    "the world origin dot along +X and +Y, got {value!r}"
+)
+# Why an image cannot be placed by its index (``TieRefused``).
+WORLD_ORIGIN_NOT_A_DOT = (
+    "the world origin is on no dot of the board's {side} face, which {image} sees, so its "
+    "index cannot count from it"
+)
+PLACED_TURNS_AGAINST_THE_WORLD = (
+    "the +X and +Y clicks of {image} turn the other way from the world's +X and +Y on the "
+    "board; click +Y on the other side of the origin"
+)
+PLACED_OFF_LATTICE = (
+    "{image}'s dots do not fall on the board's lattices when its clicked origin dot is "
+    "placed at index {index}"
+)
+
+
+def check_index(value: Any) -> List[int]:
+    """A placement's index as two ints; ``ValueError`` (:data:`PLACEMENT_INDEX_REFUSED`)
+    when it is not two whole numbers (a bool is not one)."""
+    if (
+        isinstance(value, (list, tuple))
+        and len(value) == 2
+        and all(_whole(v) for v in value)
+    ):
+        return [int(value[0]), int(value[1])]
+    raise ValueError(PLACEMENT_INDEX_REFUSED.format(value=value))
+
+
+def _world_origin_dot(
+    board: Mapping[str, Any], side: str, origin_board_mm: np.ndarray
+) -> Optional[Tuple[np.ndarray, str]]:
+    """``(drawing index, lattice)`` of the dot of ``side`` at the world origin, read on the
+    first level whose lattice has a dot there (in the board's plane); None when none has."""
+    for level in board["sides"][side]["levels"]:
+        offset = np.asarray(level.get("offset_mm") or (0.0, 0.0), dtype=np.float64)
+        ij = _drawing_index(board, origin_board_mm[:2], offset.reshape(1, 2))[0]
+        whole = np.rint(ij)
+        if np.allclose(ij, whole, rtol=0.0, atol=WF.AXIS_TOL_PITCH):
+            return whole.astype(np.int64), str(level["lattice"])
+    return None
+
+
+def place_image(
+    clicked: PairImage,
+    rotation: np.ndarray,
+    origin_board_mm: np.ndarray,
+    index: Sequence[int],
+    params: BoardParams,
+) -> Tie:
+    """Place ``clicked`` on the world grid by its clicked origin dot's ``index``.
+
+    ``clicked`` is an image labelled by its own clicks (its labels count from its clicked
+    origin) with its click record of the origin, +X and +Y dots as the user means them in
+    the world. ``rotation`` and ``origin_board_mm`` are the world frame's
+    (``record.WorldFrame``): the board-to-world rotation and the board-frame point of the
+    world origin dot. ``index`` is the clicked origin dot's column and row counted from the
+    world origin dot along +X and +Y. On a stepped board it counts within the clicked
+    origin's level lattice: index (0, 0) is that lattice's dot with the world origin dot's
+    drawing index.
+
+    The image's labels are carried onto the board's as a tie carries them (a quarter turn
+    and a shift of whole pitches, :func:`tie_pair`): its origin dot onto the dot the index
+    names, its +X and +Y directions onto the world's. Afterwards it is anchored by the tie
+    (:data:`ANCHORED_BY_TIE`), so it counts as labelled and can be the labelled side of a
+    pairing. ``Tie.label_map`` is the map from its old labels to its new ones.
+
+    Raises ``TieRefused`` naming why: a ChArUco board (:data:`CHARUCO_NOT_PLACED`), an
+    image with no labelled dots (:data:`IMAGE_NOT_DETECTED`), an index that is not two
+    whole numbers (:data:`PLACEMENT_INDEX_REFUSED`), the world origin on no dot of the face
+    the image sees (:data:`WORLD_ORIGIN_NOT_A_DOT`), clicks that turn against the world's
+    axes (:data:`PLACED_TURNS_AGAINST_THE_WORLD`), or dots off the board's lattices once
+    placed (:data:`PLACED_OFF_LATTICE`). A wrong index is not seen here.
+    """
+    if not isinstance(params, DotBoardParams):
+        raise TieRefused(CHARUCO_NOT_PLACED)
+    det = clicked.detection
+    if det.status != OK:
+        raise TieRefused(
+            IMAGE_NOT_DETECTED.format(
+                image=clicked.name, status=det.status, reason=det.reason
+            )
+        )
+    try:
+        column_row = np.asarray(check_index(index), dtype=np.int64)
+    except ValueError as exc:
+        raise TieRefused(str(exc)) from exc
+    board, pitch = params.board, params.dot_spacing_mm
+    side = WF.side_seen(det, params)
+    origin_dot = _world_origin_dot(
+        board, side, np.asarray(origin_board_mm, dtype=np.float64)
+    )
+    if origin_dot is None:
+        raise TieRefused(WORLD_ORIGIN_NOT_A_DOT.format(side=side, image=clicked.name))
+    own = _record_xy(clicked.clicks, board, side)
+    found = [
+        _axis_unit(own[role] - own["origin"], pitch) for role in ("x_axis", "y_axis")
+    ]
+    if any(u is None for u in found) or float(found[0] @ found[1]) != 0.0:
+        raise TieRefused(PAIR_NOT_ALONG_AXES.format(image=clicked.name))
+    # The world's +X and +Y as board-frame in-plane units: the rows of the rotation.
+    world_axes = np.asarray(rotation, dtype=np.float64)[:2, :2]
+    turn = np.rint(world_axes.T @ np.column_stack(found).T)
+    if np.linalg.det(turn) < 0.0:
+        raise TieRefused(PLACED_TURNS_AGAINST_THE_WORLD.format(image=clicked.name))
+    # The index along the world's axes, as a drawing index step: the drawing's i runs along
+    # the board's x and its j against the board's y.
+    along = column_row @ world_axes
+    target = origin_dot[0] + np.rint([along[0], -along[1]]).astype(np.int64)
+    origin = clicked.clicks["origin"]
+    target_xy = board_frame_points(
+        board,
+        side,
+        target.reshape(1, 2),
+        np.asarray([str(origin["lattice"])]),
+        np.asarray([int(origin["level"])]),
+    )[0, :2]
+    lmap = _LabelMap(turn, target_xy - turn @ own["origin"], board, side)
+    # The three clicked dots' new labels: the map carries the origin dot onto the indexed
+    # one, and the +X and +Y dots the same pitches out along the world's axes.
+    labels = {}
+    for role in CLICK_ROLES:
+        entry = clicked.clicks[role]
+        moved = lmap.labels(
+            np.asarray([entry["index"]]),
+            np.asarray([str(entry["lattice"])]),
+            np.asarray([int(entry["level"])]),
+        )
+        if moved is None:
+            break
+        labels[role] = {
+            "index": [int(v) for v in moved[0][0]],
+            "lattice": str(moved[1][0]),
+            "level": int(entry["level"]),
+        }
+    relabelled = (
+        _relabel_view(det, lmap, labels) if len(labels) == len(CLICK_ROLES) else None
+    )
+    if relabelled is None:
+        raise TieRefused(
+            PLACED_OFF_LATTICE.format(image=clicked.name, index=column_row.tolist())
+        )
+    return Tie(
+        PairImage(clicked.name, relabelled, _with_labels(clicked.clicks, labels)), lmap
+    )
 
 
 def tie_stereo_labels(

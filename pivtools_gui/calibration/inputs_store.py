@@ -26,6 +26,10 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
                        images tied by clicks on the same three dots in both, frames 1-based,
                        clicks each image's click record; "[]" when none
     skipped_json       JSON string [[camera, frame]]: the joint images left out; "[]"
+    placements_json    JSON string [{camera, frame, clicks, index}]: the joint images
+                       placed by their clicked origin dot's [column, row] counted from the
+                       world origin dot along +X and +Y, frames 1-based, each image once;
+                       "[]" when none
     board_params_json  JSON string of the board geometry (None -> "null")
     det_key            parameter key of the stored detections ('' if not keyed)
     det_count          number of (camera, view) detections stored
@@ -66,6 +70,7 @@ from scipy.io import loadmat, savemat
 from pivtools_core.atomic_write import write_atomically
 
 from .click_records import (
+    check_index,
     check_origin_mm,
     check_stored_record,
     stored_origin_mm,
@@ -174,6 +179,9 @@ class InputsRecord:
     pairings: List[Dict[str, Any]] = field(default_factory=list)
     # A joint file's images left out, ``[camera, frame]``, frames 1-based.
     skipped: List[List[int]] = field(default_factory=list)
+    # A joint file's placements, ``{camera, frame, clicks, index}``, frames 1-based: each
+    # image placed by its clicked origin dot's [column, row] from the world origin dot.
+    placements: List[Dict[str, Any]] = field(default_factory=list)
     detections: Optional[Dict[int, List[DetectionResult]]] = None
     image_size_by_cam: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # Board geometry (the ``record.geometry_meta`` dict) that produced the detections, so a model
@@ -592,7 +600,7 @@ def load_inputs(model_dir) -> InputsRecord:
             "origin_mm_json",
         )
     )
-    datum_clicks, pairings, skipped = (
+    datum_clicks, pairings, skipped, placements = (
         check(
             _loads_field(_str_field(_require(mat, name, path), name), name),
             board_type,
@@ -601,6 +609,7 @@ def load_inputs(model_dir) -> InputsRecord:
             ("datum_clicks_json", check_joint_datum_clicks),
             ("pairings_json", check_pairings),
             ("skipped_json", lambda value, _board_type: check_skipped(value)),
+            ("placements_json", check_placements),
         )
     )
 
@@ -638,6 +647,7 @@ def load_inputs(model_dir) -> InputsRecord:
         datum_clicks=datum_clicks,
         pairings=pairings,
         skipped=skipped,
+        placements=placements,
         detections=detections,
         image_size_by_cam=image_size,
         # Both always written; '' (not keyed / never detected) is legitimate.
@@ -726,6 +736,7 @@ def save_inputs(
     datum_clicks: Any = _UNSET,
     pairings: Any = _UNSET,
     skipped: Any = _UNSET,
+    placements: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -760,6 +771,7 @@ def save_inputs(
             datum_clicks=datum_clicks,
             pairings=pairings,
             skipped=skipped,
+            placements=placements,
             detections=detections,
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
@@ -909,6 +921,44 @@ def check_skipped(value: Any) -> List[List[int]]:
     return out
 
 
+def check_placements(value: Any, board_type: str) -> List[Dict[str, Any]]:
+    """A joint file's placements as plain lists: each ``{camera, frame, clicks, index}``,
+    its clicks a click record (``click_records.check_stored_record``) naming no world
+    origin (the datum sets it), its index two whole numbers
+    (``click_records.check_index``), each image placed once. ``ValueError`` names the
+    first malformed or repeated placement and field."""
+    if not isinstance(value, list):
+        raise ValueError(f"placements must be a list, got {value!r}")
+    out: List[Dict[str, Any]] = []
+    seen = set()
+    for i, placement in enumerate(value):
+        where = f"placements[{i}]"
+        if not isinstance(placement, dict):
+            raise ValueError(
+                f"{where} must be {{camera, frame, clicks, index}}, got {placement!r}"
+            )
+        camera = _image_number(placement.get("camera"), f"{where}.camera")
+        frame = _image_number(placement.get("frame"), f"{where}.frame")
+        try:
+            clicks = check_stored_record(placement.get("clicks"), board_type)
+        except ValueError as exc:
+            raise ValueError(f"{where}.clicks: {exc}") from exc
+        if clicks["origin_mm"] is not None:
+            raise ValueError(
+                f"{where}.clicks.origin_mm must be null: the datum sets the world "
+                f"origin, got {clicks['origin_mm']!r}"
+            )
+        try:
+            index = check_index(placement.get("index"))
+        except ValueError as exc:
+            raise ValueError(f"{where}.index: {exc}") from exc
+        if (camera, frame) in seen:
+            raise ValueError(f"{where} places camera {camera} image {frame} again")
+        seen.add((camera, frame))
+        out.append({"camera": camera, "frame": frame, "clicks": clicks, "index": index})
+    return out
+
+
 def _write_merged(
     model_dir: Path,
     prev: Optional[InputsRecord],
@@ -921,6 +971,7 @@ def _write_merged(
     datum_clicks: Any = _UNSET,
     pairings: Any = _UNSET,
     skipped: Any = _UNSET,
+    placements: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -952,6 +1003,11 @@ def _write_merged(
         check_skipped(skipped)
         if skipped is not _UNSET
         else (prev.skipped if prev else [])
+    )
+    fin_placements = (
+        check_placements(placements, board_type)
+        if placements is not _UNSET
+        else (prev.placements if prev else [])
     )
     fin_dets = (
         detections if detections is not _UNSET else (prev.detections if prev else None)
@@ -988,6 +1044,7 @@ def _write_merged(
         "datum_clicks_json": _dumps(fin_datum_clicks),  # None -> "null"
         "pairings_json": _dumps(fin_pairings),
         "skipped_json": _dumps(fin_skipped),
+        "placements_json": _dumps(fin_placements),
         "board_params_json": _dumps(fin_params),  # None -> "null"
         "det_key": str(fin_key or ""),
         "detection_stamp": str(fin_stamp),
@@ -1024,6 +1081,7 @@ def _write_merged(
         datum_clicks=fin_datum_clicks,
         pairings=fin_pairings,
         skipped=fin_skipped,
+        placements=fin_placements,
         detections=fin_dets,
         image_size_by_cam=dict(fin_sizes or {}),
         board_params=fin_params,

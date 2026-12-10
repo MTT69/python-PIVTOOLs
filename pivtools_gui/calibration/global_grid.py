@@ -113,6 +113,22 @@ def pairing_images(pairing: Mapping[str, Any]) -> Tuple[ImageKey, ImageKey]:
     )
 
 
+def placement_image(placement: Mapping[str, Any]) -> ImageKey:
+    """The image of a stored placement ``{camera, frame, clicks, index}``."""
+    return int(placement["camera"]), int(placement["frame"])
+
+
+def _placed_images(
+    placements: Sequence[Mapping[str, Any]],
+    board_params: BoardParams,
+    images: Collection[ImageKey],
+) -> set:
+    """The images of ``images`` a placement places; none on a ChArUco board."""
+    if isinstance(board_params, CharucoParams):
+        return set()
+    return {placement_image(p) for p in placements} & set(images)
+
+
 def _rig_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
 ) -> List[ImageKey]:
@@ -164,22 +180,26 @@ def tie_candidates(
     datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
     skipped: Sequence[Sequence[int]],
+    *,
+    placements: Sequence[Mapping[str, Any]],
 ) -> Dict[ImageKey, List[ImageKey]]:
     """Each image that still needs a tie, with every image it can be tied to now.
 
     An image is labelled now by the board (its fiducials, or a ChArUco board's corner
     ids), by the datum's clicks (``datum_clicks``, where the global labels are the
-    datum's: a custom dot board, or a preset whose fiducials label no image), or by a
-    pairing with an image labelled now, in whatever order the pairings were saved. Every
-    detected image (ok or needing clicks) that is not labelled now and not skipped needs a
-    tie, except the datum where the labels are the datum's: its own clicks label it.
+    datum's: a custom dot board, or a preset whose fiducials label no image), by a
+    placement (``placements``, its index from the world origin dot), or by a pairing with
+    an image labelled now, in whatever order the pairings were saved. Every detected image
+    (ok or needing clicks) that is not labelled now and not skipped needs a tie, except
+    the datum where the labels are the datum's: its own clicks label it.
 
     The key is an image needing a tie, ``(camera, frame)`` with the frame 1-based; its value
     every image labelled now, any camera, any board position, sorted by (camera, frame).
     The user picks the partner; the order is not a suggestion. A pairing with a skipped or
-    undetected image ties nothing. The clicks are not checked here: a pairing whose clicks
-    refuse counts as a tie, and ``resolve_joint_grid`` reports the refusal. A pure
-    function of its arguments.
+    undetected image ties nothing, and a placement of one places nothing. The clicks are
+    not checked here: a pairing or a placement whose clicks refuse counts as labelling its
+    image, and ``resolve_joint_grid`` reports the refusal. A pure function of its
+    arguments.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     datum = (cams[0], int(datum_frame))
@@ -196,6 +216,7 @@ def tie_candidates(
     datums_labels = _labels_are_the_datums(roots, board_params)
     if datums_labels and datum_clicks is not None and datum in eligible:
         roots.add(datum)
+    roots |= _placed_images(placements, board_params, eligible)
     keys = [pairing_images(p) for p in pairings]
     live = [i for i, (a, b) in enumerate(keys) if a in eligible and b in eligible]
     labelled = _tied_from(roots, keys, live)
@@ -206,21 +227,19 @@ def tie_candidates(
     return {k: [m for m in labelled_now if m != k] for k in needing}
 
 
-def pairings_tied_through(
+def _ties_lost(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
     datum_frame: int,
     pairings: Sequence[Mapping[str, Any]],
     skipped: Sequence[Sequence[int]],
-    removed: int,
+    placed_before: Collection[ImageKey],
+    placed_after: Collection[ImageKey],
+    removed: Optional[int],
 ) -> List[int]:
-    """The indices of the pairings that tie nothing once pairing ``removed`` is gone.
-
-    A pairing ties when one of its images is labelled: by the board itself (or, where the
-    datum's clicks give the labels, the datum), or by an earlier tie. Each pairing listed
-    had such an image with pairing ``removed`` and has none without it. A pairing with a
-    skipped image ties nothing either way.
-    """
+    """The indices of the live pairings that tie with the images ``placed_before`` and
+    every pairing, and tie nothing with the images ``placed_after`` and every pairing but
+    ``removed`` (None: every pairing). Pairing ``removed`` is not listed."""
     cams = sorted(int(c) for c in detections_by_cam)
     datum = (cams[0], int(datum_frame))
     skip = {(int(c), int(f)) for c, f in skipped}
@@ -230,8 +249,10 @@ def pairings_tied_through(
         {datum} if _labels_are_the_datums(by_board, board_params) else set()
     )
     live = [i for i, (a, b) in enumerate(keys) if a not in skip and b not in skip]
-    before = _tied_from(roots, keys, live)
-    after = _tied_from(roots, keys, [i for i in live if i != removed])
+    before = _tied_from(roots | (set(placed_before) - skip), keys, live)
+    after = _tied_from(
+        roots | (set(placed_after) - skip), keys, [i for i in live if i != removed]
+    )
     return [
         i
         for i in live
@@ -241,10 +262,68 @@ def pairings_tied_through(
     ]
 
 
+def pairings_tied_through(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    datum_frame: int,
+    pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
+    removed: int,
+    *,
+    placements: Sequence[Mapping[str, Any]],
+) -> List[int]:
+    """The indices of the pairings that tie nothing once pairing ``removed`` is gone.
+
+    A pairing ties when one of its images is labelled: by the board itself (or, where the
+    datum's clicks give the labels, the datum), by a placement (``placements``), or by an
+    earlier tie. Each pairing listed had such an image with pairing ``removed`` and has
+    none without it. A pairing with a skipped image ties nothing either way.
+    """
+    placed = _placed_images(placements, board_params, _rig_images(detections_by_cam))
+    return _ties_lost(
+        detections_by_cam,
+        board_params,
+        datum_frame,
+        pairings,
+        skipped,
+        placed,
+        placed,
+        removed,
+    )
+
+
+def pairings_tied_through_placement(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    datum_frame: int,
+    pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
+    *,
+    placements: Sequence[Mapping[str, Any]],
+    removed: ImageKey,
+) -> List[int]:
+    """The indices of the pairings that tie nothing once the placement of image
+    ``removed`` (``(camera, frame)``, frame 1-based) is gone: each had an image labelled
+    (by the board, the datum's clicks, a placement or an earlier tie) with it, and has none
+    without it. A pairing with a skipped image ties nothing either way."""
+    placed = _placed_images(placements, board_params, _rig_images(detections_by_cam))
+    return _ties_lost(
+        detections_by_cam,
+        board_params,
+        datum_frame,
+        pairings,
+        skipped,
+        placed,
+        placed - {tuple(removed)},
+        None,
+    )
+
+
 # How an image came by its global labels (a per-image row's ``labelled_by``).
 LABELLED_BY_FIDUCIALS = "fiducials"
 LABELLED_BY_DATUM_CLICKS = "datum_clicks"
 LABELLED_BY_PAIRING = "pairing"
+LABELLED_BY_PLACED = "placed"
 LABELLED_BY_SKIPPED = "skipped"
 LABELLED_BY_NONE = "unlabelled"
 
@@ -271,6 +350,25 @@ DATUM_UNLABELLED = (
 DATUM_FRAME_REFUSED = (
     "camera {camera} image {frame}, the datum image, cannot set the world frame: {why}"
 )
+# Refusals of a placement (an image placed by its clicked origin dot's index).
+PLACEMENT_REFUSED = "the placement of {image} is refused: {why}"
+PLACED_LABELLED = (
+    "{image} is labelled by the board's fiducials, so it is not placed by an index: "
+    "remove its placement"
+)
+PLACED_DATUM_WITH_CLICKS = (
+    "{image} is the datum image, and its clicks set the world frame its index would count "
+    "from, so it cannot also be placed: clear its datum clicks (the board's drawing then "
+    "sets the frame) or its placement"
+)
+PLACED_AND_TIED = (
+    "{image} is placed by its index and tied by a pairing to {partner}, which is labelled "
+    "without it, so two things would label it: remove the placement or the pairing"
+)
+PLACEMENT_WITHOUT_FRAME = (
+    "{image} is placed by its index from the world origin dot, and the datum image sets "
+    "no world frame for it to count from"
+)
 # Why an image is left out of the solve (a per-image row's ``reason``).
 CLICKS_ALONE = "labelled by its clicks alone; pair it with a labelled image"
 PARTNER_SKIPPED = "its pairing partner {partner} is skipped"
@@ -284,8 +382,9 @@ class ImageLabel:
     ``status`` is its detection's status (after any detection from clicks), and
     ``labelled_by`` one of :data:`LABELLED_BY_FIDUCIALS` (the board's fiducials, or a
     ChArUco board's corner ids), :data:`LABELLED_BY_DATUM_CLICKS` (a custom board's datum,
-    labelled by its own clicks), :data:`LABELLED_BY_PAIRING`, :data:`LABELLED_BY_SKIPPED`
-    and :data:`LABELLED_BY_NONE`. ``partner`` is the image a pairing tied it to and
+    labelled by its own clicks), :data:`LABELLED_BY_PAIRING`, :data:`LABELLED_BY_PLACED`
+    (its clicked origin dot's index), :data:`LABELLED_BY_SKIPPED` and
+    :data:`LABELLED_BY_NONE`. ``partner`` is the image a pairing tied it to and
     ``moved_board`` whether that partner is at another board position. ``n`` is its dot
     count, and ``reason`` why it is left out ("" when it is placed).
     """
@@ -340,10 +439,13 @@ def _labelling_record(
 
     Labels alone cannot tell: every detection from clicks counts from its clicked origin,
     so three clicks of the same shape on other dots carry the same labels. Each click's
-    pixel must also snap to the dot the detection's own click labelled."""
+    pixel must also snap to the dot the detection's own click labelled, which the
+    detection must still hold: a clicked dot its quality gate dropped is refused by name
+    (``click_records.CLICKED_DOT_DROPPED``)."""
     fresh = CR.clicked_record(CR.request_from_record(record, board), det)
     refusal = CR.relabel_refusal(record, fresh, det.board_type)
     if refusal is None:
+        CR.check_clicked_dots_kept(det, fresh)
         refusal = CR.relabel_refusal(
             fresh, _snapped_record(det, record), det.board_type
         )
@@ -360,6 +462,8 @@ def resolve_joint_grid(
     origin_mm: Optional[Sequence[float]],
     pairings: Sequence[Mapping[str, Any]],
     skipped: Sequence[Sequence[int]],
+    *,
+    placements: Sequence[Mapping[str, Any]],
 ) -> JointGrid:
     """The global labels of a multi-camera calibration, placed under camera 1's world frame.
 
@@ -376,12 +480,20 @@ def resolve_joint_grid(
     pairings : ``[{a: {camera, frame, clicks}, b: {...}}]``, frames 1-based, each side's
         clicks the stored click record of the same three dots.
     skipped : ``[[camera, frame]]``, images left out.
+    placements : ``[{camera, frame, clicks, index}]``, frames 1-based, each image at most
+        once: an image placed by its click record (origin, +X and +Y as the world means
+        them) and ``index``, its clicked origin dot's column and row counted from the world
+        origin dot along +X and +Y.
 
     The labels are the board's own on a drawing with fiducials (and a ChArUco board's
     corner ids), and the datum's, counted from its clicked origin, on a custom dot board.
-    Every image the board labels is labelled with no clicks. Each pairing ties an image to
-    a labelled one (:func:`click_records.tie_pair`), in dependency order, so a tied image
-    can label the next; one whose images are both labelled checks they agree. An image is
+    Every image the board labels is labelled with no clicks. Each placed image is
+    relabelled so its clicked origin dot carries its index under the world frame
+    (:func:`click_records.place_image`) once that frame can be read: from the datum's
+    clicks once the datum is labelled, else from the board's drawing, which is the same
+    whatever image it is read on. Each pairing ties an image to a labelled one
+    (:func:`click_records.tie_pair`), in dependency order, so a tied or placed image can
+    label the next; one whose images are both labelled checks they agree. An image is
     tied by its first pairing; its clicks in a later one are read on its labels by their
     pixels. A preset datum labelled by its clicks is tied like any other image, and its
     clicks are carried onto the board's labels with it, so the frame they set stays on the
@@ -392,8 +504,12 @@ def resolve_joint_grid(
 
     Never raises for a refusal: each is a sentence in ``errors`` (and the image's row
     ``reason``), and the images it leaves unlabelled are left out. A pairing with a
-    skipped image ties nothing. An image left unlabelled with no refusal (not paired,
-    not detected) is left out with its reason, not an error.
+    skipped image ties nothing, and a placement of one places nothing. A placement is
+    refused on a ChArUco board, on an image the fiducials label, on a datum with clicks
+    (they set the frame its index counts from), when its clicks are not the ones its image
+    was detected from, and when no frame is set; a pairing that would label a placed image
+    (its partner labelled without it) is refused. An image left unlabelled with no refusal
+    (not paired, not placed, not detected) is left out with its reason, not an error.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     datum = (cams[0], int(datum_frame))
@@ -443,6 +559,26 @@ def resolve_joint_grid(
         errors.append(CR.TYPED_ORIGIN_BESIDE_CLICKS)
         frame_blocked = True
 
+    # Placements: each image labelled by its own clicks, placed by its index once the
+    # world frame can be read.
+    placed_at: Dict[ImageKey, Mapping[str, Any]] = {}
+    if charuco and placements:
+        errors.append(CR.CHARUCO_NOT_PLACED)
+    for p in [] if charuco else placements:
+        k = placement_image(p)
+        if k not in current:
+            errors.append(
+                NO_SUCH_IMAGE.format(what="a placement", image=_image_name(k))
+            )
+        elif k in skip:
+            continue
+        elif labelled.get(k) == LABELLED_BY_FIDUCIALS:
+            errors.append(PLACED_LABELLED.format(image=_image_name(k)))
+        elif k == datum and datum_clicks is not None:
+            errors.append(PLACED_DATUM_WITH_CLICKS.format(image=_image_name(k)))
+        else:
+            placed_at[k] = p
+
     # Pairings, in dependency order.
     if charuco and pairings:
         errors.append(CR.CHARUCO_NOT_PAIRED)
@@ -463,16 +599,89 @@ def resolve_joint_grid(
                     )
             continue
         live.append(i)
+    # A placed image is labelled by its placement: a pairing whose other image is labelled
+    # without it (by the board, the datum's clicks, a placement or other pairings) would
+    # label it a second time, and is refused.
+    all_keys = [pairing_images(p) for p in ([] if charuco else pairings)]
+    roots = set(labelled) | set(placed_at)
+    double = set()
+    for i in live:
+        a, b = all_keys[i]
+        for k, other in ((a, b), (b, a)):
+            if k in placed_at and other in _tied_from(
+                roots - {k}, all_keys, [j for j in live if j != i]
+            ):
+                errors.append(
+                    PLACED_AND_TIED.format(
+                        image=_image_name(k), partner=_image_name(other)
+                    )
+                )
+                double.add(i)
+                break
+    live = [i for i in live if i not in double]
     first_pairing: Dict[ImageKey, int] = {}
     for i in live:
         for k in pairing_images(pairings[i]):
             first_pairing.setdefault(k, i)
     if datum_record is not None:
         first_pairing.pop(datum, None)  # the datum was detected from its own clicks
+    for k in placed_at:
+        first_pairing.pop(k, None)  # detected from its placement's clicks
+
+    def placing_frame() -> Optional[WorldFrame]:
+        """The world frame a placement's index counts from, None until it can be read:
+        the datum's clicks once the datum is labelled, else the board's own frame (the
+        drawing's, offset by the typed origin), which is the same whatever image it is
+        read on. A frame that cannot be resolved is None here; the world frame below
+        names its refusal."""
+        if frame_blocked:
+            return None
+        if datum_record is not None:
+            reader = current[datum] if datum in labelled else None
+        elif current[datum].status == OK:
+            reader = current[datum]
+        else:
+            reader = next((current[k] for k in sorted(labelled)), None)
+        if reader is None:
+            return None
+        try:
+            return (
+                resolve_frame(reader, board_params, datum_record)
+                if datum_record is not None
+                else resolve_frame(reader, board_params, None, origin_mm)
+            )
+        except (FrameError, FrameInputError):
+            return None
+
+    def place(k: ImageKey, on: WorldFrame) -> None:
+        """Place image ``k`` by its index under the world frame ``on``, or record why not."""
+        p = placed_at[k]
+        try:
+            record = _labelling_record(current[k], p["clicks"], board)
+            tie = CR.place_image(
+                CR.PairImage(_image_name(k), current[k], record),
+                on.rotation,
+                on.origin_board_mm,
+                p["index"],
+                board_params,
+            )
+        except (CR.TieRefused, CR.ClicksRefused, ClickOffDot) as exc:
+            errors.append(PLACEMENT_REFUSED.format(image=_image_name(k), why=exc))
+            reason[k] = str(exc)
+            return
+        current[k] = tie.image.detection
+        labelled[k] = LABELLED_BY_PLACED
 
     pending = list(live)
-    while pending:
+    to_place = sorted(placed_at)
+    while pending or to_place:
         progressed = False
+        on = placing_frame() if to_place else None
+        if on is not None:
+            for k in to_place:
+                place(k, on)
+            to_place = []
+            progressed = True
         for i in list(pending):
             p = pairings[i]
             (a, b), sides = pairing_images(p), (p["a"], p["b"])
@@ -523,6 +732,9 @@ def resolve_joint_grid(
         errors.append(
             NEITHER_LABELLED.format(first=_image_name(a), second=_image_name(b))
         )
+    for k in to_place:
+        errors.append(PLACEMENT_WITHOUT_FRAME.format(image=_image_name(k)))
+        reason[k] = PLACEMENT_WITHOUT_FRAME.format(image=_image_name(k))
 
     # The world frame, from the datum.
     frame: Optional[WorldFrame] = None
@@ -602,27 +814,44 @@ def detect_paired_images(
     datum_frame: int,
     datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
+    *,
+    skipped: Sequence[Sequence[int]],
+    placements: Sequence[Mapping[str, Any]],
 ) -> Dict[int, List[DetectionResult]]:
     """``detections_by_cam`` with each image that needs clicks detected from the clicks
     that label it, for :func:`resolve_joint_grid`.
 
-    The rig's lowest camera's image at ``datum_frame`` is detected from ``datum_clicks``,
-    and every other image that needs clicks from its first pairing's clicks on it
-    (``click_records.apply_clicks``, ``load_image(camera, frame)`` giving its image, frames
-    1-based); a click that now lands on another dot refuses the image, naming the click.
-    A datum the board labels keeps its labels, and its clicks must still snap to the dots
-    they were saved on (``click_records.check_labelled_record``). Every other image is
-    returned as it is, and only the images detected are loaded.
+    The rig's lowest camera's image at ``datum_frame`` is detected from ``datum_clicks``;
+    every other image that needs clicks from its placement's clicks (``placements``), else
+    from the clicks of its first pairing that ``skipped`` leaves in, a pairing with a
+    skipped image tying nothing (``click_records.apply_clicks``, ``load_image(camera,
+    frame)`` giving its image, frames 1-based); a click that now lands on another dot
+    refuses the image, naming the click. These are the clicks ``resolve_joint_grid`` reads
+    the image's labels from. A datum the board labels keeps its labels, and its clicks
+    must still snap to the dots they were saved on
+    (``click_records.check_labelled_record``). A skipped image is not detected. Every
+    other image is returned as it is, and only the images detected are loaded.
     """
     cams = sorted(int(c) for c in detections_by_cam)
+    skip = {(int(c), int(f)) for c, f in skipped}
     records: Dict[int, Dict[int, Mapping[str, Any]]] = {}
+
+    def needs_clicks(key: ImageKey) -> bool:
+        det = _image_detection(detections_by_cam, key)
+        return key not in skip and det is not None and det.status == NEEDS_CLICKS
+
     if datum_clicks is not None:
         records[cams[0]] = {int(datum_frame): datum_clicks}
+    for p in placements:
+        key = placement_image(p)
+        if needs_clicks(key):
+            records.setdefault(key[0], {}).setdefault(key[1], p["clicks"])
     for p in pairings:
+        if any(k in skip for k in pairing_images(p)):
+            continue
         for side in ("a", "b"):
             key = (int(p[side]["camera"]), int(p[side]["frame"]))
-            det = _image_detection(detections_by_cam, key)
-            if det is not None and det.status == NEEDS_CLICKS:
+            if needs_clicks(key):
                 records.setdefault(key[0], {}).setdefault(key[1], p[side]["clicks"])
     out: Dict[int, List[DetectionResult]] = {}
     for cam in cams:

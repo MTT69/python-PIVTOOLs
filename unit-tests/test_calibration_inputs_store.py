@@ -120,7 +120,7 @@ def _click_record(x0: float) -> dict:
 
 
 def _joint_inputs() -> dict:
-    """Camera 1's datum clicks on image 2, one pairing and one skip."""
+    """Camera 1's datum clicks on image 2, one pairing, one skip and one placement."""
     return {
         "datum_clicks": {**_click_record(10.0), "origin_mm": [5.0, -3.0], "frame": 2},
         "pairings": [
@@ -130,24 +130,38 @@ def _joint_inputs() -> dict:
             }
         ],
         "skipped": [[2, 3]],
+        "placements": [
+            {
+                "camera": 2,
+                "frame": 1,
+                "clicks": {**_click_record(50.0), "origin_mm": None},
+                "index": [-3, 2],
+            }
+        ],
     }
 
 
-def test_the_joint_datum_clicks_pairings_and_skips_round_trip(tmp_path):
+def test_the_joint_datum_clicks_pairings_skips_and_placements_round_trip(tmp_path):
     joint = _joint_inputs()
     save_inputs(tmp_path, path_type="joint", board_type="dotboard", **joint)
     rec = load_inputs(tmp_path)
-    assert (rec.datum_clicks, rec.pairings, rec.skipped) == (
+    assert (rec.datum_clicks, rec.pairings, rec.skipped, rec.placements) == (
         joint["datum_clicks"],
         joint["pairings"],
         joint["skipped"],
+        joint["placements"],
     )
 
 
 def test_a_sidecar_without_joint_inputs_reads_them_as_none_stored(tmp_path):
     save_inputs(tmp_path, path_type="mono", board_type="dotboard")
     rec = load_inputs(tmp_path)
-    assert (rec.datum_clicks, rec.pairings, rec.skipped) == (None, [], [])
+    assert (rec.datum_clicks, rec.pairings, rec.skipped, rec.placements) == (
+        None,
+        [],
+        [],
+        [],
+    )
 
 
 def test_writing_detections_keeps_the_joint_inputs(tmp_path):
@@ -161,6 +175,13 @@ def test_writing_detections_keeps_the_joint_inputs(tmp_path):
     rec = load_inputs(tmp_path)
     assert rec.pairings == _joint_inputs()["pairings"]
     assert rec.datum_clicks == _joint_inputs()["datum_clicks"]
+    assert rec.placements == _joint_inputs()["placements"]
+
+
+def _placement(index, frame=1, origin_mm=None) -> dict:
+    """A stored placement of camera 2's image ``frame`` with ``index``."""
+    clicks = {**_click_record(1.0), "origin_mm": origin_mm}
+    return {"camera": 2, "frame": frame, "clicks": clicks, "index": index}
 
 
 @pytest.mark.parametrize(
@@ -181,6 +202,16 @@ def test_writing_detections_keeps_the_joint_inputs(tmp_path):
         ),
         ("skipped", [[1]], "skipped[0]"),
         ("skipped", [[1, 2], [1, 2]], "skipped[1]"),
+        ("placements", [_placement([1.5, 0])], "placements[0].index"),
+        ("placements", [_placement([True, 0])], "placements[0].index"),
+        ("placements", [_placement([1])], "placements[0].index"),
+        ("placements", [{**_placement([1, 0]), "frame": 0}], "placements[0].frame"),
+        (
+            "placements",
+            [_placement([1, 0], origin_mm=[1.0, 2.0])],
+            "placements[0].clicks.origin_mm",
+        ),
+        ("placements", [_placement([1, 0]), _placement([2, 0])], "placements[1]"),
     ],
 )
 def test_malformed_joint_inputs_are_refused_naming_the_field(
@@ -195,7 +226,7 @@ def test_malformed_joint_inputs_are_refused_naming_the_field(
 
 
 @pytest.mark.parametrize(
-    "field", ["datum_clicks_json", "pairings_json", "skipped_json"]
+    "field", ["datum_clicks_json", "pairings_json", "skipped_json", "placements_json"]
 )
 def test_a_stored_joint_field_that_does_not_hold_joint_inputs_is_damage(
     tmp_path, field

@@ -65,6 +65,7 @@ MAPPING = "a mapping"
 WHOLE_LIST = "a list of whole numbers"
 LIST = "a list"
 IMAGE = "an image [camera, frame]"
+INDEX = "an index [column, row]"
 
 _JSON_BAD: Dict[str, Tuple[Any, ...]] = {
     WHOLE: (True, "abc", [1], 2.5),
@@ -82,6 +83,7 @@ _JSON_BAD: Dict[str, Tuple[Any, ...]] = {
     WHOLE_LIST: (True, "abc", [True], [2.5]),
     LIST: (True, "abc", 2.5),
     IMAGE: (True, "abc", [1], [1, 2.5], [0, 1], [1, 2, 3]),
+    INDEX: (True, "abc", [1], [1, 2.5], [True, 0], [1, 2, 3]),
 }
 _QUERY_BAD: Dict[str, Tuple[str, ...]] = {
     WHOLE: ("true", "abc", "[1]", "2.5"),
@@ -465,6 +467,31 @@ ROWS: List[Row] = [
     ),
     Row(
         "POST",
+        "/calibration/joint/placement/save",
+        {
+            **_FLAT,
+            "method": "planar",
+            "camera": 2,
+            "frame": 1,
+            "clicks": _CLICKS,
+            "index": [3, -2],
+        },
+        {
+            **_BOARD,
+            "camera": WHOLE,
+            "frame": WHOLE,
+            "clicks": MAPPING,
+            "index": INDEX,
+        },
+    ),
+    Row(
+        "POST",
+        "/calibration/joint/placement/remove",
+        {**_FLAT, "method": "planar", "camera": 2, "frame": 1},
+        {**_BOARD, "camera": WHOLE, "frame": WHOLE},
+    ),
+    Row(
+        "POST",
         "/calibration/joint/generate",
         {**_FLAT, "method": "planar"},
         _BOARD,
@@ -637,6 +664,8 @@ UNREAD: Dict[str, Tuple[str, ...]] = {
     "POST /calibration/joint/skip": _JOINT_UNREAD,
     "POST /calibration/joint/pairing/save": _JOINT_UNREAD,
     "POST /calibration/joint/pairing/remove": _JOINT_UNREAD,
+    "POST /calibration/joint/placement/save": _JOINT_UNREAD,
+    "POST /calibration/joint/placement/remove": _JOINT_UNREAD,
     "POST /calibration/joint/generate": _JOINT_UNREAD + _JOINT_GENERATE_UNREAD,
     "POST /calibration/restore_detections": ("image_type",),
     "POST /calibration/restore_detections stereo": ("image_type",),

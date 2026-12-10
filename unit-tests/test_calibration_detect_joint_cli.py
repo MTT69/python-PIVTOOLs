@@ -247,6 +247,25 @@ def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_conf
         assert handed["load_image"](camera, frame).shape == (8, 8)
 
 
+def test_detect_joint_solves_with_the_saved_placements_and_keeps_their_images(
+    tmp_path, monkeypatch
+):
+    clicks = {k: v for k, v in _datum_clicks(3).items() if k != "frame"}
+    placement = J.placement((2, 3), clicks, [4, -1])
+    _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
+    _preset_settings(tmp_path)
+    _save_joint(tmp_path, "dotboard", placements=[placement])
+    _stop_at_the_solve(monkeypatch, "dotboard")
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path))
+
+    handed = solved.value.args[0]
+    assert handed["inputs"].placements == [placement]
+    # The placed image is detected from its clicks, so it is kept from the detection pass.
+    assert handed["load_image"](2, 3).shape == (8, 8)
+
+
 def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detecting(
     tmp_path, monkeypatch
 ):
