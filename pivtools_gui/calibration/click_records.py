@@ -135,6 +135,9 @@ CLICK_RECORD_MISSING = (
     "at {where}, camera {camera} is labelled by clicks that are no longer saved; detect "
     "the view again and click it"
 )
+# The detector labels every dot from the clicks, then its quality check may drop a dot,
+# a clicked one among them: the click is on a dot, but on none the view returns.
+CLICKED_DOT_DROPPED = "the clicked {role} dot was dropped by the detector's quality check: click another dot"
 # Two images tied by clicks on the same three dots (:func:`tie_pair`) are named in full
 # ("camera 2 image 4"); a stereo pair's two cameras are named by number at a named view,
 # so each stereo sentence is the pair sentence with "camera" before each number.
@@ -613,6 +616,29 @@ def relabel_refusal(
                 f"the {ROLE_NAMES[role]} click now lands on a different "
                 f"{_point_noun(board_type)}; re-click"
             )
+    return None
+
+
+def dropped_click_refusal(
+    detection: DetectionResult, record: Mapping[str, Any]
+) -> Optional[str]:
+    """:data:`CLICKED_DOT_DROPPED` naming the first click of a dot-board ``record``
+    whose labelled dot ``detection`` does not return, or None when it returns all three.
+
+    The labels of a detection from clicks are read before the detector's quality check
+    (:func:`clicked_record`), so a clicked dot the check dropped keeps its label in the
+    record but has no point in the view.
+    """
+    index = np.asarray(detection.grid_indices).reshape(-1, 2)
+    for role in CLICK_ROLES:
+        entry = record[role]
+        here = np.all(index == np.asarray(entry["index"]), axis=1)
+        if detection.lattice is not None:
+            here &= np.asarray(detection.lattice) == str(entry["lattice"])
+        if detection.level is not None:
+            here &= np.asarray(detection.level) == int(entry["level"])
+        if not here.any():
+            return CLICKED_DOT_DROPPED.format(role=ROLE_NAMES[role])
     return None
 
 

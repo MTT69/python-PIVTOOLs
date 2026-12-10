@@ -336,13 +336,16 @@ def _labelling_record(
 ) -> dict:
     """The click record an image was detected from, with the labels its detection gave
     the clicks; ``ClicksRefused`` (``ClickOffDot`` for a click off every dot) when the
-    detection was not made from these clicks.
+    detection was not made from these clicks, or when the detector's quality check
+    dropped a clicked dot (``click_records.CLICKED_DOT_DROPPED``).
 
     Labels alone cannot tell: every detection from clicks counts from its clicked origin,
     so three clicks of the same shape on other dots carry the same labels. Each click's
     pixel must also snap to the dot the detection's own click labelled."""
     fresh = CR.clicked_record(CR.request_from_record(record, board), det)
     refusal = CR.relabel_refusal(record, fresh, det.board_type)
+    if refusal is None:
+        refusal = CR.dropped_click_refusal(det, fresh)
     if refusal is None:
         refusal = CR.relabel_refusal(
             fresh, _snapped_record(det, record), det.board_type

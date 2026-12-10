@@ -319,6 +319,54 @@ def test_a_pairing_whose_clicks_are_not_the_ones_the_image_was_detected_from_is_
     assert (2, 0) not in grid.index
 
 
+def _without_dot(det, image, ij):
+    """``det`` with the dot of drawing label ``ij`` dropped, as the detector's quality check drops a dot after the
+    clicks have labelled it: its ``click_labels`` keep the clicked dot."""
+    keep = ~((image.ij[:, 0] == ij[0]) & (image.ij[:, 1] == ij[1]))
+    assert not keep.all(), ij
+    return dataclasses.replace(
+        det,
+        image_points=det.image_points[keep],
+        board_local_points=det.board_local_points[keep],
+        grid_indices=det.grid_indices[keep],
+        lattice=det.lattice[keep],
+        level=det.level[keep],
+    )
+
+
+@pytest.mark.parametrize("role", list(CR.CLICK_ROLES))
+def test_a_clicked_dot_the_quality_check_dropped_refuses_the_pairing_naming_it(role):
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    dets[2][0] = J.needs_clicks()
+    pairing = _tie(imgs, dets, (1, 1), (2, 1))
+    dropped = PAIR_DOTS[CR.CLICK_ROLES.index(role)]
+    dets[2][0] = _without_dot(dets[2][0], imgs[(2, 1)], dropped)
+    grid = _resolve(dets, [pairing])
+    why = CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES[role])
+    assert grid.errors == [
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 1", second="camera 2 image 1", why=why
+        )
+    ]
+    assert _row(grid, (2, 1)).reason == why
+
+
+def test_a_clicked_datum_dot_the_quality_check_dropped_refuses_the_frame_naming_it():
+    imgs = J.rig(1, cameras=(1, 2))
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks()] for c in (1, 2)}
+    det, record = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = _without_dot(det, imgs[(1, 1)], DATUM_DOTS[0])
+    grid = _resolve(dets, datum_clicks=record, params=params)
+    assert grid.errors == [
+        GG.DATUM_FRAME_REFUSED.format(
+            camera=1,
+            frame=1,
+            why=CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES["origin"]),
+        )
+    ]
+
+
 def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
     imgs = J.rig(1, cameras=(1, 2))
     params = custom_dot_params(J.PITCH_MM)
