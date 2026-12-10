@@ -865,7 +865,12 @@ def _planned_output_names(config, mode: str) -> List[str]:
     ``save_results``, ``ensemble``, ``single_pass_accumulator``,
     ``preprocessing.diagnostics`` and ``preprocessing.gain_normalisation``.
     """
-    names = [MANIFEST_NAME, atomic_temp_name_pattern(MANIFEST_NAME), "coordinates.mat"]
+    names = [
+        MANIFEST_NAME,
+        atomic_temp_name_pattern(MANIFEST_NAME),
+        "coordinates.mat",
+        atomic_temp_name_pattern("coordinates.mat"),
+    ]
     if mode == "instantaneous":
         last_vectors = config.vector_format % config.num_frame_pairs
         names.append(last_vectors)

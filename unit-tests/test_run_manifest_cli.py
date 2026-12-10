@@ -188,7 +188,12 @@ def test_a_failed_run_leaves_a_failed_manifest_and_exits_nonzero(tmp_path):
     manifest = _manifest(out)
     assert manifest["status"] == "failed"
     assert manifest["error"]
-    assert not (out / "coordinates.mat").exists()
+    # The grid is written before the first pair; the failed pair has no vectors.
+    assert (out / "coordinates.mat").exists()
+    vector_format = yaml.safe_load((root / "config.yaml").read_text())["images"][
+        "vector_format"
+    ][0]
+    assert not (out / (vector_format % 3)).exists()
 
 
 def test_a_rerun_is_refused_before_writing_then_overwrite_recomputes(tmp_path):

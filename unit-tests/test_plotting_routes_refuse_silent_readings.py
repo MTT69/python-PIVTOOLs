@@ -5,8 +5,7 @@ A query field that does not parse is refused by name (400), never read as its de
 (Werkzeug's ``args.get(..., type=...)`` returns the default when conversion fails). A
 result or coordinates file that exists but cannot be used is an error naming it, never
 an empty answer or another set of coordinates. Data that is legitimately absent still
-gives its empty answer: a folder with no result, a pass the run did not save, a run
-written without ``coordinates.mat``.
+gives its empty answer: a folder with no result, a pass the run did not save.
 
 Only ``get_config`` is doubled; the routes run against result trees in a tmp folder,
 mounted with the app's error handlers (``fixtures.backend_app``).
@@ -154,19 +153,6 @@ def test_a_healthy_run_reports_the_coordinates_of_the_node_under_the_cursor(
     assert body["x"] == pytest.approx(x[i, j])
     assert body["y"] == pytest.approx(y[i, j])
     assert body["value"] == _ux()[i, j]
-
-
-def test_a_run_written_without_coordinates_reports_array_indices(rig):
-    """As the plot draws them: x the column, y the rows up from the last row, so the
-    bottom-right node is at y 0."""
-    client, base = rig
-    _write_result(_data_dir(base, uncalibrated=True))
-
-    res = _cursor(client, base, True, 1, 1)
-
-    assert res.status_code == 200, res.get_data(as_text=True)
-    body = res.get_json()
-    assert (body["x"], body["y"], body["i"], body["j"]) == (COLS - 1, 0, 2, 3)
 
 
 def _coordinates_half_written(folder: Path) -> Path:

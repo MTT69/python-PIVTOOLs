@@ -226,12 +226,11 @@ def apply_wall_units(var_arr, cy, var: str, plot_kwargs: Dict[str, Any]):
             extra["lower_limit"] = plot_kwargs["lower_limit"] / div
         if plot_kwargs.get("upper_limit") is not None:
             extra["upper_limit"] = plot_kwargs["upper_limit"] / div
-    if cy is not None:
-        cy = np.asarray(cy, dtype=float) / 1000.0 * u_tau / nu  # mm -> m -> y+
-        extra["ylabel"] = "y+"
-        extra["y_units"] = ""
-        # x stays mm while y is y+: equal aspect would collapse the plot
-        extra["aspect"] = "auto"
+    cy = np.asarray(cy, dtype=float) / 1000.0 * u_tau / nu  # mm -> m -> y+
+    extra["ylabel"] = "y+"
+    extra["y_units"] = ""
+    # x stays mm while y is y+: equal aspect would collapse the plot
+    extra["aspect"] = "auto"
     return var_arr, cy, extra
 
 
@@ -356,8 +355,7 @@ def create_and_return_plot(
     Returns:
         Tuple of (base64_image, width, height, metadata_dict). The metadata holds
         ``axes_bbox``, where the axes sit in the PNG and their limits, and ``axes``,
-        each axis's ``label`` and ``units`` as the plot draws them (``"column"`` and
-        ``"row from the bottom"`` with no units for a field without coordinates).
+        each axis's ``label`` and ``units`` as the plot draws them.
     """
     from ..plot_maker import plot_scalar_field
 
@@ -679,25 +677,30 @@ def peak_mag_as_drawn(pr: Any) -> np.ndarray:
 
 def run_coordinates(
     coords_path: Path, run: int, shape: Tuple[int, ...]
-) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+) -> Tuple[np.ndarray, np.ndarray]:
     """The (x, y) grids of pass ``run`` (1-based) in ``coords_path``, a
     ``coordinates.mat``, for a field of ``shape``.
 
     The one reader of a run's coordinates for the image and its cursor, so both place
-    the field on the same grid.
-
-    Returns:
-        None when the file is absent: a run written without one, drawn and read on
-        array indices.
+    the field on the same grid. Every result folder holds one: a PIV run writes it
+    before its first vector, and calibration and merging write theirs with their
+    results.
 
     Raises:
+        FileNotFoundError: The file is absent, so the result is damaged or
+            incomplete; the message names the file. Never drawn on array indices in
+            its place.
         ResultFileError: The file exists but cannot be used: it cannot be read, holds
             no ``coordinates`` struct, its struct lacks ``x`` or ``y``, it holds no pass
             ``run``, or the pass's grids are not of ``shape``. The message names the
             file. Never answered with other coordinates in its place.
     """
     if not coords_path.exists():
-        return None
+        raise FileNotFoundError(
+            f"{coords_path} is missing. Every PIV result folder holds its "
+            "coordinates.mat (a PIV run writes it before its first vector), so this "
+            "result is damaged or incomplete; re-run the step that made it."
+        )
     coords = load_result_mat(coords_path, "coordinates")
     first = coords.flat[0] if isinstance(coords, np.ndarray) and coords.size else coords
     for axis in ("x", "y"):
@@ -719,7 +722,7 @@ def run_coordinates(
 
 def load_and_plot_data(
     mat_path: Path,
-    coords_path: Optional[Path],
+    coords_path: Path,
     var: str,
     run: int,
     save_basepath: Path,
@@ -730,7 +733,7 @@ def load_and_plot_data(
 
     Args:
         mat_path: Path to piv_result .mat file
-        coords_path: Optional path to coordinates.mat
+        coords_path: The result's coordinates.mat (:func:`run_coordinates`)
         var: Variable name to plot
         run: 1-based run number to start search from
         save_basepath: Base path for save operations
@@ -750,11 +753,7 @@ def load_and_plot_data(
     else:
         var_arr, mask_arr = extract_var_and_mask(pr, var, mat_path)
 
-    cx = cy = None
-    if coords_path is not None:
-        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
-        if coords is not None:
-            cx, cy = coords
+    cx, cy = run_coordinates(coords_path, effective_run, var_arr.shape)
 
     var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, var, plot_kwargs)
 

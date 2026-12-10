@@ -4,8 +4,8 @@ draw and read back only what is there.
 A query field sent twice was read at its first value; wall units sent on uncalibrated
 data were dropped; a ``type_name`` the route overrides was replaced; the live preview drew
 in pixels whatever folder ``is_uncalibrated`` named. Each is refused by name (400). The
-cursor reports the coordinates the plot draws, on calibrated, uncalibrated and
-coordinate-less runs alike. The data offer lists every stereo pair the config holds, not
+cursor reports the coordinates the plot draws, on calibrated and uncalibrated runs
+alike. The data offer lists every stereo pair the config holds, not
 only the first. A field with no value to draw is refused instead of drawn on invented
 colour limits.
 
@@ -133,6 +133,10 @@ def _uncalibrated_grid():
     return np.meshgrid(16.0 * np.arange(COLS) + 9, 16.0 * np.arange(ROWS) + 9)
 
 
+# A field's own grid, for the scalar plot called directly.
+GRID_X, GRID_Y = _uncalibrated_grid()
+
+
 def _error(res) -> str:
     return (res.get_json() or {}).get("error") or ""
 
@@ -229,11 +233,11 @@ def test_a_type_name_the_route_would_replace_is_refused_by_name(rig, case):
 @pytest.mark.parametrize("type_name", [None, "ensemble"], ids=["absent", "ensemble"])
 def test_an_agreeing_or_absent_type_name_reads_the_ensemble(rig, case, type_name):
     client, base = rig
+    folder = _data_dir(base, type_name="ensemble")
     _write_result(
-        _data_dir(base, type_name="ensemble"),
-        struct_name="ensemble_result",
-        file_name="ensemble_result.mat",
+        folder, struct_name="ensemble_result", file_name="ensemble_result.mat"
     )
+    _write_coordinates(folder, *_calibrated_grid())
     route, query = ENSEMBLE_READERS[case]
     query = {**query, "base_path": str(base)}
     if type_name is not None:
@@ -266,7 +270,9 @@ def test_the_preview_refuses_a_request_for_calibrated_data(rig):
 @pytest.mark.parametrize("flag", [None, "1"], ids=["absent", "1"])
 def test_the_preview_reads_the_uncalibrated_folder(rig, flag):
     client, base = rig
-    _write_result(_data_dir(base, uncalibrated=True))
+    folder = _data_dir(base, uncalibrated=True)
+    _write_result(folder)
+    _write_coordinates(folder, *_uncalibrated_grid())
     extra = {} if flag is None else {"is_uncalibrated": flag}
 
     res = _preview(client, **extra)
@@ -301,13 +307,11 @@ def _capture_plots(monkeypatch) -> List:
     return drawn
 
 
-# (uncalibrated, coordinates.mat grid or None). A run without coordinates.mat also
-# stores x/y in its result, which the plot does not draw.
+# (uncalibrated, coordinates.mat grid). The result also stores x/y of another grid,
+# which the plot does not draw.
 CURSOR_RUNS = {
     "calibrated": (False, _calibrated_grid),
     "uncalibrated": (True, _uncalibrated_grid),
-    "uncalibrated, no coordinates.mat": (True, None),
-    "calibrated, no coordinates.mat": (False, None),
 }
 
 
@@ -317,16 +321,13 @@ def test_the_cursor_reports_the_coordinates_the_plot_draws(
     rig, monkeypatch, run, send_limits
 ):
     """The plot is drawn by its route; at each node's place on the axes the cursor
-    reports the axis values there and the node's value. A run without coordinates.mat
-    is drawn on array indices with row 0 on top; its cursor reported the stored x/y,
-    or the row number counted from the top, neither of which the axes show."""
+    reports the axis values there and the node's value."""
     client, base = rig
     uncalibrated, grid = CURSOR_RUNS[run]
     folder = _data_dir(base, uncalibrated=uncalibrated)
     gx, gy = _uncalibrated_grid()
-    _write_result(folder, extra={"x": gx, "y": gy})
-    if grid is not None:
-        _write_coordinates(folder, *grid())
+    _write_result(folder, extra={"x": gx + 1000.0, "y": gy + 1000.0})
+    _write_coordinates(folder, *grid())
     location = {
         "base_path": str(base),
         "is_uncalibrated": "1" if uncalibrated else "0",
@@ -398,7 +399,7 @@ def test_the_offer_lists_every_stereo_pair_of_a_four_camera_rig(tmp_path, monkey
 
 
 def _settings(**extra) -> PM.Settings:
-    return PM.Settings(variableName="ux", **extra)
+    return PM.Settings(variableName="ux", coords_x=GRID_X, coords_y=GRID_Y, **extra)
 
 
 @pytest.mark.parametrize(
@@ -445,6 +446,6 @@ def test_the_plot_has_no_marginless_image():
 
 
 def test_the_plot_has_no_corners_option():
-    """No caller set it: a field without coordinates is drawn on array indices."""
+    """No caller set it."""
     assert "corners" not in PM.Settings.__dataclass_fields__
     assert "corners" not in inspect.signature(PM.make_scalar_settings).parameters

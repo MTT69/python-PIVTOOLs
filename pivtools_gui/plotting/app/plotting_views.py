@@ -220,30 +220,15 @@ def plot_vector():
         if var_source == "mean":
             # Mean statistics - no frame needed
             data_path = stats_dir / "mean_stats" / "mean_stats.mat"
-            coords_path = stats_dir / "mean_stats" / "coordinates.mat"
-            if not coords_path.exists():
-                coords_path = (
-                    data_dir / "coordinates.mat"
-                    if (data_dir / "coordinates.mat").exists()
-                    else None
-                )
         elif var_source == "inst_stat":
             # Per-frame calculated statistics
             inst_stats_dir = stats_dir / "instantaneous_stats"
             data_path = inst_stats_dir / (vector_fmt % params["frame"])
-            coords_path = (
-                data_dir / "coordinates.mat"
-                if (data_dir / "coordinates.mat").exists()
-                else None
-            )
         else:
             # Default: instantaneous frame data
             data_path = data_dir / (vector_fmt % params["frame"])
-            coords_path = (
-                data_dir / "coordinates.mat"
-                if (data_dir / "coordinates.mat").exists()
-                else None
-            )
+        # Statistics are drawn on the grid of the run they were computed from.
+        coords_path = data_dir / "coordinates.mat"
 
         # Determine units based on calibration status
         length_units = length_units_for(params["use_uncalibrated"])
@@ -289,10 +274,9 @@ def plot_stats():
         paths = validate_and_get_paths(params)
         mean_stats_dir = Path(paths["stats_dir"]) / "mean_stats"
         out_file = mean_stats_dir / "mean_stats.mat"
-        coords_file = Path(paths["data_dir"]) / "coordinates.mat"
         b64_img, W, H, extra, _ = load_and_plot_data(
             mat_path=out_file,
-            coords_path=coords_file if coords_file.exists() else None,
+            coords_path=Path(paths["data_dir"]) / "coordinates.mat",
             var=params["var"],
             run=params["run"],
             save_basepath=Path("plot_stats_tmp"),
@@ -448,10 +432,7 @@ def plot_ensemble():
         var_arr = np.asarray(getattr(pr, raw_var))
         mask_arr = b_mask_for(pr, var_arr, ensemble_file)
 
-        cx = cy = None
-        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
-        if coords is not None:
-            cx, cy = coords
+        cx, cy = run_coordinates(coords_path, effective_run, var_arr.shape)
 
         var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, raw_var, params)
 
@@ -1230,9 +1211,11 @@ def get_uncalibrated_image():
 
         params["run"] = max_run
 
+        # The run writes its coordinates.mat before its first vector, so a running
+        # run's folder holds the grid: pixels, y down.
         b64_img, W, H, extra, effective_run = load_and_plot_data(
             mat_path=mat_path,
-            coords_path=None,
+            coords_path=data_dir / "coordinates.mat",
             var=params["var"],
             run=params["run"],
             save_basepath=Path("plot_vector_tmp"),
@@ -1327,19 +1310,14 @@ def get_vector_at_position():
         if var_arr.ndim < 2:
             var_arr = var_arr.reshape(var_arr.shape[0], -1)
 
-        # Load coordinates - check stats folder for mean, else use data_dir
-        if var_source == "mean":
-            coords_file = stats_dir / "mean_stats" / "coordinates.mat"
-            if not coords_file.exists():
-                coords_file = data_dir / "coordinates.mat"
-        else:
-            coords_file = data_dir / "coordinates.mat"
-        coords = run_coordinates(coords_file, effective_run, var_arr.shape)
+        # The run's grid, which statistics are drawn on too (plot_vector).
+        coords = run_coordinates(
+            data_dir / "coordinates.mat", effective_run, var_arr.shape
+        )
 
-        # The grid the plot draws the field on (a run without coordinates.mat on array
-        # indices), so the cursor reports the coordinates the axes show. Reported
-        # values stay raw (no reflection, no negation).
-        cx_arr, cy_arr = field_grid(*(coords or (None, None)), var_arr.shape)
+        # The grid the plot draws the field on, so the cursor reports the coordinates
+        # the axes show. Reported values stay raw (no reflection, no negation).
+        cx_arr, cy_arr = field_grid(*coords, var_arr.shape)
         target_x, target_y = cursor_target(
             cx_arr, cy_arr, x_percent, y_percent, params["xlim"], params["ylim"]
         )
