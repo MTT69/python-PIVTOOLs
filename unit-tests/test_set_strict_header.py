@@ -118,7 +118,7 @@ def test_unmeasured_header_word_is_refused_by_name(
 
 def test_one_plane_per_frame_is_refused(tmp_path, clean_set_cache):
     """Word 14 = 1 opens in lvpyio as 0 does (CU §2 C4, §4 item 1), but no
-    real file has it, so it is refused (Morgan 2026-11-17: 0 only)."""
+    real file has it, so it is refused: only 0 is accepted."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, words={14: 1})
     with pytest.raises(ValueError) as exc:

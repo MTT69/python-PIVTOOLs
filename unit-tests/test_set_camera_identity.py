@@ -63,7 +63,7 @@ REC_145749 = FIXTURES / "Recording_Date=261030_Time=145749.set"
 LVPYIO = json.loads((FIXTURES / "lvpyio_attributes.json").read_text())
 
 # NTNU's four cameras, from attr-decode REPORT §2 C2 (ground truth independent
-# of lvpyio: the four Settings_Acquisition_Camera files and Morgan's rig notes).
+# of lvpyio: the four Settings_Acquisition_Camera files and the rig's notes).
 NTNU_CAMERAS = [
     (1, "Camera 1", "Camera.ImagerMX25M: 290187", "Imager MX 25M", (0, 1)),
     (2, "Camera 2", "Camera.ImagerMX25M: 290186", "Imager MX 25M", (2, 3)),
@@ -153,7 +153,7 @@ def test_ntnu_wrong_camera_count_names_the_four_cameras(clean_set_cache):
 
 def test_ntnu_single_frame_camera_cannot_pair_but_reads_alone(clean_set_cache):
     """A single-frame camera is refused for A/B pairing by name, and allowed
-    time-resolved (17 Nov)."""
+    time-resolved."""
     with pytest.raises(SetPairingError) as exc:
         camera_streams(NTNU, 3, 4, pair=True)
     message = str(exc.value)
@@ -339,7 +339,7 @@ def test_attribute_reader_of_another_name_is_refused(tmp_path, clean_set_cache):
 
 
 # ---------------------------------------------------------------------------
-# Identity rules (decisions of 17 Nov)
+# Identity rules
 # ---------------------------------------------------------------------------
 
 

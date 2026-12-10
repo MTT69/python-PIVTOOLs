@@ -35,7 +35,7 @@ Record types:
 
 Types 1, 3, 4, 5, 6 occur in real recordings. Type 2 was seen through lvpyio on
 a synthetic file only (it returns uint16 (1, N)) and is accepted on that
-evidence (Morgan, 17 Nov). lvpyio raises "Attribute of type N is unknown" for
+evidence. lvpyio raises "Attribute of type N is unknown" for
 N >= 7. lvpyio also skips a marker record that carries a value; no real file has
 one, so it is refused.
 
@@ -641,7 +641,7 @@ def group_cameras(rec: RecordingAttributes) -> Optional[Tuple[LabelledCamera, ..
 
     Returns:
         Cameras in order of their first frame stream. None when no image of the
-        recording carries camera keys (decided 17 Nov: treated as a recording
+        recording carries camera keys (such a recording is treated as one
         without ``.attr``).
     """
     name = rec.set_dir.name

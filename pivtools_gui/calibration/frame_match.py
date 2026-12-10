@@ -376,13 +376,12 @@ RULES: Dict[Tuple[str, str], str] = {
     (DAVIS, DAVIS): COMPARE_GEOMETRY,
     (PLAIN, PLAIN): APPLY,
     # DaVis records its geometry only inside a .set; DaVis users calibrate from
-    # DaVis's own Properties/Calibration .im7 images (lead decision, 17 Nov; the
-    # option of refusing is put to Morgan).
+    # DaVis's own Properties/Calibration .im7 images, so the pair warns rather
+    # than refuses.
     (DAVIS, PLAIN): WARN,
     (PLAIN, DAVIS): WARN,
-    # A model made without images has no frame to compare (lead decision,
-    # 17 Nov): it applies, with the warning, to every PIV source that records
-    # a frame. Plain calibration IMAGES against an app run stay refused.
+    # A model made without images has no frame to compare: it applies, with the
+    # warning, to every PIV source that records a frame. Plain calibration IMAGES against an app run stay refused.
     (IMAGELESS, PIVRAW): WARN,
     (IMAGELESS, EXPORTED): WARN,
     (IMAGELESS, DAVIS): WARN,
