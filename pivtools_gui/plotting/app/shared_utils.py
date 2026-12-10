@@ -38,7 +38,7 @@ from pivtools_gui.request_fields import (
     query_whole_number,
 )
 
-from ..plot_maker import make_scalar_settings
+from ..plot_maker import axis_labels, make_scalar_settings
 
 # Unit mapping for different PIV variables
 # Used to automatically select correct units when plotting
@@ -354,7 +354,10 @@ def create_and_return_plot(
         settings: Plot settings object from make_scalar_settings
 
     Returns:
-        Tuple of (base64_image, width, height, metadata_dict)
+        Tuple of (base64_image, width, height, metadata_dict). The metadata holds
+        ``axes_bbox``, where the axes sit in the PNG and their limits, and ``axes``,
+        each axis's ``label`` and ``units`` as the plot draws them (``"column"`` and
+        ``"row from the bottom"`` with no units for a field without coordinates).
     """
     from ..plot_maker import plot_scalar_field
 
@@ -416,7 +419,12 @@ def create_and_return_plot(
         "xlim": [float(xlim_normalized[0]), float(xlim_normalized[1])],
         "ylim": [float(ylim_normalized[0]), float(ylim_normalized[1])],
     }
-    return b64_img, W, H, {"axes_bbox": axes_bbox}
+    (x_label, x_units), (y_label, y_units) = axis_labels(settings)
+    axes = {
+        "x": {"label": x_label, "units": x_units},
+        "y": {"label": y_label, "units": y_units},
+    }
+    return b64_img, W, H, {"axes_bbox": axes_bbox, "axes": axes}
 
 
 def base_path_at(cfg: Any, base_idx: int) -> str:
