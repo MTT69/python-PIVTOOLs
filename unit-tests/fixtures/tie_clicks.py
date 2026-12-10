@@ -115,7 +115,13 @@ class TieScript:
         pairings: List[dict] = []
         while True:
             candidates = GG.tie_candidates(
-                self.detections, board_params, datum_frame, datum_clicks, pairings, []
+                self.detections,
+                board_params,
+                datum_frame,
+                datum_clicks,
+                pairings,
+                [],
+                placements=[],
             )
             if not candidates:
                 return pairings

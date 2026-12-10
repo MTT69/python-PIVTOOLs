@@ -58,9 +58,17 @@ def _resolve(rig, dets, pairings=(), datum_clicks=None):
         datum_clicks,
         list(pairings),
         [],
+        placements=[],
     )
     return GG.resolve_joint_grid(
-        paired, rig.params, 1, datum_clicks, None, list(pairings), []
+        paired,
+        rig.params,
+        1,
+        datum_clicks,
+        None,
+        list(pairings),
+        [],
+        placements=[],
     )
 
 

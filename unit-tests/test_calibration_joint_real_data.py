@@ -172,7 +172,9 @@ def test_f_zero_click_labels_on_a_stepped_rig_equal_davis(real_calibration_data,
     real = RealRun(real_calibration_data, run)
     dets = real.detect()
 
-    grid = GG.resolve_joint_grid(dets, real.params, 1, None, None, [], [])
+    grid = GG.resolve_joint_grid(
+        dets, real.params, 1, None, None, [], [], placements=[]
+    )
 
     labelled = {
         (r.camera, r.frame): grid.detections_by_cam[r.camera][r.frame - 1]
@@ -234,9 +236,18 @@ def bailey(real_calibration_data):
     dets = run.detect()
     pairings = _davis_ties(run, dets).tie_all(run.params)
     paired = GG.detect_paired_images(
-        dets, run.params, clicked_detector(run.load, run.params), 1, None, pairings, []
+        dets,
+        run.params,
+        clicked_detector(run.load, run.params),
+        1,
+        None,
+        pairings,
+        [],
+        placements=[],
     )
-    grid = GG.resolve_joint_grid(paired, run.params, 1, None, None, pairings, [])
+    grid = GG.resolve_joint_grid(
+        paired, run.params, 1, None, None, pairings, [], placements=[]
+    )
     return run, dets, pairings, grid
 
 
