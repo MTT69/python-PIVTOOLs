@@ -98,7 +98,7 @@ class VectorTransformProcessor:
             base_path: Base directory containing PIV data
             transformations: List of transformations to apply (in order)
             camera: Camera number (None for all cameras from config)
-            type_name: Data type ('instantaneous', 'ensemble', 'statistics')
+            type_name: Data type ('instantaneous' or 'ensemble')
             use_merged: Whether to use the Merged tree. It is one tree for all
                 cameras, so the batch transform rewrites it once.
             config: Optional config object (loads default if None)
@@ -706,7 +706,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--type",
         default="instantaneous",
-        choices=["instantaneous", "ensemble", "statistics"],
+        choices=["instantaneous", "ensemble"],
         help="Data type to transform",
     )
     parser.add_argument(
