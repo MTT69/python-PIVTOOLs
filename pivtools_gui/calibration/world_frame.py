@@ -3,25 +3,33 @@
 :func:`resolve_frame` gives the world frame of a calibration from camera 1's datum view.
 In order of precedence:
 
-1. **Clicks**, when given: origin, +X and +Y as the user means them in the world (+Y up the
-   board's front face, as in DaVis). Each click carries the drawing label of the dot it
-   snapped to, so the frame is read from the labels, never re-derived from pixels.
+1. **Clicks**, when given, on any board: origin, +X and +Y as the user means them in the
+   world (+Y up the board's front face, as in DaVis). Each click carries the label of the
+   point it snapped to (a dot's drawing label, or a ChArUco corner's id), so the frame is
+   read from the labels on the board drawing, never re-derived from pixels.
 2. **The drawing's own frame** for a LaVision preset (a drawing with fiducials): DaVis's
    board frame as it is, its origin at the preset's ``origin_index`` or at index (0, 0) of
-   the first lattice.
-3. **The image-anchored default** for ChArUco: +X is the board axis nearest image-right,
-   +Y the perpendicular one nearest image-up, and the origin is the board's own
-   bottom-left corner (from the corner ids, so a partial view keeps it).
+   the first lattice. It is the same from either face: a camera 1 on the back face gets
+   DaVis's WorldPos, with +Z pointing away from it.
+3. **The image-anchored default** for an unclicked ChArUco board: +X is the board axis
+   nearest image-right, +Y the perpendicular one nearest image-up, and the origin is the
+   board's own bottom-left corner (from the corner ids, so a partial view keeps it).
 4. Otherwise (a custom dot board) the view **needs clicks**.
 
-Every frame is right-handed and its +Z = +X x +Y points toward camera 1. A clicked frame
-whose +Z points away from the camera (a mirrored frame), or whose handedness disagrees with
-the board face the detection saw, is refused. ``origin_mm`` (the world X, Y of the origin)
-is honoured on every path.
+Every frame is a proper (right-handed) rotation of the board frame. On a dot board its
++Z = +X x +Y is the board's own +Z, out of the front face as in DaVis, so it points toward
+camera 1 when camera 1 sees the front face and away from it when camera 1 sees the back.
+Clicks choose the origin and the turn about Z: a click set whose labels put +Z into the
+front face (a mirrored frame), or whose turn on the image disagrees with the board face the
+detection saw, is refused. The ChArUco default is anchored to camera 1's image, so its +Z
+points toward camera 1. ``origin_mm`` (the world X, Y of the origin) is honoured on every
+path.
 
 The board frame every detection is read in: a dot board's is the drawing's (DaVis's world
 frame for a LaVision plate, :func:`~.detection.dot_board.board_frame_points`); a ChArUco
-board's has x along the corner columns, y up the printed board and z out of its face.
+board's has x along the corner columns, y up the printed board and z out of its face, with
+each corner placed by its id (:func:`~.detection.charuco.corner_grid_index`, OpenCV's
+``getChessboardCorners`` order).
 """
 
 from __future__ import annotations
@@ -34,7 +42,7 @@ from scipy.spatial import cKDTree
 
 from .camera_model import scale_factor_axes
 from .detection.base import DetectionResult
-from .detection.charuco import CharucoParams
+from .detection.charuco import CharucoBoardDetector, CharucoParams, corner_grid_index
 from .detection.dot_board import (
     BACK_SIDE,
     FRONT_SIDE,
@@ -69,6 +77,22 @@ MIN_PLANE_POINTS = 4
 # that is nearer one point than any other on a regular grid.
 SNAP_FRACTION = 0.5
 
+# A clicked frame keeps the board frame's +Z (out of the front face, as DaVis has it), so
+# a click set whose labels turn +Z into the front face is a mirror of what the user means.
+# How +Y turns from +X on the screen of a camera that sees each face of the board: the
+# world +Z leaves the front face, as in DaVis, so it points toward a camera on the front
+# and away from one on the back.
+_TURN_SEEN_FROM = {FRONT_SIDE: "counter-clockwise", BACK_SIDE: "clockwise"}
+
+
+def _turn_on_this_view(side: str) -> str:
+    """What the clicks must do on a view of ``side``, and why."""
+    return (
+        f"on this view +Y runs {_TURN_SEEN_FROM[side]} from +X because the camera sees "
+        f"the board's {side} face, and the world +Z leaves the front face as in DaVis"
+    )
+
+
 # Image-down unit vectors of the two image axes the default frame is anchored to.
 _IMAGE_RIGHT = np.array([1.0, 0.0])
 _IMAGE_UP = np.array([0.0, -1.0])
@@ -85,8 +109,8 @@ class FrameError(ValueError):
     """The world frame cannot be resolved for this view.
 
     ``status`` is ``needs_clicks`` (click the origin, +X and +Y) or ``refused`` (the clicks
-    or the view cannot give a right-handed frame toward camera 1); ``reason`` is one plain
-    sentence saying which and why.
+    or the view cannot give a proper frame of the board); ``reason`` is one plain sentence
+    saying which and why.
     """
 
     def __init__(self, status: str, reason: str) -> None:
@@ -148,7 +172,7 @@ def board_points(detection: DetectionResult, board_params: BoardParams) -> np.nd
     raise TypeError(f"no board frame for {type(board_params).__name__}")
 
 
-def _side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
+def side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     """The board face the camera sees: ``front`` or ``back``.
 
     A ChArUco board and a one-sided drawing are seen from the front. On a two-sided
@@ -164,11 +188,6 @@ def _side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     pitch = board_params.dot_spacing_mm
     z = np.asarray(detection.board_local_points, dtype=np.float64)[:, 2]
     return BACK_SIDE if bool(np.any(z < -step - AXIS_TOL_PITCH * pitch)) else FRONT_SIDE
-
-
-def _toward_sign(side: str) -> int:
-    """+1 when the board frame's +z points toward a camera that sees ``side``, else -1."""
-    return 1 if side == FRONT_SIDE else -1
 
 
 def _has_fiducials(board: Mapping[str, Any]) -> bool:
@@ -246,10 +265,11 @@ def resolve_frame(
     ----------
     detection : camera 1's datum view, detected (status ok).
     board_params : the detector's board: ``DotBoardParams`` or ``CharucoParams``.
-    clicks : the click record ``{origin, x_axis, y_axis: {px, index, lattice, level},
-        origin_mm}``, or None. ``px`` is the clicked pixel (image-down); ``index`` (and on
-        a dot board ``lattice`` and ``level``) the drawing label of the dot it snapped to;
-        ``origin_mm`` (optional) the world X, Y mm of the origin dot.
+    clicks : the click record ``{origin, x_axis, y_axis: {px, <label>}, origin_mm}``, or
+        None. ``px`` is the clicked pixel (image-down); the label is that of the point it
+        snapped to: on a dot board the drawing label ``index``, ``lattice`` and ``level``,
+        on a ChArUco board the ``corner_id``. ``origin_mm`` (optional) is the world X, Y
+        mm of the origin point.
     origin_mm : the world X, Y mm of the origin when there are no clicks.
 
     Raises
@@ -380,13 +400,11 @@ def _plane_arrows(
 def _drawing_frame(
     detection: DetectionResult, board_params: DotBoardParams, origin_mm: np.ndarray
 ) -> WorldFrame:
-    """A preset's own frame (DaVis's), refused as needs-clicks when the camera sees the back."""
-    if _side_seen(detection, board_params) != FRONT_SIDE:
-        raise FrameError(
-            NEEDS_CLICKS,
-            "camera 1 sees the back face of the board, so the drawing's own frame would "
-            "put +Z away from it; click the origin, +X and +Y dots",
-        )
+    """A preset's own frame, DaVis's as it is, from either face.
+
+    The world coordinates equal DaVis's WorldPos on the face the camera sees, so a camera
+    on the back face has +Z pointing away from it.
+    """
     rotation = np.eye(3)
     origin_board = np.zeros(3)
     arrows, note = _plane_arrows(
@@ -449,13 +467,13 @@ def _image_frame(
 def _click_entry(
     clicks: Mapping[str, Any], role: str, board_params: BoardParams
 ) -> Mapping[str, Any]:
-    """One role of the click record, validated: ``px`` two finite numbers, ``index`` two
-    integers, and on a dot board ``lattice`` and ``level``. FrameInputError names the
-    field."""
+    """One role of the click record, validated: ``px`` two finite numbers, and the label:
+    on a ChArUco board a ``corner_id`` the board has, on a dot board ``index`` two
+    integers with its ``lattice`` and ``level``. FrameInputError names the field."""
     entry = clicks.get(role)
     if not isinstance(entry, Mapping):
         raise FrameInputError(
-            f"clicks.{role} must be {{px, index, lattice, level}}, got {entry!r}"
+            f"clicks.{role} must be the clicked pixel and its label, got {entry!r}"
         )
     px_refusal = f"clicks.{role}.px must be two finite numbers"
     try:
@@ -464,6 +482,19 @@ def _click_entry(
         raise FrameInputError(px_refusal) from exc
     if px.size != 2 or not np.isfinite(px).all():
         raise FrameInputError(px_refusal)
+    if isinstance(board_params, CharucoParams):
+        n_corners = board_params.interior_cols * board_params.interior_rows
+        corner_id = entry.get("corner_id")
+        if not (
+            isinstance(corner_id, (int, np.integer))
+            and not isinstance(corner_id, bool)
+            and 0 <= corner_id < n_corners
+        ):
+            raise FrameInputError(
+                f"clicks.{role}.corner_id must be a corner id of the board, a whole "
+                f"number from 0 to {n_corners - 1}, got {corner_id!r}"
+            )
+        return entry
     index_refusal = f"clicks.{role}.index must be two integers"
     try:
         index = np.asarray(entry.get("index"), dtype=np.float64).reshape(-1)
@@ -482,10 +513,12 @@ def _click_entry(
 def _label_point(
     board_params: BoardParams, side: str, entry: Mapping[str, Any]
 ) -> np.ndarray:
-    """Board-frame mm of a click's labelled dot."""
-    index = np.asarray(entry["index"], dtype=np.float64).reshape(1, 2)
+    """Board-frame mm of the point a click is labelled with: a dot by its drawing label, a
+    ChArUco corner by its id on the board drawing."""
     if isinstance(board_params, CharucoParams):
+        index = np.array([corner_grid_index(entry["corner_id"], board_params)])
         return _charuco_points(index, board_params.square_size_mm)[0]
+    index = np.asarray(entry["index"], dtype=np.float64).reshape(1, 2)
     return board_frame_points(
         board_params.board,
         side,
@@ -529,7 +562,7 @@ def _clicked_frame(
                     f"the {_ROLE_NAMES[role]} click is on the other level of the board; "
                     "click a dot on the origin's level",
                 )
-    side = _side_seen(detection, board_params)
+    side = side_seen(detection, board_params)
     pitch = board_pitch(board_params)
     p = {role: _label_point(board_params, side, e) for role, e in entries.items()}
     ex = _axis((p["x_axis"] - p["origin"])[:2], "+X", pitch)
@@ -553,20 +586,21 @@ def _clicked_frame(
             "the +X and +Y clicks are nearly in line on the image; click +Y along the "
             "other grid line",
         )
-    # Image-down pixels: +X x +Y points toward the camera when +Y turns counter-clockwise
-    # from +X on the screen, i.e. their image-down cross product is negative.
-    if cross > 0.0:
-        raise FrameError(
-            REFUSED,
-            "the clicks make a mirrored frame: +X x +Y points away from the camera; click "
-            "+Y on the other side of the origin",
-        )
     rotation = _rotation(ex, ey)
-    if int(rotation[2, 2]) != _toward_sign(side):
+    if rotation[2, 2] < 0.0:
         raise FrameError(
             REFUSED,
-            f"the clicks' handedness disagrees with the board face the camera sees (the "
-            f"{side} face): +X x +Y would point away from it; check the clicked dots",
+            f"the clicks make a mirrored frame: {_turn_on_this_view(side)}; click +Y on "
+            "the other side of the origin",
+        )
+    # Image-down pixels: +X x +Y points toward the camera when +Y turns counter-clockwise
+    # from +X on the screen, i.e. their image-down cross product is negative. The
+    # clicked +Z leaves the front face, so it points toward a camera on the front only.
+    if (cross < 0.0) != (side == FRONT_SIDE):
+        raise FrameError(
+            REFUSED,
+            f"the clicks' turn on the image disagrees with their labels: "
+            f"{_turn_on_this_view(side)}; check the clicked dots",
         )
     return _frame(
         FRAME_CLICKS,
@@ -621,17 +655,23 @@ def label_clicks(
     """The click record for pixel clicks on ``detection``: each snapped to its nearest point.
 
     ``clicks_px`` holds ``origin``, ``x_axis`` and ``y_axis`` pixels (image-down). Each
-    role of the result is ``{px, index, lattice, level}`` with the snapped point's labels
-    (``lattice`` and ``level`` None on a board without them); ``origin_mm`` is carried
+    role of the result is the clicked ``px`` with the snapped point's label: on a ChArUco
+    board its ``corner_id``; on a dot board its ``index``, ``lattice`` and ``level``
+    (``lattice`` and ``level`` None on a board without them). ``origin_mm`` is carried
     through. Raises ``ValueError`` naming a click that is not within ``SNAP_FRACTION`` of
     the point spacing of any detected point (``ClickOffDot``).
     """
+    charuco = detection.board_type == CharucoBoardDetector.board_type
     out: dict = {}
     for role in CLICK_ROLES:
         xy = np.asarray(clicks_px[role], dtype=np.float64).reshape(2)
         k = snap_index(detection, xy, _ROLE_NAMES[role])
+        px = [float(xy[0]), float(xy[1])]
+        if charuco:
+            out[role] = {"px": px, "corner_id": int(detection.point_ids[k])}
+            continue
         out[role] = {
-            "px": [float(xy[0]), float(xy[1])],
+            "px": px,
             "index": [int(v) for v in detection.grid_indices[k]],
             "lattice": None if detection.lattice is None else str(detection.lattice[k]),
             "level": None if detection.level is None else int(detection.level[k]),

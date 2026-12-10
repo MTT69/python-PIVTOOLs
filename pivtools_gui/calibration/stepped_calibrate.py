@@ -20,7 +20,7 @@ frame), and the datum pose is solved on the datum's points in it. ``fit_pinhole`
 pixels). Output is the unified ``CameraModel`` + ``WorldFrame`` + ``MonoRecord``.
 
 Stereo reuses the same mono machinery per camera and composes the two board-frame
-poses into ``R_stereo`` / ``T_stereo`` (CLAUDE.md gotcha #7). Whether the two cameras
+poses into ``R_stereo`` / ``T_stereo``. Whether the two cameras
 see the same face or opposite faces (same-side vs transmission) is read from the
 detections: the board frame's +Z points out of the front face, so a camera whose near
 level sits higher in Z than its far level sees the front.
@@ -46,12 +46,12 @@ from .camera_model import (
     per_view_rms,
     require_physical_intrinsics,
 )
-from .click_records import check_stereo_labelling
+from .click_records import StereoView, tie_stereo_labels
 from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
 from .detection.dots import OK
 from .record import MonoRecord, StereoRecord, WorldFrame, geometry_meta
-from .stereo_model import camera_z_sign, compose_stereo
+from .stereo_model import compose_stereo
 from .world_frame import apply_frame, frame_axes_world, resolve_frame
 
 STEREO_CONFIGS = ("auto", "same_side", "transmission")
@@ -362,7 +362,7 @@ def _calibrate_stepped_mono_poly3d(
 
     The two physical levels of ONE view give the Z leverage, so no extra poses are
     needed (matches DaVis ``poly1`` = 1 image/camera). ``datum_obj`` is in the world
-    frame, whose +Z points toward camera 1.
+    frame, whose +Z leaves the board's front face (DaVis's).
     """
     model = fit_polynomial3d(datum_obj, datum_img, image_size)
     logger.info(
@@ -454,7 +454,8 @@ def calibrate_stepped_mono(
     Returns
     -------
     MonoRecord with a ``CameraModel`` (one (R,t,K,dist) covering both surfaces) in the
-    world frame, whose +Z points toward camera 1. For the pinhole fit ``board_meta``
+    world frame, whose +Z leaves the board's front face (DaVis's), so it points away
+    from a camera 1 on the back face. For the pinhole fit ``board_meta``
     reports the reprojection gate (``n_gated_points``, ``gate_limit_px``).
 
     Raises
@@ -491,7 +492,7 @@ def calibrate_stepped_mono(
     logger.info(
         f"cam{camera}: the board's front face is "
         f"{'toward' if z_toward_own else 'away from'} this camera; world frame "
-        f"'{wf.mode}', +Z toward camera 1"
+        f"'{wf.mode}', +Z out of the board's front face"
     )
 
     datum_obj = np.asarray(datum.board_local_points, dtype=np.float32)
@@ -701,6 +702,7 @@ def calibrate_stepped_stereo(
     images1: Optional[Sequence[np.ndarray]] = None,
     images2: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
+    camera2_datum_clicks: Optional[Mapping[str, Any]] = None,
 ) -> StereoRecord:
     """Calibrate a stepped-board stereo pair into one shared board frame.
 
@@ -714,16 +716,20 @@ def calibrate_stepped_stereo(
     face when the board's +Z points toward both or away from both), or 'same_side' /
     'transmission', which must agree with the detections. ``frame_clicks`` /
     ``origin_mm`` set the world frame on camera 1's datum view
-    (``world_frame.resolve_frame``); camera 2's datum pose is solved in that same frame.
-    ``images{1,2}`` + ``figure_dir`` are figures-only.
+    (``world_frame.resolve_frame``); camera 2's datum pose is solved in that same frame,
+    from its labels. ``frame_clicks`` (camera 1's click record of the datum view) and
+    ``camera2_datum_clicks`` (camera 2's, None where it has none) tie the two cameras'
+    datum labels first (``click_records.tie_stereo_labels``): a datum labelled by its
+    clicks alone is relabelled into the other camera's board labels, and camera 1's frame
+    is read from its relabelled record. ``images{1,2}`` + ``figure_dir`` are figures-only.
 
     Returns a ``StereoRecord`` whose ``world_frame`` is camera 1's.
 
     Raises
     ------
     ValueError : an unknown ``stereo_config``, a stated one the detections contradict,
-        a datum view the two cameras label differently or both by clicks alone
-        (``click_records.check_stereo_labelling``, before any solve), or any
+        a datum view whose two cameras' labels cannot be tied by their clicks
+        (``click_records.tie_stereo_labels``, before any solve), or any
         ``calibrate_stepped_mono`` refusal.
     """
     if stereo_config not in STEREO_CONFIGS:
@@ -744,11 +750,23 @@ def calibrate_stepped_stereo(
             )
     # The cameras are tied together at the datum view alone (camera 2's datum pose is
     # solved in camera 1's frame from its labels); every other pose fits one camera only.
-    check_stereo_labelling(
-        [("the datum view", detections1[datum_index], detections2[datum_index])],
+    (tied,) = tie_stereo_labels(
+        [
+            StereoView(
+                "the datum view",
+                detections1[datum_index],
+                frame_clicks,
+                detections2[datum_index],
+                camera2_datum_clicks,
+            )
+        ],
         cam1,
         cam2,
+        DotBoardParams(dict(board)),
     )
+    detections1, detections2 = list(detections1), list(detections2)
+    detections1[datum_index], detections2[datum_index] = tied.view1, tied.view2
+    frame_clicks = tied.clicks1
     z_toward_cam1 = _z_toward_camera(detections1[datum_index], cam1)
     cam2_sees_cam1_face = _z_toward_camera(detections2[datum_index], cam2) == (
         z_toward_cam1
@@ -805,9 +823,9 @@ def calibrate_stepped_stereo(
 
     if model_type == "polynomial3d":
         # A polynomial pair has no extrinsic pose: no compose_stereo, no baseline/angle.
-        # 3C reconstruction works model-agnostically from each model's project/jacobian
-        # (camera_z_sign: +Z toward camera 1, the frame's construction). This is the
-        # DaVis poly representation -- per-camera fit quality, no rig geometry.
+        # 3C reconstruction works model-agnostically from each model's project/jacobian,
+        # W along the world frame's own +Z. This is the DaVis poly representation --
+        # per-camera fit quality, no rig geometry.
         logger.info(
             f"stepped stereo poly3d ({resolved_config}): cam{cam1} RMS={model1.rms_px:.3f}px, "
             f"cam{cam2} RMS={model2.rms_px:.3f}px (baseline/angle n/a for polynomial)"
@@ -817,7 +835,6 @@ def calibrate_stepped_stereo(
             {
                 "stereo_config": str(resolved_config),
                 "model_type": "polynomial3d",
-                "z_sign_toward_cameras": camera_z_sign(model1, model2),
                 "stereo_method": "polynomial",
                 "n_stereo_views": int(
                     min(len(rec1.per_view_rms), len(rec2.per_view_rms))
@@ -868,7 +885,6 @@ def calibrate_stepped_stereo(
             "n_gated_points2": int(rec2.board_meta["n_gated_points"]),
             "gate_limit_px1": float(rec1.board_meta["gate_limit_px"]),
             "gate_limit_px2": float(rec2.board_meta["gate_limit_px"]),
-            "z_sign_toward_cameras": camera_z_sign(model1, model2),
             "stereo_method": "compose",
             "n_stereo_views": int(min(len(rec1.per_view_rms), len(rec2.per_view_rms))),
             "view_diagnostics": _stereo_view_diagnostics(detections1, detections2),

@@ -1,4 +1,4 @@
-"""Hermetic tests for the stepped-board 3D polynomial model (calibration, S7).
+"""Hermetic tests for the stepped-board 3D polynomial model.
 
 Covers the new ``Polynomial3DModel`` (world->image cubic, degree-3 in X,Y x degree-1
 in Z): fit recovery, the analytic Jacobian, the Newton back-projection (flat + tilted
@@ -17,10 +17,7 @@ from pivtools_gui.calibration.camera_model import (
     fit_polynomial3d,
 )
 from pivtools_gui.calibration.record import WorldFrame
-from pivtools_gui.calibration.stereo_model import (
-    camera_z_sign,
-    reconstruct_3c_at_points,
-)
+from pivtools_gui.calibration.stereo_model import reconstruct_3c_at_points
 
 np.seterr(
     all="ignore"
@@ -249,14 +246,6 @@ def test_stereo_record_round_trips_without_pose(world, tmp_path):
     np.testing.assert_allclose(
         loaded.model2.project(world), m2.project(world), atol=1e-9
     )
-
-
-def test_poly_camera_z_sign_is_the_frame_convention(world):
-    """A polynomial has no camera centre; the world frame's +Z points toward camera 1 by
-    construction, so the sign is +1 and the model stores none."""
-    m1, m2 = _stereo_pair(world)
-    assert camera_z_sign(m1, m2) == 1.0
-    assert not hasattr(m1, "world_z_toward_camera")
 
 
 def test_a_polynomial3d_stereo_record_stores_no_z_sign(world, tmp_path):

@@ -24,7 +24,7 @@ from typing import Any, Dict, List, Tuple
 import pytest
 from dot_board_render import render_board
 from fixtures.backend_app import backend_client
-from fixtures.calibration_boards import dot_board, stepped_board
+from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -43,6 +43,7 @@ TILTS = ((12.0, -15.0, 4.0), (-14.0, 10.0, -6.0), (6.0, 20.0, 9.0))
 N_VIEWS = len(TILTS)
 FLAT_SOURCE = 0
 STEPPED_SOURCE = 1
+CHARUCO_SOURCE = 2
 
 # The kinds of value a request field expects. Each names the values of the wrong kind a
 # case sends in its place: in a JSON body, and in a query string (where every value is
@@ -54,6 +55,11 @@ STEREO = "the stereo flag (true/false, 1/0)"
 TEXT = "text"
 METHOD = "a calibration method"
 MODEL_TYPE = "a model type"
+# A mono-only model type names no stereo record, and a polynomial3d or a scale factor
+# no joint one: each is refused by name where the route does not serve it.
+STEREO_MODEL_TYPE = "a stereo model type"
+PLANAR_MODEL_TYPE = "a planar model type"
+PREVIEW_FORMAT = "a preview image format"
 POINT = "an [x, y] point"
 PAIR = "a camera pair"
 MAPPING = "a mapping"
@@ -68,6 +74,8 @@ _JSON_BAD: Dict[str, Tuple[Any, ...]] = {
     TEXT: (True, 5, [1]),
     METHOD: (True, [1], "abc"),
     MODEL_TYPE: (True, [1], "abc"),
+    STEREO_MODEL_TYPE: (True, [1], "abc", "polynomial", "scale_factor"),
+    PLANAR_MODEL_TYPE: (True, [1], "abc", "polynomial3d", "scale_factor"),
     POINT: (True, "abc", [1], 2.5),
     PAIR: (True, 2.5, "abc", [1, "x"], [True, 2]),
     MAPPING: (True, "abc", [1], 2.5),
@@ -81,6 +89,9 @@ _QUERY_BAD: Dict[str, Tuple[str, ...]] = {
     TEXT: (),
     METHOD: ("abc",),
     MODEL_TYPE: ("abc",),
+    STEREO_MODEL_TYPE: ("abc", "polynomial", "scale_factor"),
+    PLANAR_MODEL_TYPE: ("abc", "polynomial3d", "scale_factor"),
+    PREVIEW_FORMAT: ("gif", "jpg", "JPEG", "abc"),
     PAIR: ("abc", "1,x", "true,2", "1.5,2"),
     WHOLE_LIST: ("abc", "1,x", "true", "2.5"),
 }
@@ -112,6 +123,8 @@ _DETECT = {
     "frame_total": N_VIEWS,
 }
 _DETECT_STEREO = {**_DETECT, "method": "stereo", "camera_pair": [1, 2]}
+_RESTORE = {k: v for k, v in _DETECT.items() if k != "image_type"}
+_RESTORE_STEREO = {**_RESTORE, "method": "stereo", "camera_pair": [1, 2]}
 _GENERATE = {**_DETECT, "dt": 1.0, "datum_frame": 1, "no_figures": True}
 _GENERATE_STEREO = {**_DETECT_STEREO, "dt": 1.0, "datum_frame": 1, "no_figures": True}
 _LOCATION = {
@@ -186,7 +199,7 @@ ROWS: List[Row] = [
         "GET",
         "/calibration/frame",
         {**_FLAT, "camera": 1, "idx": 1},
-        {**_SOURCE, "camera": WHOLE, "idx": WHOLE},
+        {**_SOURCE, "camera": WHOLE, "idx": WHOLE, "format": PREVIEW_FORMAT},
     ),
     Row("POST", "/calibration/detect_views", _DETECT, _DETECT_FIELDS),
     Row(
@@ -197,11 +210,11 @@ ROWS: List[Row] = [
         "stereo",
     ),
     # The restore reads no image_type: it infers the type from the format.
-    Row("POST", "/calibration/restore_detections", _DETECT, _RESTORE_FIELDS),
+    Row("POST", "/calibration/restore_detections", _RESTORE, _RESTORE_FIELDS),
     Row(
         "POST",
         "/calibration/restore_detections",
-        _DETECT_STEREO,
+        _RESTORE_STEREO,
         {"camera_pair": PAIR},
         "stereo",
     ),
@@ -298,7 +311,7 @@ ROWS: List[Row] = [
         "GET",
         "/calibration/model",
         {**_FLAT, "method": "stereo", "camera_pair": "1,2"},
-        {"camera_pair": PAIR, "model_type": MODEL_TYPE},
+        {"camera_pair": PAIR, "model_type": STEREO_MODEL_TYPE},
         "stereo",
     ),
     Row(
@@ -346,7 +359,6 @@ ROWS: List[Row] = [
         {
             **_LOCATION,
             "base_path_idx": 0,
-            "run": 1,
             "x": 1.0,
             "y": 2.0,
             "x_offset": 0.5,
@@ -355,7 +367,6 @@ ROWS: List[Row] = [
         {
             "base_path_idx": WHOLE,
             "base_path": TEXT,
-            "run": WHOLE,
             "x": NUMBER,
             "y": NUMBER,
             "x_offset": NUMBER,
@@ -410,7 +421,7 @@ ROWS: List[Row] = [
             "type_name": "instantaneous",
             "camera_pair": [1, 2],
         },
-        {"camera_pair": PAIR},
+        {"camera_pair": PAIR, "model_type": STEREO_MODEL_TYPE},
         "stereo",
     ),
     Row("GET", "/calibration/apply/status/<job_id>", {}),
@@ -434,7 +445,7 @@ ROWS: List[Row] = [
         {**_JOINT, "dt": 1.0},
         {
             **_JOINT_FIELDS,
-            "model_type": MODEL_TYPE,
+            "model_type": PLANAR_MODEL_TYPE,
             "board_release": TEXT,
             "dt": NUMBER,
         },
@@ -444,7 +455,7 @@ ROWS: List[Row] = [
         "GET",
         "/calibration/joint/model",
         {**_FLAT, "method": "planar"},
-        {**_BOARD, "model_type": MODEL_TYPE},
+        {**_BOARD, "model_type": PLANAR_MODEL_TYPE, "cameras": WHOLE_LIST},
     ),
     Row(
         "GET",
@@ -457,7 +468,7 @@ ROWS: List[Row] = [
         "GET",
         "/calibration/self_cal/result",
         {**_SELF_CAL, "camera_pair": "1,2"},
-        {**_BOARD, "camera_pair": PAIR, "model_type": MODEL_TYPE},
+        {**_BOARD, "camera_pair": PAIR, "model_type": STEREO_MODEL_TYPE},
     ),
     Row(
         "POST",
@@ -473,7 +484,7 @@ ROWS: List[Row] = [
         {
             **_BOARD,
             "camera_pair": PAIR,
-            "model_type": MODEL_TYPE,
+            "model_type": STEREO_MODEL_TYPE,
             "base_path_idx": WHOLE,
             "n_images": WHOLE,
             "window_size": WHOLE,
@@ -581,6 +592,25 @@ ROWS: List[Row] = [
     Row("GET", "/calibration/stepped/generate_model/status/<job_id>", {}),
 ]
 
+# The fields a route does not read, by row label: each is refused by name whatever its
+# value, never dropped unread. The stepped routes name their cameras by ``camera`` or
+# ``camera_pair`` and their source by ``source_path_idx`` alone; the frame preview is
+# encoded at one JPEG quality, which no request chooses.
+_STEPPED_UNREAD = ("cameras", "source_idx")
+UNREAD: Dict[str, Tuple[str, ...]] = {
+    "GET /calibration/frame": ("quality",),
+    "POST /calibration/restore_detections": ("image_type",),
+    "POST /calibration/restore_detections stereo": ("image_type",),
+    "POST /calibration/set_datum": ("run",),
+    **{
+        row.label: _STEPPED_UNREAD
+        for row in ROWS
+        if row.rule.startswith("/calibration/stepped/") and "<job_id>" not in row.rule
+    },
+}
+_UNREAD_JSON: Tuple[Any, ...] = (1, "abc", [1], True)
+_UNREAD_QUERY: Tuple[str, ...] = ("1", "abc")
+
 _JOB_ID = "no-such-job"
 
 
@@ -590,7 +620,7 @@ class _JobReached(Exception):
 
 
 class _FakeConfig:
-    """Two calibration sources and one PIV base path, as the routes read them."""
+    """Three calibration sources and one PIV base path, as the routes read them."""
 
     camera_count = 2
     camera_numbers = [1, 2]
@@ -624,9 +654,10 @@ def renders():
 @pytest.fixture
 def backend(tmp_path, monkeypatch, renders):
     """Both calibration blueprints under ``/backend`` with the app's error handlers, on a
-    flat dot-board source and a stepped-board source."""
+    flat dot-board source, a stepped-board source and a ChArUco source."""
     flat, stepped, piv = tmp_path / "flat", tmp_path / "stepped", tmp_path / "piv"
-    for folder in (flat, stepped, piv):
+    charuco = tmp_path / "charuco"
+    for folder in (flat, stepped, piv, charuco):
         folder.mkdir()
     rig = {"camera": 1, "camera_pair": [1, 2], "dt": 1.0}
     image = {"image_format": FMT, "image_type": "standard"}
@@ -640,7 +671,8 @@ def backend(tmp_path, monkeypatch, renders):
         },
     )
     cs.save_settings(stepped, {"image": image, "board": stepped_board(), "rig": rig})
-    config = _FakeConfig([flat, stepped], piv)
+    cs.save_settings(charuco, {"image": image, "board": charuco_board(), "rig": rig})
+    config = _FakeConfig([flat, stepped, charuco], piv)
     count = FrameCount(N_VIEWS, "files")
 
     def _job(*args, **kwargs):
@@ -676,6 +708,14 @@ def _cases():
         bad = _QUERY_BAD if row.verb == "GET" else _JSON_BAD
         for name, kind in row.fields.items():
             for value in bad[kind]:
+                yield pytest.param(row, name, value, id=f"{row.label}-{name}-{value!r}")
+
+
+def _unread_cases():
+    for row in ROWS:
+        values = _UNREAD_QUERY if row.verb == "GET" else _UNREAD_JSON
+        for name in UNREAD.get(row.label, ()):
+            for value in values:
                 yield pytest.param(row, name, value, id=f"{row.label}-{name}-{value!r}")
 
 
@@ -716,11 +756,9 @@ def test_a_request_field_of_the_wrong_kind_is_refused_by_name(
     assert repr(value) in answer["error"], answer
 
 
-def test_a_frame_is_served_at_one_jpeg_quality_whatever_the_request_says(
-    backend, monkeypatch
-):
-    """No caller chooses the preview's JPEG quality, so the route reads none: a
-    ``quality`` in the query is not a field of the route."""
+def test_a_frame_is_encoded_at_the_encoders_one_quality(backend, monkeypatch):
+    """No caller chooses the preview's JPEG quality: the route passes none, so the
+    encoder's one quality is used."""
     served = []
 
     def _encode(arr, img_format="png", **kwargs):
@@ -730,7 +768,7 @@ def test_a_frame_is_served_at_one_jpeg_quality_whatever_the_request_says(
     monkeypatch.setattr(V, "numpy_to_base64", _encode)
     r = backend.get(
         "/calibration/frame",
-        query_string={"camera": 1, "idx": 1, "source_path_idx": 0, "quality": 10},
+        query_string={"camera": 1, "idx": 1, "source_path_idx": FLAT_SOURCE},
     )
     assert r.status_code == 200, r.get_json()
     assert served == [{}]
@@ -759,3 +797,71 @@ def test_a_generate_with_cached_detections_refuses_a_frame_total_of_the_wrong_ty
     assert answer["error"] == V.WHOLE_NUMBER_REFUSED.format(
         field="frame_total", minimum=1, value=value
     )
+
+
+def test_the_unread_table_names_rows_of_the_table():
+    assert set(UNREAD) <= {row.label for row in ROWS}
+
+
+@pytest.mark.parametrize("row, name, value", list(_unread_cases()))
+def test_a_field_the_route_does_not_read_is_refused_by_name(backend, row, name, value):
+    """A field the route never reads is refused, never dropped: the caller learns the
+    route did not act on it."""
+    r = _send(backend, row, {**row.request, name: value})
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"].startswith(f"{name} is not read by this route"), answer
+    assert repr(value) in answer["error"], answer
+
+
+_JOINT_CHARUCO = {**_JOINT, "source_path_idx": CHARUCO_SOURCE}
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "/calibration/joint/resolve_grid",
+        "/calibration/joint/generate",
+        "/calibration/joint/inputs/save",
+    ],
+)
+def test_a_charuco_joint_request_refuses_a_global_grid_by_name(backend, rule):
+    """A ChArUco board labels its own corners, so the dot board's ``global_grid`` is not
+    read, nor stored for a later solve: one sent is refused, never dropped or saved.
+    Without it the request goes on."""
+    grid = {"datum": [0, 0]}
+
+    refused = backend.post(rule, json={**_JOINT_CHARUCO, "global_grid": grid})
+    answered = backend.post(rule, json={**_JOINT_CHARUCO, "dt": 1.0})
+
+    answer = refused.get_json()
+    assert refused.status_code == 400, answer
+    assert answer["error"].startswith("global_grid is not read by this route"), answer
+    assert repr(grid) in answer["error"], answer
+    assert answered.status_code != 400, answered.get_json()
+
+
+@pytest.mark.parametrize(
+    "requested, served", [("png", "png"), ("jpeg", "jpeg"), (None, "jpeg")]
+)
+def test_a_frame_is_served_in_the_format_the_request_names(
+    backend, monkeypatch, requested, served
+):
+    """The preview is encoded as the request's ``format`` (JPEG when it names none), and
+    its MIME type says so."""
+    encoded = []
+
+    def _encode(arr, img_format="png", **kwargs):
+        encoded.append(img_format)
+        return ""
+
+    monkeypatch.setattr(V, "numpy_to_base64", _encode)
+    query = {"camera": 1, "idx": 1, "source_path_idx": FLAT_SOURCE}
+    if requested is not None:
+        query["format"] = requested
+
+    r = backend.get("/calibration/frame", query_string=query)
+
+    assert r.status_code == 200, r.get_json()
+    assert encoded == [served]
+    assert r.get_json()["mime_type"] == f"image/{served}"

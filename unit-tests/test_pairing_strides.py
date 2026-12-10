@@ -2,11 +2,10 @@
 
 ``Config.get_frame_pair_indices`` is the one statement of which frames make pair
 n. ``load_images.read_pair`` must read those frames, or the config must refuse
-the combination by name before anything is read. A review on 14 Nov measured
-three readers that read other frames with no error: ``.cine`` read A and A + 1
-whatever ``frame_stride`` said, and a pre-paired ``.set`` read entry n whatever
-``pair_stride`` and ``start_index`` said. These cases are the rows of that
-review's reproduction.
+the combination by name before anything is read. Three readers were measured
+reading other frames with no error: ``.cine`` read A and A + 1 whatever
+``frame_stride`` said, and a pre-paired ``.set`` read entry n whatever
+``pair_stride`` and ``start_index`` said. These cases reproduce them.
 
 A ``.set`` is synthetic: entry e (0-based) of stream k holds the value
 100 k + e, so a read pixel names the 1-based entry it came from. No ``.cine``

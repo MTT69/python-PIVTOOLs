@@ -73,7 +73,7 @@ def test_set_validation_surfaces_real_count(tmp_path, monkeypatch):
     )
 
     # The real, honest count — never the sentinel, never the user's 2100. Holding
-    # fewer entries than requested fails validation (Calibration P4 brief 1c item 3).
+    # fewer entries than requested fails validation.
     assert result["found_count"] == 750
     assert result["valid"] is False
     assert result["error"] == "found 750 entries, expected 2100"

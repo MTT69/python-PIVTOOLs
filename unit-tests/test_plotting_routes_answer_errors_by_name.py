@@ -63,10 +63,6 @@ ROUTES: Dict[str, Tuple[str, Dict[str, str]]] = {
         "/get_vector_at_position",
         {"var": "ux", "x_percent": "0.5", "y_percent": "0.5"},
     ),
-    "get_stats_value_at_position": (
-        "/get_stats_value_at_position",
-        {"var": "ux", "x_percent": "0.5", "y_percent": "0.5"},
-    ),
 }
 
 # The first call into the data layer each route makes: where a fault or a refused
@@ -87,7 +83,11 @@ def rig(tmp_path, monkeypatch):
 
 def _get(client, base: Path, route: str, **overrides: str):
     path, args = ROUTES[route]
-    query = {"base_path": str(base), "camera": "1", "is_uncalibrated": "1", **args}
+    query = {"base_path": str(base), "camera": "1"}
+    # check_available_data offers every tree of the camera, so it reads no tree flag.
+    if route != "check_available_data":
+        query["is_uncalibrated"] = "1"
+    query.update(args)
     query.update(overrides)
     return client.get(path, query_string=query)
 
@@ -259,21 +259,12 @@ REFUSALS = [
     ("check_limits", {}, lambda b: _missing(_frame(b)), 404, "No .mat files found"),
     ("check_runs", {}, lambda b: _missing(_frame(b)), 404, "{path}"),
     ("check_runs", {}, lambda b: _half_written(_frame(b)), 404, "{path}"),
-    ("get_uncalibrated_image", {"index": ""}, None, 400, "Index parameter required"),
+    ("get_uncalibrated_image", {"index": ""}, None, 400, "'index'"),
     ("get_uncalibrated_image", {}, lambda b: _missing(_frame(b)), 404, "{path}"),
     ("get_vector_at_position", {}, lambda b: _missing(_frame(b)), 400, "{path}"),
     ("get_vector_at_position", {}, lambda b: _half_written(_frame(b)), 404, "{path}"),
     ("get_vector_at_position", {"x_percent": ""}, None, 400, "x_percent"),
     ("get_vector_at_position", {"y_percent": "middle"}, None, 400, "y_percent"),
-    (
-        "get_stats_value_at_position",
-        {},
-        lambda b: _half_written(_mean_stats(b)),
-        404,
-        "{path}",
-    ),
-    ("get_stats_value_at_position", {"x_percent": ""}, None, 400, "x_percent"),
-    ("get_stats_value_at_position", {"y_percent": "middle"}, None, 400, "y_percent"),
 ]
 
 

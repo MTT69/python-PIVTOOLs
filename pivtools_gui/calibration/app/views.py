@@ -101,7 +101,6 @@ from pivtools_gui.calibration.detection.charuco import (
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, REFUSED
 from pivtools_gui.calibration.detection.dots.fiducials import is_number
-from pivtools_gui.calibration.frame_match import CalibrationFrameMismatch
 from pivtools_gui.calibration.global_grid import (
     GlobalGridSpec,
     first_view_orientation_candidates,
@@ -576,14 +575,10 @@ def _sidecar_rig(get: Callable[[str], Any]) -> dict:
     Unlike :func:`_rig` this never falls through to the defaults template, so a caller
     that needs a user-chosen value (the stereo camera pair) cannot pick up the
     template's ``[1, 2]`` by accident. A present-but-invalid sidecar still raises, and
-    so does a malformed ``source_path_idx`` (``RequestFieldRefused``).
+    so do a malformed ``source_path_idx`` (``RequestFieldRefused``) and a source the
+    config cannot name (``APP_ANSWERED_CONFIG_ERRORS``): neither is "no pair saved".
     """
-    source_idx = _source_idx(get)
-    try:
-        source = _source_path(source_idx)
-    except ValueError:
-        return {}
-    settings = cs.try_load_settings(source)
+    settings = cs.try_load_settings(_source_path(_source_idx(get)))
     return (settings or {}).get("rig") or {}
 
 
@@ -593,14 +588,13 @@ def _model_type_arg(
     """Requested record type for a model load, now that types have per-type files.
 
     Explicit ``model_type`` request param first, else the type the source's settings
-    give the fit (:func:`_stored_model_type`). For stereo loads a mono-only type
-    (``polynomial`` / ``scale_factor``) is dropped — it names the mono fit, not the
-    stereo record. ``None`` lets the resolver pick the single record present
-    (ambiguity raises, listing the types).
+    give the fit (:func:`_stored_model_type`). ``None`` lets the resolver pick the
+    single record present (ambiguity raises, listing the types).
 
     Raises:
         RequestFieldRefused: The request's ``model_type`` is not a model type
-            (:func:`_request_model_type`).
+            (:func:`_request_model_type`), or a stereo load names a mono-only one
+            (:func:`_model_type_choice`).
     """
     mt = _request_model_type(get)
     configured = (
@@ -613,15 +607,20 @@ def _model_type_choice(
     requested: Optional[str], configured: Optional[str], stereo: bool
 ) -> Optional[str]:
     """The record type to load: ``requested`` (as :func:`_request_model_type` reads
-    it), else ``configured`` (the settings' type for the fit), dropped for a stereo
-    load when it is mono-only. ``None`` lets the resolver pick the single record
-    present."""
-    mt = requested or configured
-    if not mt:
-        return None
-    if stereo and mt not in rec.STEREO_MODEL_TYPES:
-        return None
-    return mt
+    it), else ``configured`` (the settings' type for the fit, the pinhole for stereo).
+    ``None`` lets the resolver pick the single record present.
+
+    Raises:
+        RequestFieldRefused: A stereo load requests a mono-only type (``polynomial``,
+            ``scale_factor``): it names a mono fit, never read as no type requested.
+    """
+    if stereo and requested and requested not in rec.STEREO_MODEL_TYPES:
+        raise RequestFieldRefused(
+            STEREO_MODEL_TYPE_REFUSED.format(
+                known=", ".join(rec.STEREO_MODEL_TYPES), value=requested
+            )
+        )
+    return requested or configured or None
 
 
 def _stored_model_type(
@@ -692,12 +691,11 @@ def get_calibration_settings():
     nothing is written until the client saves. The stored file is returned as stored, its image
     format and type possibly unset (the blank file ``init-settings`` and a run
     import write), so the form can complete it. A file the sidecar schema
-    refuses is answered by the settings gate before this runs, never reseeded.
+    refuses is answered by the settings gate before this runs, never reseeded. A source
+    index the request cannot name, a source the config does not list and a refused
+    config are the app's answer (``RequestFieldRefused``, ``APP_ANSWERED_CONFIG_ERRORS``).
     """
-    try:
-        source = _source_path(_source_idx(request.args.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(request.args.get))
     existing = cs.read_stored_settings(source)
     if existing is not None:
         return jsonify({"exists": True, "settings": existing})
@@ -742,13 +740,12 @@ def reset_calibration_settings():
     (:func:`~pivtools_core.calibration_settings.set_aside_refused_settings`), so
     the next ``GET /calibration/settings`` reseeds the form from the model records
     on disk; nothing is written until the user saves. Models and images are kept.
-    Answers 409 when the file reads (nothing to reset) and 404 when there is none.
+    Answers 409 when the file reads (nothing to reset) and 404 when there is none. A
+    source index the request cannot name, a source the config does not list and a
+    refused config are the app's answer.
     """
     data = request.get_json(force=True) or {}
-    try:
-        source = _source_path(_source_idx(data.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(data.get))
     path = cs.settings_path(source)
     try:
         kept = cs.set_aside_refused_settings(source)
@@ -810,16 +807,15 @@ def save_calibration_settings():
 
     Every save reconciles ``image.camera_subfolders`` with the configured camera
     count (empty at one camera, at most one entry per camera otherwise), so the
-    returned ``settings`` carry the list actually stored.
+    returned ``settings`` carry the list actually stored. A source index the request
+    cannot name, a source the config does not list and a refused config are the app's
+    answer.
     """
     data = request.get_json(force=True) or {}
     partial = _request_mapping(data.get, "settings")
     if partial is None:
         raise RequestFieldRefused(SETTINGS_REQUIRED)
-    try:
-        source = _source_path(_source_idx(data.get))
-    except ValueError as e:
-        return jsonify({"error": str(e)}), 400
+    source = _source_path(_source_idx(data.get))
     on_disk_error = _source_on_disk_error(source)
     if on_disk_error is not None:
         return jsonify({"error": on_disk_error}), 400
@@ -1022,9 +1018,29 @@ CLICK_REQUIRED = "{field} is required: the pixel position of the click"
 CLICK_REFUSED = "{field} must be a pixel position (a finite number), got {value!r}"
 METHOD_REFUSED = "method must be a calibration method ({allowed}), got {value!r}"
 MODEL_TYPE_REFUSED = "model_type must be a model type ({known}), got {value!r}"
+STEREO_MODEL_TYPE_REFUSED = "model_type must be a stereo model type ({known}) on a stereo request, got {value!r}"
+JOINT_MODEL_TYPE_REFUSED = (
+    "model_type must be a joint model type ({known}), got {value!r}"
+)
 MAPPING_REFUSED = "{field} must be an object (a mapping), got {value!r}"
 CAMERAS_REFUSED = "cameras must be a list of camera numbers (1, 2, ...), got {value!r}"
 SETTINGS_REQUIRED = "settings is required: the settings to save, as an object"
+FIELD_NOT_READ = "{field} is not read by this route: {why}; got {value!r}"
+
+
+def _refuse_unread(get: Callable[[str], Any], field: str, why: str) -> None:
+    """Refuse a request ``field`` the route does not read, so it is never dropped unread:
+    the caller would take the answer as acting on it.
+
+    Raises:
+        RequestFieldRefused: The request sends ``field`` (:data:`FIELD_NOT_READ`, with
+            ``why``: what the route reads instead, or why it has no use for it).
+    """
+    value = get(field)
+    if value is not None:
+        raise RequestFieldRefused(
+            FIELD_NOT_READ.format(field=field, why=why, value=value)
+        )
 
 
 def _whole_number(value: Any, field: str, minimum: int) -> int:
@@ -1728,8 +1744,8 @@ def detect_datum():
         _datum_cache.pop(camera, None)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
-    except RequestFieldRefused:
-        raise  # the request's to fix, answered 400 by the app
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
     except ValueError as exc:
         # Missing board geometry is a routine incomplete-form condition, not a fault —
         # the message is already actionable, so one WARNING line, no traceback.
@@ -1741,6 +1757,8 @@ def detect_datum():
     image_type = _request_text(data.get, "image_type")
     try:
         records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app: not the clicks
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -1783,6 +1801,16 @@ def detect_datum():
     return jsonify(out), 200
 
 
+# The encodings ``numpy_to_base64`` writes, by the names the request and the MIME type
+# use. JPEG is the default, as the GUI's calibration viewer asks for it.
+PREVIEW_FORMATS = ("jpeg", "png")
+PREVIEW_DEFAULT_FORMAT = "jpeg"
+PREVIEW_FORMAT_REFUSED = "format must be a preview format ({formats}), got {value!r}"
+PREVIEW_QUALITY_NOT_READ = (
+    "the preview is encoded at the encoder's one JPEG quality, which no request chooses"
+)
+
+
 @calibration_bp.route("/calibration/frame", methods=["GET"])
 def frame_json():
     """Serve a calibration frame as JSON: ``{image, stats, width, height, frame_count}``.
@@ -1795,9 +1823,14 @@ def frame_json():
     ``idx`` is the 1-based frame the viewer shows, required: one that is missing or not
     a whole number from 1 is refused by name (400), never served as frame 1. A source
     the config does not list is refused in the config's words (400), as on every route.
-    The preview is encoded at the encoder's one JPEG quality; no request chooses it.
+    The preview is encoded as the request's ``format``, one of :data:`PREVIEW_FORMATS`
+    (JPEG when it names none); any other is refused by name (400), never served as
+    another. JPEG is encoded at the encoder's one quality; a request naming a
+    ``quality`` is refused by name (:data:`PREVIEW_QUALITY_NOT_READ`), never served at
+    another quality than it asked for.
     """
     _cfg()
+    _refuse_unread(request.args.get, "quality", PREVIEW_QUALITY_NOT_READ)
     try:
         camera = _require_camera(request.args.get)
     except CameraRefused as exc:
@@ -1807,9 +1840,13 @@ def frame_json():
     # A source the config does not list raises (CalibrationSourceError), answered 400 by
     # the app as on every route, before any read; the read's failures are the frame's.
     _source_path(source_idx)
-    output_format = (
-        request.args.get("format", default="jpeg", type=str) or "jpeg"
-    ).lower()
+    output_format = request.args.get("format", PREVIEW_DEFAULT_FORMAT)
+    if output_format not in PREVIEW_FORMATS:
+        raise RequestFieldRefused(
+            PREVIEW_FORMAT_REFUSED.format(
+                formats=", ".join(PREVIEW_FORMATS), value=output_format
+            )
+        )
     frame_count, frame_count_error = _frame_count_or_error(camera, source_idx)
     if frame_count is not None and idx > frame_count:
         return (
@@ -1910,6 +1947,8 @@ def detect_views():
         source_idx = _source_idx(data.get)
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app
     except RequestFieldRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
@@ -1918,6 +1957,8 @@ def detect_views():
         return jsonify({"success": False, "error": str(exc)}), 200
     try:
         stereo = _request_stereo(data.get)
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix (its calibration.active), answered by the app
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -1926,6 +1967,8 @@ def detect_views():
             if stereo
             else [_require_camera(data.get)]
         )
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's or the settings' to fix (the saved pair), by the app
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -2064,6 +2107,12 @@ def detect_views():
     )
 
 
+RESTORE_IMAGE_TYPE_NOT_READ = (
+    "a restore opens no image, and its detection key takes the image type from "
+    "image_format"
+)
+
+
 @calibration_bp.route("/calibration/restore_detections", methods=["POST"])
 def restore_detections():
     """Return the detections already stored in ``inputs.mat`` — detecting nothing.
@@ -2084,7 +2133,7 @@ def restore_detections():
     What is on disk is always answered HTTP 200, like ``stepped/restore_sequence``:
     this fires on every tab open, and a 404 on first use would be noise, not
     information. A request field the route cannot read (``RequestFieldRefused``) and a
-    source or settings value the app answers (``APP_ANSWERED_SETTINGS_ERRORS``) are
+    config, source or settings value the app answers (``APP_ANSWERED_CONFIG_ERRORS``) are
     the caller's to fix, answered by the app (400, or the refused file's answer).
 
     - ``exists: false`` — nothing usable on disk: first use, unreadable sidecar, or
@@ -2101,9 +2150,10 @@ def restore_detections():
     with unchanged settings still read as fresh. Re-detect is the remedy.
     """
     data = request.get_json() or {}
+    _refuse_unread(data.get, "image_type", RESTORE_IMAGE_TYPE_NOT_READ)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
@@ -2236,8 +2286,10 @@ def snap_fiducial():
     the cached datum detection must have been made for that same key -- a detection of
     another source, board or datum frame is refused, never snapped against.
 
-    A labelled (``ok``) datum answers the snapped pixel and the dot's label: drawing index
-    (``grid_col``, ``grid_row``), ``lattice`` and ``level`` (null on a ChArUco board). A
+    A labelled (``ok``) datum answers the snapped pixel and the point's label: grid index
+    (``grid_col``, ``grid_row``: a dot's drawing index, or a ChArUco corner's column and
+    row), ``lattice`` and ``level`` (null on a ChArUco board), and ``corner_id`` (the
+    ChArUco corner's id, the label its click is stored with; null on a dot board). A
     ``needs_clicks`` datum has no labelled dots: the click is echoed with ``snapped`` false
     and the view's status and reason (the view is labelled by ``/calibration/clicks/save``).
     """
@@ -2293,17 +2345,29 @@ def snap_fiducial():
             "grid_row": int(gi[1]),
             "lattice": None if det.lattice is None else str(det.lattice[idx]),
             "level": None if det.level is None else int(det.level[idx]),
+            "corner_id": (
+                int(det.point_ids[idx])
+                if det.board_type == CharucoBoardDetector.board_type
+                else None
+            ),
             "status": det.status,
             "reason": det.reason,
         }
     )
 
 
+# The names a refused key of a request's ``clicks`` is given: clicks are keyed by camera
+# number, then by frame number.
+CLICKS_CAMERA_KEY = "clicks camera key"
+CLICKS_FRAME_KEY = "clicks of camera {camera}: frame key"
+
+
 def _click_requests(
     raw: Any, cameras: List[int], frame_total: int, stepped: bool
 ) -> Dict[int, Dict[int, Optional[dict]]]:
     """``{camera: {frame: checked request | None}}`` from the body's ``clicks``; ValueError
-    naming the first malformed camera, frame or field."""
+    naming the first malformed camera, frame or field (a key that is not a whole number
+    from 1 as :data:`CLICKS_CAMERA_KEY` or :data:`CLICKS_FRAME_KEY`)."""
     if not isinstance(raw, dict):
         raise ValueError(
             'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
@@ -2311,13 +2375,13 @@ def _click_requests(
         )
     out: Dict[int, Dict[int, Optional[dict]]] = {}
     for cam_key, views in raw.items():
-        camera = int(cam_key)
+        camera = _whole_number(cam_key, CLICKS_CAMERA_KEY, 1)
         if camera not in cameras:
             raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
         if not isinstance(views, dict):
             raise ValueError(f"clicks of camera {camera} must map frames to requests")
         for frame_key, req in views.items():
-            frame = int(frame_key)
+            frame = _whole_number(frame_key, CLICKS_FRAME_KEY.format(camera=camera), 1)
             if not 1 <= frame <= frame_total:
                 raise ValueError(
                     f"clicks of camera {camera}: frame {frame} is outside 1..{frame_total}"
@@ -2330,7 +2394,8 @@ def _click_requests(
 
 @calibration_bp.route("/calibration/clicks/save", methods=["POST"])
 def clicks_save():
-    """Label views that need clicks from the user's world-frame clicks, and store them.
+    """Label views that need clicks, or set the world frame, from the user's world-frame
+    clicks, and store them. Dot boards and ChArUco boards alike.
 
     Body: ``source_path_idx``, ``camera`` (mono) or ``camera_pair`` (the stereo method),
     ``image_format``, ``image_type``, ``datum_frame``, and ``clicks`` = ``{"<camera>":
@@ -2340,9 +2405,13 @@ def clicks_save():
     without clicks (null clears it; absent leaves it).
 
     Each clicked view is detected first. A view that needs clicks is labelled from them; a
-    view the detector labelled keeps its labels, and its clicks are taken only on camera
-    1's datum view, as the world frame (``click_records.view_record``). A stored view goes
-    into the model dir's ``inputs.mat`` (the record, each click with the label of its dot,
+    view the detector labelled (a dot board's fiducials, a ChArUco board's corner ids)
+    keeps its labels, and its clicks are taken on camera 1's datum view, as the world
+    frame, and in a dot-board stereo pair on any view of either camera, as the dots the
+    other camera's clicks there are tied to (``click_records.view_record``,
+    ``click_records.tie_stereo_labels``). A stored view goes into the model dir's
+    ``inputs.mat`` (the record, each click with the label of its point: a dot's drawing
+    label, a ChArUco corner's id,
     and the view's detection when the sidecar holds that camera's views). A cleared view is
     detected again without clicks, and that detection replaces its stored one, so no
     generate reuses labels its clicks gave. Answers each view's ``status``, ``reason``,
@@ -2372,11 +2441,6 @@ def clicks_save():
             raise RequestFieldRefused(
                 MAPPING_REFUSED.format(field="clicks", value=raw_clicks)
             )
-        dots_board = isinstance(params, DotBoardParams)
-        if not dots_board and raw_clicks != {}:
-            raise ValueError(
-                "a ChArUco board is labelled by its marker ids; it takes no clicks"
-            )
         source_idx = _source_idx(data.get)
         stereo = _request_stereo(data.get)
         cameras = (
@@ -2389,10 +2453,11 @@ def clicks_save():
             if stereo
             else _frame_total(data.get, cameras[0], source_idx)
         )[0]
-        requests = (
-            _click_requests(raw_clicks, cameras, frame_total, params.stepped)
-            if dots_board
-            else {}
+        requests = _click_requests(
+            raw_clicks,
+            cameras,
+            frame_total,
+            isinstance(params, DotBoardParams) and params.stepped,
         )
         datum_frame = _datum_frame(data.get)
         image_format = _request_text(data.get, "image_format")
@@ -2450,9 +2515,11 @@ def clicks_save():
                 det, record = CR.view_record(
                     detector.detect(img),
                     lambda img=img: img,
-                    params.board,
+                    params,
                     req,
                     frame_view,
+                    # A flat stereo pair is matched at every view both cameras detect.
+                    tie_view=stereo,
                 )
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
@@ -2789,6 +2856,8 @@ def generate_model():
         source_idx = _source_idx(data.get)
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app
     except RequestFieldRefused as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
@@ -2805,6 +2874,8 @@ def generate_model():
         try:
             model_type = _mono_model_type(data)
             camera = _require_camera(data.get)
+        except APP_ANSWERED_CONFIG_ERRORS:
+            raise  # the config's or the settings' to fix, answered by the app
         except ValueError as exc:
             return jsonify({"success": False, "error": str(exc)}), 400
     try:
@@ -2874,11 +2945,11 @@ def generate_model():
                 and cam1 in side.detections
                 and cam2 in side.detections
             )
+            frames = list(range(1, frame_total + 1))
+            stored = side.clicks if side else {}
             if cache_hit:
                 det1, det2 = side.detections[cam1], side.detections[cam2]
             else:
-                frames = list(range(1, frame_total + 1))
-                stored = side.clicks if side else {}
                 det1 = CR.with_stored_clicks(
                     params,
                     _detect_parallel(board, params, imgs1),
@@ -2910,6 +2981,9 @@ def generate_model():
                 figure_dir=fig_dir,
                 det1=det1,
                 det2=det2,
+                # Each camera's saved clicks per view tie the two cameras' labels.
+                view_clicks1=[stored.get(cam1, {}).get(f) for f in frames],
+                view_clicks2=[stored.get(cam2, {}).get(f) for f in frames],
             )
             method = _require_meta(record.board_meta, "stereo_method", "stereo solve")
             n_pairs = int(
@@ -3108,7 +3182,7 @@ def scale_factor_generate():
             _list_figures(fig_dir) if (make_figs and image is not None) else []
         )
         return jsonify(resp)
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
     except GENERATE_REFUSALS as exc:
         logger.warning("calibration scale_factor_generate refused: %s", exc)
@@ -3319,8 +3393,8 @@ def list_figures():
     """List the proof figures written beside a model."""
     try:
         fig_dir = _figures_dir(request.args.get)
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:
         return jsonify({"exists": False, "figures": [], "error": str(exc)}), 400
     figs = _list_figures(fig_dir)
@@ -3335,8 +3409,8 @@ def get_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         fig_dir = Path(_figures_dir(request.args.get)).resolve()
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     path = (fig_dir / name).resolve()
@@ -3457,7 +3531,9 @@ def _global_chain(data):
     missing model or a broken chain, and ``RequestFieldRefused`` on a request field
     that is missing or malformed (answered 400 by the app, not by the route): the
     method, the source index, the datum camera, pixel and world point, the plane
-    terms, each overlap pair's cameras and pixels, and the model type.
+    terms, each overlap pair's cameras and pixels, and the model type. A source the
+    config does not list, a refused config and a settings file the app answers
+    (``APP_ANSWERED_CONFIG_ERRORS``) raise as themselves, never as a missing model.
     """
     method = _request_method(data.get)
     datum_camera = _require_camera(data.get, "datum_camera")
@@ -3471,14 +3547,9 @@ def _global_chain(data):
     for p in overlap_pairs:
         cams.update((p["camera_a"], p["camera_b"]))
     # A missing or malformed index is refused in the field's own words
-    # (RequestFieldRefused, answered by the app).
-    source_idx = _source_idx(data.get)
-    try:
-        source = _source_path(source_idx)
-    except ValueError as exc:
-        # A source the config does not name (unset, blank or past the list), named as
-        # the stepped generate names it: not a missing model.
-        raise _GlobalChainError(f"calibration source not configured ({exc})") from exc
+    # (RequestFieldRefused), and a source the config does not name in the config's
+    # (CalibrationSourceError), each answered by the app.
+    source = _source_path(_source_idx(data.get))
     try:
         # The model type a request leaves out comes from the settings file, read
         # by the mono apply's rule (runio.apply_settings), never the template.
@@ -3491,9 +3562,8 @@ def _global_chain(data):
         )
         dirs = {cam: rec.mono_model_dir_for_source(source, cam, board) for cam in cams}
         records = {cam: rec.load_mono(d, model_type=mtype) for cam, d in dirs.items()}
-    except cs.CalibrationSettingsRefused:
-        # A ValueError, answered CONFIG_REFUSED by the app's handler, naming the file.
-        raise
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        raise  # the request's or the config's to fix, answered by the app
     except cs.CalibrationSettingsMissing as exc:
         raise _GlobalChainError(str(exc)) from exc
     except (FileNotFoundError, ValueError, IndexError) as exc:
@@ -3704,6 +3774,15 @@ BASE_PATH_IDX_OUT_OF_RANGE = (
 )
 
 
+SET_DATUM_RUN_NOT_READ = (
+    "the datum and offsets are applied to every run in the type's coordinates.mat"
+)
+DATUM_HALF_GIVEN = (
+    "a datum is a point: the request gives {given} without {missing}; send both, or "
+    "neither to apply only the offsets"
+)
+
+
 @calibration_bp.route("/calibration/set_datum", methods=["POST"])
 def calibration_set_datum():
     """Set a new datum (origin) and/or apply offsets to ALL runs in a type's coordinates.
@@ -3715,15 +3794,17 @@ def calibration_set_datum():
     coordinates (``statistics/.../mean_stats/coordinates.mat``) are NOT modified — the
     viewer hides coordinate editing for mean-stats variables.
 
-    JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``; ``run``
-    (logging only); ``x``/``y`` (optional datum, both required together);
+    JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``;
+    ``x``/``y`` (optional datum, both or neither: one alone is refused by name,
+    :data:`DATUM_HALF_GIVEN`);
     ``x_offset``/``y_offset`` (default 0); and the viewer's location (``camera``,
     ``merged``, ``is_uncalibrated``, ``type_name``, ``is_stereo``, ``camera_pair``),
-    required, see ``utils.location_from_body``. A field of the wrong type (an index, run
-    or camera that is not a whole number, a datum or offset that is not a finite number,
+    required, see ``utils.location_from_body``. A field of the wrong type (an index or
+    camera that is not a whole number, a datum or offset that is not a finite number,
     a base path that is not text, a flag that is not true or false) is refused by name
     (400) before any file is read, and so is a ``base_path_idx`` the config does not
-    list. An unfinished PIV run is refused in the reader's words (400, by the app), a
+    list. A ``run`` is refused by name (:data:`SET_DATUM_RUN_NOT_READ`): every run is
+    rewritten, so no run is chosen. An unfinished PIV run is refused in the reader's words (400, by the app), a
     missing coordinates file 404 naming it. Anything else is a fault the app answers
     500 "Type: message".
     """
@@ -3731,10 +3812,13 @@ def calibration_set_datum():
     full_cfg = get_config()
     # Every request field is read before any file: one of the wrong type is refused by
     # name (RequestFieldRefused, answered 400 by the app), never read as another value.
+    _refuse_unread(data.get, "run", SET_DATUM_RUN_NOT_READ)
     base_path = _request_text(data.get, "base_path")
-    run = _whole_number(data.get("run", 1), "run", 1)  # logging only: spans all runs
     x0 = _request_number(data.get, "x", None)
     y0 = _request_number(data.get, "y", None)
+    if (x0 is None) != (y0 is None):
+        given, missing = ("x", "y") if y0 is None else ("y", "x")
+        raise RequestFieldRefused(DATUM_HALF_GIVEN.format(given=given, missing=missing))
     x_offset = _request_number(data.get, "x_offset", 0.0)
     y_offset = _request_number(data.get, "y_offset", 0.0)
     if not base_path:
@@ -3809,7 +3893,7 @@ def calibration_set_datum():
         str(coords_path), {"coordinates": coords_struct}, do_compression=True
     )
     logger.info(
-        f"[set_datum] {type_name} Cam{camera} (from run {run}): datum=({x0}, {y0}) "
+        f"[set_datum] {type_name} Cam{camera}: datum=({x0}, {y0}) "
         f"offset=({x_offset}, {y_offset}) -> {num_runs} runs in {coords_path}"
     )
     return jsonify(
@@ -3919,19 +4003,17 @@ def apply_model():
         if stereo and not interpolator:
             interpolator = stored["rig"]["interpolator"]
         units = _apply_units(requested, full_cfg, source, board, stereo, stored)
-    except RequestFieldRefused:
-        raise  # the request's to fix, answered 400 by the app
-    except cs.CalibrationSettingsRefused:
-        # A ValueError, but answered CONFIG_REFUSED by the app's handler, naming
-        # the file: never this route's plain error envelope.
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
+        # The request's or the config's to fix: ValueErrors each, answered by the app
+        # (a refused file as CONFIG_REFUSED naming it), never this route's envelope.
         raise
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     except _ApplyRequestError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
-    except (PivrawError, CalibrationFrameMismatch) as exc:
-        # The run the reader refuses, or a calibration not in the PIV images' pixel
-        # frame: the inputs are refused, with the reader's or the check's own text.
+    except PivrawError as exc:
+        # The planner reads the frame-pair count: a run the reader refuses is
+        # refused here, with the reader's own text.
         return jsonify({"success": False, "error": str(exc)}), 400
     except (FileNotFoundError, ValueError, IndexError) as exc:
         # The planner's messages already name the camera / model / dataset; only a
@@ -3992,9 +4074,6 @@ def apply_model():
 
     n_units = len(units)
     out_dirs = [str(u["out"]) for u in units]
-    # Pairings applied without a frame comparison (frame_match.WARN): shown with the
-    # result from the start, in the start response and in every status poll.
-    frame_warnings = list(units[0]["frame_warnings"])
     # Which cameras this run covers (mono applies every configured camera), so the GUI
     # can label it "Apply to all N cameras".
     cameras = sorted({int(c) for u in units for c in u["cameras"]})
@@ -4026,10 +4105,10 @@ def apply_model():
             dt_source=[dt_source] * n_units,
             cameras=cameras,
             n_cameras=len(cameras),
-            # Non-fatal problems (frames not compared; a provenance stamp that failed
+            # Non-fatal problems (frames skipped; a provenance stamp that failed
             # after the vectors were written), one line each, for the GUI to show
             # beside the result.
-            warnings=list(frame_warnings),
+            warnings=[],
         )
         cancel_event = threading.Event()
         _apply_cancel_events[job_id] = cancel_event
@@ -4037,7 +4116,7 @@ def apply_model():
     def _run():
         total_written = 0
         total_skipped = 0
-        warnings: List[str] = list(frame_warnings)
+        warnings: List[str] = []
         try:
             job_manager.update_job(
                 job_id, status="running", progress=0, processed=0, total=n_units
@@ -4154,11 +4233,11 @@ def apply_model():
                 frame_done=exc.done,
                 frame_total=exc.total,
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("apply job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
         finally:
             with _apply_lock:
                 _apply_cancel_events.pop(job_id, None)
@@ -4170,7 +4249,6 @@ def apply_model():
             "job_id": job_id,
             "cameras": cameras,
             "n_cameras": len(cameras),
-            "warnings": frame_warnings,
         }
     )
 
@@ -4232,6 +4310,11 @@ def _joint_int_list(value) -> List[int]:
     return [int(x) for x in value]
 
 
+CHARUCO_GLOBAL_GRID_NOT_READ = (
+    "a ChArUco board labels its own corners, so the dot board's global grid is not used"
+)
+
+
 # (cfg, gg, board, source, source_idx, cameras, n_views, image_format, image_type, params,
 # spacing, datum_camera, datum_view, origin_mm, clicks_ignored), as _joint_setup returns it.
 JointSetup = Tuple[
@@ -4268,7 +4351,9 @@ def _joint_setup(
 
     Every request field is read before any file: one of the wrong type (the cameras, the
     datum camera or view, a view count, an image format or type that is not text, a
-    ``global_grid`` that is not an object) raises ``RequestFieldRefused`` naming it.
+    ``global_grid`` that is not an object) raises ``RequestFieldRefused`` naming it, and
+    so does a ``global_grid`` sent for a ChArUco board, which labels its own corners
+    (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`).
     """
     cfg = _cfg()
     requested_cameras = _request_camera_list(get)
@@ -4285,6 +4370,8 @@ def _joint_setup(
     board = _request_board(get)[0]
     if board not in ("dotboard", "charuco"):
         raise ValueError(f"joint: board must be dotboard|charuco, got {board!r}")
+    if board == "charuco":
+        _refuse_unread(get, "global_grid", CHARUCO_GLOBAL_GRID_NOT_READ)
     source_idx = _source_idx(get)
     source = _source_path(source_idx)
     settings = _settings_idx(source_idx)
@@ -4533,14 +4620,13 @@ def joint_inputs():
     ``origin_mm`` (the world X, Y mm of the origin for a datum without clicks), each null
     when not saved.
 
-    The Set-Global-Coordinates wizard restores its state from this.
+    The Set-Global-Coordinates wizard restores its state from this. A source index the
+    request cannot name, a source the config does not list and a refused config are the
+    app's answer, never nothing saved.
     """
     get = request.args.get
     board = _request_board(get)[0]
-    try:
-        source = _source_path(_source_idx(get))
-    except ValueError:
-        return jsonify({"coords": None, "origin_mm": None}), 200
+    source = _source_path(_source_idx(get))
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     return (
         jsonify(
@@ -4561,6 +4647,9 @@ def joint_inputs_save():
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
     refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    A ``global_grid`` for a ChArUco board is refused by name
+    (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`), as the joint solve refuses it, and nothing is
+    written: its coords block is the one the ChArUco generate stores.
     Answers the stored ``origin_mm``. A request field it cannot read, a source the config
     does not list or a refused config is the app's answer (400, or the refusal), never
     ``{success: false}``.
@@ -4574,6 +4663,8 @@ def joint_inputs_save():
     fields = {name: read() for key, (name, read) in readers.items() if key in data}
     try:
         board = _request_board(get)[0]
+        if board == "charuco":
+            _refuse_unread(get, "global_grid", CHARUCO_GLOBAL_GRID_NOT_READ)
         source = _source_path(_source_idx(get))
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields
@@ -4910,7 +5001,7 @@ def joint_generate():
                             cam, n_views, source_idx, image_format, image_type
                         )
                     except Exception:
-                        # Visible, not silent (CLAUDE.md): the calibration is unaffected, but the
+                        # Visible, not silent: the calibration is unaffected, but the
                         # image-based figures (detection overlays, dewarp) are skipped for this
                         # camera — say so once rather than returning blank frames quietly.
                         logger.warning(
@@ -4963,11 +5054,11 @@ def joint_generate():
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
             )
-        except (
-            Exception
-        ) as exc:  # surface in the job status (full traceback to the server log)
+        except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("joint generate job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
     return jsonify({"success": True, "job_id": job_id})
@@ -4980,20 +5071,57 @@ def joint_generate_status(job_id):
     return _job_status_response(job_id)
 
 
+JOINT_STORED_MODEL_TYPE_REFUSED = (
+    "the calibration source's settings.yaml gives the planar fit model_type {value!r}, "
+    "and a joint model is one of {known}"
+)
+JOINT_CAMERAS_DIFFER = (
+    "the saved joint model {path} was solved over cameras {solved}, not the requested "
+    "{requested}: generate the joint model again for these cameras"
+)
+
+
 @calibration_bp.route("/calibration/joint/model", methods=["GET"])
 def joint_model():
     """Load a saved joint model for display: the unified pinhole JointRecord, or per-camera
-    polynomial records (which have no shared board to unify)."""
+    polynomial records (which have no shared board to unify).
+
+    The model type is the request's ``model_type``, else the settings' planar type: a
+    joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
+    name (400), never loaded as the pinhole. The request's ``cameras`` names the cameras
+    shown: the per-camera polynomial records to load, or the cameras the pinhole record
+    must have been solved over (another set answers ``exists: false`` with the reason).
+    """
     get = request.args.get
+    requested_type = _request_text(get, "model_type")
+    if requested_type and requested_type not in PLANAR_MODEL_TYPES:
+        raise RequestFieldRefused(
+            JOINT_MODEL_TYPE_REFUSED.format(
+                known=", ".join(PLANAR_MODEL_TYPES), value=requested_type
+            )
+        )
+    requested_cameras = _request_camera_list(get)
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
     model_type = _model_type_arg(get, board)
+    if model_type is not None and model_type not in PLANAR_MODEL_TYPES:
+        return (
+            jsonify(
+                {
+                    "exists": False,
+                    "error": JOINT_STORED_MODEL_TYPE_REFUSED.format(
+                        known=", ".join(PLANAR_MODEL_TYPES), value=model_type
+                    ),
+                }
+            ),
+            200,
+        )
     side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     gg = dict(side.coords) if (side and side.coords) else {}
 
     if model_type == "polynomial":
         cameras = (
-            _request_camera_list(get)
+            requested_cameras
             or _joint_int_list(gg.get("cameras"))
             or _joint_int_list(get_config().camera_numbers)
         )
@@ -5061,6 +5189,19 @@ def joint_model():
         # Present but refused (made by an older PIVTOOLs, a stale contract, unreadable):
         # the user needs the refusal's sentence, not a silent "no model".
         return jsonify({"exists": False, "error": str(exc)}), 200
+    solved = sorted(int(c) for c in jr.cameras)
+    if requested_cameras and sorted(requested_cameras) != solved:
+        return (
+            jsonify(
+                {
+                    "exists": False,
+                    "error": JOINT_CAMERAS_DIFFER.format(
+                        path=jp, solved=solved, requested=sorted(requested_cameras)
+                    ),
+                }
+            ),
+            200,
+        )
     meta = jr.board_meta or {}
     try:
         excluded = rec.parse_excluded_views(
@@ -5350,20 +5491,15 @@ def self_cal_run():
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    # The particle images must be in the model's pixel frame, and a run
-    # the reader refuses is refused here, before any job, with the reader's text.
+    # A run the reader refuses is refused here, before any job, with the reader's text.
     try:
-        frame_warnings = list(
-            c2sc.check_self_cal_frames(full_cfg, source, base_idx, cam1, cam2)
-        )
-    except (PivrawError, CalibrationFrameMismatch) as exc:
+        c2sc.check_self_cal_source(full_cfg, base_idx)
+    except PivrawError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    job_id = job_manager.create_job(
-        "calibration_self_cal", out_dir=str(figdir), warnings=frame_warnings
-    )
+    job_id = job_manager.create_job("calibration_self_cal", out_dir=str(figdir))
 
     def _run():
         import math as _m
@@ -5425,11 +5561,13 @@ def self_cal_run():
                 figures=_list_figures(figdir),
             )
         except Exception as exc:
+            # The job's top level: it fails, recording the fault's type and message as
+            # the app answers a request's fault (full traceback to the server log).
             logger.exception("self-cal job %s failed", job_id)
-            job_manager.fail_job(job_id, str(exc))
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
 
     threading.Thread(target=_run, daemon=True).start()
-    return jsonify({"success": True, "job_id": job_id, "warnings": frame_warnings})
+    return jsonify({"success": True, "job_id": job_id})
 
 
 @calibration_bp.route("/calibration/self_cal/status/<job_id>", methods=["GET"])
@@ -5447,8 +5585,8 @@ def self_cal_figure():
         return jsonify({"error": "invalid figure name"}), 400
     try:
         _, _, _, _, _, figdir = _stereo_locators(request.args.get)
-    except ConfigRefused:
-        raise  # a refused config.yaml or settings.yaml: the app's handler answers it
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's, the source's or its settings' to fix: the app answers it
     except ValueError as exc:  # the source, board or camera pair names no model
         return jsonify({"error": str(exc)}), 400
     figdir_r = Path(figdir).resolve()

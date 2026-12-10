@@ -4,7 +4,7 @@ Plotting views for PIV data visualization.
 Contains endpoints for:
 - Vector field plotting (plot_vector, plot_stats, plot_ensemble)
 - Data inspection (check_vars, check_limits, check_runs, check_available_data)
-- Interactive queries (get_vector_at_position, get_stats_value_at_position)
+- Interactive queries (get_vector_at_position)
 - Uncalibrated data (get_uncalibrated_image)
 
 Each route answers its own refusals by name: a request it cannot use (400) and a
@@ -15,35 +15,49 @@ refusal body, and a fault answers 500 with its type and message.
 
 import random
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
 from loguru import logger
-from scipy.io import loadmat
 
 from pivtools_core.config import get_config
 from pivtools_core.config_schema import ConfigRefused
-from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.run_manifest import require_finished_run, unfinished_run_reason
 from pivtools_core.vector_loading import (
     PEAK_STACK_VAR,
+    ResultFileError,
     find_non_empty_run,
     get_plottable_vars,
     load_result_mat,
 )
 from pivtools_gui.config_gate import gate_blueprint
-from pivtools_gui.request_fields import RequestFieldRefused
+from pivtools_gui.request_fields import (
+    RequestFieldRefused,
+    query_camera,
+    query_camera_pair,
+    query_choice,
+    query_flag,
+    query_whole_number,
+    refuse_repeated_query_fields,
+    refuse_unread_query_fields,
+)
 from pivtools_gui.vector_statistics.correlation_quality import (
     load_timeseries_mat,
     plot_nan_reasons,
     plot_timeseries,
 )
 
-from ...utils import camera_number
-from ..plot_maker import field_axis_limits, field_axis_order, make_scalar_settings
+from ..plot_maker import (
+    field_axis_limits,
+    field_axis_order,
+    field_grid,
+    make_scalar_settings,
+)
 from .shared_utils import (
+    DRAWING_QUERY_FIELDS,
+    LOCATION_QUERY_FIELDS,
     apply_wall_units,
     b_mask_for,
     base_path_at,
@@ -54,6 +68,7 @@ from .shared_utils import (
     load_piv_result,
     parse_plot_params,
     peak_mag_as_drawn,
+    run_coordinates,
     split_var_source,
     units_for_var,
     validate_and_get_paths,
@@ -61,8 +76,81 @@ from .shared_utils import (
 
 vector_plot_bp = Blueprint("vector_plot", __name__)
 
+# The sources plot_vector draws (``var_source``), the default first: a frame, its
+# per-frame statistics, the mean statistics.
+PLOT_VECTOR_SOURCES = ("inst", "inst_stat", "mean")
+# The sources the cursor reads, the plot's and the ensemble result.
+CURSOR_SOURCES = PLOT_VECTOR_SOURCES + ("ens",)
+
+# The query fields each route reads; any other is refused by name
+# (refuse_unread_query_fields). A field a route reads in one of its modes is read in
+# all (plot_vector's frame on the mean statistics, check_runs' var on an ensemble).
+PLOT_VECTOR_FIELDS = (
+    LOCATION_QUERY_FIELDS | DRAWING_QUERY_FIELDS | {"frame", "var_source"}
+)
+PLOT_STATS_FIELDS = LOCATION_QUERY_FIELDS | DRAWING_QUERY_FIELDS
+PLOT_CORR_QUALITY_FIELDS = LOCATION_QUERY_FIELDS | {"run", "which"}
+PLOT_ENSEMBLE_FIELDS = LOCATION_QUERY_FIELDS | DRAWING_QUERY_FIELDS
+CHECK_VARS_FIELDS = LOCATION_QUERY_FIELDS | {"frame"}
+CHECK_ALL_VARS_FIELDS = LOCATION_QUERY_FIELDS | {"frame", "ensemble_camera_pair"}
+CHECK_LIMITS_FIELDS = LOCATION_QUERY_FIELDS | {"var", "run"}
+CHECK_RUNS_FIELDS = LOCATION_QUERY_FIELDS | {"frame", "var"}
+CHECK_AVAILABLE_DATA_FIELDS = frozenset({"base_path", "base_path_idx", "camera"})
+# The live preview draws the last pass of frame ``index``, in pixels.
+GET_UNCALIBRATED_IMAGE_FIELDS = (
+    LOCATION_QUERY_FIELDS | (DRAWING_QUERY_FIELDS - {"run", "u_tau", "nu"}) | {"index"}
+)
+GET_VECTOR_AT_POSITION_FIELDS = LOCATION_QUERY_FIELDS | {
+    "frame",
+    "var",
+    "var_source",
+    "run",
+    "x_percent",
+    "y_percent",
+    "xlim_min",
+    "xlim_max",
+    "ylim_min",
+    "ylim_max",
+}
+
 
 gate_blueprint(vector_plot_bp, lambda: get_config())
+
+
+def _refuse_unread_or_repeated(read: frozenset) -> None:
+    """Refuse a query field sent more than once, or one the requested route does not
+    read, naming the route by the last part of its path (``check_stat_vars`` and
+    ``check_vars`` share a view).
+
+    Raises:
+        RequestFieldRefused: See :func:`refuse_repeated_query_fields` and
+            :func:`refuse_unread_query_fields`.
+    """
+    route = request.path.rsplit("/", 1)[-1]
+    refuse_repeated_query_fields(request, route)
+    refuse_unread_query_fields(request, route, read)
+
+
+ENSEMBLE_TYPE_NAME = "ensemble"
+
+
+def _read_the_ensemble_tree(params: dict, reader: str) -> None:
+    """Point ``params`` at the ensemble result tree, which ``reader`` always reads.
+
+    A ``type_name`` the request sends must agree; it is never replaced in silence.
+
+    Raises:
+        RequestFieldRefused: The request sends another ``type_name``; the message
+            quotes it and names the reader.
+    """
+    sent = request.args.get("type_name")
+    if sent is not None and sent != ENSEMBLE_TYPE_NAME:
+        raise RequestFieldRefused(
+            f"'type_name' is {sent!r}, but {reader} reads the ensemble result "
+            f"(type_name {ENSEMBLE_TYPE_NAME!r}); send {ENSEMBLE_TYPE_NAME!r} or leave "
+            "it out"
+        )
+    params["type_name"] = ENSEMBLE_TYPE_NAME
 
 
 def _nan_safe(v):
@@ -115,6 +203,7 @@ def plot_vector():
             - mean: mean_stats/mean_stats.mat
     """
     try:
+        _refuse_unread_or_repeated(PLOT_VECTOR_FIELDS)
         logger.debug("plot_vector: received request")
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
@@ -126,8 +215,7 @@ def plot_vector():
         # The source comes from var_source; a dropdown prefix on var is dropped.
         _, raw_var = split_var_source(params["var"])
 
-        # Determine data source
-        var_source = request.args.get("var_source", default="inst", type=str)
+        var_source = query_choice(request, "var_source", PLOT_VECTOR_SOURCES)
 
         if var_source == "mean":
             # Mean statistics - no frame needed
@@ -197,6 +285,7 @@ def plot_vector():
 def plot_stats():
     """Plot statistics data after running instantaneous_statistics."""
     try:
+        _refuse_unread_or_repeated(PLOT_STATS_FIELDS)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         mean_stats_dir = Path(paths["stats_dir"]) / "mean_stats"
@@ -250,6 +339,7 @@ def plot_corr_quality():
     from io import BytesIO
 
     try:
+        _refuse_unread_or_repeated(PLOT_CORR_QUALITY_FIELDS)
         params = parse_plot_params(request)
         which = request.args.get("which", default="timeseries", type=str)
         if which not in ("timeseries", "nan_reasons"):
@@ -310,9 +400,10 @@ def plot_corr_quality():
 def plot_ensemble():
     """Plot ensemble PIV data (single result file with mean fields)."""
     try:
+        _refuse_unread_or_repeated(PLOT_ENSEMBLE_FIELDS)
         logger.debug("plot_ensemble: received request")
         params = parse_plot_params(request)
-        params["type_name"] = "ensemble"  # Override type
+        _read_the_ensemble_tree(params, "plot_ensemble")
 
         # Ensemble structs use bare names; a dropdown prefix on var is dropped.
         _, raw_var = split_var_source(params["var"])
@@ -321,11 +412,7 @@ def plot_ensemble():
         data_dir = Path(paths["data_dir"])
 
         ensemble_file = data_dir / "ensemble_result.mat"
-        coords_path = (
-            data_dir / "coordinates.mat"
-            if (data_dir / "coordinates.mat").exists()
-            else None
-        )
+        coords_path = data_dir / "coordinates.mat"
 
         if not ensemble_file.exists():
             return (
@@ -364,13 +451,9 @@ def plot_ensemble():
         mask_arr = b_mask_for(pr, var_arr, ensemble_file)
 
         cx = cy = None
-        if coords_path and coords_path.exists():
-            coords_mat = loadmat(
-                str(coords_path), struct_as_record=False, squeeze_me=True
-            )
-            if "coordinates" in coords_mat:
-                coords = coords_mat["coordinates"]
-                cx, cy = extract_coordinates(coords, effective_run)
+        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
+        if coords is not None:
+            cx, cy = coords
 
         var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, raw_var, params)
 
@@ -429,7 +512,8 @@ def plot_ensemble():
 def check_vars():
     """Inspect a .mat and return available variable names."""
     try:
-        frame = request.args.get("frame", default=None, type=int)
+        _refuse_unread_or_repeated(CHECK_VARS_FIELDS)
+        frame = query_whole_number(request, "frame", None, minimum=1)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
@@ -457,18 +541,6 @@ def check_vars():
         return jsonify({"success": False, "error": str(e)}), 400
 
 
-def _camera_pair_arg(name: str) -> Tuple[int, int]:
-    """A required "cam1,cam2" request argument as a pair of ints; else ``ValueError``."""
-    raw = request.args.get(name, default=None, type=str)
-    try:
-        first, second = (int(p) for p in (raw or "").split(","))
-    except ValueError as err:
-        raise ValueError(
-            f"'{name}' must be two camera numbers 'cam1,cam2' (got {raw!r})"
-        ) from err
-    return first, second
-
-
 @vector_plot_bp.route("/check_all_vars", methods=["GET"])
 def check_all_vars():
     """
@@ -487,8 +559,9 @@ def check_all_vars():
     required): the two results can come from different camera pairs.
     """
     try:
-        frame = request.args.get("frame", default=1, type=int)
+        _refuse_unread_or_repeated(CHECK_ALL_VARS_FIELDS)
         params = parse_plot_params(request)
+        frame = params["frame"]
         paths = validate_and_get_paths(params)
 
         data_dir = Path(paths["data_dir"])
@@ -553,7 +626,7 @@ def check_all_vars():
         # parameters above, and a file that exists but cannot be read is an error.
         ensemble_pair = None
         if params.get("use_stereo", False):
-            ensemble_pair = _camera_pair_arg("ensemble_camera_pair")
+            ensemble_pair = query_camera_pair(request, "ensemble_camera_pair")
         ens_paths = get_data_paths(
             base_dir=params["base_path"],
             num_frame_pairs=get_config().num_frame_pairs,
@@ -634,6 +707,10 @@ def _viewed_pass_values(
 # in full on every variable switch.
 LIMITS_SAMPLE_FILES = 50
 
+# The variable whose passes an ensemble result offers: every ensemble pass the run
+# saved holds the mean streamwise velocity.
+ENSEMBLE_RUNS_VAR = "ux"
+
 
 @vector_plot_bp.route("/check_limits", methods=["GET"])
 def check_limits():
@@ -650,13 +727,13 @@ def check_limits():
     so passes at other resolutions never enter the range.
     """
     try:
-        run = request.args.get("run", type=int)
-        if run is None or run < 1:
-            raise ValueError(
-                "check_limits needs 'run', the 1-based pass the view draws, as a "
-                f"positive integer (got {request.args.get('run')!r})"
+        _refuse_unread_or_repeated(CHECK_LIMITS_FIELDS)
+        if request.args.get("run") is None:
+            raise RequestFieldRefused(
+                "check_limits needs 'run', the 1-based pass the view draws"
             )
         params = parse_plot_params(request)
+        run = params["run"]
         source, var = split_var_source(params["var"])
         if source == "corrq":
             raise ValueError(
@@ -664,8 +741,7 @@ def check_limits():
                 "colour range"
             )
         if source == "ens":
-            # Same override as plot_ensemble: the ensemble directory, not a frame one.
-            params["type_name"] = "ensemble"
+            _read_the_ensemble_tree(params, f"the ensemble variable {params['var']!r}")
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
         stats_dir = Path(paths["stats_dir"])
@@ -750,19 +826,51 @@ def check_limits():
         return jsonify({"success": False, "error": str(e)}), 400
 
 
+def _passes_with_data(
+    result: Any, var: str, mat_path: Path, struct_name: str
+) -> List[int]:
+    """The 1-based passes of a loaded result whose ``var`` holds data: not empty (a
+    pass the run did not save) and not all NaN.
+
+    Raises:
+        ResultFileError: naming the file, when ``struct_name`` is not a struct, has
+            no ``var``, or holds ``var`` as something other than numbers.
+    """
+    elements = list(result.flat) if isinstance(result, np.ndarray) else [result]
+    if not elements or not hasattr(elements[0], "_fieldnames"):
+        raise ResultFileError(f"{mat_path}: '{struct_name}' is not a struct")
+    # Every pass element of a result struct shares one set of fields.
+    if var not in elements[0]._fieldnames:
+        raise ResultFileError(f"{mat_path}: {struct_name} has no variable '{var}'")
+    runs = []
+    for number, element in enumerate(elements, start=1):
+        field = np.asarray(getattr(element, var))
+        if field.size == 0:
+            continue
+        if not _is_numeric(field):
+            raise ResultFileError(
+                f"{mat_path}: '{var}' of pass {number} is not numeric ({field.dtype})"
+            )
+        if not np.all(np.isnan(field)):
+            runs.append(number)
+    return runs
+
+
 @vector_plot_bp.route("/check_runs", methods=["GET"])
 def check_runs():
-    """Inspect a .mat file and return available run numbers."""
+    """The passes of the viewed result that hold data, 1-based.
+
+    A frame's passes are read for ``var``; an ensemble result's for ``ux``. A pass the
+    run did not save, or left all NaN, is not offered; a result that cannot be read,
+    lacks the variable or holds it as other than numbers is an error naming the file.
+    """
     try:
-        frame = request.args.get("frame", default=1, type=int)
+        _refuse_unread_or_repeated(CHECK_RUNS_FIELDS)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
 
-        # Handle ensemble mode separately - uses ensemble_result.mat instead of frame files
-        is_ensemble = params.get("type_name", "instantaneous") == "ensemble"
-
-        if is_ensemble:
+        if params["type_name"] == "ensemble":
             ensemble_file = data_dir / "ensemble_result.mat"
             if not ensemble_file.exists():
                 return (
@@ -774,45 +882,14 @@ def check_runs():
                     ),
                     404,
                 )
-
             ensemble_result = load_result_mat(ensemble_file, "ensemble_result")
-            runs = []
-            # Use default var for run check (ux is typically available)
-            check_var = "ux"
-
-            if (
-                isinstance(ensemble_result, np.ndarray)
-                and ensemble_result.dtype == object
-            ):
-                for i in range(ensemble_result.size):
-                    try:
-                        pr_candidate = ensemble_result.flat[i]
-                        var_arr = np.asarray(getattr(pr_candidate, check_var, None))
-                        if (
-                            var_arr is not None
-                            and var_arr.size > 0
-                            and not np.all(np.isnan(var_arr))
-                        ):
-                            runs.append(i + 1)
-                    except Exception:
-                        continue
-            else:
-                try:
-                    var_arr = np.asarray(getattr(ensemble_result, check_var, None))
-                    if (
-                        var_arr is not None
-                        and var_arr.size > 0
-                        and not np.all(np.isnan(var_arr))
-                    ):
-                        runs = [1]
-                except Exception:
-                    runs = []
-
+            runs = _passes_with_data(
+                ensemble_result, ENSEMBLE_RUNS_VAR, ensemble_file, "ensemble_result"
+            )
             return jsonify({"success": True, "runs": runs})
 
-        # Standard instantaneous mode - check frame files
         vec_fmt = get_config().vector_format
-        mat_path = data_dir / (vec_fmt % frame)
+        mat_path = data_dir / (vec_fmt % params["frame"])
 
         if not mat_path.exists():
             return (
@@ -821,35 +898,7 @@ def check_runs():
             )
 
         piv_result = load_piv_result(mat_path)
-        runs = []
-
-        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-            for i in range(piv_result.size):
-                try:
-                    pr_candidate = piv_result.flat[i]
-                    var_arr_candidate = np.asarray(
-                        getattr(pr_candidate, params["var"], None)
-                    )
-                    if (
-                        var_arr_candidate is not None
-                        and var_arr_candidate.size > 0
-                        and not np.all(np.isnan(var_arr_candidate))
-                    ):
-                        runs.append(i + 1)
-                except Exception:
-                    continue
-        else:
-            try:
-                var_arr_candidate = np.asarray(getattr(piv_result, params["var"], None))
-                if (
-                    var_arr_candidate is not None
-                    and var_arr_candidate.size > 0
-                    and not np.all(np.isnan(var_arr_candidate))
-                ):
-                    runs = [1]
-            except Exception:
-                runs = []
-
+        runs = _passes_with_data(piv_result, params["var"], mat_path, "piv_result")
         return jsonify({"success": True, "runs": runs})
 
     except ConfigRefused:
@@ -862,23 +911,50 @@ def check_runs():
         return jsonify({"success": False, "error": str(e)}), 404
 
 
+def _first_pass_fields(mat_path: Path, struct_name: str) -> List[str]:
+    """The field names of the first pass of ``struct_name`` in ``mat_path``, in
+    alphabetical order: the variables a data source offers.
+
+    Raises:
+        ResultFileError: naming the file, when it cannot be read, holds no
+            ``struct_name``, or holds it as something other than a struct.
+    """
+    result = load_result_mat(mat_path, struct_name)
+    first = (
+        result.flat[0]
+        if isinstance(result, np.ndarray) and result.dtype == object and result.size
+        else result
+    )
+    if not hasattr(first, "_fieldnames"):
+        raise ResultFileError(f"{mat_path}: '{struct_name}' is not a struct")
+    return [
+        n
+        for n in dir(first)
+        if not n.startswith("_") and not callable(getattr(first, n, None))
+    ]
+
+
 @vector_plot_bp.route("/check_available_data", methods=["GET"])
 def check_available_data():
     """
     Check what data sources are available for a given base path and camera.
 
     Returns availability flags for uncalibrated/calibrated instantaneous and ensemble,
-    merged data, and statistics.
+    merged data, and statistics. The stereo sources (``stereo_instantaneous``,
+    ``stereo_ensemble``, ``stereo_statistics``) are lists with one entry per stereo
+    pair the config holds, in its order, each naming its ``camera_pair``; empty with
+    fewer than two cameras.
     """
     try:
+        _refuse_unread_or_repeated(CHECK_AVAILABLE_DATA_FIELDS)
         base_path = request.args.get("base_path", default=None, type=str)
-        base_idx = request.args.get("base_path_idx", default=0, type=int)
+        base_idx = query_whole_number(request, "base_path_idx", 0)
         cfg = get_config()
 
         if not base_path:
             base_path = base_path_at(cfg, base_idx)
 
-        camera = camera_number(request.args.get("camera", default=1))
+        camera = query_camera(request)
         base_path = Path(base_path)
         num_frame_pairs = cfg.num_frame_pairs
         vector_fmt = cfg.vector_format
@@ -910,23 +986,10 @@ def check_available_data():
             "merged_ensemble": {"exists": False, "frame_count": 1, "variables": []},
             "statistics": {"exists": False, "variables": []},
             "merged_statistics": {"exists": False, "variables": []},
-            "stereo_instantaneous": {
-                "exists": False,
-                "frame_count": 0,
-                "variables": [],
-                "camera_pair": None,
-            },
-            "stereo_ensemble": {
-                "exists": False,
-                "frame_count": 1,
-                "variables": [],
-                "camera_pair": None,
-            },
-            "stereo_statistics": {
-                "exists": False,
-                "variables": [],
-                "camera_pair": None,
-            },
+            # One entry per configured stereo pair, each naming its camera_pair.
+            "stereo_instantaneous": [],
+            "stereo_ensemble": [],
+            "stereo_statistics": [],
         }
 
         def check_directory_for_frames(
@@ -950,56 +1013,18 @@ def check_available_data():
                 if ensemble_file.exists():
                     result["exists"] = True
                     result["frame_count"] = 1
-                    try:
-                        mat = loadmat(
-                            str(ensemble_file), struct_as_record=False, squeeze_me=True
-                        )
-                        if "ensemble_result" in mat:
-                            er = mat["ensemble_result"]
-                            if (
-                                isinstance(er, np.ndarray)
-                                and er.dtype == object
-                                and er.size > 0
-                            ):
-                                pr = er.flat[0]
-                            else:
-                                pr = er
-                            attrs = [
-                                n
-                                for n in dir(pr)
-                                if not n.startswith("_")
-                                and not callable(getattr(pr, n, None))
-                            ]
-                            result["variables"] = attrs
-                    except Exception as e:
-                        logger.debug(f"Error reading ensemble vars: {e}")
+                    result["variables"] = _first_pass_fields(
+                        ensemble_file, "ensemble_result"
+                    )
             else:
                 frame_files = list_vector_files(data_dir, vector_fmt, num_frame_pairs)
 
                 if frame_files:
                     result["exists"] = True
                     result["frame_count"] = len(frame_files)
-                    try:
-                        mat = loadmat(
-                            str(frame_files[0]), struct_as_record=False, squeeze_me=True
-                        )
-                        if "piv_result" in mat:
-                            pr = mat["piv_result"]
-                            if (
-                                isinstance(pr, np.ndarray)
-                                and pr.dtype == object
-                                and pr.size > 0
-                            ):
-                                pr = pr.flat[0]
-                            attrs = [
-                                n
-                                for n in dir(pr)
-                                if not n.startswith("_")
-                                and not callable(getattr(pr, n, None))
-                            ]
-                            result["variables"] = attrs
-                    except Exception as e:
-                        logger.debug(f"Error reading instantaneous vars: {e}")
+                    result["variables"] = _first_pass_fields(
+                        frame_files[0], "piv_result"
+                    )
 
             return result
 
@@ -1009,27 +1034,7 @@ def check_available_data():
 
             if mean_stats_file.exists():
                 result["exists"] = True
-                try:
-                    mat = loadmat(
-                        str(mean_stats_file), struct_as_record=False, squeeze_me=True
-                    )
-                    if "piv_result" in mat:
-                        pr = mat["piv_result"]
-                        if (
-                            isinstance(pr, np.ndarray)
-                            and pr.dtype == object
-                            and pr.size > 0
-                        ):
-                            pr = pr.flat[0]
-                        attrs = [
-                            n
-                            for n in dir(pr)
-                            if not n.startswith("_")
-                            and not callable(getattr(pr, n, None))
-                        ]
-                        result["variables"] = attrs
-                except Exception as e:
-                    logger.debug(f"Error reading statistics vars: {e}")
+                result["variables"] = _first_pass_fields(mean_stats_file, "piv_result")
 
             return result
 
@@ -1118,57 +1123,53 @@ def check_available_data():
             Path(merged_inst_paths["stats_dir"])
         )
 
-        # Always check stereo paths (file-based detection)
-        # Get stereo camera pair from config, or derive from camera_numbers
-        stereo_pairs = cfg.stereo_pairs
-        if stereo_pairs:
-            cam_pair = stereo_pairs[0]
-        elif len(cfg.camera_numbers) >= 2:
-            cam_pair = (cfg.camera_numbers[0], cfg.camera_numbers[1])
-        else:
-            cam_pair = (1, 2)  # Default fallback
+        # Stereo data is looked for at every stereo pair the config holds (file-based
+        # detection), each listed with its camera_pair: a four-camera rig's (3, 4)
+        # results are offered beside (1, 2). A config with fewer than two cameras names
+        # no pair, so its stereo sources list none, never read at a pair it does not
+        # hold.
+        for cam_pair in cfg.stereo_pairs:
+            stereo_inst_paths = get_data_paths(
+                base_dir=base_path,
+                num_frame_pairs=num_frame_pairs,
+                cam=cam_pair[0],
+                type_name="instantaneous",
+                use_stereo=True,
+                stereo_camera_pair=cam_pair,
+            )
+            stereo_result = check_directory_for_frames(
+                Path(stereo_inst_paths["data_dir"]),
+                is_ensemble=False,
+                source_name="stereo_instantaneous",
+            )
+            stereo_result["camera_pair"] = list(cam_pair)
+            available["stereo_instantaneous"].append(stereo_result)
 
-        stereo_inst_paths = get_data_paths(
-            base_dir=base_path,
-            num_frame_pairs=num_frame_pairs,
-            cam=cam_pair[0],
-            type_name="instantaneous",
-            use_stereo=True,
-            stereo_camera_pair=cam_pair,
-        )
-        stereo_result = check_directory_for_frames(
-            Path(stereo_inst_paths["data_dir"]),
-            is_ensemble=False,
-            source_name="stereo_instantaneous",
-        )
-        stereo_result["camera_pair"] = list(cam_pair)
-        available["stereo_instantaneous"] = stereo_result
+            stereo_ens_paths = get_data_paths(
+                base_dir=base_path,
+                num_frame_pairs=num_frame_pairs,
+                cam=cam_pair[0],
+                type_name="ensemble",
+                use_stereo=True,
+                stereo_camera_pair=cam_pair,
+            )
+            stereo_ens_result = check_directory_for_frames(
+                Path(stereo_ens_paths["data_dir"]),
+                is_ensemble=True,
+                source_name="stereo_ensemble",
+            )
+            stereo_ens_result["camera_pair"] = list(cam_pair)
+            available["stereo_ensemble"].append(stereo_ens_result)
 
-        stereo_ens_paths = get_data_paths(
-            base_dir=base_path,
-            num_frame_pairs=num_frame_pairs,
-            cam=cam_pair[0],
-            type_name="ensemble",
-            use_stereo=True,
-            stereo_camera_pair=cam_pair,
-        )
-        stereo_ens_result = check_directory_for_frames(
-            Path(stereo_ens_paths["data_dir"]),
-            is_ensemble=True,
-            source_name="stereo_ensemble",
-        )
-        stereo_ens_result["camera_pair"] = list(cam_pair)
-        available["stereo_ensemble"] = stereo_ens_result
+            stereo_stats_result = check_statistics(Path(stereo_inst_paths["stats_dir"]))
+            stereo_stats_result["camera_pair"] = list(cam_pair)
+            available["stereo_statistics"].append(stereo_stats_result)
 
-        # Stereo statistics
-        stereo_stats_result = check_statistics(Path(stereo_inst_paths["stats_dir"]))
-        stereo_stats_result["camera_pair"] = list(cam_pair)
-        available["stereo_statistics"] = stereo_stats_result
-
-        # File-based stereo detection: has_stereo_data is True if stereo data exists
-        has_stereo_data = (
-            available["stereo_instantaneous"]["exists"]
-            or available["stereo_ensemble"]["exists"]
+        # File-based stereo detection: stereo vectors exist at some pair
+        has_stereo_data = any(
+            entry["exists"]
+            for source in ("stereo_instantaneous", "stereo_ensemble")
+            for entry in available[source]
         )
 
         return jsonify(
@@ -1196,14 +1197,28 @@ def check_available_data():
 
 @vector_plot_bp.route("/get_uncalibrated_image", methods=["GET"])
 def get_uncalibrated_image():
-    """Return a single uncalibrated PNG by index if present."""
-    try:
-        params = parse_plot_params(request)
-        cfg = get_config()
-        idx = request.args.get("index", type=int)
+    """Return a single uncalibrated PNG by index if present.
 
+    It reads the uncalibrated result and draws it in pixels, so ``is_uncalibrated``
+    may be left out; sent false, it is refused rather than drawn from the calibrated
+    folder under pixel labels.
+    """
+    try:
+        _refuse_unread_or_repeated(GET_UNCALIBRATED_IMAGE_FIELDS)
+        if request.args.get("is_uncalibrated") is not None and not query_flag(
+            request, "is_uncalibrated"
+        ):
+            raise RequestFieldRefused(
+                "get_uncalibrated_image draws the uncalibrated result in pixels; "
+                "'is_uncalibrated' must be 1 or left out (got "
+                f"{request.args['is_uncalibrated']!r})"
+            )
+        params = dict(parse_plot_params(request))
+        params["use_uncalibrated"] = True
+        cfg = get_config()
+        idx = query_whole_number(request, "index", None, minimum=1)
         if idx is None:
-            raise ValueError("Index parameter required")
+            raise RequestFieldRefused("'index' is required: the frame to show, from 1")
 
         # The Run PIV tab's live preview of the run in progress: it reads the
         # folder while its manifest says running, by design.
@@ -1217,7 +1232,6 @@ def get_uncalibrated_image():
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
             max_run = piv_result.size
 
-        params = dict(params)
         params["run"] = max_run
 
         b64_img, W, H, extra, effective_run = load_and_plot_data(
@@ -1274,16 +1288,16 @@ def _cursor_fraction_arg(name: str) -> float:
 def get_vector_at_position():
     """Return physical coordinate and values at a given image position."""
     try:
+        _refuse_unread_or_repeated(GET_VECTOR_AT_POSITION_FIELDS)
         params = parse_plot_params(request)
         x_percent = _cursor_fraction_arg("x_percent")
         y_percent = _cursor_fraction_arg("y_percent")
 
         # Determine data source - must be done BEFORE path resolution
-        var_source = request.args.get("var_source", default="inst", type=str)
+        var_source = query_choice(request, "var_source", CURSOR_SOURCES)
 
-        # Override type_name for ensemble data so path resolution uses ensemble directory
         if var_source == "ens":
-            params["type_name"] = "ensemble"
+            _read_the_ensemble_tree(params, "var_source 'ens'")
 
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
@@ -1317,7 +1331,6 @@ def get_vector_at_position():
         var_arr = np.asarray(getattr(pr, var_name))
         if var_arr.ndim < 2:
             var_arr = var_arr.reshape(var_arr.shape[0], -1)
-        H, W = var_arr.shape
 
         # Load coordinates - check stats folder for mean, else use data_dir
         if var_source == "mean":
@@ -1326,50 +1339,18 @@ def get_vector_at_position():
                 coords_file = data_dir / "coordinates.mat"
         else:
             coords_file = data_dir / "coordinates.mat"
-        cx_arr = cy_arr = None
-        physical_coord_used = False
+        coords = run_coordinates(coords_file, effective_run, var_arr.shape)
 
-        try:
-            if coords_file.exists():
-                coords_mat = loadmat(
-                    str(coords_file), struct_as_record=False, squeeze_me=True
-                )
-                if "coordinates" in coords_mat:
-                    coords_struct = coords_mat["coordinates"]
-                    cx, cy = extract_coordinates(coords_struct, effective_run)
-                    cx_arr, cy_arr = np.asarray(cx), np.asarray(cy)
-                    if cx_arr.shape == var_arr.shape:
-                        physical_coord_used = True
-        except Exception as e:
-            logger.debug(f"Coordinates load failed: {e}")
-
-        # The plot draws array row 0 at the top; mirror that here for the cursor->coordinate
-        # mapping. Reported values stay raw (no reflection, no negation).
-        xlim = params.get("xlim")
-        ylim = params.get("ylim")
-
-        if physical_coord_used and cx_arr is not None and cy_arr is not None:
-            target_x, target_y = cursor_target(
-                cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
-            )
-
-            dist = np.sqrt((cx_arr - target_x) ** 2 + (cy_arr - target_y) ** 2)
-            min_idx = np.unravel_index(np.nanargmin(dist), dist.shape)
-            i, j = int(min_idx[0]), int(min_idx[1])
-            coord_x, coord_y = float(cx_arr[i, j]), float(cy_arr[i, j])
-        else:
-            xp = max(0.0, min(1.0, x_percent))
-            yp = max(0.0, min(1.0, y_percent))
-            j = int(round(xp * (W - 1)))
-            i = int(round(yp * (H - 1)))  # array row 0 at the top
-            i, j = max(0, min(H - 1, i)), max(0, min(W - 1, j))
-
-            x_coords = np.asarray(getattr(pr, "x", None))
-            y_coords = np.asarray(getattr(pr, "y", None))
-            if x_coords.shape == var_arr.shape and y_coords.shape == var_arr.shape:
-                coord_x, coord_y = float(x_coords[i, j]), float(y_coords[i, j])
-            else:
-                coord_x, coord_y = float(j), float(i)
+        # The grid the plot draws the field on (a run without coordinates.mat on array
+        # indices), so the cursor reports the coordinates the axes show. Reported
+        # values stay raw (no reflection, no negation).
+        cx_arr, cy_arr = field_grid(*(coords or (None, None)), var_arr.shape)
+        target_x, target_y = cursor_target(
+            cx_arr, cy_arr, x_percent, y_percent, params["xlim"], params["ylim"]
+        )
+        dist = np.hypot(cx_arr - target_x, cy_arr - target_y)
+        i, j = (int(k) for k in np.unravel_index(np.nanargmin(dist), dist.shape))
+        coord_x, coord_y = float(cx_arr[i, j]), float(cy_arr[i, j])
 
         ux_arr = np.asarray(getattr(pr, "ux", None))
         uy_arr = np.asarray(getattr(pr, "uy", None))
@@ -1408,115 +1389,4 @@ def get_vector_at_position():
         return jsonify({"success": False, "error": str(e)}), 400
     except FileNotFoundError as e:
         logger.warning(f"get_vector_at_position: file not found: {e}")
-        return jsonify({"success": False, "error": str(e)}), 404
-
-
-@vector_plot_bp.route("/get_stats_value_at_position", methods=["GET"])
-def get_stats_value_at_position():
-    """Return values at a position in mean statistics."""
-    try:
-        params = parse_plot_params(request)
-        x_percent = _cursor_fraction_arg("x_percent")
-        y_percent = _cursor_fraction_arg("y_percent")
-
-        paths = validate_and_get_paths(params)
-        mean_stats_dir = Path(paths["stats_dir"]) / "mean_stats"
-        mat_path = mean_stats_dir / "mean_stats.mat"
-
-        if not mat_path.exists():
-            raise ValueError(f"Mean stats not found: {mat_path}")
-
-        piv_result = load_piv_result(mat_path)
-        pr, effective_run = find_non_empty_run(piv_result, params["var"], params["run"])
-        if pr is None:
-            raise ValueError("No non-empty run found")
-
-        var_arr = np.asarray(getattr(pr, params["var"]))
-        if var_arr.ndim < 2:
-            raise ValueError("Unexpected variable array shape")
-        H, W = var_arr.shape
-
-        coords_file = mean_stats_dir / "coordinates.mat"
-        cx_arr = cy_arr = None
-        physical_coord_used = False
-
-        try:
-            if coords_file.exists():
-                coords_mat = loadmat(
-                    str(coords_file), struct_as_record=False, squeeze_me=True
-                )
-                if "coordinates" in coords_mat:
-                    coords_struct = coords_mat["coordinates"]
-                    cx, cy = extract_coordinates(coords_struct, effective_run)
-                    cx_arr, cy_arr = np.asarray(cx), np.asarray(cy)
-                    if cx_arr.shape == var_arr.shape:
-                        physical_coord_used = True
-        except Exception as e:
-            logger.debug(f"Coordinates load failed: {e}")
-
-        # The plot draws array row 0 at the top; mirror that here for the cursor->coordinate
-        # mapping. Reported values stay raw (no reflection, no negation).
-        xlim = params.get("xlim")
-        ylim = params.get("ylim")
-
-        if physical_coord_used and cx_arr is not None and cy_arr is not None:
-            target_x, target_y = cursor_target(
-                cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
-            )
-
-            dist = np.sqrt((cx_arr - target_x) ** 2 + (cy_arr - target_y) ** 2)
-            min_idx = np.unravel_index(np.nanargmin(dist), dist.shape)
-            i, j = int(min_idx[0]), int(min_idx[1])
-            coord_x, coord_y = float(cx_arr[i, j]), float(cy_arr[i, j])
-        else:
-            xp = max(0.0, min(1.0, x_percent))
-            yp = max(0.0, min(1.0, y_percent))
-            j = int(round(xp * (W - 1)))
-            i = int(round(yp * (H - 1)))  # array row 0 at the top
-            i, j = max(0, min(H - 1, i)), max(0, min(W - 1, j))
-
-            x_arr = np.asarray(getattr(pr, "x", None))
-            y_arr = np.asarray(getattr(pr, "y", None))
-            if x_arr.shape == var_arr.shape and y_arr.shape == var_arr.shape:
-                coord_x, coord_y = float(x_arr[i, j]), float(y_arr[i, j])
-            else:
-                coord_x, coord_y = float(j), float(i)
-
-        ux_arr = np.asarray(getattr(pr, "ux", None))
-        uy_arr = np.asarray(getattr(pr, "uy", None))
-        ux_val = (
-            float(ux_arr[i, j])
-            if ux_arr is not None and ux_arr.shape == var_arr.shape
-            else None
-        )
-        uy_val = (
-            float(uy_arr[i, j])
-            if uy_arr is not None and uy_arr.shape == var_arr.shape
-            else None
-        )
-        val = float(var_arr[i, j])
-
-        # Values are reported exactly as stored (raw, no sign flip) — orientation is
-        # conveyed by the plot's axis direction, not by negating the data.
-
-        return jsonify(
-            {
-                "success": True,
-                "x": _nan_safe(coord_x),
-                "y": _nan_safe(coord_y),
-                "ux": _nan_safe(ux_val),
-                "uy": _nan_safe(uy_val),
-                "value": _nan_safe(val),
-                "i": i,
-                "j": j,
-            }
-        )
-
-    except ConfigRefused:
-        raise  # the config's to fix: the app answers the refusal body
-    except ValueError as e:
-        logger.warning(f"get_stats_value_at_position: validation error: {e}")
-        return jsonify({"success": False, "error": str(e)}), 400
-    except FileNotFoundError as e:
-        logger.warning(f"get_stats_value_at_position: file not found: {e}")
         return jsonify({"success": False, "error": str(e)}), 404

@@ -24,6 +24,7 @@ calibration stays independent of the v1 calibration service layer.
 from __future__ import annotations
 
 import logging
+import tempfile
 from pathlib import Path
 from typing import List, Optional, Tuple
 
@@ -40,7 +41,6 @@ from pivtools_gui.stereo_reconstruction.self_calibration import (
 )
 
 from .camera_model import CameraModel
-from .frame_match import check_calibration_frames
 from .record import StereoRecord
 
 logger = logging.getLogger(__name__)
@@ -120,43 +120,45 @@ def stereo_world_bounds(
 # ---------------------------------------------------------------------------
 
 
-def _to_pair_gray(pair: np.ndarray) -> np.ndarray:
-    """Coerce a read_pair result to a ``(2, H, W)`` grayscale stack."""
-    if pair.ndim == 2:  # single frame -> duplicate
-        return np.stack([pair, pair])
-    if pair.ndim == 4:  # colour (2, H, W, C) -> gray
+def _to_pair_gray(pair: np.ndarray, camera: int, idx: int) -> np.ndarray:
+    """A ``read_pair`` result as a ``(2, H, W)`` grayscale stack.
+
+    ``read_pair`` gives frames A and B as ``(2, H, W)``, or ``(2, H, W, C)`` from a
+    colour source (:func:`is_colour_pair`), whose frames are turned grey.
+
+    Raises:
+        ValueError: The result is neither, such as a single ``(H, W)`` frame; the
+            message names the camera, the frame pair and the shape. Never made into a
+            pair by duplicating a frame, which would correlate a frame with itself.
+    """
+    from pivtools_core.image_handling.load_images import is_colour_pair
+
+    if is_colour_pair(pair):
         return np.stack(
             [
                 cv2.cvtColor(pair[0], cv2.COLOR_BGR2GRAY),
                 cv2.cvtColor(pair[1], cv2.COLOR_BGR2GRAY),
             ]
         )
-    return pair  # already (2, H, W)
+    if pair.ndim == 3 and pair.shape[0] == 2:
+        return pair
+    raise ValueError(
+        f"the image reader gave camera {camera}, frame pair {idx}, an array of shape "
+        f"{pair.shape}; self-calibration needs frames A and B, (2, H, W) or "
+        "(2, H, W, C) in colour"
+    )
 
 
-def check_self_cal_frames(
-    config: Config,
-    calibration_source: Path,
-    base_path_idx: int,
-    cam1: int,
-    cam2: int,
-) -> Tuple[str, ...]:
-    """Refuse self-calibration on PIV images not in the stereo model's pixel frame.
+def check_self_cal_source(config: Config, base_path_idx: int) -> None:
+    """Refuse self-calibration on a PIV source it cannot read, before any job starts.
 
-    Self-calibration correlates the two cameras' particle images through the model,
-    so a rotated, dark-treated or foreign image set corrupts it as it corrupts an
-    apply. Run before any job starts, by the CLI command and the GUI route alike.
-    The pair count is resolved here too, as :func:`load_particle_pairs` resolves it
-    first, so a ``.pivraw`` run the reader refuses is refused before the job.
-
-    Returns:
-        The frame check's warnings (``frame_match.check_calibration_frames``), for
-        the caller to show with the result.
+    Run by the CLI command and the GUI route alike. The pair count is resolved
+    here, as :func:`load_particle_pairs` resolves it first, so a ``.pivraw`` run
+    the reader refuses is refused before the job.
 
     Raises:
         ValueError: ``base_path_idx`` has no PIV source path.
         PivrawError: The .pivraw reader refuses the run.
-        CalibrationFrameMismatch: The frame check refuses the calibration.
     """
     sources = config.source_paths
     if not 0 <= base_path_idx < len(sources):
@@ -165,12 +167,6 @@ def check_self_cal_frames(
             f"({len(sources)} configured)"
         )
     config.require_frame_pairs()
-    return check_calibration_frames(
-        config,
-        calibration_source,
-        sorted({int(cam1), int(cam2)}),
-        [sources[base_path_idx]],
-    )
 
 
 def load_particle_pairs(
@@ -190,6 +186,11 @@ def load_particle_pairs(
 
     Ported from the v1 ``self_calibration_service.load_source_images``, importing the
     core/cli loaders directly so calibration does not depend on the v1 service.
+
+    Raises:
+        ValueError: ``n_images`` is not positive, or the source has no frame pairs.
+        Any error of the image reader (``read_pair``), as raised: a sampled frame
+            that cannot be read stops the load, never skipped.
     """
     from pivtools_core.image_handling.load_images import (
         load_mask_for_camera,
@@ -200,6 +201,11 @@ def load_particle_pairs(
     if n_images <= 0:
         raise ValueError(f"n_images must be a positive integer (got {n_images!r})")
     total = int(config.num_frame_pairs)
+    if total < 1:
+        raise ValueError(
+            f"the PIV source has no frame pairs to load for self-calibration "
+            f"(num_frame_pairs {total})"
+        )
     if n_images >= total:
         indices = list(range(1, total + 1))
     else:
@@ -209,20 +215,16 @@ def load_particle_pairs(
     cam1_path = build_piv_camera_path(config, base_path_idx, cam1)
     cam2_path = build_piv_camera_path(config, base_path_idx, cam2)
 
+    # Every sampled pair is read or the load stops with the reader's error (which
+    # names the file): a skipped frame would fit the sheet to fewer, different frames
+    # than asked, as main PIV refuses an unreadable pair rather than skip it.
     pairs1: List[np.ndarray] = []
     pairs2: List[np.ndarray] = []
     for idx in indices:
-        try:
-            pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config))
-            pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config))
-            pairs1.append(pair1.astype(np.float32))
-            pairs2.append(pair2.astype(np.float32))
-        except Exception as e:  # one bad frame must not abort the whole load
-            logger.warning("self-cal: failed to load frame %s: %s", idx, e)
-            continue
-
-    if not pairs1:
-        raise ValueError("no particle images could be loaded for self-calibration")
+        pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config), cam1, idx)
+        pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config), cam2, idx)
+        pairs1.append(pair1.astype(np.float32))
+        pairs2.append(pair2.astype(np.float32))
 
     stack1 = np.stack(pairs1)  # (N, 2, H, W)
     stack2 = np.stack(pairs2)
@@ -282,6 +284,12 @@ def run(
     iterative Wieneke loop, and (when ``figure_dir`` is given) writes the diagnostic
     figures there. Raises a clear error if the ``libbulkxcorr2d`` C extension is
     unavailable.
+
+    Raises:
+        OSError: ``figure_dir`` cannot be made or written to, raised before the
+            correlation loop so no fit is lost to it; the message names the folder.
+        Any error of the figure writer, as raised: a figure that fails is never
+            logged and passed over.
     """
     try:
         _load_xcorr_library()
@@ -290,6 +298,9 @@ def run(
             "stereo self-calibration needs the libbulkxcorr2d C extension; the "
             f"editable install appears to have been built without it ({e})"
         ) from e
+
+    if figure_dir is not None:
+        _require_writable_folder(Path(figure_dir))
 
     cam1 = pinhole_from_model(record.model1)
     cam2 = pinhole_from_model(record.model2)
@@ -314,26 +325,35 @@ def run(
     )
 
     if figure_dir is not None:
-        try:
-            from . import figures as c2figs
+        from . import figures as c2figs
 
-            mm_per_pixel = estimate_pixel_scale(cam1, cam2, bounds)
-            c2figs.write_self_cal_figures(
-                result,
-                cam1,
-                cam2,
-                images_cam1,
-                images_cam2,
-                world_bounds=bounds,
-                mm_per_pixel=mm_per_pixel,
-                figure_dir=Path(figure_dir),
-                cam1_num=int(record.cam1),
-                cam2_num=int(record.cam2),
-            )
-        except Exception as e:  # figures are diagnostic — never fail the run on them
-            logger.warning("self-cal: failed to write figures: %s", e)
+        mm_per_pixel = estimate_pixel_scale(cam1, cam2, bounds)
+        c2figs.write_self_cal_figures(
+            result,
+            cam1,
+            cam2,
+            images_cam1,
+            images_cam2,
+            world_bounds=bounds,
+            mm_per_pixel=mm_per_pixel,
+            figure_dir=Path(figure_dir),
+            cam1_num=int(record.cam1),
+            cam2_num=int(record.cam2),
+        )
 
     return result
+
+
+def _require_writable_folder(folder: Path) -> None:
+    """Make ``folder`` and write a scratch file in it, which is removed.
+
+    Raises:
+        OSError: The folder cannot be made or written to; the operating system's
+            message names the path.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryFile(dir=folder):
+        pass
 
 
 def rebake_record(

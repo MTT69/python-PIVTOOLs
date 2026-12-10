@@ -1380,7 +1380,7 @@ class VideoMaker:
 # These are used when USE_CONFIG_DIRECTLY = False
 
 # BASE_DIR: Base directory containing PIV data
-_BASE_DIR = "/Users/morgan/Library/CloudStorage/OneDrive-UniversityofSouthampton/Documents/#current_processing/query_JHTDB/download_from_jhtdb/bottom_channel/planar_images"
+_BASE_DIR = "/path/to/data/planar_images"
 
 # CAMERA_NUMS: List of camera numbers to process (1-based)
 _CAMERA_NUMS = [1]

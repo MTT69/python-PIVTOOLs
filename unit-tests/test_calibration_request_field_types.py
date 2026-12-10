@@ -97,6 +97,9 @@ _DETECT = {
     "frame_total": N_VIEWS,
 }
 _DETECT_STEREO = {**_DETECT, "method": "stereo", "camera_pair": [1, 2]}
+# A restore opens no image, so it reads no image_type.
+_RESTORE = {k: v for k, v in _DETECT.items() if k != "image_type"}
+_RESTORE_STEREO = {**_RESTORE, "method": "stereo", "camera_pair": [1, 2]}
 _GENERATE = {**_DETECT, "dt": 1.0, "datum_frame": 1, "no_figures": True}
 _GENERATE_STEREO = {**_DETECT_STEREO, "dt": 1.0, "datum_frame": 1, "no_figures": True}
 _SCALE_FACTOR = {
@@ -402,11 +405,12 @@ def test_the_valid_sequence_request_each_case_starts_from_reaches_the_job(
 
 
 @pytest.mark.parametrize("cameras", ["abc", [2], [1, 2]])
-def test_a_stepped_sequence_picks_its_cameras_by_method_not_by_a_camera_list(
+def test_a_stepped_sequence_refuses_a_camera_list_by_name(
     stepped_backend, monkeypatch, cameras
 ):
     """The method and its camera (or pair) decide the cameras: a ``cameras`` list,
-    which no tab sends, is not read."""
+    which no tab sends, is refused by name before any frame is counted, never dropped
+    while the route detects another camera."""
     from pivtools_gui.calibration.app import stepped_views as S
 
     counted = []
@@ -420,8 +424,11 @@ def test_a_stepped_sequence_picks_its_cameras_by_method_not_by_a_camera_list(
         "/backend/calibration/stepped/detect_sequence",
         json={**_SEQUENCE, "cameras": cameras},
     )
-    assert r.get_json()["error"] == "_JobReached: ", r.get_json()
-    assert set(counted) == {_SEQUENCE["camera"]}
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json()["error"] == V.FIELD_NOT_READ.format(
+        field="cameras", why=S.STEPPED_CAMERAS_NOT_READ, value=cameras
+    )
+    assert counted == []
 
 
 @pytest.mark.parametrize(
@@ -518,8 +525,11 @@ def test_a_figure_request_naming_no_model_is_refused_by_name(
     never answered as a model with no figures or as a source not configured."""
     change, expected = _FIGURE_FAULTS[fault]
     if change is None:
+        # A settings file with no board is the settings' to fix: the app answers it
+        # (CalibrationSettingsError), never the route's figure envelope.
         cs.save_settings(tmp_path, {"board": None})
         change = {}
+        rest = {"success": False}
     r = backend.get("/backend" + path, query_string={**query, **change})
     answer = r.get_json()
     assert r.status_code == 400, answer
@@ -622,19 +632,19 @@ _FIELD_REFUSALS = [
     (
         "POST",
         "/calibration/restore_detections",
-        {**_DETECT, "stereo": "maybe"},
+        {**_RESTORE, "stereo": "maybe"},
         lambda: V.STEREO_FLAG_MALFORMED.format(flag="maybe"),
     ),
     (
         "POST",
         "/calibration/restore_detections",
-        {**_DETECT_STEREO, "camera_pair": "1,2,3"},
+        {**_RESTORE_STEREO, "camera_pair": "1,2,3"},
         lambda: V.CAMERA_PAIR_NOT_TWO.format(pair=["1", "2", "3"]),
     ),
     (
         "POST",
         "/calibration/restore_detections",
-        {**_DETECT, "frame_total": "abc"},
+        {**_RESTORE, "frame_total": "abc"},
         lambda: _WHOLE_FROM_1.format(field="frame_total", value="abc"),
     ),
     (

@@ -243,3 +243,63 @@ def test_counter_refusal_keeps_the_routes_set_n_views_refusal(app, name, refusal
     assert resp.status_code == status, body
     assert body[key] is False
     assert SET_N_VIEWS in body["error"] and "/x" in body["error"]
+
+
+# ---------------------------------------------------------------------------
+# A config fault elsewhere in a route keeps the app's answer too
+# ---------------------------------------------------------------------------
+
+
+def _raise(fault: BaseException):
+    def _raiser(*args, **kwargs):
+        raise fault
+
+    return _raiser
+
+
+def _assert_config_refused(resp) -> None:
+    body = resp.get_json()
+    assert resp.status_code == 503, body
+    assert body["status"] == CONFIG_REFUSED
+    assert body["issues"][0]["path"] == "calibration.sources[0]"
+
+
+def test_a_config_refused_in_the_scale_factor_image_read_is_the_apps_answer(
+    app, monkeypatch
+):
+    """The scale factor's frame read raising a refused config is the config's to fix,
+    answered CONFIG_REFUSED, never the route's "not saved" sentence."""
+    client, _, _ = app
+    monkeypatch.setattr(V, "_load_one", _raise(_config_refused()))
+
+    resp = client.post(
+        "/calibration/scale_factor/generate",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "px_per_mm": 4.0,
+            "origin_px": [30.0, 40.0],
+            "x_dir": "right",
+            "y_dir": "up",
+            "dt": 0.5,
+            "no_figures": True,
+        },
+    )
+
+    _assert_config_refused(resp)
+
+
+def test_a_config_refused_resolving_the_restore_board_is_the_apps_answer(
+    app, monkeypatch
+):
+    """A refused config while the restore resolves its board is not "nothing to
+    restore": it is answered CONFIG_REFUSED."""
+    client, _, _ = app
+    monkeypatch.setattr(V, "_resolve_board", _raise(_config_refused()))
+
+    resp = client.post(
+        "/calibration/restore_detections",
+        json={**_BASE, "camera": 1},
+    )
+
+    _assert_config_refused(resp)

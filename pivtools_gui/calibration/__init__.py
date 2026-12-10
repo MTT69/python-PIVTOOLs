@@ -4,8 +4,7 @@ A clean-slate, pinhole-only calibration system covering planar + stereo dotboard
 and charuco boards. Built in parallel with the legacy ``pivtools_gui.calibration``
 code; nothing in the old path is touched until cutover.
 
-Design (see PyPIVTools/docs/calibration-v2/PRD.md and
-~/.claude/plans/indexed-launching-lemur.md):
+Design:
 
 - One coordinate contract (``frames``): detection emits image-down pixels
   (0-based, y-down); world is mm in the user-defined frame; no implicit Y-flips.

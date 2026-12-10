@@ -10,8 +10,11 @@ that index. Pinned here, on renders whose truth is every mark's drawing position
 - a mirrored click set on a board with one face is refused, never labelled;
 - a preset view that needs clicks keeps every mark: the clicked lattice has no edge;
 - a re-detection that moves a click onto another dot is refused by naming the click;
-- a stereo pair is refused at every view one camera labels by clicks alone, naming the
-  views and the cameras.
+- clicks on a view the fiducials label are read only where they set the world frame or
+  tie a stereo pair's cameras;
+- a stereo pair ties its cameras only where they say what labelled their dots, and names
+  every view one camera labels by clicks and the other has no clicks at (the tie itself:
+  test_calibration_stereo_same_dots).
 """
 
 from __future__ import annotations
@@ -26,7 +29,10 @@ from dot_board_render import render_board
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.detection.dot_board import board_frame_points
+from pivtools_gui.calibration.detection.dot_board import (
+    DotBoardParams,
+    board_frame_points,
+)
 from pivtools_gui.calibration.detection.dots import OK, REFUSED
 from pivtools_gui.calibration.detection.dots import clicks as dot_clicks
 
@@ -277,14 +283,14 @@ def test_a_click_that_lands_on_another_dot_after_a_redetection_is_refused():
         "y_axis": {"px": [10.0, -40.0], "index": [0, -5], "lattice": "A", "level": 0},
         "origin_mm": None,
     }
-    assert CR.relabel_refusal(stored, copy.deepcopy(stored)) is None
+    assert CR.relabel_refusal(stored, copy.deepcopy(stored), "dotboard") is None
     moved = copy.deepcopy(stored)
     moved["x_axis"]["index"] = [4, 0]
-    assert CR.relabel_refusal(stored, moved) == (
+    assert CR.relabel_refusal(stored, moved, "dotboard") == (
         "the +X click now lands on a different dot; re-click"
     )
     moved["origin"]["lattice"] = "B"
-    assert CR.relabel_refusal(stored, moved) == (
+    assert CR.relabel_refusal(stored, moved, "dotboard") == (
         "the origin click now lands on a different dot; re-click"
     )
 
@@ -343,10 +349,7 @@ def test_the_detector_is_told_the_y_click_runs_up_the_drawing(custom_front):
 
 def _views(board, r, frames):
     """Base detections of ``frames`` (all the same render), as a detect path makes them."""
-    from pivtools_gui.calibration.detection.dot_board import (
-        DotBoardDetector,
-        DotBoardParams,
-    )
+    from pivtools_gui.calibration.detection.dot_board import DotBoardDetector
 
     det = DotBoardDetector(DotBoardParams(board)).detect(r.image)
     return [det for _ in frames]
@@ -393,7 +396,7 @@ def _labelled_view():
 
 def test_clicks_on_a_view_the_fiducials_label_keep_the_drawing_labels():
     board, dets, request = _labelled_view()
-    record = CR.labelled_record(request, dets[0], board)
+    record = CR.labelled_record(request, dets[0], DotBoardParams(board))
     assert [record[r]["index"] for r in CR.CLICK_ROLES] == [[10, 7], [12, 7], [10, 5]]
     out = CR.apply_clicks(
         dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
@@ -403,7 +406,7 @@ def test_clicks_on_a_view_the_fiducials_label_keep_the_drawing_labels():
 
 def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_moves():
     board, dets, request = _labelled_view()
-    record = CR.labelled_record(request, dets[0], board)
+    record = CR.labelled_record(request, dets[0], DotBoardParams(board))
     record["x_axis"]["index"] = [11, 7]
     out = CR.apply_clicks(
         dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
@@ -416,7 +419,7 @@ def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_moves():
 
 def test_a_view_the_fiducials_label_is_refused_when_its_stored_click_is_off_every_dot():
     board, dets, request = _labelled_view()
-    record = CR.labelled_record(request, dets[0], board)
+    record = CR.labelled_record(request, dets[0], DotBoardParams(board))
     record["origin"]["px"] = [-500.0, -500.0]
     out = CR.apply_clicks(
         dets, [1], {1: record}, lambda f: pytest.fail("no image read"), board
@@ -440,7 +443,7 @@ def test_a_fault_in_the_click_labeller_is_raised_not_read_as_a_moved_click(
     monkeypatch,
 ):
     board, dets, request = _labelled_view()
-    record = CR.labelled_record(request, dets[0], board)
+    record = CR.labelled_record(request, dets[0], DotBoardParams(board))
     _broken_label_clicks(monkeypatch)
     with pytest.raises(ValueError, match="broadcast"):
         CR.apply_clicks(
@@ -454,7 +457,7 @@ def test_a_fault_in_the_click_labeller_is_raised_not_answered_as_refused_clicks(
     board, dets, request = _labelled_view()
     _broken_label_clicks(monkeypatch)
     with pytest.raises(ValueError, match="broadcast") as raised:
-        CR.labelled_record(request, dets[0], board)
+        CR.labelled_record(request, dets[0], DotBoardParams(board))
     assert not isinstance(raised.value, CR.ClicksRefused)
 
 
@@ -464,16 +467,36 @@ def test_mirrored_clicks_on_a_view_the_fiducials_label_are_refused():
     o, y = np.asarray(request["origin"]["px"]), np.asarray(request["y_axis"]["px"])
     mirrored["y_axis"]["px"] = (2 * o - y).tolist()
     with pytest.raises(CR.ClicksRefused, match="mirrored"):
-        CR.labelled_record(mirrored, dets[0], board)
+        CR.labelled_record(mirrored, dets[0], DotBoardParams(board))
 
 
 def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused():
     board, dets, request = _labelled_view()
     with pytest.raises(CR.ClicksRefused) as refused:
         CR.view_record(
-            dets[0], lambda: pytest.fail("no image read"), board, request, False
+            dets[0],
+            lambda: pytest.fail("no image read"),
+            DotBoardParams(board),
+            request,
+            frame_view=False,
+            tie_view=False,
         )
     assert str(refused.value) == CR.LABELLED_VIEW_NOT_FRAME
+
+
+def test_clicks_on_a_labelled_view_a_stereo_pair_is_tied_at_keep_its_labels():
+    """The dots the other camera's clicks are tied to: snapped to the drawing labels."""
+    board, dets, request = _labelled_view()
+    det, record = CR.view_record(
+        dets[0],
+        lambda: pytest.fail("no image read"),
+        DotBoardParams(board),
+        request,
+        frame_view=False,
+        tie_view=True,
+    )
+    assert det is dets[0]
+    assert record == CR.labelled_record(request, dets[0], DotBoardParams(board))
 
 
 # ---------------------------------------------------------------------------
@@ -505,55 +528,45 @@ def test_a_view_labelled_from_clicks_says_so_and_a_view_the_fiducials_label_does
     assert CR.labelled_by_clicks(fiducial[0]) is False
 
 
-def test_stereo_refuses_a_view_one_camera_labels_by_fiducials_and_the_other_by_clicks():
-    pairs = [
-        ("view 1", _labelled_by(FIDUCIALS), _labelled_by(FIDUCIALS)),
-        ("view 2", _labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
-        ("view 3", _labelled_by(CR.ANCHORED_BY_CLICKS), _labelled_by(FIDUCIALS)),
-        ("view 4", _labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
+# A view labelled by its clicks always carries its click record; its content is not read
+# while the other camera has none.
+SAVED_CLICKS = {"saved": "clicks"}
+
+
+def _pairs(*views):
+    """Stereo views ``view 1``, ``view 2``, ... of ``(camera 1, camera 2)`` detections, each
+    view labelled by clicks with its record and no other clicks."""
+
+    def _record(view):
+        return SAVED_CLICKS if view.anchored_by == CR.ANCHORED_BY_CLICKS else None
+
+    return [
+        CR.StereoView(f"view {n}", v1, _record(v1), v2, _record(v2))
+        for n, (v1, v2) in enumerate(views, start=1)
     ]
+
+
+def test_stereo_names_every_view_one_camera_labels_by_clicks_and_the_other_has_none():
+    pairs = _pairs(
+        (_labelled_by(FIDUCIALS), _labelled_by(FIDUCIALS)),
+        (_labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
+        (_labelled_by(CR.ANCHORED_BY_CLICKS), _labelled_by(FIDUCIALS)),
+        (_labelled_by(FIDUCIALS), _labelled_by(CR.ANCHORED_BY_CLICKS)),
+    )
     with pytest.raises(ValueError) as refused:
-        CR.check_stereo_labelling(pairs, 1, 2)
+        CR.tie_stereo_labels(pairs, 1, 2, DotBoardParams(_custom_flat_board()))
     assert str(refused.value) == CR.STEREO_LABELLING_REFUSED.format(
         problems="; ".join(
             [
-                CR.MIXED_LABELLING.format(
-                    where="view 2 and view 4", fiducial=1, clicked=2
-                ),
-                CR.MIXED_LABELLING.format(where="view 3", fiducial=2, clicked=1),
+                CR.CLICKS_MISSING.format(where="view 2 and view 4", clicked=2, other=1),
+                CR.CLICKS_MISSING.format(where="view 3", clicked=1, other=2),
             ]
         )
     )
     assert (
-        "at view 2 and view 4, camera 1 is labelled by its fiducials and camera 2 by "
-        "clicks" in str(refused.value)
-    )
-
-
-def test_stereo_refuses_a_view_both_cameras_label_by_clicks():
-    pairs = [
-        (
-            "view 1",
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-        ),
-        (
-            "view 2",
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-        ),
-        (
-            "view 3",
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-            _labelled_by(CR.ANCHORED_BY_CLICKS),
-        ),
-    ]
-    with pytest.raises(ValueError) as refused:
-        CR.check_stereo_labelling(pairs, 3, 1)
-    assert str(refused.value) == CR.STEREO_LABELLING_REFUSED.format(
-        problems=CR.CLICKED_PAIR_UNPROVEN.format(
-            where="view 1, view 2 and view 3", first=3, second=1
-        )
+        "at view 2 and view 4, camera 2 is labelled by its clicks and camera 1 has no "
+        "clicks there; click the same origin, +X and +Y dots in camera 1 at view 2 and "
+        "view 4" in str(refused.value)
     )
 
 
@@ -567,13 +580,9 @@ def test_stereo_refuses_a_view_both_cameras_label_by_clicks():
 )
 def test_stereo_accepts_views_both_cameras_label_with_the_drawings_labels(anchored_by):
     """Clicks that agree with the fiducials leave the drawing's labels on the view."""
-    pairs = [("view 1", _labelled_by(anchored_by), _labelled_by(FIDUCIALS))]
-    assert CR.check_stereo_labelling(pairs, 1, 2) is None
-
-
-def test_stereo_accepts_charuco_views_whose_corner_ids_are_the_boards():
-    pairs = [("view 1", _labelled_by(None, "charuco"), _labelled_by(None, "charuco"))]
-    assert CR.check_stereo_labelling(pairs, 1, 2) is None
+    pairs = _pairs((_labelled_by(anchored_by), _labelled_by(FIDUCIALS)))
+    params = DotBoardParams(_custom_flat_board())
+    assert CR.tie_stereo_labels(pairs, 1, 2, params) == pairs
 
 
 def test_what_labelled_a_view_is_its_detections_field_not_its_diagnostics():
@@ -585,15 +594,15 @@ def test_what_labelled_a_view_is_its_detections_field_not_its_diagnostics():
         board_local_points=np.empty((0, 3)),
         diagnostics={"anchored_by": FIDUCIALS},
     )
-    pairs = [("view 1", _labelled_by(FIDUCIALS), in_diagnostics)]
+    pairs = _pairs((_labelled_by(FIDUCIALS), in_diagnostics))
     with pytest.raises(ValueError, match="does not say what labelled its dots"):
-        CR.check_stereo_labelling(pairs, 1, 2)
+        CR.tie_stereo_labels(pairs, 1, 2, DotBoardParams(_custom_flat_board()))
 
 
 def test_a_dot_board_view_that_does_not_say_what_labelled_it_is_refused():
-    pairs = [("view 1", _labelled_by(FIDUCIALS), _labelled_by(None))]
+    pairs = _pairs((_labelled_by(FIDUCIALS), _labelled_by(None)))
     with pytest.raises(ValueError, match="does not say what labelled its dots"):
-        CR.check_stereo_labelling(pairs, 1, 2)
+        CR.tie_stereo_labels(pairs, 1, 2, DotBoardParams(_custom_flat_board()))
 
 
 # ---------------------------------------------------------------------------
@@ -657,7 +666,7 @@ def test_a_click_request_and_a_stored_record_take_the_pixels_the_detector_takes(
     record["origin_mm"] = None
     expected = _detector_accepts(px)
     assert _accepts(lambda v: CR.check_click_request(v, False), request) is expected
-    assert _accepts(CR.check_stored_record, record) is expected
+    assert _accepts(lambda v: CR.check_stored_record(v, "dotboard"), record) is expected
 
 
 def test_the_click_roles_and_level_names_are_the_detectors():

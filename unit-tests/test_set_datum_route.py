@@ -102,7 +102,6 @@ def test_offset_adds_to_all_runs_and_is_additive(env):
 
     body = {
         "base_path_idx": 0,
-        "run": 1,
         "x_offset": 5.0,
         "y_offset": -2.0,
         **_location(),
@@ -296,3 +295,28 @@ def test_a_fault_in_the_rewrite_reaches_the_app_with_its_type_and_message(
     answer = r.get_json()
     assert r.status_code == 500, answer
     assert answer["error"] == f"{fault.__name__}: a fault in the coordinate reader"
+
+
+@pytest.mark.parametrize(
+    "given, missing", [({"x": 2.0}, "y"), ({"y": 1.0}, "x")], ids=["x only", "y only"]
+)
+def test_a_datum_with_one_coordinate_is_refused_by_name(env, given, missing):
+    """A datum is a point: one coordinate without the other is refused naming the
+    missing one (400), never dropped while the offsets are applied, and the
+    coordinates are not rewritten."""
+    client, base = env
+    coords_path = _inst_coords_path(base)
+    gx, gy = _grid()
+    _write_coords(coords_path, [(gx, gy)])
+
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), **given, "x_offset": 0.5},
+    )
+
+    answer = r.get_json()
+    assert r.status_code == 400, answer
+    assert answer["error"] == V.DATUM_HALF_GIVEN.format(
+        given="y" if missing == "x" else "x", missing=missing
+    )
+    np.testing.assert_allclose(np.asarray(_read_coords(coords_path, 1).x), gx)

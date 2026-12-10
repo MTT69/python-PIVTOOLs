@@ -1,9 +1,9 @@
-"""lvpyio's decode of a synthetic payload per packed pixel encoding (ticket D8).
+"""lvpyio's decode of a synthetic payload per packed pixel encoding.
 
 For each of ``mono-10pmsb``, ``mono-12pmsb`` and ``mono-12packed`` this writes a
 one-stream, one-entry recording with ``fixtures/lavision.py::build_set`` (the
 container the tests build), replaces its stub ``.set`` with the DaVis set text
-lvpyio needs to open a recording (01-lavision-readers REPORT A2), and reads it with
+lvpyio needs to open a recording, and reads it with
 lvpyio 1.3.1, LaVision's own reader. The payload and lvpyio's pixels are saved:
 
   {id}.payload.npy   uint8, the entry's stored bytes
@@ -14,8 +14,8 @@ so the test suite carries LaVision's answer on machines without lvpyio.
 Payload, 64 x 48 pixels: the zero group, the all-ones group, every single bit set
 in a zero group and every single bit cleared in an all-ones group, then seeded
 random bytes. The decoders only shift, mask and OR fixed bits, so each output bit
-is 0 or a copy of one input bit; the zero and single-bit groups fix that map
-(container-unknowns REPORT E3). The random bytes cover every value besides.
+is 0 or a copy of one input bit; the zero and single-bit groups fix that map.
+The random bytes cover every value besides.
 
 Checks before anything is saved, each a stop on failure:
   - lvpyio's frame is uint16 and its pad outside the top-left block is zero;
@@ -54,7 +54,7 @@ CONTROLS = {
     12: ("mono-12p", "mono-12pmsb", "mono-12packed"),
 }
 # A DaVis recording's .set text with no path or date of a real recording. lvpyio
-# opens no buffer unless SetIdentifier is "StreamSet" (REPORT A2).
+# opens no buffer unless SetIdentifier is "StreamSet".
 DAVIS_SET_TEXT = (
     "// set file <synthetic.set> created by DaVis\r\n\r\n#GROUP Sets\r\n"
     'SetType = 4352;\r\nSetGroups = "";\r\nSetTime = "";\r\nSetComments = "";\r\n'

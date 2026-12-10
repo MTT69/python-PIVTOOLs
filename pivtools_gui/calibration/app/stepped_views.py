@@ -19,12 +19,14 @@ model load, figure serving, and apply — is the SAME board-agnostic
 ``/calibration/*`` route in ``views.py`` driven with ``board="stepped"``; only the
 sequence detect, the datum clicks and the stepped fit live here.
 
-A settings.yaml the sidecar schema refuses (``CalibrationSettingsRefused``, a
+A fault the config, a calibration source or its settings file is to fix
+(``views.APP_ANSWERED_CONFIG_ERRORS``: a refused config.yaml or settings.yaml, a source
+the config does not list, a settings value its reader needs left unset; each a
 ``ValueError``) is never answered with a route's own error: each route re-raises it
-past its ``except ValueError``, so the app's handler answers the refused-file body
-naming the file. The settings gate has checked the request's source before the
-route runs; a sequence's own source, or a file edited while the route runs, is read
-by the route itself.
+past its ``except ValueError`` (:func:`_config_faults`), so the app's handler answers
+it (a refused file with the CONFIG_REFUSED body naming it). The settings gate has
+checked the request's source before the route runs; a sequence's own source, or a file
+edited while the route runs, is read by the route itself.
 
 Routes (prefix ``/calibration/stepped`` under the app's ``/backend``):
 - POST /detect_sequence              -> detect N poses for 1 (mono) or 2 (stereo) cameras (job)
@@ -166,9 +168,10 @@ def _source_idx(data: Mapping[str, Any]) -> int:
 
 def _settings(data: Mapping[str, Any]) -> dict:
     """Settings sidecar for the request's source, read as on the flat routes
-    (``views._settings_for``): the defaults template when the source is not set or has
-    no settings file. A sidecar that exists but fails validation raises, and so does a
-    malformed ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
+    (``views._settings_for``): the defaults template when the source has no settings
+    file. A sidecar that exists but fails validation raises, and so do a source the
+    config does not list (``CalibrationSourceError``) and a malformed
+    ``source_path_idx`` (``RequestFieldRefused``). Required keys stay None in
     the template, so anything that truly needs them still fails loudly downstream
     (``board_params`` raises on missing geometry).
     """
@@ -192,6 +195,28 @@ def _request_stereo(data: dict) -> bool:
     return request_stereo(data.get)
 
 
+# What a stepped request names its cameras and its source by. A ``cameras`` list or a
+# ``source_idx`` is refused by name, never dropped while the route acts on others.
+STEPPED_CAMERAS_NOT_READ = (
+    "a stepped request names its camera by camera, or its stereo pair by camera_pair"
+)
+STEPPED_SOURCE_IDX_NOT_READ = (
+    "a request names its calibration source by source_path_idx"
+)
+
+
+def _refuse_unread_stepped_fields(data: Mapping[str, Any]) -> None:
+    """Refuse the fields no stepped route reads: ``cameras`` and ``source_idx``.
+
+    Raises:
+        RequestFieldRefused: The request sends either (``views.FIELD_NOT_READ``).
+    """
+    from .views import _refuse_unread  # local: views imports this module first
+
+    _refuse_unread(data.get, "cameras", STEPPED_CAMERAS_NOT_READ)
+    _refuse_unread(data.get, "source_idx", STEPPED_SOURCE_IDX_NOT_READ)
+
+
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     """Resolve the camera list: the stereo pair when the request acts on it
     (:func:`_request_stereo`), else the mono camera.
@@ -202,10 +227,13 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
 
     Raises:
         CameraRefused: The request names no camera (pair), or one that is not a camera.
+        RequestFieldRefused: The request sends ``cameras`` or ``source_idx``
+            (:func:`_refuse_unread_stepped_fields`).
     """
     # local: views imports this module first
     from .views import _require_camera, _require_camera_pair
 
+    _refuse_unread_stepped_fields(data)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -396,10 +424,8 @@ def _n_fit_views(
     return {
         str(c): _n_fit_labelled(
             entry,
-            int(c),
             entry["detections"][c],
             clicks.get(c, {}),
-            entry["params"].board,
         )
         for c in entry["cameras"]
     }
@@ -407,23 +433,20 @@ def _n_fit_views(
 
 def _n_fit_labelled(
     seq: Mapping[str, Any],
-    camera: int,
     detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> int:
     """How many of ``detections`` (one camera's poses, in ``seq``'s frame order) a
     generate fits, given the camera's saved click ``records``: the poses
     :func:`_fit_selection` selects, read from the sidecar alone (no image)."""
     frames = [int(f) for f in seq["frame_indices"]]
-    return sum(_fit_selection(detections, frames, records, board))
+    return sum(_fit_selection(detections, frames, records))
 
 
 def _fit_selection(
     detections: Sequence[DetectionResult],
     frames: Sequence[int],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> List[bool]:
     """Per pose (``detections[n]`` is frame ``frames[n]``), whether a generate fits it,
     from its stored detection and saved click record alone (no image).
@@ -441,7 +464,7 @@ def _fit_selection(
         if det.status == NEEDS_CLICKS:
             out.append(record is not None)
         elif det.status == OK and record is not None:
-            out.append(CR.check_labelled_record(det, record, board).status == OK)
+            out.append(CR.check_labelled_record(det, record).status == OK)
         else:
             out.append(det.status == OK)
     return out
@@ -649,15 +672,9 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
         source_idx = _source_idx(data)
     except RequestFieldRefused as exc:
         return None, None, None, (jsonify({"error": str(exc)}), 400)
-    try:
-        source = get_config().get_calibration_source(source_idx)
-    except ValueError as exc:
-        return (
-            None,
-            None,
-            None,
-            (jsonify({"error": f"calibration source not configured ({exc})"}), 400),
-        )
+    # A source the config does not list, or a refused config, is the app's answer
+    # (see the module docstring), never a sidecar not found.
+    source = get_config().get_calibration_source(source_idx)
     model_dir = _sidecar_model_dir(source, cameras)
     try:
         side = try_load_inputs(model_dir)
@@ -712,8 +729,8 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     settings = _settings(data)
     try:
         params = board_params(settings, "stepped")
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return None, None, None, (jsonify({"error": str(exc)}), 400)
     stale = _stale_reason(
@@ -861,8 +878,8 @@ def detect_sequence():
         image_format = _request_text(data.get, "image_format")
         image_type = _request_text(data.get, "image_type")
         params = board_params(_settings(data), "stepped")
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     source_idx = _source_idx(data)
@@ -1112,7 +1129,11 @@ def _not_saved(outcome: ClickSave) -> dict:
 
 def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
     """``{camera: {frame: checked request | None}}`` from a body's ``clicks``; ValueError
-    naming the first malformed camera, frame or field."""
+    naming the first malformed camera, frame or field (a key that is not a whole number
+    from 1 as ``views.CLICKS_CAMERA_KEY`` or ``views.CLICKS_FRAME_KEY``)."""
+    # local: views imports this module first
+    from .views import CLICKS_CAMERA_KEY, CLICKS_FRAME_KEY, _whole_number
+
     if not isinstance(raw, dict):
         raise ValueError(
             'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
@@ -1120,13 +1141,13 @@ def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
         )
     out: Dict[int, Dict[int, Optional[dict]]] = {}
     for cam_key, views in raw.items():
-        camera = int(cam_key)
+        camera = _whole_number(cam_key, CLICKS_CAMERA_KEY, 1)
         if camera not in cameras:
             raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
         if not isinstance(views, dict):
             raise ValueError(f"clicks of camera {camera} must map frames to requests")
         for frame_key, req in views.items():
-            frame = int(frame_key)
+            frame = _whole_number(frame_key, CLICKS_FRAME_KEY.format(camera=camera), 1)
             if frame not in frames:
                 raise ValueError(
                     f"clicks of camera {camera}: frame {frame} is not in the detected "
@@ -1153,9 +1174,11 @@ def stepped_inputs_save():
     clears it; absent leaves it).
 
     A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
-    its labels, and its clicks are taken only on camera 1's datum, as the world frame
-    (``click_records.view_record``). A stored pose has its record (each click with the
-    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it. A
+    its labels, and its clicks are taken on camera 1's datum, as the world frame, and in
+    a stereo pair on either camera's datum, as the dots the other camera's clicks there
+    are tied to (``click_records.view_record``, ``click_records.tie_stereo_labels``). A
+    stored pose has its record (each click with the label of its dot) in the model dir's
+    ``inputs.mat``; detect and generate read it. A
     cleared pose is detected again without clicks, and that detection replaces its stored
     one (a Detect after a click save stores the pose labelled from its clicks), in the
     sidecar and in every live sequence of the same set; that write is a new detection
@@ -1193,8 +1216,8 @@ def stepped_inputs_save():
         request_stamp = _request_text(data.get, "detection_stamp")
         _request_mapping(data.get, "clicks")
         typed_origin = _request_origin_mm(data) if typed_given else None
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
     # A source index the request cannot name, or one the config does not list, is the
@@ -1214,15 +1237,14 @@ def stepped_inputs_save():
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
         params = board_params(_settings(data), "stepped")
-        board = params.board
         detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,
             [int(f) for f in seq.get("frame_indices", [])],
         )
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"saved": False, "error": str(exc)}), 400
 
@@ -1260,9 +1282,17 @@ def stepped_inputs_save():
                 out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
                 continue
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
-            frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
+            datum = frame == int(seq["datum_frame_idx"])
             try:
-                det, record = CR.view_record(stored, _image, board, req, frame_view)
+                det, record = CR.view_record(
+                    stored,
+                    _image,
+                    params,
+                    req,
+                    frame_view=camera == cameras[0] and datum,
+                    # A stepped stereo pair is tied at the datum view alone.
+                    tie_view=len(cameras) == 2 and datum,
+                )
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
@@ -1278,9 +1308,7 @@ def stepped_inputs_save():
         kind=("stepped", "stepped"),
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
-        count_fit=lambda camera, dets, records: _n_fit_labelled(
-            seq, camera, dets, records, board
-        ),
+        count_fit=lambda _camera, dets, records: _n_fit_labelled(seq, dets, records),
     )
     written = outcome.written
     if written is None:
@@ -1350,17 +1378,17 @@ def restore_sequence():
     """
     try:
         cameras = _request_cameras(request.args)
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
         # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
         # detections the current settings did not make are a stale sequence, with its
-        # reason. Every other refusal (source not configured, a damaged sequence
-        # descriptor, a datum outside the saved window) is a real error, returned with
-        # its status and message.
+        # reason. Every other refusal (a damaged sequence descriptor, a datum outside
+        # the saved window) is a real error, returned with its status and message; a
+        # source the config does not list is the app's answer, raised before this.
         message = err[0].get_json()["error"]
         if message == _NO_SAVED_DETECTIONS:
             return jsonify({"exists": False})
@@ -1418,6 +1446,7 @@ def sequence_pose_detection():
 
     sequence_id = request.args.get("sequence_id")
     try:
+        _refuse_unread_stepped_fields(request.args)
         camera = _require_camera(request.args.get)
         frame_idx = _required_whole_number(request.args.get, "frame_idx", 1)
     except RequestFieldRefused as exc:
@@ -1456,6 +1485,7 @@ def snap_fiducial():
 
     data = request.get_json() or {}
     try:
+        _refuse_unread_stepped_fields(data)
         sequence_id = _request_text(data.get, "sequence_id")
         cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
@@ -1612,7 +1642,7 @@ def _labelled_poses(
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 
-    selected = _fit_selection(detections, frames, records, board)
+    selected = _fit_selection(detections, frames, records)
     labelled = CR.apply_clicks(detections, frames, records, _image, board)
     for frame, chosen, det in zip(frames, selected, labelled, strict=True):
         if chosen and det.status != OK:
@@ -1652,6 +1682,8 @@ def generate_model():
     data = request.get_json() or {}
     try:
         stereo = _request_stereo(data)
+    except _config_faults():
+        raise  # the config's to fix (its calibration.active): see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
     if "model_type" in data:
@@ -1682,8 +1714,8 @@ def generate_model():
         make_figs = not _request_flag(data, "no_figures", False)
         _request_dt(data.get)
         typed_origin = _request_origin_mm(data) if "origin_mm" in data else None
-    except cs.CalibrationSettingsRefused:
-        raise  # answered as the refused file: see the module docstring
+    except _config_faults():
+        raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
 
@@ -1729,10 +1761,9 @@ def generate_model():
             )
         use_cams = [mono_cam]
 
-    try:
-        source = get_config().get_calibration_source(int(entry["source_idx"]))
-    except ValueError as exc:
-        return jsonify({"error": f"calibration source not configured ({exc})"}), 400
+    # A sequence source the config no longer lists, or a refused config, is the app's
+    # answer (see the module docstring).
+    source = get_config().get_calibration_source(int(entry["source_idx"]))
     # The model, the stereo configuration and the fit knobs come from the sequence's own
     # source file, refused when the file is absent (the settings gate checks the
     # request's source, so a refused file here is re-raised to be answered as one).
@@ -1768,9 +1799,9 @@ def generate_model():
             )
     try:
         gen_dt = _generate_dt(data.get, source)
-    except cs.CalibrationSettingsRefused:
+    except _config_faults():
         # The sequence's own source, which the settings gate (it checks the
-        # request's source) has not read: answered as the refused file.
+        # request's source) has not read: see the module docstring.
         raise
     except ValueError as exc:
         return jsonify({"error": str(exc)}), 400
@@ -1828,9 +1859,9 @@ def generate_model():
     if make_figs and _images_missing(entry):
         try:
             _reread_images(entry)
-        except (cs.CalibrationSettingsMissing, cs.CalibrationSettingsError) as exc:
-            # The sequence's own source has no settings file to read its frames
-            # with (a refused one reaches the app's handler, see the docstring).
+        except cs.CalibrationSettingsMissing as exc:
+            # The sequence's own source has no settings file to read its frames with;
+            # one refused or missing a value reaches the app (see the module docstring).
             return jsonify({"error": str(exc)}), 400
 
     job_id = job_manager.create_job(
@@ -1877,6 +1908,7 @@ def generate_model():
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
+                    camera2_datum_clicks=records[cam2].get(datum_frame),
                 )
                 rec.stamp_datum_view(
                     record.board_meta,

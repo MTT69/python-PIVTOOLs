@@ -29,13 +29,13 @@ from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board, dot_board
 from fixtures.vector_sets import (
     ENSEMBLE_FILE,
-    plain_piv_source_fields,
     write_stereo_vector_sets,
     write_vector_set,
 )
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.coordinate_utils import IDENTITY_PERMUTATION
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.camera_model import CameraModel
@@ -123,6 +123,7 @@ def test_ensemble_pass_without_coordinates_raises(tmp_path):
             _sf_record().camera_model,
             coords,
             dt=1.0,
+            layouts={i: IDENTITY_PERMUTATION for i in coords},
         )
 
 
@@ -134,7 +135,12 @@ def test_ensemble_empty_pass_is_skipped(tmp_path):
     assert 0 not in coords
     out = tmp_path / ENSEMBLE_FILE
     runio.calibrate_ensemble_file(
-        uncal / ENSEMBLE_FILE, out, _sf_record().camera_model, coords, dt=1.0
+        uncal / ENSEMBLE_FILE,
+        out,
+        _sf_record().camera_model,
+        coords,
+        dt=1.0,
+        layouts={i: IDENTITY_PERMUTATION for i in coords},
     )
     er = scipy.io.loadmat(str(out), squeeze_me=True)["ensemble_result"]
     assert np.asarray(er["ux"][0]).size == 0
@@ -148,6 +154,7 @@ def test_mono_frame_pass_without_coordinates_raises(tmp_path):
     ctx = {
         "model": _sf_record().camera_model,
         "coords_px": coords,
+        "layouts": {i: IDENTITY_PERMUTATION for i in coords},
         "n_passes": len(PASSES),
         "dt": 1.0,
         "z_world": 0.0,
@@ -217,7 +224,6 @@ class _FakeCfg:
         self.base_paths = base_paths
         self.camera_numbers = camera_numbers
         self.num_frame_pairs = num_frame_pairs
-        self.__dict__.update(plain_piv_source_fields(camera_numbers, base_paths))
 
 
 def test_planner_names_the_unmodelled_camera(tmp_path):
@@ -328,7 +334,6 @@ def _stub_units(monkeypatch, tmp_path, cams=(1,)):
                 "uncal": tmp_path / "uncal",
                 "out": tmp_path / f"out{cam}",
                 "cameras": (cam,),
-                "frame_warnings": (),
             }
             for cam in cams
         ]
@@ -557,9 +562,9 @@ def test_mono_apply_request_model_type_wins_over_the_file(route, monkeypatch, tm
 def test_mono_scale_factor_apply_without_settings_plans_image_less(
     route, monkeypatch, tmp_path
 ):
-    """A scale factor typed in without calibration images has no settings.yaml
-    (how the calibration frame check tells it apart): its apply plans with no
-    value from the defaults template, only what the request names."""
+    """A scale factor typed in without calibration images has no settings.yaml:
+    its apply plans with no value from the defaults template, only what the
+    request names."""
     seen = _mono_plan(route, monkeypatch, method="scale_factor", type_name="ensemble")
     assert seen == {"camera": None, "model_type": None, "type_name": "ensemble"}
     assert not cs.settings_path(tmp_path).exists()
@@ -665,7 +670,6 @@ def test_stereo_interpolator_comes_from_a_settings_file_with_the_image_unset(
                 "uncal2": tmp_path / "uncal2",
                 "out": tmp_path / "out",
                 "cameras": (1, 2),
-                "frame_warnings": (),
             }
         ],
     )

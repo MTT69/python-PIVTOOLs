@@ -304,7 +304,7 @@ def _stack_velocity_components(
     """
     # b_mask is required — every writer (per-camera PIV and stereo reconstruction) emits it.
     # A result missing it is stale: fail loudly here (AttributeError) so it gets re-run,
-    # rather than faking an all-valid mask. See CLAUDE.md "Forward-looking only".
+    # rather than faking an all-valid mask.
     b_mask = (
         np.asarray(pr.b_mask).astype(ux.dtype, copy=False)
         if ux.size > 0
