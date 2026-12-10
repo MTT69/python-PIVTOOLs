@@ -4645,6 +4645,9 @@ def joint_inputs_save():
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
     refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    A ``global_grid`` for a ChArUco board is refused by name
+    (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`), as the joint solve refuses it, and nothing is
+    written: its coords block is the one the ChArUco generate stores.
     Answers the stored ``origin_mm``. A request field it cannot read, a source the config
     does not list or a refused config is the app's answer (400, or the refusal), never
     ``{success: false}``.
@@ -4658,6 +4661,8 @@ def joint_inputs_save():
     fields = {name: read() for key, (name, read) in readers.items() if key in data}
     try:
         board = _request_board(get)[0]
+        if board == "charuco":
+            _refuse_unread(get, "global_grid", CHARUCO_GLOBAL_GRID_NOT_READ)
         source = _source_path(_source_idx(get))
         written = save_joint_inputs(
             rec.joint_model_dir_for_source(source, board), board_type=board, **fields

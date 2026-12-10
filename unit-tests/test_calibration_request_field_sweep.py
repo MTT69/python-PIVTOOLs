@@ -818,11 +818,17 @@ _JOINT_CHARUCO = {**_JOINT, "source_path_idx": CHARUCO_SOURCE}
 
 
 @pytest.mark.parametrize(
-    "rule", ["/calibration/joint/resolve_grid", "/calibration/joint/generate"]
+    "rule",
+    [
+        "/calibration/joint/resolve_grid",
+        "/calibration/joint/generate",
+        "/calibration/joint/inputs/save",
+    ],
 )
 def test_a_charuco_joint_request_refuses_a_global_grid_by_name(backend, rule):
     """A ChArUco board labels its own corners, so the dot board's ``global_grid`` is not
-    read: one sent is refused, never dropped. Without it the request goes on."""
+    read, nor stored for a later solve: one sent is refused, never dropped or saved.
+    Without it the request goes on."""
     grid = {"datum": [0, 0]}
 
     refused = backend.post(rule, json={**_JOINT_CHARUCO, "global_grid": grid})

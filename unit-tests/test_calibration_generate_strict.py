@@ -1181,7 +1181,8 @@ def _dot_board_joint(tmp_path, monkeypatch):
 def test_a_joint_origin_saved_alone_is_stored_kept_by_a_coords_save_and_cleared_by_null(
     tmp_path, monkeypatch
 ):
-    client, _body = _joint_route(tmp_path, monkeypatch)
+    # A dot board: its wizard saves the coords block (a ChArUco board's is refused).
+    client = _dot_board_joint(tmp_path, monkeypatch)
 
     assert _joint_save(client, origin_mm=TYPED_ORIGIN) == {
         "success": True,
