@@ -427,6 +427,40 @@ def load_coords_for_transform(coords_file: Path) -> dict:
     return coords_mat
 
 
+def load_required_coords_for_transform(data_dir: Path) -> Tuple[Path, dict]:
+    """The run folder's coordinates.mat (:func:`load_coords_for_transform`), which a
+    transform must rewrite with the vectors.
+
+    Every run folder gets coordinates.mat before correlation, and the calibration
+    apply and the merger write theirs, so a folder without one is damaged or
+    incomplete; transforming its vectors alone would leave them out of step with
+    their coordinates.
+
+    Returns:
+        The file and its contents.
+
+    Raises:
+        FileNotFoundError: there is no coordinates.mat in ``data_dir``.
+        ValueError: the file holds no ``coordinates`` variable.
+        Both name the file.
+    """
+    coords_file = Path(data_dir) / COORDINATES_FILENAME
+    if not coords_file.is_file():
+        raise FileNotFoundError(
+            f"{coords_file} does not exist, so the run is damaged or incomplete and "
+            "its vectors cannot be transformed with their coordinates. Re-run the "
+            "step that made it."
+        )
+    coords_mat = load_coords_for_transform(coords_file)
+    if "coordinates" not in coords_mat:
+        raise ValueError(
+            f"{coords_file} holds no 'coordinates', so the run is damaged or "
+            "incomplete and its vectors cannot be transformed with their "
+            "coordinates. Re-run the step that made it."
+        )
+    return coords_file, coords_mat
+
+
 def coordinate_runs_with_data(coords: Any) -> List[int]:
     """0-based indices of the runs whose coordinates hold a grid (the ones a
     transformation of the coordinates changes)."""
@@ -916,19 +950,18 @@ def has_original_backup(mat: Dict) -> bool:
 def process_frame_worker(
     frame: int,
     mat_file: Path,
-    coords_file: Optional[Path],
     transformations: List[str],
 ) -> bool:
     """
     Worker function for processing a single frame in parallel.
 
     This function must be at module level for pickle serialization
-    when using ProcessPoolExecutor.
+    when using ProcessPoolExecutor. It rewrites the vectors only: the run's
+    coordinates.mat is shared by every frame, so the caller transforms it once.
 
     Args:
         frame: Frame number (for logging)
         mat_file: Path to the .mat file containing piv_result or ensemble_result
-        coords_file: Optional path to coordinates.mat
         transformations: List of transformations to apply in order
 
     Returns:
@@ -938,15 +971,6 @@ def process_frame_worker(
         mat = load_mat_for_transform(mat_file)
         result_key = _get_result_key(mat)
         piv_result = mat[result_key]
-
-        # Load coordinates if they exist
-        coords = None
-        coords_mat = None
-        if coords_file and coords_file.exists():
-            coords_mat = load_coords_for_transform(coords_file)
-            coords = coords_mat.get("coordinates")
-        # The runs whose coordinates were transformed, whose grid record follows.
-        coord_runs: List[int] = []
 
         # Apply transformations to all non-empty runs
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
@@ -960,12 +984,6 @@ def process_frame_worker(
                     ):
                         for trans in transformations:
                             apply_transformation_to_piv_result(pr, trans)
-                            if coords is not None:
-                                apply_transformation_to_coordinates(
-                                    coords, run_idx + 1, trans
-                                )
-                        if coords is not None:
-                            coord_runs.append(run_idx)
                 except Exception as e:
                     logger.warning(
                         f"Error checking run {run_idx + 1} in frame {frame}: {e}, skipping"
@@ -974,22 +992,9 @@ def process_frame_worker(
             # Single run
             for trans in transformations:
                 apply_transformation_to_piv_result(piv_result, trans)
-                if coords is not None:
-                    apply_transformation_to_coordinates(coords, 1, trans)
-            if coords is not None:
-                coord_runs.append(0)
 
         # Save back the mat file (convert structs to proper format)
         save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
-        # Save coordinates if they were loaded
-        if coords is not None:
-            compose_into_grid_record(
-                coords_mat, coords_file, coord_runs, transformations
-            )
-            save_mat_from_transform(
-                coords_file, transformed_coords_to_saveable(coords_mat)
-            )
 
         return True
 

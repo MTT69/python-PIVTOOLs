@@ -29,7 +29,6 @@ from pivtools_core.vector_loading import is_run_valid
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
-    COORDINATES_FILENAME,
     GRID_PERMUTATION_BACKUP,
     VALID_TRANSFORMATIONS,
     apply_transformation_to_coordinates,
@@ -39,8 +38,8 @@ from .transform_operations import (
     coordinate_runs_with_data,
     coords_mat_to_saveable,
     has_original_backup,
-    load_coords_for_transform,
     load_mat_for_transform,
+    load_required_coords_for_transform,
     mat_dict_to_saveable,
     process_frame_worker,
     read_pending_transformations,
@@ -230,13 +229,8 @@ class VectorTransformProcessor:
             # Read before anything is changed: an unreadable list refuses here.
             pending = read_pending_transformations(mat, mat_file)
 
-            # Load coordinates if they exist
-            coords_file = data_dir / COORDINATES_FILENAME
-            coords_mat = None
-            coords = None
-            if coords_file.exists():
-                coords_mat = load_coords_for_transform(coords_file)
-                coords = coords_mat["coordinates"]
+            coords_file, coords_mat = load_required_coords_for_transform(data_dir)
+            coords = coords_mat["coordinates"]
 
             # Create backups on first transformation
             mat, coords_mat = backup_original_data(mat, coords_mat)
@@ -257,21 +251,18 @@ class VectorTransformProcessor:
                             pr, fields=("ux",), require_2d=False, reject_all_nan=True
                         ):
                             apply_transformation_to_piv_result(pr, trans)
-                            if coords is not None:
-                                apply_transformation_to_coordinates(
-                                    coords, run_idx + 1, trans
-                                )
-                                coord_runs.append(run_idx)
+                            apply_transformation_to_coordinates(
+                                coords, run_idx + 1, trans
+                            )
+                            coord_runs.append(run_idx)
                     except Exception as e:
                         logger.warning(f"Error transforming run {run_idx + 1}: {e}")
             else:
                 # Single run
                 apply_transformation_to_piv_result(piv_result, trans)
-                if coords is not None:
-                    apply_transformation_to_coordinates(coords, 1, trans)
-                    coord_runs.append(0)
-            if coords_mat is not None:
-                compose_into_grid_record(coords_mat, coords_file, coord_runs, [trans])
+                apply_transformation_to_coordinates(coords, 1, trans)
+                coord_runs.append(0)
+            compose_into_grid_record(coords_mat, coords_file, coord_runs, [trans])
 
             # config.yaml first (the CLI reads the list from there): save()
             # refuses before writing, so a refused list writes no vector file.
@@ -282,9 +273,7 @@ class VectorTransformProcessor:
             # Save back the mat file (convert structs to proper format)
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
 
-            # Save coordinates if they were loaded
-            if coords_mat is not None:
-                save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+            save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
             return {
                 "success": True,
@@ -336,11 +325,7 @@ class VectorTransformProcessor:
                     "error": "No original backup found for this frame",
                 }
 
-            # Load coordinates if they exist
-            coords_file = data_dir / COORDINATES_FILENAME
-            coords_mat = None
-            if coords_file.exists():
-                coords_mat = load_coords_for_transform(coords_file)
+            coords_file, coords_mat = load_required_coords_for_transform(data_dir)
 
             # Restore from backups
             mat, coords_mat = restore_original_data(mat, coords_mat)
@@ -352,9 +337,7 @@ class VectorTransformProcessor:
 
             # Save back (convert structs to proper format)
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
-            if coords_mat is not None:
-                save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+            save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
             return {"success": True, "has_original": False}
 
@@ -419,15 +402,15 @@ class VectorTransformProcessor:
         source_mat["pending_transformations"] = []
         save_mat_from_transform(source_mat_file, mat_dict_to_saveable(source_mat))
 
-        source_coords_file = source_data_dir / COORDINATES_FILENAME
-        if source_coords_file.exists():
-            coords_mat = load_coords_for_transform(source_coords_file)
-            if "coordinates_original" in coords_mat:
-                del coords_mat["coordinates_original"]
-                coords_mat.pop(GRID_PERMUTATION_BACKUP, None)
-                save_mat_from_transform(
-                    source_coords_file, coords_mat_to_saveable(coords_mat)
-                )
+        source_coords_file, coords_mat = load_required_coords_for_transform(
+            source_data_dir
+        )
+        if "coordinates_original" in coords_mat:
+            del coords_mat["coordinates_original"]
+            coords_mat.pop(GRID_PERMUTATION_BACKUP, None)
+            save_mat_from_transform(
+                source_coords_file, coords_mat_to_saveable(coords_mat)
+            )
 
     def transform_all_frames(
         self,
@@ -535,9 +518,17 @@ class VectorTransformProcessor:
                         if mat_file.exists():
                             vector_files.append((frame, mat_file))
 
+                # Every camera's coordinates are read before any file is
+                # written, so a damaged camera refuses the whole batch. The
+                # source tree's were transformed with the source frame
+                # (transform_single_frame).
+                coords = None
+                if vector_files and data_dir != source_data_dir:
+                    coords = load_required_coords_for_transform(data_dir)
                 camera_frame_map[cam] = {
                     "data_dir": data_dir,
                     "vector_files": vector_files,
+                    "coords": coords,
                 }
                 total_frames_to_process += len(vector_files)
 
@@ -584,13 +575,9 @@ class VectorTransformProcessor:
                     processed_cameras += 1
                     continue
 
-                # Process coordinates for this camera. The source tree's were
-                # transformed with the source frame (transform_single_frame).
-                coords_file = data_dir / COORDINATES_FILENAME
-
-                if coords_file.exists() and data_dir != source_data_dir:
+                if cam_data["coords"] is not None:
                     logger.info(f"Transforming coordinates for camera {cam}")
-                    coords_mat = load_coords_for_transform(coords_file)
+                    coords_file, coords_mat = cam_data["coords"]
                     coords = coords_mat["coordinates"]
                     coord_runs = coordinate_runs_with_data(coords)
 
@@ -624,7 +611,6 @@ class VectorTransformProcessor:
                             process_frame_worker,
                             frame,
                             mat_file,
-                            None,  # Coordinates already transformed above; don't pass to workers
                             transformations,
                         ): mat_file
                         for frame, mat_file in vector_files
