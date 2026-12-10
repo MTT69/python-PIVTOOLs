@@ -296,6 +296,76 @@ def test_a_labelled_sides_click_off_every_dot_refuses_the_pairing():
     )
 
 
+def test_a_pairing_whose_clicks_are_not_the_ones_the_image_was_detected_from_is_refused():
+    """Camera 2's image was labelled by clicks on PAIR_DOTS; the pairing's clicks on it are three dots of the same
+    shape one pitch back. Its labels from those clicks agree with the pairing's record (both count from a clicked
+    origin), so only the pixels tell the two apart: the pairing is refused naming the click, never placed a pitch
+    off."""
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    det, _ = J.clicked(imgs[(2, 1)], *PAIR_DOTS)
+    dets[2][0] = det
+    other = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    _, other_rec = J.clicked(imgs[(2, 1)], *other)
+    lab_rec = J.labelled_record(dets[1][0], imgs[(1, 1)], *other)
+    grid = _resolve(dets, [J.pairing((1, 1), lab_rec, (2, 1), other_rec)])
+    why = "the origin click now lands on a different dot; re-click"
+    assert grid.errors == [
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 1", second="camera 2 image 1", why=why
+        )
+    ]
+    assert _row(grid, (2, 1)).labelled_by == GG.LABELLED_BY_NONE
+    assert (2, 0) not in grid.index
+
+
+def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
+    imgs = J.rig(1, cameras=(1, 2))
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks()] for c in (1, 2)}
+    dets[1][0], _ = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    _, shifted = J.clicked(imgs[(1, 1)], *((i + 1, j) for i, j in DATUM_DOTS))
+    grid = _resolve(dets, datum_clicks=shifted, params=params)
+    assert grid.errors == [
+        GG.DATUM_FRAME_REFUSED.format(
+            camera=1,
+            frame=1,
+            why="the origin click now lands on a different dot; re-click",
+        )
+    ]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_a_preset_no_image_of_which_its_fiducials_label_is_labelled_from_the_datums_clicks():
+    """No image of the rig shows the preset's fiducials: the datum's clicks label it, as on a custom board, and the
+    ties carry those labels to every other image."""
+    imgs = J.rig(2)
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    pairings = [
+        _tie(imgs, dets, (1, 1), (2, 1)),
+        _tie(imgs, dets, (1, 1), (1, 2)),
+        _tie(imgs, dets, (1, 2), (2, 2)),
+    ]
+    grid = _resolve(dets, pairings, datum_clicks=datum_rec)
+    assert grid.errors == []
+    assert grid.frame.mode == "clicks"
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0])
+    assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
+
+
+def test_a_preset_whose_only_fiducial_labelled_image_is_skipped_is_labelled_from_the_datums_clicks():
+    imgs = J.rig(2, cameras=(1, 2))
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    dets[2][1] = J.labelled(imgs[(2, 2)])
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    grid = _resolve(dets, datum_clicks=datum_rec, skipped=[[2, 2]])
+    assert grid.errors == []
+    assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0], keys=[(1, 1)])
+
+
 def test_a_pairing_naming_an_image_the_rig_does_not_have_is_refused():
     imgs, dets = _labelled_rig(1, cameras=(1, 2))
     pairing = _tie(imgs, dets, (1, 1), (2, 1))

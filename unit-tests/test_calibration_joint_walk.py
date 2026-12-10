@@ -76,6 +76,13 @@ def test_a_custom_board_walks_every_image_from_the_datum():
     assert _steps(walk) == _one_labelled_chain()
 
 
+def test_a_preset_no_image_of_which_its_fiducials_label_walks_like_a_custom_board():
+    """The datum's clicks label it, so the walk starts from the datum as on a custom board."""
+    dets = _detections(6, set())
+    walk = joint_walk(dets, J.PARAMS, datum_frame=1, pairings=[], skipped=[])
+    assert _steps(walk) == _one_labelled_chain()
+
+
 def test_two_cameras_never_labelled_together_are_paired_at_every_position():
     """Positions 1-2 labelled in camera 1 only, 3, 5 and 6 in camera 2 only, 4 in neither."""
     labelled = {(1, 1), (1, 2), (2, 3), (2, 5), (2, 6)}

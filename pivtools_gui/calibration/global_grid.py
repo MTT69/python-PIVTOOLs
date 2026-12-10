@@ -47,6 +47,7 @@ from dataclasses import dataclass, field
 from typing import (
     Any,
     Callable,
+    Collection,
     Dict,
     List,
     Mapping,
@@ -71,7 +72,6 @@ from .world_frame import (
     FrameInputError,
     GridIndexError,
     frame_grid_index,
-    has_fiducials,
     label_clicks,
     resolve_frame,
 )
@@ -1094,13 +1094,16 @@ def _image_detection(
     return views[key[1] - 1] if 1 <= key[1] <= len(views) else None
 
 
-def _labels_are_the_boards(board_params: BoardParams) -> bool:
-    """True when the global labels are the board's own: a ChArUco board's corner ids, or a
-    drawing with fiducials. False for a custom dot board, whose labels are the datum's,
-    counted from its clicked origin."""
-    if isinstance(board_params, CharucoParams):
-        return True
-    return has_fiducials(board_params.board)
+def _labels_are_the_datums(
+    board_labelled: Collection[ImageKey], board_params: BoardParams
+) -> bool:
+    """True when the global labels are the datum's, counted from its clicked origin: on a
+    dot board no image of which (``board_labelled``, the images left in the solve that the
+    board labels by itself) carries the board's own labels. Always so on a custom dot
+    board; on a preset, when its fiducials label no image, so the datum's clicks label it
+    as they label a single camera's view that needs them. False on a ChArUco board, whose
+    corner ids are the labels."""
+    return not isinstance(board_params, CharucoParams) and not board_labelled
 
 
 def _labelled_by_board(
@@ -1175,7 +1178,7 @@ def joint_walk(
             _image_detection(detections_by_cam, (c, f)), board_params
         )
     }
-    if not _labels_are_the_boards(board_params):
+    if _labels_are_the_datums(placed, board_params):
         placed.add(datum)
 
     def candidates(k: ImageKey) -> List[ImageKey]:
@@ -1359,9 +1362,18 @@ def _labelling_record(
     det: DetectionResult, record: Mapping[str, Any], board: Mapping[str, Any]
 ) -> dict:
     """The click record an image was detected from, with the labels its detection gave
-    the clicks; ``ClicksRefused`` when the detection was not made from these clicks."""
+    the clicks; ``ClicksRefused`` (``ClickOffDot`` for a click off every dot) when the
+    detection was not made from these clicks.
+
+    Labels alone cannot tell: every detection from clicks counts from its clicked origin,
+    so three clicks of the same shape on other dots carry the same labels. Each click's
+    pixel must also snap to the dot the detection's own click labelled."""
     fresh = CR.clicked_record(CR.request_from_record(record, board), det)
     refusal = CR.relabel_refusal(record, fresh, det.board_type)
+    if refusal is None:
+        refusal = CR.relabel_refusal(
+            fresh, _snapped_record(det, record), det.board_type
+        )
     if refusal is not None:
         raise CR.ClicksRefused(refusal)
     return fresh
@@ -1429,6 +1441,7 @@ def resolve_joint_grid(
         if k not in skip and _labelled_by_board(det, board_params)
     }
     partner: Dict[ImageKey, ImageKey] = {}
+    datums_labels = _labels_are_the_datums(labelled, board_params)
 
     # The datum image and its click record.
     datum_det = current.get(datum)
@@ -1444,7 +1457,7 @@ def resolve_joint_grid(
         try:
             if CR.labelled_by_clicks(datum_det):
                 datum_record = _labelling_record(datum_det, datum_clicks, board)
-                if not _labels_are_the_boards(board_params):
+                if datums_labels:
                     labelled[datum] = LABELLED_BY_DATUM_CLICKS
             else:
                 datum_record = _snapped_record(datum_det, datum_clicks)
@@ -1541,7 +1554,7 @@ def resolve_joint_grid(
     # The world frame, from the datum.
     frame: Optional[WorldFrame] = None
     if not frame_blocked:
-        if datum not in labelled and _labels_are_the_boards(board_params):
+        if datum not in labelled and not datums_labels:
             errors.append(DATUM_UNLABELLED.format(camera=datum[0], frame=datum[1]))
         else:
             try:
