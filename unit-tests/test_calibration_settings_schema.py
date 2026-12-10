@@ -642,7 +642,10 @@ def test_a_missing_file_of_a_sequence_generated_with_figures_is_refused_naming_i
     own.mkdir()
     response = _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own)
     assert response.status_code == 400
-    assert response.get_json() == {"error": cs.missing_settings_message(own)}
+    assert response.get_json() == {
+        "success": False,
+        "error": cs.missing_settings_message(own),
+    }
 
 
 def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
