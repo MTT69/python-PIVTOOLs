@@ -9,9 +9,9 @@
  *       peak_locate_lm.c peak_locate_lm_batch.c test_peakfit_gate.c ^
  *       /Fe:pkgate.exe && pkgate
  *
- * mac (CP5):    clang -O3 -fno-math-errno -mcpu=native -DPIVTOOLS_FFT_ISA_NEON4 \
+ * mac:          clang -O3 -fno-math-errno -mcpu=native -DPIVTOOLS_FFT_ISA_NEON4 \
  *                   peak_locate_lm.c peak_locate_lm_batch.c test_peakfit_gate.c -lm -o pkgate && ./pkgate
- * Iridis (CP5): clang -O3 -fno-math-errno -march=native -DPIVTOOLS_FFT_ISA_AVX512 \
+ * Iridis:       clang -O3 -fno-math-errno -march=native -DPIVTOOLS_FFT_ISA_AVX512 \
  *                   peak_locate_lm.c peak_locate_lm_batch.c test_peakfit_gate.c -lm -o pkgate && ./pkgate
  *
  * Two flavors: add -DPIV_BATCH_LIBM_EXP for the libm-exp reference build
@@ -107,7 +107,7 @@ static void gate_mask_plumbing(void)
 }
 
 /*═════════════════════════════════════════════════════════════════════════
- * P1 gates: batch fitter vs scalar oracle
+ * Batch fitter gates: batch vs scalar oracle
  *═════════════════════════════════════════════════════════════════════════*/
 
 #define PLANE_N 33                        /* test plane size (odd, > 8*PKSIZE) */

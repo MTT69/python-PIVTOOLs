@@ -3,7 +3,7 @@
 The source is a DaVis 11.4 Live Image: one mono-12p stream, 5312x4600, one entry
 stored with the "IMX" codec (36.8 MB), no stream transformer. An IMX entry is a
 token stream over the little-endian uint16 words of the packed payload
-(container-unknowns REPORT C5). It cannot be seeked into, but a cut that starts
+(measured against lvpyio 1.3.1). It cannot be seeked into, but a cut that starts
 on a token holding absolute values and ends on a token boundary is itself a
 complete IMX entry: the running value starts at 0 and the first token overwrites
 it.

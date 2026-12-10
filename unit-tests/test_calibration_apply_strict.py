@@ -29,7 +29,6 @@ from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board, dot_board
 from fixtures.vector_sets import (
     ENSEMBLE_FILE,
-    plain_piv_source_fields,
     write_stereo_vector_sets,
     write_vector_set,
 )
@@ -225,7 +224,6 @@ class _FakeCfg:
         self.base_paths = base_paths
         self.camera_numbers = camera_numbers
         self.num_frame_pairs = num_frame_pairs
-        self.__dict__.update(plain_piv_source_fields(camera_numbers, base_paths))
 
 
 def test_planner_names_the_unmodelled_camera(tmp_path):
@@ -336,7 +334,6 @@ def _stub_units(monkeypatch, tmp_path, cams=(1,)):
                 "uncal": tmp_path / "uncal",
                 "out": tmp_path / f"out{cam}",
                 "cameras": (cam,),
-                "frame_warnings": (),
             }
             for cam in cams
         ]
@@ -565,9 +562,9 @@ def test_mono_apply_request_model_type_wins_over_the_file(route, monkeypatch, tm
 def test_mono_scale_factor_apply_without_settings_plans_image_less(
     route, monkeypatch, tmp_path
 ):
-    """A scale factor typed in without calibration images has no settings.yaml
-    (how the calibration frame check tells it apart): its apply plans with no
-    value from the defaults template, only what the request names."""
+    """A scale factor typed in without calibration images has no settings.yaml:
+    its apply plans with no value from the defaults template, only what the
+    request names."""
     seen = _mono_plan(route, monkeypatch, method="scale_factor", type_name="ensemble")
     assert seen == {"camera": None, "model_type": None, "type_name": "ensemble"}
     assert not cs.settings_path(tmp_path).exists()
@@ -673,7 +670,6 @@ def test_stereo_interpolator_comes_from_a_settings_file_with_the_image_unset(
                 "uncal2": tmp_path / "uncal2",
                 "out": tmp_path / "out",
                 "cameras": (1, 2),
-                "frame_warnings": (),
             }
         ],
     )

@@ -270,7 +270,7 @@ def test_broken_chain_raises():
 
 
 def test_snap_distance_gate_rejects_offgrid_click():
-    """A datum/anchor click far from any dot must raise, not snap to a distant dot (H4)."""
+    """A datum/anchor click far from any dot must raise, not snap to a distant dot."""
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
     # Move the +X datum click way off the grid (1000 px away from any dot).
@@ -301,7 +301,7 @@ def test_failed_detection_in_anchor_raises():
 
 
 def test_out_of_range_datum_raises():
-    """An out-of-range datum view index raises ValueError, not IndexError (M5)."""
+    """An out-of-range datum view index raises ValueError, not IndexError."""
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
     spec.datum_view = 99
@@ -310,7 +310,7 @@ def test_out_of_range_datum_raises():
 
 
 def test_self_referential_anchor_raises():
-    """An anchor that references its own (camera, view) raises (M4)."""
+    """An anchor that references its own (camera, view) raises."""
     detections, truth, pixel_of = _make_dataset(0)
     spec = _spec(pixel_of)
     spec.anchors.append(
@@ -329,7 +329,7 @@ def test_self_referential_anchor_raises():
 
 
 def test_correspondence_missing_ref_pixel_raises():
-    """A non-origin correspondence without ref_pixel raises at construction (L4)."""
+    """A non-origin correspondence without ref_pixel raises at construction."""
     with pytest.raises(ValueError, match="ref_pixel"):
         Correspondence([1.0, 2.0], (1, 0))
 

@@ -1,12 +1,11 @@
-"""Readers and the per-camera pipeline together, end to end (ticket E1).
+"""Readers and the per-camera pipeline together, end to end.
 
 Two DaVis ``.set`` rigs, each run through configuration, image loading and an
 instantaneous PIV job over both PIV cameras in one process:
 
 1. Two cameras of equal sensor size, camera 2 carrying DaVis's
    ``rotate-cw-90`` transformer, pre-paired (A/B) and time-resolved. Camera 2's
-   frames come out (W, H) and its vectors land on its own, transposed grid
-   (rotation-shape REPORT §6 items 6, 7 and 10; C1, D6).
+   frames come out (W, H) and its vectors land on its own, transposed grid.
 2. An NTNU-shaped rig: two double-frame PIV cameras and two single-frame PLIF
    cameras, identified by the camera labels in the recording's ``.attr`` files.
    PIV runs on cameras 1 and 2; a PLIF camera is refused for A/B pairing by
@@ -51,7 +50,7 @@ OUTPUT_SHAPES = {1: (64, 96), 2: (96, 64)}
 # Both components non-zero, so a rotation changes both and flips one sign.
 SENSOR_SHIFT = {1: (2, 3), 2: (2, 3)}
 
-# rotate-cw-90 as lvpyio measures it (rotation-shape REPORT A1): the sensor's
+# rotate-cw-90 as lvpyio measures it: the sensor's
 # top-left pixel lands top-right. Camera 1 has no transformer.
 # test_load_images_reads_each_camera_at_its_own_shape pins these to the pixels
 # production returns, so the displacement derived from them is production's.
@@ -375,7 +374,7 @@ CLI_TIMEOUT_S = 300
 @pytest.mark.slow
 def test_cli_instantaneous_processes_both_cameras(tmp_path, clean_set_cache):
     """``pivtools-cli instantaneous`` in a subprocess, from the config's folder,
-    as a user runs it: it exits 0 (a failed camera exits non-zero, P4) and
+    as a user runs it: it exits 0 (a failed camera exits non-zero) and
     each camera's files sit on its own grid. Camera and path overrides are
     cleared, so a stale one cannot narrow the run to one camera."""
     cfg, _set_file, _sensor = _rotated_config(tmp_path, pre_paired=True)
@@ -413,7 +412,7 @@ def test_cli_instantaneous_processes_both_cameras(tmp_path, clean_set_cache):
 # NTNU-shaped rig: 2 PIV double-frame cameras, 2 PLIF single-frame cameras
 # ---------------------------------------------------------------------------
 
-# The NTNU sample's camera keys (fixtures/davis_attr, attr-decode REPORT §2 C2),
+# The NTNU sample's camera keys (fixtures/davis_attr, decoded from the real files),
 # one (Acq.Camera.Label, Acq.Camera.ID, CameraName) per frame stream.
 NTNU_KEYS = [
     ("Camera 1", "Camera.ImagerMX25M: 290187", "1A: Imager MX 25M"),

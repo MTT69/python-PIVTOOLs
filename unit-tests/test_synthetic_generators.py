@@ -3,7 +3,7 @@
 Each generator runs into ``tmp_path`` (the images are gitignored, the generators
 are the tracked artefact).  Recovery is the fraction of ground-truth dots that
 are fully inside the frame (``visible``) for which the production detector
-returns a centre within ``MATCH_TOL_PX``.  Thresholds are the plan's: >= 99 %
+returns a centre within ``MATCH_TOL_PX``.  Thresholds: >= 99 %
 on the clean set and >= 95 % under the 0.4-1.0 illumination ramp at 2600 and
 6000 px long side (the latter pins the ``min(70, ...)`` flat-field kernel).
 """

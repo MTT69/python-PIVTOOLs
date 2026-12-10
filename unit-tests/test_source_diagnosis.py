@@ -2336,7 +2336,7 @@ def _post_settings(source, monkeypatch):
 
 
 def test_save_settings_refuses_missing_source_folder(tmp_path, monkeypatch):
-    # F8: a typo'd source must not get a calibration/ folder made under it.
+    # A typo'd source must not get a calibration/ folder made under it.
     missing = tmp_path / "calib" / "camera9"
     r = _post_settings(missing, monkeypatch)
     assert r.status_code == 400
@@ -2348,7 +2348,7 @@ def test_save_settings_refuses_missing_source_folder(tmp_path, monkeypatch):
 
 
 def test_save_settings_refuses_a_file_source(tmp_path, monkeypatch):
-    # F8: a single image (not a .set/.cine recording) is not a source folder.
+    # A single image (not a .set/.cine recording) is not a source folder.
     image = tmp_path / "B00003.im7"
     image.touch()
     r = _post_settings(image, monkeypatch)
@@ -2395,7 +2395,7 @@ def test_save_settings_refuses_a_folder_named_like_a_recording(tmp_path, monkeyp
 
 
 def test_first_frame_read_error_with_no_message_names_the_exception(tmp_path):
-    # Q1: an empty exception message must not become ``error: None`` on a failure.
+    # An empty exception message must not become ``error: None`` on a failure.
     touch(tmp_path, ["B00001.im7"])
 
     def _read(_idx):
