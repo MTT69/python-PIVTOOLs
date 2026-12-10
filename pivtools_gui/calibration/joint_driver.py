@@ -13,14 +13,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
 
 from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
-from .global_grid import GlobalGridSpec, resolve_global_grid
+from .global_grid import GlobalGridSpec, ImageLabel, resolve_global_grid
 from .joint import (
     PoseDiversity,
     pose_diversity_to_meta,
@@ -62,6 +62,56 @@ class JointDriverResult:
     # (``figures.FIGURES_UNWRITABLE``), by file name, or the figure folder by its path;
     # empty when every figure was written, or when none were asked for.
     figures_unwritten: Dict[str, str] = field(default_factory=dict)
+    # Each solved view's residual, (camera, 0-based view) -> rms in ``rms_units``: the
+    # pinhole reprojection rms of every view in the solve (px), or the polynomial's
+    # in-plane fit residual of each camera's datum view, the only view it fits (mm).
+    view_rms: Dict[ViewKey, float] = field(default_factory=dict)
+
+
+# The per-image row keys of a joint result (:func:`image_rows`).
+IMAGE_ROW_KEYS = (
+    "camera",
+    "frame",
+    "labelled_by",
+    "partner",
+    "moved_board",
+    "n",
+    "rms_px",
+    "rms_mm",
+)
+
+
+def image_rows(
+    images: Sequence[ImageLabel], view_rms: Mapping[ViewKey, float], rms_units: str
+) -> List[Dict[str, Any]]:
+    """One row per image of a multi-camera calibration: how it was labelled, its dot count
+    and its solve residual.
+
+    ``images`` are the labelling's rows (``global_grid.resolve_joint_grid``) and
+    ``view_rms`` the solve's per-view residual (``JointDriverResult.view_rms``), in
+    ``rms_units``: ``px`` (pinhole reprojection) fills ``rms_px``, ``mm`` (the polynomial's
+    in-plane fit) fills ``rms_mm``. An image the solve did not use (skipped, unlabelled,
+    or outside the polynomial's datum position) has neither. ``partner`` is ``[camera,
+    frame]`` or None.
+    """
+    if rms_units not in ("px", "mm"):
+        raise ValueError(f"rms_units must be px or mm, got {rms_units!r}")
+    rows = []
+    for img in images:
+        rms = view_rms.get((img.camera, img.frame - 1))
+        rows.append(
+            {
+                "camera": img.camera,
+                "frame": img.frame,
+                "labelled_by": img.labelled_by,
+                "partner": None if img.partner is None else list(img.partner),
+                "moved_board": img.moved_board,
+                "n": img.n,
+                "rms_px": rms if rms_units == "px" else None,
+                "rms_mm": rms if rms_units == "mm" else None,
+            }
+        )
+    return rows
 
 
 def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) -> None:
@@ -282,6 +332,7 @@ def run_joint_from_spec(
             n_board_dots=0,
             info={"datum_view": datum_view},
             excluded_views=excluded_views,
+            view_rms={(cam, int(datum_view)): per_cam_rms[cam] for cam in cams},
             figures_unwritten=figures_unwritten,
         )
 
@@ -377,5 +428,6 @@ def run_joint_from_spec(
         },
         pose_diversity=result.pose_diversity,
         excluded_views=excluded_views,
+        view_rms=dict(result.pose_diversity.view_rms_px),
         figures_unwritten=figures_unwritten,
     )
