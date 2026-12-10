@@ -27,6 +27,7 @@ from pivtools_core.vector_loading import (
     PEAK_STACK_VAR,
     find_non_empty_run,
 )
+from pivtools_gui.request_fields import RequestFieldRefused
 
 from ...utils import camera_number
 from ..plot_maker import make_scalar_settings
@@ -480,6 +481,24 @@ def create_and_return_plot(
     return b64_img, W, H, {"axes_bbox": axes_bbox}
 
 
+def base_path_at(cfg: Any, base_idx: int) -> str:
+    """The config's base path at 0-based ``base_idx``: the folder a request names by
+    position when it sends no ``base_path``.
+
+    Raises:
+        RequestFieldRefused: ``base_idx`` names no base path of the config (a negative
+            index included, never read from the end of the list); the message gives
+            the index and how many base paths the config lists.
+    """
+    count = len(cfg.base_paths)
+    if not 0 <= base_idx < count:
+        raise RequestFieldRefused(
+            f"base_path_idx {base_idx} is out of range: the config lists {count} "
+            "base path(s)"
+        )
+    return cfg.base_paths[base_idx]
+
+
 def parse_plot_params(req) -> Dict:
     """
     Parse plot parameters from request.
@@ -498,12 +517,7 @@ def parse_plot_params(req) -> Dict:
     cfg = get_config()
 
     if not base_path:
-        try:
-            base_path = cfg.base_paths[base_idx]
-        except Exception as err:
-            raise ValueError(
-                "Invalid base_path and base_path_idx fallback failed"
-            ) from err
+        base_path = base_path_at(cfg, base_idx)
 
     camera = camera_number(req.args.get("camera", default=1))
     merged_raw = req.args.get("merged", default="0", type=str)
@@ -619,25 +633,24 @@ def validate_and_get_paths(
         Dict of resolved paths
 
     Raises:
-        ValueError: If path resolution fails
+        ValueError: The parameters name no folder (``get_data_paths``' refusal, e.g.
+            stereo data without a camera pair).
         UnfinishedRunError: The folder's run manifest says running or failed
             (a ValueError).
+        ConfigRefused: config.yaml is refused when it is read here; raised as it
+            is, for the app to answer.
     """
-    try:
-        paths = get_data_paths(
-            base_dir=params["base_path"],
-            num_frame_pairs=get_config().num_frame_pairs,
-            cam=params["camera"],
-            type_name=params["type_name"],
-            endpoint=params["endpoint"],
-            use_merged=params["use_merged"],
-            use_uncalibrated=params["use_uncalibrated"],
-            use_stereo=params.get("use_stereo", False),
-            stereo_camera_pair=params.get("stereo_camera_pair"),
-        )
-    except Exception as e:
-        logger.error(f"Path resolution failed: {e}")
-        raise ValueError(f"Failed to resolve paths: {e}") from e
+    paths = get_data_paths(
+        base_dir=params["base_path"],
+        num_frame_pairs=get_config().num_frame_pairs,
+        cam=params["camera"],
+        type_name=params["type_name"],
+        endpoint=params["endpoint"],
+        use_merged=params["use_merged"],
+        use_uncalibrated=params["use_uncalibrated"],
+        use_stereo=params.get("use_stereo", False),
+        stereo_camera_pair=params.get("stereo_camera_pair"),
+    )
     require_finished_run(paths["data_dir"], allow_running=live_run_preview)
     return paths
 
