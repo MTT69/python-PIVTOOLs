@@ -173,6 +173,21 @@ def save_corr_plane_dump(
     return str(filename)
 
 
+def _write_coordinates_atomically(filename: Path, coords_struct: np.ndarray) -> None:
+    """Write a run's ``coordinates.mat`` so a reader never sees half of it.
+
+    A run writes it before its first pair, and a resume rewrites it, while the
+    viewer may be reading the folder (the Run PIV live preview); a process killed
+    mid-write leaves the previous file whole.
+    """
+    write_atomically(
+        filename,
+        lambda path: scipy.io.savemat(
+            path, {"coordinates": coords_struct}, oned_as="row", do_compression=True
+        ),
+    )
+
+
 def save_coordinates_from_config_distributed(
     config: Config,
     output_path: Path,
@@ -248,9 +263,7 @@ def save_coordinates_from_config_distributed(
     output_path.mkdir(parents=True, exist_ok=True)
 
     filename = output_path / "coordinates.mat"
-    scipy.io.savemat(
-        filename, {"coordinates": coords_struct}, oned_as="row", do_compression=True
-    )
+    _write_coordinates_atomically(filename, coords_struct)
     logging.info(f"Worker saved coordinates to {filename}")
 
     return str(filename)
@@ -397,9 +410,7 @@ def save_ensemble_coordinates_from_config_distributed(
     output_path.mkdir(parents=True, exist_ok=True)
 
     filename = output_path / "coordinates.mat"
-    scipy.io.savemat(
-        filename, {"coordinates": coords_struct}, oned_as="row", do_compression=True
-    )
+    _write_coordinates_atomically(filename, coords_struct)
     logging.info(f"Saved ensemble coordinates to {filename}")
 
     return str(filename)

@@ -266,10 +266,15 @@ def run_instantaneous_piv(
     Run Dask-native instantaneous PIV processing for one camera.
 
     Flow:
-    1. Load images (lazy, batch-sized chunks — no rechunk needed)
-    2. Apply all filters via map_blocks
-    3. Process using sliding window (parallel I/O with bounded memory)
-    4. Save coordinates
+    1. Save coordinates
+    2. Load images (lazy, batch-sized chunks — no rechunk needed)
+    3. Apply all filters via map_blocks
+    4. Process using sliding window (parallel I/O with bounded memory)
+
+    The coordinates come first: the window grid depends only on the config and
+    the camera's image shape, so every folder a reader can open (the Run PIV live
+    preview of this run, or a run that stopped part way) holds the grid its
+    vectors sit on.
 
     Args:
         config: Configuration object
@@ -284,62 +289,7 @@ def run_instantaneous_piv(
     Returns:
         List of saved file paths
     """
-    # 1. Load images (lazy, already batched — no rechunk needed)
-    batch_size = config.batch_size
-    logger.info(f"Loading images for camera {camera_num} (batch_size={batch_size})...")
-    images = load_images(camera_num, config, source=source_path, batch_size=batch_size)
-    logger.info(
-        f"  Loaded: shape={images.shape}, {len(images.chunks[0])} chunks of size {images.chunks[0][0]}"
-    )
-
-    # 2. Scatter immutable data once
-    logger.info("Scattering immutable data...")
-    scattered = scatter_immutable_data(
-        client, config, camera_num, vector_masks, pixel_mask, ensemble=False
-    )
-
-    # 3. Optional gain-normalisation pre-pass (two extra reads of the data)
-    frame_gains = None
-    if config.gain_normalisation:
-        from pivtools_cli.preprocessing.gain_normalisation import (
-            compute_and_save_frame_gains,
-        )
-
-        frame_gains = compute_and_save_frame_gains(
-            images, pixel_mask, output_path, camera_num, source_path
-        )
-
-    # 4. Apply all filters via map_blocks
-    logger.info("Creating filter pipeline...")
-    # Pass base_path to save intermediate filter outputs when filters are configured
-    save_intermediate = base_path if config.filters else None
-    images = create_filter_pipeline(
-        images,
-        config,
-        pixel_mask,
-        save_intermediate_base=save_intermediate,
-        frame_gains=frame_gains,
-    )
-
-    # 5. Process using sliding window for parallel I/O with bounded memory
-    num_chunks = len(images.chunks[0])
-    logger.info(f"Processing {num_chunks} chunks using sliding window...")
-
-    # Scatter config once to avoid repeated serialization
-    scattered_config = scatter_unique(client, config, broadcast=True)
-
-    # Use sliding window: parallel I/O without loading all data into RAM
-    all_saved_paths = process_instantaneous_sliding_window(
-        client=client,
-        images=images,
-        num_chunks=num_chunks,
-        scattered_config=scattered_config,
-        scattered=scattered,
-        output_path=output_path,
-        config=config,
-    )
-
-    # Save coordinates
+    # 1. Save coordinates, before any pair is correlated
     logger.info("Saving coordinates...")
     temp_correlator = make_correlator_backend(config, camera=camera_num)
     correlator_cache = temp_correlator.get_cache_data()
@@ -356,6 +306,61 @@ def run_instantaneous_piv(
     )
     coords_future.result()
     logger.info(f"  Coordinates saved to {output_path}")
+
+    # 2. Load images (lazy, already batched — no rechunk needed)
+    batch_size = config.batch_size
+    logger.info(f"Loading images for camera {camera_num} (batch_size={batch_size})...")
+    images = load_images(camera_num, config, source=source_path, batch_size=batch_size)
+    logger.info(
+        f"  Loaded: shape={images.shape}, {len(images.chunks[0])} chunks of size {images.chunks[0][0]}"
+    )
+
+    # 3. Scatter immutable data once
+    logger.info("Scattering immutable data...")
+    scattered = scatter_immutable_data(
+        client, config, camera_num, vector_masks, pixel_mask, ensemble=False
+    )
+
+    # 4. Optional gain-normalisation pre-pass (two extra reads of the data)
+    frame_gains = None
+    if config.gain_normalisation:
+        from pivtools_cli.preprocessing.gain_normalisation import (
+            compute_and_save_frame_gains,
+        )
+
+        frame_gains = compute_and_save_frame_gains(
+            images, pixel_mask, output_path, camera_num, source_path
+        )
+
+    # 5. Apply all filters via map_blocks
+    logger.info("Creating filter pipeline...")
+    # Pass base_path to save intermediate filter outputs when filters are configured
+    save_intermediate = base_path if config.filters else None
+    images = create_filter_pipeline(
+        images,
+        config,
+        pixel_mask,
+        save_intermediate_base=save_intermediate,
+        frame_gains=frame_gains,
+    )
+
+    # 6. Process using sliding window for parallel I/O with bounded memory
+    num_chunks = len(images.chunks[0])
+    logger.info(f"Processing {num_chunks} chunks using sliding window...")
+
+    # Scatter config once to avoid repeated serialization
+    scattered_config = scatter_unique(client, config, broadcast=True)
+
+    # Use sliding window: parallel I/O without loading all data into RAM
+    all_saved_paths = process_instantaneous_sliding_window(
+        client=client,
+        images=images,
+        num_chunks=num_chunks,
+        scattered_config=scattered_config,
+        scattered=scattered,
+        output_path=output_path,
+        config=config,
+    )
 
     return all_saved_paths
 
