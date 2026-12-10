@@ -127,22 +127,6 @@ def _solve(grid, board_release="full3d"):
     )
 
 
-def refined_step_mm(board: dict) -> float:
-    """The released board's step: the mean height of the far level's dots above the plane
-    fitted through the top level's dots, sign turned so the drawing's step is positive.
-    ``board`` maps a stepped key (i, j, level, lattice) to its world mm."""
-    keys = list(board)
-    xyz = np.array([board[k] for k in keys])
-    level = np.array([k[2] for k in keys])
-    top = xyz[level == 0]
-    A = np.column_stack([top[:, 0], top[:, 1], np.ones(len(top))])
-    (a, b, c), *_ = np.linalg.lstsq(A, top[:, 2], rcond=None)
-    n = np.array([-a, -b, 1.0]) / np.linalg.norm([-a, -b, 1.0])
-    far = xyz[level == 1]
-    heights = (far - np.array([0.0, 0.0, c])) @ n
-    return float(-np.mean(heights))
-
-
 def test_a_three_camera_stepped_rig_is_solved_on_its_drawing_and_recovers_the_truth():
     imgs, truth, dets = _labelled_rig(4)
     grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
@@ -157,7 +141,7 @@ def test_a_three_camera_stepped_rig_is_solved_on_its_drawing_and_recovers_the_tr
         np.testing.assert_allclose(centre, truth.centre(c), atol=RIG_TOL_MM)
         assert abs(m.K[0, 0] / S.K[0, 0] - 1.0) < FX_REL_TOL
     # The released board keeps the drawing's step.
-    assert abs(refined_step_mm(result.board) - S.STEP_MM) < STEP_TOL_MM
+    assert abs(S.refined_step_mm(result.board) - S.STEP_MM) < STEP_TOL_MM
     # Every dot is named by its drawing label, the same dot in every camera.
     assert {len(k) for k in result.board} == {4}
 
@@ -183,17 +167,20 @@ def test_the_released_stepped_board_keeps_the_drawings_step_within_the_noise():
 
     result = _solve(grid)
 
-    assert abs(refined_step_mm(result.board) - S.STEP_MM) < 3 * NOISY_STEP_SD_MM
+    assert abs(S.refined_step_mm(result.board) - S.STEP_MM) < 3 * NOISY_STEP_SD_MM
 
 
-def _tied_rig(n_frames: int, tied, partner, dots):
+def _tied_rig(n_frames: int, tied, partner, dots, partner_dots=None):
     """The labelled rig with image ``tied`` needing clicks, tied to ``partner`` by clicks on
-    the same three ``dots`` in both."""
+    ``dots`` in ``tied`` and ``partner_dots`` (the same ``dots`` unless given) in
+    ``partner``."""
     imgs, truth, dets = _labelled_rig(n_frames)
     dets[tied[0]][tied[1] - 1] = S.needs_clicks()
     tied_clicks = S.clicked(imgs[tied], *dots)[1]
     partner_det = dets[partner[0]][partner[1] - 1]
-    partner_clicks = S.labelled_record(partner_det, imgs[partner], *dots)
+    partner_clicks = S.labelled_record(
+        partner_det, imgs[partner], *(partner_dots or dots)
+    )
     inputs = JointInputs(
         pairings=[S.pairing(partner, partner_clicks, tied, tied_clicks)]
     )
@@ -202,6 +189,8 @@ def _tied_rig(n_frames: int, tied, partner, dots):
 
 # Three dots on the far level (lattice B) both camera 1 and camera 3 see at position 2.
 FAR_LEVEL_DOTS = (("B", (6, 9)), ("B", (7, 9)), ("B", (6, 8)))
+# Three dots on the near level (lattice A) the same cameras see there.
+NEAR_LEVEL_DOTS = (("A", (6, 9)), ("A", (7, 9)), ("A", (6, 8)))
 
 
 def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
@@ -254,7 +243,23 @@ def test_a_stepped_rig_with_an_image_tied_on_the_far_level_is_solved_and_saved(
         m = record.models[c]
         centre = -m.R.T @ np.asarray(m.t).reshape(3)
         np.testing.assert_allclose(centre, truth.centre(c), atol=RIG_TOL_MM)
-    assert abs(refined_step_mm(record.board) - S.STEP_MM) < STEP_TOL_MM
+    assert abs(S.refined_step_mm(record.board) - S.STEP_MM) < STEP_TOL_MM
+
+
+def test_a_tie_with_its_origin_on_two_levels_is_refused_by_name(monkeypatch):
+    monkeypatch.setattr(CR, "detect_clicked", S.detect_clicked)
+    imgs, _, dets, inputs = _tied_rig(
+        3, (3, 2), (1, 2), FAR_LEVEL_DOTS, partner_dots=NEAR_LEVEL_DOTS
+    )
+
+    grid = label_joint_images(
+        dets, S.PARAMS, lambda camera, frame: imgs[(camera, frame)], 1, inputs
+    )
+
+    assert (3, 1) not in grid.index
+    assert len(grid.errors) == 1
+    assert "the origin is on level 0 in camera 1" in grid.errors[0]
+    assert "and on level 1 in camera 3" in grid.errors[0]
 
 
 def test_z_only_release_is_refused_on_a_stepped_board():

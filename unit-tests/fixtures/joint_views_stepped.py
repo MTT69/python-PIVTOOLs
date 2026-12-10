@@ -315,3 +315,19 @@ def detect_clicked(image: Image, board: dict, request: dict) -> DetectionResult:
     picks = [dot(request[role]["px"]) for role in CR.CLICK_ROLES]
     assert _level_of(picks[0][0]) == request["origin"]["level"], "origin level misnamed"
     return clicked(image, *picks)[0]
+
+
+def refined_step_mm(board: dict) -> float:
+    """The released board's step: the mean height of the far level's dots above the plane
+    fitted through the top level's dots, sign turned so the drawing's step is positive.
+    ``board`` maps a stepped key (i, j, level, lattice) to its world mm."""
+    keys = list(board)
+    xyz = np.array([board[k] for k in keys])
+    level = np.array([k[2] for k in keys])
+    top = xyz[level == 0]
+    A = np.column_stack([top[:, 0], top[:, 1], np.ones(len(top))])
+    (a, b, c), *_ = np.linalg.lstsq(A, top[:, 2], rcond=None)
+    n = np.array([-a, -b, 1.0]) / np.linalg.norm([-a, -b, 1.0])
+    far = xyz[level == 1]
+    heights = (far - np.array([0.0, 0.0, c])) @ n
+    return float(-np.mean(heights))

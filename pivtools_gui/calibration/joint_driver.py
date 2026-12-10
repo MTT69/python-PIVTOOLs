@@ -23,6 +23,7 @@ from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
+from .detection.dots import REFUSED
 from .global_grid import (
     ImageLabel,
     JointGrid,
@@ -211,19 +212,25 @@ def image_rows(
     return rows
 
 
-def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) -> None:
-    """Raise only if a camera detected the target in NO image — that camera cannot be calibrated.
+def camera_is_blank(dets: Sequence[DetectionResult]) -> bool:
+    """Whether the detector refused every one of a camera's views.
 
-    Individual failed views are tolerated: they are never anchored (dotboard) / are skipped
-    (ChArUco), so they contribute no observations and the solve uses the views that detected. A
-    camera with zero successful views, on the other hand, is almost always a wrong path/format and
-    must fail loudly rather than silently calibrate a subset of the rig.
+    A view that needs clicks is usable: the datum's clicks or a tie label it, which is how
+    every image of a board without fiducials (a custom board) is labelled.
     """
-    blank = [
-        cam
-        for cam, dets in detections_by_cam.items()
-        if not any(d.success for d in dets)
-    ]
+    return all(d.status == REFUSED for d in dets)
+
+
+def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) -> None:
+    """Raise only if the detector refused every image of a camera — that camera cannot be
+    calibrated.
+
+    Individual refused views are tolerated: they contribute no observations and the solve uses
+    the rest. A camera whose every view is refused, on the other hand, is almost always a wrong
+    path/format and must fail loudly rather than silently calibrate a subset of the rig
+    (:func:`camera_is_blank`).
+    """
+    blank = [cam for cam, dets in detections_by_cam.items() if camera_is_blank(dets)]
     if blank:
         raise ValueError(
             "joint: no usable view of the calibration target — "
