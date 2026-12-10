@@ -1,15 +1,10 @@
-#!/usr/bin/env python3
 """
 transform_production.py
 
-Production module for applying geometric transformations to PIV vector fields.
-- Supports YAML config or hardcoded variables for CLI use
-- Transforms PIV vector files and coordinates
-- Does NOT transform statistics files (user must recalculate)
-- Uses per-camera transform configuration
-- Can be run from command line or called from GUI
-
-Pattern matches: planar_calibration_production.py
+Applies a configured list of geometric transformations to a whole calibrated
+result tree (per camera, or the Merged tree once): the vector files and
+coordinates.mat. Statistics files are not transformed (recalculate them). Run by
+``pivtools-cli transform``.
 """
 
 import logging
@@ -42,29 +37,6 @@ from .transform_operations import (
     transformed_coords_to_saveable,
 )
 
-# ===================== CONFIGURATION =====================
-
-# BASE_DIR: Root directory containing PIV data
-BASE_DIR = "/path/to/experiment"
-
-# CAMERA TRANSFORMS: Per-camera transformation operations
-# These will be simplified before application
-CAMERA_TRANSFORMS = {
-    1: ["flip_ud"],
-    2: ["rotate_90_cw"],
-}
-
-# DATA TYPE
-TYPE_NAME = "instantaneous"
-USE_MERGED = False
-
-# USE_CONFIG_DIRECTLY: If True, load settings from config.yaml
-USE_CONFIG_DIRECTLY = True
-
-# LOGGING SETUP
-logging.basicConfig(
-    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
-)
 logger = logging.getLogger(__name__)
 
 
@@ -77,7 +49,7 @@ class TransformProcessor:
 
     Designed for:
     - GUI integration with progress callbacks
-    - Command-line execution via __main__
+    - Command-line execution via ``pivtools-cli transform``
     - Per-camera transform configuration from YAML
 
     NOTE: This processor does NOT transform statistics files.
@@ -484,118 +456,3 @@ def _transform_vector_file_worker(
     except Exception as e:  # a worker process: the reason goes back to the caller
         logger.error(f"Error transforming {mat_file_path}: {e}")
         return f"{type(e).__name__}: {e}"
-
-
-# ===================== CLI ENTRY POINT =====================
-
-if __name__ == "__main__":
-    logger.info("=" * 60)
-    logger.info("Transform Production - Starting")
-    logger.info("=" * 60)
-
-    if USE_CONFIG_DIRECTLY:
-        logger.info("Loading settings from config.yaml")
-        config = get_config()
-
-        camera_transforms = config.transforms_cameras
-        type_name = config.transforms_type_name
-
-        if not camera_transforms:
-            logger.error("No transforms configured. Add transforms to config.yaml.")
-            exit(1)
-
-        # Loop through active_paths for batch processing
-        active_paths = config.active_paths
-        logger.info(f"Processing {len(active_paths)} active path(s)")
-        logger.info(f"Camera transforms: {camera_transforms}")
-        logger.info(f"Type: {type_name}")
-
-        results = []
-        for path_idx in active_paths:
-            base_dir = config.base_paths[path_idx]
-            logger.info("")
-            logger.info("=" * 40)
-            logger.info(f"Path {path_idx + 1}/{len(active_paths)}: {base_dir}")
-            logger.info("=" * 40)
-
-            processor = TransformProcessor(
-                base_dir=base_dir,
-                camera_transforms=camera_transforms,
-                type_name=type_name,
-                use_merged=USE_MERGED,
-                config=config,
-            )
-
-            result = processor.process_trees()
-            result["path_idx"] = path_idx
-            result["base_dir"] = str(base_dir)
-            results.append(result)
-
-            if result["success"]:
-                for tree, res in result["tree_results"].items():
-                    logger.info(f"  {tree}: {res.get('transformed_files', 0)} files")
-            else:
-                logger.error(f"Path {path_idx + 1}: FAILED")
-                for tree, res in result["tree_results"].items():
-                    if not res.get("success"):
-                        logger.error(f"    {tree}: {res.get('error')}")
-
-        # Summary
-        logger.info("")
-        logger.info("=" * 60)
-        logger.info("SUMMARY")
-        logger.info("=" * 60)
-        success_count = sum(1 for r in results if r["success"])
-        for r in results:
-            status = "OK" if r["success"] else "FAILED"
-            logger.info(f"  Path {r['path_idx'] + 1}: {status}")
-        logger.info(f"Total: {success_count}/{len(results)} paths succeeded")
-        logger.info("")
-        logger.info("NOTE: Statistics files were NOT transformed.")
-        logger.info("Please recalculate statistics if needed.")
-
-        all_success = all(r["success"] for r in results)
-        exit(0 if all_success else 1)
-    else:
-        logger.info("Using hardcoded settings")
-        config = get_config()
-
-        base_dir = BASE_DIR
-        camera_transforms = CAMERA_TRANSFORMS
-        type_name = TYPE_NAME
-
-        logger.info(f"Base dir: {base_dir}")
-        logger.info(f"Camera transforms: {camera_transforms}")
-        logger.info(f"Type: {type_name}")
-
-        if not camera_transforms:
-            logger.error("No transforms configured. Set CAMERA_TRANSFORMS.")
-            exit(1)
-
-        processor = TransformProcessor(
-            base_dir=base_dir,
-            camera_transforms=camera_transforms,
-            type_name=type_name,
-            use_merged=USE_MERGED,
-            config=config,
-        )
-
-        result = processor.process_trees()
-
-        logger.info("=" * 60)
-        if result["success"]:
-            logger.info("Transformation completed successfully")
-            for tree, res in result["tree_results"].items():
-                logger.info(
-                    f"  {tree}: {res.get('transformed_files', 0)} files in {res.get('elapsed_time', 0):.2f}s"
-                )
-            logger.info("")
-            logger.info("NOTE: Statistics files were NOT transformed.")
-            logger.info("Please recalculate statistics if needed.")
-        else:
-            logger.error("Transformation failed for some trees")
-            for tree, res in result["tree_results"].items():
-                if not res.get("success"):
-                    logger.error(f"  {tree}: {res.get('error')}")
-
-        exit(0 if result["success"] else 1)
