@@ -113,6 +113,21 @@ class JointInputs:
             side.datum_clicks, side.origin_mm, list(side.pairings), list(side.skipped)
         )
 
+    def datum_clicks_at(
+        self, datum_frame: int
+    ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """``(clicks, refusal)``: the datum click record without its ``frame`` when it was
+        clicked on the 1-based ``datum_frame``; else no clicks, and when they were made on
+        another image the refusal :data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`."""
+        if self.datum_clicks is None:
+            return None, None
+        clicked = int(self.datum_clicks["frame"])
+        if clicked != int(datum_frame):
+            return None, DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
+                clicked=clicked, now=int(datum_frame)
+            )
+        return {k: v for k, v in self.datum_clicks.items() if k != "frame"}, None
+
 
 def label_joint_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
@@ -130,17 +145,7 @@ def label_joint_images(
     image than ``datum_frame`` are not applied, and their refusal
     (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``.
     """
-    datum_clicks = inputs.datum_clicks
-    moved: Optional[str] = None
-    if datum_clicks is not None:
-        clicked = int(datum_clicks["frame"])
-        if clicked != int(datum_frame):
-            moved = DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
-                clicked=clicked, now=int(datum_frame)
-            )
-            datum_clicks = None
-        else:
-            datum_clicks = {k: v for k, v in datum_clicks.items() if k != "frame"}
+    datum_clicks, moved = inputs.datum_clicks_at(datum_frame)
     paired = detect_paired_images(
         detections_by_cam,
         board_params,

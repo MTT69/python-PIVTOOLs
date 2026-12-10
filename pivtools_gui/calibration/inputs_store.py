@@ -83,7 +83,7 @@ from .record import (
 
 SCHEMA_VERSION = 5
 """The ``inputs.mat`` format this build reads and writes (5: a joint file holds the datum
-clicks, pairings and skips of the multi-camera walk, and no link-wizard coordinates; 4:
+clicks, pairings and skips of a multi-camera calibration, and no link-wizard coordinates; 4:
 each stored detection's labels carry the label of each clicked dot, ``click_labels``; 3:
 they name what labelled its dots, ``anchored_by``; 2: each click stored with the label of
 the dot it snapped to). A file of another version is refused on read."""

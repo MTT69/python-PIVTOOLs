@@ -192,7 +192,7 @@ INPUT_KEYS = ("datum_clicks", "origin_mm", "pairings", "skipped")
 
 
 # ---------------------------------------------------------------------------
-# The whole walk, end to end
+# The whole labelling, end to end
 # ---------------------------------------------------------------------------
 
 
@@ -200,7 +200,7 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     # Zero clicks: every image the fiducials label is placed; the one that needs clicks waits for its pairing.
     body = _detect(client)
     assert sorted(body) == sorted(
-        ["success", "images", "walk", "errors", "clicks_ignored", "persist_skipped"]
+        ["success", "images", "errors", "clicks_ignored", "persist_skipped"]
     )
     assert body["errors"] == [] and body["clicks_ignored"] is None
     images = _by_image(body)
@@ -218,17 +218,21 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
                 "points",
                 "global_index",
                 "reason",
+                "needs_tie",
+                "candidates",
             ]
         )
         if key != (2, 2):
             assert row["labelled_by"] == GG.LABELLED_BY_FIDUCIALS
             assert len(row["global_index"]) == len(row["points"]) == row["n"]
+            assert (row["needs_tie"], row["candidates"]) == (False, [])
     assert images[(2, 2)]["labelled_by"] == GG.LABELLED_BY_NONE
     assert images[(2, 2)]["global_index"] is None
-    steps = {tuple(s["image"]): s for s in body["walk"]}
-    assert steps[(1, DATUM_FRAME)]["kind"] == GG.WALK_DATUM
-    assert steps[(2, 2)]["kind"] == GG.WALK_SAME_POSITION
-    assert steps[(2, 2)]["partner"] == [1, 2]
+    # It may be tied to any labelled image, any camera, any position.
+    assert images[(2, 2)]["needs_tie"] is True
+    assert images[(2, 2)]["candidates"] == sorted(
+        [list(k) for k in images if k != (2, 2)]
+    )
 
     # The datum's clicks are read on camera 1's image at the Datum view and stored with that frame.
     status, saved = _post(
@@ -248,6 +252,7 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     )
     assert (status, saved) == (200, {"success": True})
     tied = _by_image(_resolve(client))[(2, 2)]
+    assert (tied["needs_tie"], tied["candidates"]) == (False, [])
     assert (tied["labelled_by"], tied["partner"], tied["moved_board"]) == (
         GG.LABELLED_BY_PAIRING,
         [1, 2],
@@ -260,7 +265,9 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     # A skip leaves the image out.
     status, saved = _post(client, "skip", camera=2, frame=3, skipped=True)
     assert (status, saved) == (200, {"success": True})
-    assert _by_image(_resolve(client))[(2, 3)]["labelled_by"] == GG.LABELLED_BY_SKIPPED
+    skipped = _by_image(_resolve(client))
+    assert skipped[(2, 3)]["labelled_by"] == GG.LABELLED_BY_SKIPPED
+    assert (skipped[(2, 3)]["needs_tie"], skipped[(2, 3)]["candidates"]) == (False, [])
 
     # The solve reads everything from the settings and the saved inputs.
     status, started = _post(client, "generate")
@@ -405,20 +412,24 @@ def test_an_image_the_rig_does_not_have_is_refused(client):
     assert f"camera 2 image {N_FRAMES + 1}" in reply["error"]
 
 
-def test_skipping_a_board_positions_anchor_skips_the_position_and_back_puts_one_back(
-    client, rig
-):
-    """At position 3 no image is labelled by itself: its anchor is tied to the same camera at another position, so
-    skipping it leaves every camera's image there with nothing to tie to."""
+def test_a_skip_leaves_out_that_image_alone_and_back_puts_it_back(client, rig):
+    """At position 3 no image is labelled by itself. Skipping camera 1 there leaves camera 2 there to be tied, with
+    every labelled image but the skipped one as its candidates."""
     rig.detections[(1, 3)] = J.needs_clicks()
     rig.detections[(2, 3)] = J.needs_clicks()
     _detect(client)
 
     _post(client, "skip", camera=1, frame=3, skipped=True)
-    assert _model(client)["skipped"] == [[1, 3], [2, 3]]
-
-    _post(client, "skip", camera=2, frame=3, skipped=False)
     assert _model(client)["skipped"] == [[1, 3]]
+    images = _by_image(_resolve(client))
+    assert (images[(1, 3)]["needs_tie"], images[(1, 3)]["candidates"]) == (False, [])
+    assert images[(2, 3)]["needs_tie"] is True
+    labelled = [[c, f] for c in CAMERAS for f in (1, 4)] + [[1, 2]]
+    assert images[(2, 3)]["candidates"] == sorted(labelled)
+
+    _post(client, "skip", camera=1, frame=3, skipped=False)
+    assert _model(client)["skipped"] == []
+    assert _by_image(_resolve(client))[(1, 3)]["needs_tie"] is True
 
 
 # ---------------------------------------------------------------------------

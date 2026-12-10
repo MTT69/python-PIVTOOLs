@@ -428,7 +428,7 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
 
 
 def test_the_inputs_schema_is_version_5():
-    """5: a joint file holds the datum clicks, pairings and skips of the multi-camera walk."""
+    """5: a joint file holds the datum clicks, pairings and skips of the multi-camera calibration."""
     assert INP.SCHEMA_VERSION == 5
 
 

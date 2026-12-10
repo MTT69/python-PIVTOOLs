@@ -15,9 +15,11 @@ that image. This module ties them together:
     (``world_frame.frame_grid_index``).
   - **every other image** is tied to a labelled one by clicks on the same three dots in
     both (a pairing, ``click_records.tie_pair``) and relabelled onto its partner's
-    labels; once tied it counts as labelled and can tie the next.
+    labels; once tied it counts as labelled and can tie the next. The user picks the
+    order and the partner: any labelled image, any camera, any board position.
 
-:func:`joint_walk` orders the ties for the user, :func:`detect_paired_images` detects each
+:func:`tie_candidates` lists each image still needing a tie with the images it can be
+tied to now, :func:`detect_paired_images` detects each
 image that needs clicks from the clicks that label it, and :func:`resolve_joint_grid`
 applies the saved ties and places every labelled image.
 
@@ -63,38 +65,11 @@ from .world_frame import (
 ViewKey = Tuple[int, int]
 
 # ---------------------------------------------------------------------------
-# Fiducial placement and the same-three-dots walk
+# Fiducial placement and the same-three-dots ties
 # ---------------------------------------------------------------------------
 
 # An image of a multi-camera calibration: (camera, frame), the frame 1-based as shown.
 ImageKey = Tuple[int, int]
-
-# What a walk step does: set the world frame on camera 1's datum image, tie an image to
-# another camera's at the same board position, or tie it to the same camera's image at
-# another board position (the board moved between them).
-WALK_DATUM = "datum"
-WALK_SAME_POSITION = "same_position"
-WALK_MOVED_BOARD = "moved_board"
-
-
-@dataclass(frozen=True)
-class WalkStep:
-    """One step of :func:`joint_walk`.
-
-    ``image`` is the image the step ties, ``kind`` one of :data:`WALK_DATUM`,
-    :data:`WALK_SAME_POSITION` and :data:`WALK_MOVED_BOARD`. ``partner`` is the image it is
-    tied to: its saved pairing's partner when it has one that is labelled or tied by then,
-    else the walk's proposal; None when it needs none (a datum the board or its clicks
-    label) or none can be proposed. ``candidates`` is every eligible partner: labelled or
-    tied images at the same board position (any camera), then the same camera's labelled or
-    tied images at other positions, nearest frame first.
-    """
-
-    step: int
-    image: ImageKey
-    kind: str
-    partner: Optional[ImageKey]
-    candidates: List[ImageKey]
 
 
 def _image_detection(
@@ -138,177 +113,97 @@ def pairing_images(pairing: Mapping[str, Any]) -> Tuple[ImageKey, ImageKey]:
     )
 
 
-def joint_walk(
+def _rig_images(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+) -> List[ImageKey]:
+    """Every image of the rig, sorted by (camera, frame)."""
+    return [
+        (c, f)
+        for c in sorted(int(c) for c in detections_by_cam)
+        for f in range(1, len(detections_by_cam[c]) + 1)
+    ]
+
+
+def _labelled_by_board_images(
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    board_params: BoardParams,
+    skip: Collection[ImageKey],
+) -> set:
+    """The images left in the solve that the board labels by itself."""
+    return {
+        k
+        for k in _rig_images(detections_by_cam)
+        if k not in skip
+        and _labelled_by_board(_image_detection(detections_by_cam, k), board_params)
+    }
+
+
+def _tied_from(
+    roots: Collection[ImageKey],
+    keys: Sequence[Tuple[ImageKey, ImageKey]],
+    live: Collection[int],
+) -> set:
+    """``roots`` and every image the ``live`` pairings tie to them, in any order: a
+    pairing with one image labelled labels the other."""
+    labelled = set(roots)
+    grew = True
+    while grew:
+        grew = False
+        for i in live:
+            a, b = keys[i]
+            if (a in labelled) != (b in labelled):
+                labelled |= {a, b}
+                grew = True
+    return labelled
+
+
+def tie_candidates(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
     datum_frame: int,
+    datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
     skipped: Sequence[Sequence[int]],
-) -> List[WalkStep]:
-    """The order in which a multi-camera calibration's images are tied, with each step's
-    partner and its eligible partners.
+) -> Dict[ImageKey, List[ImageKey]]:
+    """Each image that still needs a tie, with every image it can be tied to now.
 
-    Every image the board labels (its fiducials, or a ChArUco board's corner ids) is
-    placed with no clicks. Every other image is tied by clicking the same three dots in it
-    and in a partner that is labelled or already tied:
+    An image is labelled now by the board (its fiducials, or a ChArUco board's corner
+    ids), by the datum's clicks (``datum_clicks``, where the global labels are the
+    datum's: a custom dot board, or a preset whose fiducials label no image), or by a
+    pairing with an image labelled now, in whatever order the pairings were saved. Every
+    detected image (ok or needing clicks) that is not labelled now and not skipped needs a
+    tie, except the datum where the labels are the datum's: its own clicks label it.
 
-    1. **The datum**: camera 1's (the rig's lowest camera's) image at ``datum_frame``
-       (1-based). The board or the datum's clicks label it; on a drawing with fiducials a
-       datum the fiducials miss is tied like any other image (to a labelled camera at its
-       position, else by a moved-board link from camera 1 at the nearest labelled position).
-    2. **The datum's board position**: each other camera there pairs with its anchor (the
-       datum, or the labelled camera the datum pairs with).
-    3. **Each remaining position**, nearest frame to the datum first (the lower frame
-       first at equal distance). Its anchor is the lowest camera the board labels there;
-       otherwise one moved-board link: a saved one, else the camera whose same-camera
-       labelled or tied image is nearest (then the lower camera, then the lower frame).
-       Every other camera there pairs with the anchor.
-
-    The walk assumes each earlier step done: a step's partner and candidates count every
-    image an earlier step ties. Skipped images (``[camera, frame]``) have no step, and a
-    skipped anchor skips the rest of its position. Images that were not detected (neither
-    ok nor needing clicks) have no step. A pure function of its arguments.
+    The key is an image needing a tie, ``(camera, frame)`` with the frame 1-based; its value
+    every image labelled now, any camera, any board position, sorted by (camera, frame).
+    The user picks the partner; the order is not a suggestion. A pairing with a skipped or
+    undetected image ties nothing. The clicks are not checked here: a pairing whose clicks
+    refuse counts as a tie, and ``resolve_joint_grid`` reports the refusal. A pure
+    function of its arguments.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     datum = (cams[0], int(datum_frame))
-    n_frames = max(len(v) for v in detections_by_cam.values())
-    frames = range(1, n_frames + 1)
     skip = {(int(c), int(f)) for c, f in skipped}
-    keys = [pairing_images(p) for p in pairings]
 
-    def eligible(k: ImageKey) -> bool:
+    def detected(k: ImageKey) -> bool:
         det = _image_detection(detections_by_cam, k)
         return det is not None and det.status in (OK, NEEDS_CLICKS)
 
-    placed = {
-        (c, f)
-        for c in cams
-        for f in frames
-        if (c, f) not in skip
-        and _labelled_by_board(
-            _image_detection(detections_by_cam, (c, f)), board_params
-        )
-    }
-    if _labels_are_the_datums(placed, board_params):
-        placed.add(datum)
-
-    def candidates(k: ImageKey) -> List[ImageKey]:
-        c, f = k
-        same_position = [(c2, f) for c2 in cams if c2 != c and (c2, f) in placed]
-        moved = [(c, g) for g in frames if g != f and (c, g) in placed]
-        return same_position + sorted(moved, key=lambda m: (abs(m[1] - f), m[1]))
-
-    def saved_partner(k: ImageKey) -> Optional[ImageKey]:
-        for a, b in keys:
-            if k == a and b in placed:
-                return b
-            if k == b and a in placed:
-                return a
-        return None
-
-    steps: List[WalkStep] = []
-
-    def add(k: ImageKey, role: str, proposal: Optional[ImageKey], datum_step=False):
-        settled = datum_step and k in placed  # a datum the board or its clicks label
-        partner = None if settled else (saved_partner(k) or proposal)
-        if datum_step:
-            kind = WALK_DATUM
-        elif partner is None:
-            kind = role
-        else:
-            kind = WALK_MOVED_BOARD if partner[1] != k[1] else WALK_SAME_POSITION
-        cands = [] if settled else candidates(k)
-        steps.append(WalkStep(len(steps) + 1, k, kind, partner, cands))
-        placed.add(k)
-
-    def nearest_same_camera(k: ImageKey) -> Optional[ImageKey]:
-        same = [(k[0], g) for g in frames if g != k[1] and (k[0], g) in placed]
-        return min(same, key=lambda m: (abs(m[1] - k[1]), m[1])) if same else None
-
-    def moved_board_anchor(
-        f: int, members: List[ImageKey]
-    ) -> Tuple[Optional[ImageKey], Optional[ImageKey]]:
-        for a, b in keys:
-            for x, y in ((a, b), (b, a)):
-                if x in members and y[0] == x[0] and y[1] != f and y in placed:
-                    return x, y
-        best = None
-        for m in members:
-            near = nearest_same_camera(m)
-            if near is not None:
-                score = (abs(near[1] - f), m[0], near[1])
-                if best is None or score < best[0]:
-                    best = (score, m, near)
-        if best is not None:
-            return best[1], best[2]
-        return (members[0], None) if members else (None, None)
-
-    def members(f: int) -> List[ImageKey]:
-        return [(c, f) for c in cams if eligible((c, f))]
-
-    def pair_with_anchor(f: int, anchor: ImageKey) -> None:
-        for m in members(f):
-            if m != anchor and m not in placed and m not in skip:
-                add(m, WALK_SAME_POSITION, anchor)
-
-    # 1-2. The datum, then the rest of its board position.
-    if datum in placed:
-        anchor = datum
-        add(datum, WALK_DATUM, None, datum_step=True)
-    else:
-        labelled_here = [m for m in members(datum[1]) if m in placed]
-        anchor = labelled_here[0] if labelled_here else datum
-        proposal = anchor if labelled_here else nearest_same_camera(datum)
-        add(datum, WALK_DATUM, proposal, datum_step=True)
-    pair_with_anchor(datum[1], anchor)
-
-    # 3. Every other board position, nearest the datum first.
-    for f in sorted(
-        (g for g in frames if g != datum[1]), key=lambda g: (abs(g - datum[1]), g)
-    ):
-        here = members(f)
-        labelled_here = [m for m in here if m in placed]
-        if labelled_here:
-            anchor = labelled_here[0]
-        else:
-            anchor, link = moved_board_anchor(f, here)
-            if anchor is None or anchor in skip:
-                continue
-            add(anchor, WALK_MOVED_BOARD, link)
-        pair_with_anchor(f, anchor)
-    return steps
-
-
-def images_a_skip_skips(
-    detections_by_cam: Dict[int, Sequence[DetectionResult]],
-    board_params: BoardParams,
-    datum_frame: int,
-    pairings: Sequence[Mapping[str, Any]],
-    skipped: Sequence[Sequence[int]],
-    image: ImageKey,
-) -> List[ImageKey]:
-    """The images a skip of ``image`` leaves out: its whole board position, every camera's
-    image there, when it is that position's anchor tied by a moved-board link (the first
-    :func:`joint_walk` step there, so no image there is labelled by itself and the others
-    pair with it); otherwise ``image`` alone."""
-    at_position = [
-        s
-        for s in joint_walk(
-            detections_by_cam, board_params, datum_frame, pairings, skipped
-        )
-        if s.image[1] == image[1]
+    eligible = [
+        k for k in _rig_images(detections_by_cam) if k not in skip and detected(k)
     ]
-    if (
-        at_position
-        and at_position[0].image == image
-        and at_position[0].kind == WALK_MOVED_BOARD
-    ):
-        return [
-            (c, image[1])
-            for c in sorted(int(c) for c in detections_by_cam)
-            if _image_detection(detections_by_cam, (c, image[1])) is not None
-        ]
-    return [image]
+    roots = _labelled_by_board_images(detections_by_cam, board_params, skip)
+    datums_labels = _labels_are_the_datums(roots, board_params)
+    if datums_labels and datum_clicks is not None and datum in eligible:
+        roots.add(datum)
+    keys = [pairing_images(p) for p in pairings]
+    live = [i for i, (a, b) in enumerate(keys) if a in eligible and b in eligible]
+    labelled = _tied_from(roots, keys, live)
+    needing = [
+        k for k in eligible if k not in labelled and not (datums_labels and k == datum)
+    ]
+    labelled_now = sorted(labelled)
+    return {k: [m for m in labelled_now if m != k] for k in needing}
 
 
 def pairings_tied_through(
@@ -330,33 +225,13 @@ def pairings_tied_through(
     datum = (cams[0], int(datum_frame))
     skip = {(int(c), int(f)) for c, f in skipped}
     keys = [pairing_images(p) for p in pairings]
-    by_board = {
-        (c, f)
-        for c in cams
-        for f in range(1, len(detections_by_cam[c]) + 1)
-        if (c, f) not in skip
-        and _labelled_by_board(
-            _image_detection(detections_by_cam, (c, f)), board_params
-        )
-    }
+    by_board = _labelled_by_board_images(detections_by_cam, board_params, skip)
     roots = by_board | (
         {datum} if _labels_are_the_datums(by_board, board_params) else set()
     )
     live = [i for i, (a, b) in enumerate(keys) if a not in skip and b not in skip]
-
-    def tied(without: Optional[int]) -> set:
-        labelled = set(roots)
-        grew = True
-        while grew:
-            grew = False
-            for i in live:
-                a, b = keys[i]
-                if i != without and (a in labelled) != (b in labelled):
-                    labelled |= {a, b}
-                    grew = True
-        return labelled
-
-    before, after = tied(None), tied(removed)
+    before = _tied_from(roots, keys, live)
+    after = _tied_from(roots, keys, [i for i in live if i != removed])
     return [
         i
         for i in live

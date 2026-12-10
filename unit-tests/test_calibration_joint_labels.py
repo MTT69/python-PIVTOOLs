@@ -179,7 +179,7 @@ def test_a_moved_board_pairing_places_the_clicked_image_on_the_truth():
 
 
 def test_a_chain_of_ties_from_one_labelled_image_places_every_image():
-    """Two cameras, three positions, only camera 1 at position 1 labelled; pairings saved in walk order, each tied
+    """Two cameras, three positions, only camera 1 at position 1 labelled; pairings saved in tie order, each tied
     image the labelled side of the next. Saved in reverse, they resolve all the same."""
     imgs = J.rig(3)
     dets = {c: [J.needs_clicks() for _ in range(3)] for c in (1, 2)}
