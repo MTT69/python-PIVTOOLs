@@ -32,6 +32,7 @@ from scipy.io import loadmat, savemat
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import (
     GRID_PERMUTATION_VARIABLE,
+    IDENTITY_PERMUTATION,
     GridPermutation,
     extract_coordinates,
     grid_permutation_record,
@@ -424,6 +425,40 @@ def load_coords_for_transform(coords_file: Path) -> dict:
         if key in coords_mat:
             coords_mat[key] = read_grid_permutation(coords_file, variable=key)
     return coords_mat
+
+
+def load_required_coords_for_transform(data_dir: Path) -> Tuple[Path, dict]:
+    """The run folder's coordinates.mat (:func:`load_coords_for_transform`), which a
+    transform must rewrite with the vectors.
+
+    Every run folder gets coordinates.mat before correlation, and the calibration
+    apply and the merger write theirs, so a folder without one is damaged or
+    incomplete; transforming its vectors alone would leave them out of step with
+    their coordinates.
+
+    Returns:
+        The file and its contents.
+
+    Raises:
+        FileNotFoundError: there is no coordinates.mat in ``data_dir``.
+        ValueError: the file holds no ``coordinates`` variable.
+        Both name the file.
+    """
+    coords_file = Path(data_dir) / COORDINATES_FILENAME
+    if not coords_file.is_file():
+        raise FileNotFoundError(
+            f"{coords_file} does not exist, so the run is damaged or incomplete and "
+            "its vectors cannot be transformed with their coordinates. Re-run the "
+            "step that made it."
+        )
+    coords_mat = load_coords_for_transform(coords_file)
+    if "coordinates" not in coords_mat:
+        raise ValueError(
+            f"{coords_file} holds no 'coordinates', so the run is damaged or "
+            "incomplete and its vectors cannot be transformed with their "
+            "coordinates. Re-run the step that made it."
+        )
+    return coords_file, coords_mat
 
 
 def coordinate_runs_with_data(coords: Any) -> List[int]:
@@ -915,19 +950,18 @@ def has_original_backup(mat: Dict) -> bool:
 def process_frame_worker(
     frame: int,
     mat_file: Path,
-    coords_file: Optional[Path],
     transformations: List[str],
 ) -> bool:
     """
     Worker function for processing a single frame in parallel.
 
     This function must be at module level for pickle serialization
-    when using ProcessPoolExecutor.
+    when using ProcessPoolExecutor. It rewrites the vectors only: the run's
+    coordinates.mat is shared by every frame, so the caller transforms it once.
 
     Args:
         frame: Frame number (for logging)
         mat_file: Path to the .mat file containing piv_result or ensemble_result
-        coords_file: Optional path to coordinates.mat
         transformations: List of transformations to apply in order
 
     Returns:
@@ -937,15 +971,6 @@ def process_frame_worker(
         mat = load_mat_for_transform(mat_file)
         result_key = _get_result_key(mat)
         piv_result = mat[result_key]
-
-        # Load coordinates if they exist
-        coords = None
-        coords_mat = None
-        if coords_file and coords_file.exists():
-            coords_mat = load_coords_for_transform(coords_file)
-            coords = coords_mat.get("coordinates")
-        # The runs whose coordinates were transformed, whose grid record follows.
-        coord_runs: List[int] = []
 
         # Apply transformations to all non-empty runs
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
@@ -959,12 +984,6 @@ def process_frame_worker(
                     ):
                         for trans in transformations:
                             apply_transformation_to_piv_result(pr, trans)
-                            if coords is not None:
-                                apply_transformation_to_coordinates(
-                                    coords, run_idx + 1, trans
-                                )
-                        if coords is not None:
-                            coord_runs.append(run_idx)
                 except Exception as e:
                     logger.warning(
                         f"Error checking run {run_idx + 1} in frame {frame}: {e}, skipping"
@@ -973,22 +992,9 @@ def process_frame_worker(
             # Single run
             for trans in transformations:
                 apply_transformation_to_piv_result(piv_result, trans)
-                if coords is not None:
-                    apply_transformation_to_coordinates(coords, 1, trans)
-            if coords is not None:
-                coord_runs.append(0)
 
         # Save back the mat file (convert structs to proper format)
         save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
-        # Save coordinates if they were loaded
-        if coords is not None:
-            compose_into_grid_record(
-                coords_mat, coords_file, coord_runs, transformations
-            )
-            save_mat_from_transform(
-                coords_file, transformed_coords_to_saveable(coords_mat)
-            )
 
         return True
 
@@ -1002,26 +1008,39 @@ def process_frame_worker(
 # =============================================================================
 
 
+# The clockwise quarter turns each rotation makes, and the rotation that makes a
+# given count. coordinates.mat follows the turns alone (a flip leaves it as it is,
+# apply_transformation_to_coordinates), so two chains that reorder the grid alike
+# but turn by different counts, such as rotate_90_ccw and
+# [flip_ud, rotate_90_cw, flip_ud], leave different coordinates.
+QUARTER_TURNS = {"rotate_90_cw": 1, "rotate_180": 2, "rotate_90_ccw": 3}
+QUARTER_TURN_ROTATION = {turns: name for name, turns in QUARTER_TURNS.items()}
+# The flips that can follow the rotation in a simplified list: none, either, or both.
+# Both are kept as two flips, not as rotate_180, which would turn the coordinates.
+FLIP_SEQUENCES = ((), ("flip_ud",), ("flip_lr",), ("flip_ud", "flip_lr"))
+
+
 @dataclass
 class TransformCanonicalState:
-    """Canonical state representation for transform simplification.
+    """What a chain of transformations does, independent of how it was clicked.
 
-    Transforms are represented in a canonical form that enables
-    simplification of non-adjacent operations. This uses algebraic
-    group properties:
-    - Rotations: cyclic group Z4 (mod 4 arithmetic)
-    - Flips: Z2 (even count = identity)
-    - Velocity ops: Z2 (even count = identity)
-    - Scaling: multiplicative accumulation
+    Flips and quarter turns do not commute, so the chain's reordering of the grid is
+    tracked as one composed reordering (``grid``, composed with
+    :meth:`GridPermutation.then` from :data:`GRID_TRANSFORMS`), beside the net
+    clockwise quarter turns the coordinates follow. Swapping the velocity components
+    and negating one of them do not commute either, so the velocity is tracked as
+    where each saved component comes from and its sign. These move no vector between
+    nodes, and the flips and rotations leave the components as they are, so the two
+    groups commute with each other and with the scales.
     """
 
-    rotation: int = 0  # 0=none, 1=90cw, 2=180, 3=90ccw
-    flip_ud: bool = False
-    flip_lr: bool = False
-    swap_ux_uy: bool = False
-    invert_ux_uy: bool = False
-    invert_ux: bool = False
-    invert_uy: bool = False
+    grid: GridPermutation = IDENTITY_PERMUTATION
+    quarter_turns: int = 0
+    # The saved ux holds the input uy (and the saved uy the input ux).
+    swapped: bool = False
+    # The saved ux, uy are negated (after any swap).
+    negate_ux: bool = False
+    negate_uy: bool = False
     velocity_scale: float = 1.0
     coord_scale: float = 1.0
 
@@ -1029,24 +1048,21 @@ class TransformCanonicalState:
         """Apply a transformation to update canonical state."""
         base_name, param = parse_parametric_transform(transformation)
 
-        if base_name == "rotate_90_cw":
-            self.rotation = (self.rotation + 1) % 4
-        elif base_name == "rotate_90_ccw":
-            self.rotation = (self.rotation + 3) % 4  # -1 mod 4 = 3
-        elif base_name == "rotate_180":
-            self.rotation = (self.rotation + 2) % 4
-        elif base_name == "flip_ud":
-            self.flip_ud = not self.flip_ud
-        elif base_name == "flip_lr":
-            self.flip_lr = not self.flip_lr
+        if base_name in GRID_TRANSFORMS:
+            self.grid = self.grid.then(GRID_TRANSFORMS[base_name])
+            self.quarter_turns = (
+                self.quarter_turns + QUARTER_TURNS.get(base_name, 0)
+            ) % 4
         elif base_name == "swap_ux_uy":
-            self.swap_ux_uy = not self.swap_ux_uy
+            self.swapped = not self.swapped
+            self.negate_ux, self.negate_uy = self.negate_uy, self.negate_ux
         elif base_name == "invert_ux_uy":
-            self.invert_ux_uy = not self.invert_ux_uy
+            self.negate_ux = not self.negate_ux
+            self.negate_uy = not self.negate_uy
         elif base_name == "invert_ux":
-            self.invert_ux = not self.invert_ux
+            self.negate_ux = not self.negate_ux
         elif base_name == "invert_uy":
-            self.invert_uy = not self.invert_uy
+            self.negate_uy = not self.negate_uy
         elif base_name == "scale_velocity" and param is not None:
             self.velocity_scale *= param
         elif base_name == "scale_coords" and param is not None:
@@ -1058,41 +1074,39 @@ class TransformCanonicalState:
                 f"{', '.join(PARAMETRIC_TRANSFORMS)} take ':factor')"
             )
 
+    def _geometric_operations(self) -> List[str]:
+        """The rotation making the net quarter turns, then the flips that complete
+        the grid's reordering."""
+        rotation = QUARTER_TURN_ROTATION.get(self.quarter_turns)
+        turned = GRID_TRANSFORMS[rotation] if rotation else IDENTITY_PERMUTATION
+        for flips in FLIP_SEQUENCES:
+            placed = turned
+            for flip in flips:
+                placed = placed.then(GRID_TRANSFORMS[flip])
+            if placed == self.grid:
+                return ([rotation] if rotation else []) + list(flips)
+        # Every rotation and flip transposes the grid exactly when it turns it an odd
+        # number of quarter turns, so a flip sequence always completes the rotation.
+        raise RuntimeError(
+            f"no rotation and flips reproduce the grid reordering {self.grid} with "
+            f"{self.quarter_turns} quarter turns"
+        )
+
     def to_minimal_operations(self) -> List[str]:
-        """Convert canonical state to minimal list of operations.
+        """The shortest list that does what the tracked chain does.
 
-        Returns the shortest sequence of operations that achieves
-        the same result as the original transformation sequence.
+        The flips and rotations come first, then the velocity operations, then the
+        scales; the groups commute, so this order changes nothing.
         """
-        result = []
+        result = self._geometric_operations()
 
-        # Emit rotation (prefer single operation over multiple)
-        if self.rotation == 1:
-            result.append("rotate_90_cw")
-        elif self.rotation == 2:
-            result.append("rotate_180")
-        elif self.rotation == 3:
-            result.append("rotate_90_ccw")
-        # rotation == 0 means no rotation needed
-
-        # Emit flips
-        if self.flip_ud:
-            result.append("flip_ud")
-        if self.flip_lr:
-            result.append("flip_lr")
-
-        # Emit velocity operations
-        if self.swap_ux_uy:
+        if self.swapped:
             result.append("swap_ux_uy")
-
-        # Resolve invert_ux, invert_uy, invert_ux_uy using XOR logic
-        ux_negated = self.invert_ux ^ self.invert_ux_uy
-        uy_negated = self.invert_uy ^ self.invert_ux_uy
-        if ux_negated and uy_negated:
+        if self.negate_ux and self.negate_uy:
             result.append("invert_ux_uy")
-        elif ux_negated:
+        elif self.negate_ux:
             result.append("invert_ux")
-        elif uy_negated:
+        elif self.negate_uy:
             result.append("invert_uy")
 
         # Emit scale operations (only if not identity)
@@ -1150,18 +1164,20 @@ def validate_transformations(
 
 def simplify_transformations(ops: List[str]) -> List[str]:
     """
-    Simplify a list of transformations using canonical state representation.
+    Simplify a list of transformations to the shortest list doing the same.
 
-    This function reduces any sequence of transformations to a minimal
-    equivalent sequence by tracking cumulative state rather than
-    looking at adjacent pairs. This enables cancellation of non-adjacent
-    operations.
+    The simplified list gives the same vector fields, grid reordering and
+    coordinates as applying ``ops`` in order (:class:`TransformCanonicalState`),
+    so non-adjacent operations cancel but order still counts: a flip then a quarter
+    turn is not the quarter turn then the flip.
 
     Examples:
         >>> simplify_transformations(["rotate_90_cw", "rotate_90_ccw"])
         []
         >>> simplify_transformations(["rotate_90_cw", "flip_ud", "rotate_90_ccw"])
-        ["flip_ud"]
+        ["flip_lr"]
+        >>> simplify_transformations(["flip_ud", "rotate_90_cw"])
+        ["rotate_90_cw", "flip_lr"]
         >>> simplify_transformations(["rotate_90_cw"] * 4)
         []
         >>> simplify_transformations(["flip_ud", "flip_ud"])

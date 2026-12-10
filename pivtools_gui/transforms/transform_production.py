@@ -29,7 +29,7 @@ from .transform_operations import (
     apply_transformation_to_piv_result,
     compose_into_grid_record,
     coordinate_runs_with_data,
-    load_coords_for_transform,
+    load_required_coords_for_transform,
     save_mat_from_transform,
     simplify_transformations,
     transformed_coords_to_saveable,
@@ -224,29 +224,22 @@ class TransformProcessor:
             total_files = len(vector_files)
             processed_files = 0
 
-            # Transform coordinates first (once)
-            coords_file = data_dir / "coordinates.mat"
-            if coords_file.exists():
-                logger.info("Transforming coordinates...")
-                coords_mat = load_coords_for_transform(coords_file)
-                coords = coords_mat.get("coordinates")
-                if coords is not None:
-                    coord_runs = coordinate_runs_with_data(coords)
-                    for trans in transforms:
-                        if isinstance(coords, np.ndarray) and coords.dtype == object:
-                            for run_idx in range(coords.size):
-                                apply_transformation_to_coordinates(
-                                    coords, run_idx + 1, trans
-                                )
-                        else:
-                            apply_transformation_to_coordinates(coords, 1, trans)
-                    compose_into_grid_record(
-                        coords_mat, coords_file, coord_runs, transforms
-                    )
-                    save_mat_from_transform(
-                        coords_file, transformed_coords_to_saveable(coords_mat)
-                    )
-                    logger.info("Coordinates transformed.")
+            # Transform coordinates first (once), before any vector file.
+            coords_file, coords_mat = load_required_coords_for_transform(data_dir)
+            logger.info("Transforming coordinates...")
+            coords = coords_mat["coordinates"]
+            coord_runs = coordinate_runs_with_data(coords)
+            for trans in transforms:
+                if isinstance(coords, np.ndarray) and coords.dtype == object:
+                    for run_idx in range(coords.size):
+                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
+                else:
+                    apply_transformation_to_coordinates(coords, 1, trans)
+            compose_into_grid_record(coords_mat, coords_file, coord_runs, transforms)
+            save_mat_from_transform(
+                coords_file, transformed_coords_to_saveable(coords_mat)
+            )
+            logger.info("Coordinates transformed.")
 
             # Transform vector files in parallel
             num_workers = get_max_workers(len(vector_files))
