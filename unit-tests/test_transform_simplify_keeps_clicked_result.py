@@ -8,9 +8,10 @@ transforms in the wrong order turns or mirrors every other frame against the one
 screen.
 
 Each check applies a chain with the production operations and then its simplified
-list, and compares every output separately: the grid fields (a field whose values
-encode the node's row and column), the velocity and stress fields, and the
-coordinates.mat x and y.
+list, and compares every output separately, one class of field at a time: the fields
+that only move with the grid (scalars and the camera-frame ensemble fields, whose
+values encode the node's row and column), the velocity and every stress-like tensor,
+the positions, the fields off the grid, and the coordinates.mat x and y.
 """
 
 from __future__ import annotations
@@ -26,10 +27,18 @@ import scipy.io
 from fixtures.configs import make_test_config
 
 from pivtools_core.config import Config
-from pivtools_gui.transforms import VectorTransformProcessor
+from pivtools_gui.transforms import VectorTransformProcessor, transform_operations
 from pivtools_gui.transforms.transform_operations import (
+    CAMERA_FRAME_FIELDS,
+    GRID_TRANSFORMS,
+    OFF_GRID_FIELDS,
+    SCALAR_FIELDS,
+    TENSOR_TRIPLES,
+    VELOCITY_MAPS,
+    TransformCanonicalState,
     apply_transformation_to_coordinates,
     apply_transformation_to_piv_result,
+    compose_maps,
     load_mat_for_transform,
     read_pending_transformations,
     simplify_transformations,
@@ -59,28 +68,46 @@ ROW_CODE = 10.0
 X0_MM, DX_MM = 5.0, 2.0
 Y0_MM, DY_MM = 7.0, -3.0
 
-GRID_FIELDS = ("b_mask", "x", "y")
-VELOCITY_FIELDS = ("ux", "uy", "uz", "UU_stress", "VV_stress", "UV_stress")
+TENSOR_FIELDS = tuple(f for triple in TENSOR_TRIPLES for f in triple)
+# The classes of field, each checked on its own.
+GRID_FIELDS = SCALAR_FIELDS + CAMERA_FRAME_FIELDS
+VELOCITY_FIELDS = ("ux", "uy", "uz") + TENSOR_FIELDS
+POSITION_FIELDS = ("x", "y")
+# Off-grid fields keep their own shapes: a window size and a padded predictor grid.
+OFF_GRID_SHAPES = {
+    "win_ctrs_x": (1, SHAPE[1]),
+    "win_ctrs_y": (1, SHAPE[0]),
+    "window_size": (1, 2),
+    "padded_pred_x": (SHAPE[0] + 2, SHAPE[1] + 2),
+    "padded_pred_y": (SHAPE[0] + 2, SHAPE[1] + 2),
+}
+# Each field's code offset, so no two fields can stand in for each other.
+FIELD_OFFSET = 1000.0
 
 
 def _field() -> Tuple[types.SimpleNamespace, types.SimpleNamespace]:
-    """A piv_result whose every field encodes the node, each with a different offset
-    and sign so no two fields can stand in for each other, and its coordinates."""
+    """A result holding every field a transform acts on, each encoding the node with
+    a different offset and sign so no two fields can stand in for each other, and its
+    coordinates."""
     r, c = np.indices(SHAPE).astype(np.float64)
     code = r * ROW_CODE + c
-    pr = types.SimpleNamespace(
-        ux=code + 1.0,
-        uy=-(code + 101.0),
-        uz=code + 201.0,
-        b_mask=code,
-        x=code + 301.0,
-        y=code + 401.0,
-        UU_stress=code + 1001.0,
-        VV_stress=code + 2001.0,
-        UV_stress=-(code + 3001.0),
-    )
+    on_grid = VELOCITY_FIELDS + GRID_FIELDS + POSITION_FIELDS
+    fields = {
+        name: (-1.0) ** k * (code + FIELD_OFFSET * (k + 1))
+        for k, name in enumerate(on_grid)
+    }
+    for k, (name, shape) in enumerate(OFF_GRID_SHAPES.items()):
+        fields[name] = np.arange(np.prod(shape), dtype=np.float64).reshape(shape) - k
+    pr = types.SimpleNamespace(**fields)
     coords = types.SimpleNamespace(x=X0_MM + DX_MM * c, y=Y0_MM + DY_MM * r)
     return pr, coords
+
+
+def test_the_checked_result_holds_every_field_a_transform_acts_on():
+    """The verifier: the synthetic result covers every field class."""
+    pr, _ = _field()
+    assert set(vars(pr)) == set(transform_operations.KNOWN_RESULT_FIELDS)
+    assert set(OFF_GRID_SHAPES) == set(OFF_GRID_FIELDS)
 
 
 def _apply(ops: Sequence[str]) -> Tuple[types.SimpleNamespace, types.SimpleNamespace]:
@@ -136,9 +163,62 @@ def test_the_velocity_and_stress_fields_match_the_clicked_chain(length):
 
 
 @pytest.mark.parametrize("length", [1, 2, 3])
+def test_the_positions_held_in_the_result_match_the_clicked_chain(length):
+    wrong = _wrong(length, POSITION_FIELDS, coordinates=False)
+    assert not wrong, f"{len(wrong)} chains change the positions: {wrong[:5]}"
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
+def test_the_fields_off_the_grid_match_the_clicked_chain(length):
+    wrong = _wrong(length, OFF_GRID_FIELDS, coordinates=False)
+    assert not wrong, f"{len(wrong)} chains change the off-grid fields: {wrong[:5]}"
+
+
+@pytest.mark.parametrize("length", [1, 2, 3])
 def test_the_coordinates_match_the_clicked_chain(length):
     wrong = _wrong(length, (), coordinates=True)
     assert not wrong, f"{len(wrong)} chains change the coordinates: {wrong[:5]}"
+
+
+def _velocity_left_alone_by_flips_and_rotations(self, transformation):
+    """A wrong state: the flips and rotations reorder the grid but leave the velocity
+    map alone, as the rules before the maps of the plane did."""
+    base_name, _ = transform_operations.parse_parametric_transform(transformation)
+    if base_name in GRID_TRANSFORMS:
+        self.grid = self.grid.then(GRID_TRANSFORMS[base_name])
+    elif base_name in VELOCITY_MAPS:
+        self.velocity = compose_maps(VELOCITY_MAPS[base_name], self.velocity)
+    else:
+        raise AssertionError(f"the wrong state takes no {transformation}")
+
+
+def test_the_checker_catches_a_simplifier_that_tracks_the_wrong_state(monkeypatch):
+    """The verifier: a simplifier whose flips and rotations leave the velocity map
+    alone (the rule before the maps of the plane) fails the velocity check."""
+    simplifiable = GEOMETRIC + tuple(VELOCITY_MAPS)
+    monkeypatch.setattr(
+        TransformCanonicalState,
+        "apply_transform",
+        _velocity_left_alone_by_flips_and_rotations,
+    )
+    transform_operations._shortest_lists.cache_clear()
+    try:
+        wrong = []
+        for chain in itertools.product(simplifiable, repeat=2):
+            simplified = simplify_transformations(list(chain))
+            clicked, _ = _apply(chain)
+            simple, _ = _apply(simplified)
+            if any(
+                _differs(getattr(clicked, f), getattr(simple, f))
+                for f in VELOCITY_FIELDS
+            ):
+                wrong.append(chain)
+    finally:
+        monkeypatch.undo()
+        transform_operations._shortest_lists.cache_clear()
+    # Every two-step chain mixing a quarter turn or a flip with a velocity operation
+    # that does not commute with it is simplified wrongly.
+    assert len(wrong) >= len(GEOMETRIC), f"only {len(wrong)} chains caught: {wrong}"
 
 
 @pytest.mark.parametrize("length", [1, 2, 3])
@@ -172,7 +252,8 @@ def test_simplifying_a_simplified_list_leaves_it_as_it_is(length):
         (["swap_ux_uy", "swap_ux_uy"], []),
         (["invert_ux", "invert_uy"], ["invert_ux_uy"]),
         (["scale_velocity:2", "scale_velocity:0.5"], []),
-        (["flip_ud", "flip_lr"], ["flip_ud", "flip_lr"]),
+        (["flip_ud", "flip_lr"], ["rotate_180"]),
+        (["swap_ux_uy", "rotate_90_cw"], ["swap_ux_uy", "rotate_90_cw"]),
     ],
 )
 def test_chains_that_cancel_still_cancel(chain, expected):

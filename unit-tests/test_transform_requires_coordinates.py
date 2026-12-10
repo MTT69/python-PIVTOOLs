@@ -12,12 +12,17 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Dict
 
+import numpy as np
 import pytest
 import scipy.io
 from fixtures.configs import make_test_config
 from fixtures.vector_sets import write_vector_set
 
 from pivtools_gui.transforms import VectorTransformProcessor
+from pivtools_gui.transforms.transform_operations import (
+    load_mat_for_transform,
+    save_mat_from_transform,
+)
 from pivtools_gui.transforms.transform_production import TransformProcessor
 
 N_FRAMES = 3
@@ -52,7 +57,25 @@ def tree(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     for cam in CAMERAS:
         write_vector_set(_cam_dir(tmp_path, cam), N_FRAMES, PASSES, with_ensemble=False)
+        _keep_calibrated_fields(_cam_dir(tmp_path, cam))
     return tmp_path
+
+
+# The fields the calibration apply writes into a calibrated instantaneous frame.
+CALIBRATED_FIELDS = ("ux", "uy", "b_mask")
+
+
+def _keep_calibrated_fields(data_dir: Path) -> None:
+    """Cut each frame of the uncalibrated-layout set down to the fields a calibrated
+    frame holds, the only frames a transform acts on."""
+    for k in range(1, N_FRAMES + 1):
+        frame = data_dir / (VECTOR_FORMAT % k)
+        result = load_mat_for_transform(frame)["piv_result"]
+        kept = np.empty(result.shape, dtype=[(f, object) for f in CALIBRATED_FIELDS])
+        for i, run in enumerate(result.flat):
+            for f in CALIBRATED_FIELDS:
+                kept.flat[i][f] = getattr(run, f)
+        save_mat_from_transform(frame, {"piv_result": kept})
 
 
 def _remove_coordinates(base: Path, cam: int) -> Path:

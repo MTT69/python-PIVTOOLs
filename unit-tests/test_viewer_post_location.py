@@ -46,6 +46,7 @@ from pivtools_gui.transforms.transform_operations import (
     load_mat_for_transform,
     mat_dict_to_saveable,
     save_mat_from_transform,
+    stamp_transform_rules,
 )
 
 NUM_FRAME_PAIRS = 3
@@ -344,6 +345,7 @@ def test_the_transform_route_answers_a_refused_list_with_the_config_refusal(run)
     frame = cam1 / (VECTOR_FORMAT % 1)
     mat = load_mat_for_transform(frame)
     mat["pending_transformations"] = [REFUSED_OPERATION]
+    stamp_transform_rules(mat)
     save_mat_from_transform(frame, mat_dict_to_saveable(mat))
     before = _bytes_of(cam1, base)
     app = Flask(__name__)
@@ -380,7 +382,10 @@ def test_a_cleared_transform_clears_the_config(run):
 # The pending list keeps every name exactly, and an unreadable one is refused
 # --------------------------------------------------------------------------
 
-THREE_OPERATIONS = ("flip_ud", "rotate_180", "flip_lr")
+# Three names of different lengths that stay three steps once simplified: any
+# flips and rotations together are one of the eight turns and mirrors of the
+# plane, at most two steps, so the third is a velocity operation.
+THREE_OPERATIONS = ("rotate_90_cw", "flip_lr", "invert_uy")
 
 
 def _uy_of(data_dir: Path, frame: int) -> np.ndarray:
@@ -388,9 +393,11 @@ def _uy_of(data_dir: Path, frame: int) -> np.ndarray:
 
 
 def _write_pending(data_dir: Path, value) -> None:
-    """Store ``value`` as frame 1's pending list with plain savemat, as it lands."""
+    """Store ``value`` as frame 1's pending list with plain savemat, as it lands,
+    on a frame stamped with the current transform rules."""
     frame = data_dir / (VECTOR_FORMAT % 1)
     mat = load_mat_for_transform(frame)
+    stamp_transform_rules(mat)
     saveable = mat_dict_to_saveable(
         {k: v for k, v in mat.items() if k != "pending_transformations"}
     )

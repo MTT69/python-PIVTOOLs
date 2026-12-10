@@ -29,9 +29,13 @@ from .transform_operations import (
     apply_transformation_to_piv_result,
     compose_into_grid_record,
     coordinate_runs_with_data,
+    load_mat_for_transform,
     load_required_coords_for_transform,
+    mat_dict_to_saveable,
+    require_current_transform_rules,
     save_mat_from_transform,
     simplify_transformations,
+    stamp_transform_rules,
     transformed_coords_to_saveable,
 )
 
@@ -226,6 +230,7 @@ class TransformProcessor:
 
             # Transform coordinates first (once), before any vector file.
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
+            require_current_transform_rules(coords_mat, coords_file)
             logger.info("Transforming coordinates...")
             coords = coords_mat["coordinates"]
             coord_runs = coordinate_runs_with_data(coords)
@@ -241,7 +246,9 @@ class TransformProcessor:
             )
             logger.info("Coordinates transformed.")
 
-            # Transform vector files in parallel
+            # Transform vector files in parallel. Files a worker reports as not
+            # written, with why; the camera fails naming them.
+            not_written: List[str] = []
             num_workers = get_max_workers(len(vector_files))
 
             with ProcessPoolExecutor(
@@ -257,27 +264,33 @@ class TransformProcessor:
                     futures[future] = mat_file
 
                 for future in as_completed(futures):
-                    try:
-                        success = future.result()
-                        if success:
-                            processed_files += 1
-                        if progress_callback:
-                            progress = (
-                                int(processed_files / total_files * 100)
-                                if total_files > 0
-                                else 100
-                            )
-                            progress_callback(
-                                {
-                                    "progress": progress,
-                                    "processed_files": processed_files,
-                                    "total_files": total_files,
-                                }
-                            )
-                    except Exception as e:
-                        logger.error(f"Error transforming {futures[future]}: {e}")
+                    reason = future.result()
+                    if reason is None:
+                        processed_files += 1
+                    else:
+                        not_written.append(f"{futures[future]} ({reason})")
+                    if progress_callback:
+                        progress = (
+                            int(processed_files / total_files * 100)
+                            if total_files > 0
+                            else 100
+                        )
+                        progress_callback(
+                            {
+                                "progress": progress,
+                                "processed_files": processed_files,
+                                "total_files": total_files,
+                            }
+                        )
 
             elapsed_time = time.time() - start_time
+            if not_written:
+                return {
+                    "success": False,
+                    "error": f"{len(not_written)} of {total_files} files were not "
+                    f"transformed: {', '.join(sorted(not_written))}",
+                    "elapsed_time": elapsed_time,
+                }
 
             return {
                 "success": True,
@@ -326,60 +339,54 @@ class TransformProcessor:
         }
 
 
-def _transform_vector_file_worker(mat_file_path: str, transforms: List[str]) -> bool:
-    """Worker function for parallel vector file transformation."""
-    import warnings
+def _transform_vector_file_worker(
+    mat_file_path: str, transforms: List[str]
+) -> Optional[str]:
+    """Transform one vector file in place, in a worker process.
 
-    from scipy.io import loadmat, savemat
+    Every run with vectors gets ``transforms``; any transform the viewer left pending
+    on the file, and its backup, is dropped, since the file now holds the configured
+    list applied whole.
 
+    Returns:
+        None once the file is written; otherwise why it was not, as
+        "ExceptionType: message" (refused by ``require_current_transform_rules`` or
+        for a field no rule covers, or not readable or writable). A refused file is
+        left as it was.
+    """
     # Import inside worker for multiprocessing compatibility
     from pivtools_core.vector_loading import is_run_valid
 
+    mat_file = Path(mat_file_path)
     try:
-        mat = loadmat(mat_file_path, struct_as_record=False, squeeze_me=True)
+        mat = load_mat_for_transform(mat_file)
+        require_current_transform_rules(mat, mat_file)
+        result_key = next(
+            (k for k in ("ensemble_result", "piv_result") if k in mat), None
+        )
+        if result_key is None:
+            raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
 
-        if "piv_result" not in mat:
-            return False
+        piv_result = mat[result_key]
+        runs = (
+            piv_result
+            if isinstance(piv_result, np.ndarray) and piv_result.dtype == object
+            else [piv_result]
+        )
+        for pr in runs:
+            if is_run_valid(pr, fields=("ux",), require_2d=False, reject_all_nan=True):
+                for trans in transforms:
+                    apply_transformation_to_piv_result(pr, trans)
 
-        piv_result = mat["piv_result"]
+        for key in ("pending_transformations", f"{result_key}_original"):
+            mat.pop(key, None)
+        stamp_transform_rules(mat)
+        save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
+        return None
 
-        # Ensure array
-        if not isinstance(piv_result, np.ndarray):
-            piv_result = np.array([piv_result])
-        elif piv_result.ndim == 0:
-            piv_result = np.array([piv_result.item()])
-
-        # Apply transforms to each VALID run (use centralized validation)
-        for run_idx in range(piv_result.size):
-            pr = piv_result[run_idx]
-            try:
-                if is_run_valid(
-                    pr, fields=("ux",), require_2d=False, reject_all_nan=True
-                ):
-                    for trans in transforms:
-                        apply_transformation_to_piv_result(pr, trans)
-            except Exception as e:
-                logger.warning(
-                    f"Error validating run {run_idx + 1} in {mat_file_path}: {e}"
-                )
-                continue
-
-        # Remove any legacy pending_transformations field
-        if "pending_transformations" in mat:
-            del mat["pending_transformations"]
-        if "piv_result_original" in mat:
-            del mat["piv_result_original"]
-
-        # Save back
-        with warnings.catch_warnings():
-            warnings.simplefilter("ignore", UserWarning)
-            savemat(mat_file_path, mat, do_compression=True)
-
-        return True
-
-    except Exception as e:
+    except Exception as e:  # a worker process: the reason goes back to the caller
         logger.error(f"Error transforming {mat_file_path}: {e}")
-        return False
+        return f"{type(e).__name__}: {e}"
 
 
 # ===================== CLI ENTRY POINT =====================
