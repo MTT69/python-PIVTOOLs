@@ -424,7 +424,6 @@ def _n_fit_views(
             int(c),
             entry["detections"][c],
             clicks.get(c, {}),
-            entry["params"].board,
         )
         for c in entry["cameras"]
     }
@@ -435,20 +434,18 @@ def _n_fit_labelled(
     camera: int,
     detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> int:
     """How many of ``detections`` (one camera's poses, in ``seq``'s frame order) a
     generate fits, given the camera's saved click ``records``: the poses
     :func:`_fit_selection` selects, read from the sidecar alone (no image)."""
     frames = [int(f) for f in seq["frame_indices"]]
-    return sum(_fit_selection(detections, frames, records, board))
+    return sum(_fit_selection(detections, frames, records))
 
 
 def _fit_selection(
     detections: Sequence[DetectionResult],
     frames: Sequence[int],
     records: Mapping[int, dict],
-    board: Mapping[str, Any],
 ) -> List[bool]:
     """Per pose (``detections[n]`` is frame ``frames[n]``), whether a generate fits it,
     from its stored detection and saved click record alone (no image).
@@ -466,7 +463,7 @@ def _fit_selection(
         if det.status == NEEDS_CLICKS:
             out.append(record is not None)
         elif det.status == OK and record is not None:
-            out.append(CR.check_labelled_record(det, record, board).status == OK)
+            out.append(CR.check_labelled_record(det, record).status == OK)
         else:
             out.append(det.status == OK)
     return out
@@ -1243,7 +1240,6 @@ def stepped_inputs_save():
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
         params = board_params(_settings(data), "stepped")
-        board = params.board
         detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
@@ -1291,7 +1287,7 @@ def stepped_inputs_save():
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
             frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
             try:
-                det, record = CR.view_record(stored, _image, board, req, frame_view)
+                det, record = CR.view_record(stored, _image, params, req, frame_view)
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
@@ -1308,7 +1304,7 @@ def stepped_inputs_save():
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
         count_fit=lambda camera, dets, records: _n_fit_labelled(
-            seq, camera, dets, records, board
+            seq, camera, dets, records
         ),
     )
     written = outcome.written
@@ -1643,7 +1639,7 @@ def _labelled_poses(
         except (OSError, ValueError) as exc:
             raise CR.ClicksRefused(f"the image could not be read: {exc}") from exc
 
-    selected = _fit_selection(detections, frames, records, board)
+    selected = _fit_selection(detections, frames, records)
     labelled = CR.apply_clicks(detections, frames, records, _image, board)
     for frame, chosen, det in zip(frames, selected, labelled, strict=True):
         if chosen and det.status != OK:
