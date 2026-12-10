@@ -1080,10 +1080,10 @@ def mono_layouts(
 ) -> Dict[int, GridPermutation]:
     """The reordering of each pass of a mono run into the saved layout.
 
-    ``cal_coords[i]`` is pass ``i``'s calibrated world (x, y) grid in camera 1's pixel
-    order. One decision holds for the whole run, read from its last pass
+    ``cal_coords[i]`` is pass ``i``'s calibrated world (x, y) grid in the run's camera's
+    pixel order. One decision holds for the whole run, read from its last pass
     (``coordinate_utils.grid_layout``): the pixel order as it is, or, when the world
-    frame is turned past 45 degrees in camera 1's image, transposed and flipped so x
+    frame is turned past 45 degrees in that camera's image, transposed and flipped so x
     ascends along the columns and row 0 holds the largest y. An empty run has no passes
     to lay out.
     """

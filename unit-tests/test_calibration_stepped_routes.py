@@ -696,6 +696,7 @@ def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
     refused = _inputs_save(client, stamp, {1: {1: mirrored}}).get_json()
     view = refused["views"]["1"]["1"]
     assert view["status"] == REFUSED and "mirrored" in view["reason"], refused
+    assert "+Y runs clockwise from +X" in view["reason"], refused
 
     clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=-1), up=-1)
     saved = _inputs_save(client, stamp, {1: {1: clicks}}).get_json()
