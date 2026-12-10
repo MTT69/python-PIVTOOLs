@@ -96,14 +96,17 @@ class JointInputs:
 
     ``datum_clicks`` is camera 1's click record on the datum image with the 1-based
     ``frame`` it was clicked on (None when not clicked), ``origin_mm`` the typed world X, Y
-    of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]`` and
-    ``skipped`` ``[[camera, frame]]``, frames 1-based.
+    of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]``, ``skipped``
+    ``[[camera, frame]]`` and ``placements`` ``[{camera, frame, clicks, index}]`` (an image
+    placed by its clicked origin dot's column and row from the world origin dot), frames
+    1-based.
     """
 
     datum_clicks: Optional[Dict[str, Any]] = None
     origin_mm: Optional[List[float]] = None
     pairings: List[Dict[str, Any]] = field(default_factory=list)
     skipped: List[List[int]] = field(default_factory=list)
+    placements: List[Dict[str, Any]] = field(default_factory=list)
 
     @classmethod
     def of(cls, side: Optional[InputsRecord]) -> "JointInputs":
@@ -111,7 +114,11 @@ class JointInputs:
         if side is None:
             return cls()
         return cls(
-            side.datum_clicks, side.origin_mm, list(side.pairings), list(side.skipped)
+            side.datum_clicks,
+            side.origin_mm,
+            list(side.pairings),
+            list(side.skipped),
+            list(side.placements),
         )
 
     def datum_clicks_at(
@@ -167,6 +174,7 @@ def label_joint_images(
         datum_clicks,
         inputs.pairings,
         inputs.skipped,
+        placements=inputs.placements,
     )
     grid = resolve_joint_grid(
         paired,
@@ -176,6 +184,7 @@ def label_joint_images(
         inputs.origin_mm,
         inputs.pairings,
         inputs.skipped,
+        placements=inputs.placements,
     )
     if moved is not None:
         grid.errors.insert(0, moved)
