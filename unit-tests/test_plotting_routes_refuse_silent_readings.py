@@ -368,3 +368,86 @@ def test_a_variable_that_is_not_numbers_names_the_file(rig, n_passes):
     error = res.get_json()["error"]
     assert str(path) in error
     assert "not numeric" in error
+
+
+# --- What data the viewer offers (check_available_data) ------------------------------
+
+
+def _half_written(path: Path) -> Path:
+    """A result file a run is still writing, or one damaged: there, not a MATLAB file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"MATLAB 5.0 MAT-file, half written")
+    return path
+
+
+def _without_struct(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scipy.io.savemat(str(path), {"something_else": np.zeros((2, 2))})
+    return path
+
+
+def _struct_not_a_struct(path: Path) -> Path:
+    struct_name = (
+        "ensemble_result" if path.name == "ensemble_result.mat" else "piv_result"
+    )
+    path.parent.mkdir(parents=True, exist_ok=True)
+    scipy.io.savemat(str(path), {struct_name: np.zeros((2, 2))})
+    return path
+
+
+# Each file check_available_data reads variables from, under the base path
+AVAILABILITY_FILES = {
+    "instantaneous frame": lambda b: _data_dir(b, True) / (VECTOR_FORMAT % 1),
+    "ensemble result": lambda b: _data_dir(b, True, "ensemble") / "ensemble_result.mat",
+    "mean statistics": lambda b: _mean_stats_folder(b) / "mean_stats.mat",
+}
+
+AVAILABILITY_FAULTS = {
+    "half written": (_half_written, "cannot be read"),
+    "no struct": (_without_struct, "struct"),
+    "not a struct": (_struct_not_a_struct, "not a struct"),
+}
+
+
+@pytest.mark.parametrize("fault", sorted(AVAILABILITY_FAULTS))
+@pytest.mark.parametrize("which", sorted(AVAILABILITY_FILES))
+def test_a_result_the_offer_cannot_read_is_an_error_naming_it(rig, which, fault):
+    """Not a source offered with no variables, the fault only in a debug log."""
+    client, base = rig
+    make, words = AVAILABILITY_FAULTS[fault]
+    path = make(AVAILABILITY_FILES[which](base))
+
+    res = client.get(
+        "/check_available_data", query_string={"base_path": str(base), "camera": "1"}
+    )
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    error = res.get_json()["error"]
+    assert str(path) in error
+    assert words in error
+
+
+def test_the_offer_lists_each_readable_source_variables(rig):
+    client, base = rig
+    _write_result(_data_dir(base, True))
+    _write_result(
+        _data_dir(base, True, "ensemble"),
+        struct_name="ensemble_result",
+        file_name="ensemble_result.mat",
+    )
+    _write_result(_mean_stats_folder(base), file_name="mean_stats.mat")
+
+    res = client.get(
+        "/check_available_data", query_string={"base_path": str(base), "camera": "1"}
+    )
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    available = res.get_json()["available"]
+    for source in ("uncalibrated_instantaneous", "uncalibrated_ensemble", "statistics"):
+        assert available[source]["exists"] is True
+        assert available[source]["variables"] == ["b_mask", "ux", "uy"]
+    assert available["calibrated_instantaneous"] == {
+        "exists": False,
+        "frame_count": 0,
+        "variables": [],
+    }

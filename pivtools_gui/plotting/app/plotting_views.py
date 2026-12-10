@@ -20,7 +20,6 @@ from typing import Any, List, Optional, Tuple
 import numpy as np
 from flask import Blueprint, jsonify, request
 from loguru import logger
-from scipy.io import loadmat
 
 from pivtools_core.config import get_config
 from pivtools_core.config_schema import ConfigRefused
@@ -831,6 +830,29 @@ def check_runs():
         return jsonify({"success": False, "error": str(e)}), 404
 
 
+def _first_pass_fields(mat_path: Path, struct_name: str) -> List[str]:
+    """The field names of the first pass of ``struct_name`` in ``mat_path``, in
+    alphabetical order: the variables a data source offers.
+
+    Raises:
+        ResultFileError: naming the file, when it cannot be read, holds no
+            ``struct_name``, or holds it as something other than a struct.
+    """
+    result = load_result_mat(mat_path, struct_name)
+    first = (
+        result.flat[0]
+        if isinstance(result, np.ndarray) and result.dtype == object and result.size
+        else result
+    )
+    if not hasattr(first, "_fieldnames"):
+        raise ResultFileError(f"{mat_path}: '{struct_name}' is not a struct")
+    return [
+        n
+        for n in dir(first)
+        if not n.startswith("_") and not callable(getattr(first, n, None))
+    ]
+
+
 @vector_plot_bp.route("/check_available_data", methods=["GET"])
 def check_available_data():
     """
@@ -919,56 +941,18 @@ def check_available_data():
                 if ensemble_file.exists():
                     result["exists"] = True
                     result["frame_count"] = 1
-                    try:
-                        mat = loadmat(
-                            str(ensemble_file), struct_as_record=False, squeeze_me=True
-                        )
-                        if "ensemble_result" in mat:
-                            er = mat["ensemble_result"]
-                            if (
-                                isinstance(er, np.ndarray)
-                                and er.dtype == object
-                                and er.size > 0
-                            ):
-                                pr = er.flat[0]
-                            else:
-                                pr = er
-                            attrs = [
-                                n
-                                for n in dir(pr)
-                                if not n.startswith("_")
-                                and not callable(getattr(pr, n, None))
-                            ]
-                            result["variables"] = attrs
-                    except Exception as e:
-                        logger.debug(f"Error reading ensemble vars: {e}")
+                    result["variables"] = _first_pass_fields(
+                        ensemble_file, "ensemble_result"
+                    )
             else:
                 frame_files = list_vector_files(data_dir, vector_fmt, num_frame_pairs)
 
                 if frame_files:
                     result["exists"] = True
                     result["frame_count"] = len(frame_files)
-                    try:
-                        mat = loadmat(
-                            str(frame_files[0]), struct_as_record=False, squeeze_me=True
-                        )
-                        if "piv_result" in mat:
-                            pr = mat["piv_result"]
-                            if (
-                                isinstance(pr, np.ndarray)
-                                and pr.dtype == object
-                                and pr.size > 0
-                            ):
-                                pr = pr.flat[0]
-                            attrs = [
-                                n
-                                for n in dir(pr)
-                                if not n.startswith("_")
-                                and not callable(getattr(pr, n, None))
-                            ]
-                            result["variables"] = attrs
-                    except Exception as e:
-                        logger.debug(f"Error reading instantaneous vars: {e}")
+                    result["variables"] = _first_pass_fields(
+                        frame_files[0], "piv_result"
+                    )
 
             return result
 
@@ -978,27 +962,7 @@ def check_available_data():
 
             if mean_stats_file.exists():
                 result["exists"] = True
-                try:
-                    mat = loadmat(
-                        str(mean_stats_file), struct_as_record=False, squeeze_me=True
-                    )
-                    if "piv_result" in mat:
-                        pr = mat["piv_result"]
-                        if (
-                            isinstance(pr, np.ndarray)
-                            and pr.dtype == object
-                            and pr.size > 0
-                        ):
-                            pr = pr.flat[0]
-                        attrs = [
-                            n
-                            for n in dir(pr)
-                            if not n.startswith("_")
-                            and not callable(getattr(pr, n, None))
-                        ]
-                        result["variables"] = attrs
-                except Exception as e:
-                    logger.debug(f"Error reading statistics vars: {e}")
+                result["variables"] = _first_pass_fields(mean_stats_file, "piv_result")
 
             return result
 
