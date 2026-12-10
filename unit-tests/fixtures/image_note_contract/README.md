@@ -1,6 +1,6 @@
 # Image-note contract fixtures
 
-Written by the acquisition app's own writer (`pivtools_acq.common.image_note.write_note`) at `pivtools-acquisition` commit `0081187`, the A3 merge that introduced the note (`docs/CONTRACTS.md` §3.2). `MANIFEST.json` holds that writer's constants: `NOTE_KEYS`, `NOTE_FORMAT_VERSION`, `PIXEL_RULES` and the view rotations of `pixels.VIEW_ROTATION_K`.
+Written by the acquisition app's own writer (`pivtools_acq.common.image_note.write_note`) at `pivtools-acquisition` commit `0081187`, the merge that introduced the note (`docs/CONTRACTS.md` §3.2). `MANIFEST.json` holds that writer's constants: `NOTE_KEYS`, `NOTE_FORMAT_VERSION`, `PIXEL_RULES` and the view rotations of `pixels.VIEW_ROTATION_K`.
 
 - `calibration_cx25.tif.json`: a calibration image's note (`<n>.tif.json`), CX-25, rotated `cw90`, dark subtracted.
 - `export_jai.image_note.json`: an exported camera folder's note (`image_note.json`), JAI, no rotation, no dark.

@@ -915,7 +915,7 @@ def test_the_warning_reaches_the_gui_apply_response(tmp_path, monkeypatch):
 # A .pivraw run the reader refuses: 400 (GUI) or exit 1 (CLI), never a job
 # ---------------------------------------------------------------------------
 
-# Camera 2 missed its first trigger: the alignment refuses the run (P2).
+# Camera 2 missed its first trigger: the alignment refuses the run.
 REFUSED_RUN = "df_2cam_missed_trigger_cam2"
 
 

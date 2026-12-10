@@ -1,12 +1,12 @@
 """Regenerate ``lvpyio_oracle.npz``: LaVision's answer for every stream transformer.
 
-Workstation only: needs lvpyio (1.3.1 was used; V0 found 1.5.0 identical on these
+Workstation only: needs lvpyio (1.3.1 was used; 1.5.0 was found identical on these
 cases) and the two research writers this oracle was proven with,
 
-- ``rotation-shape/scripts/synth_set.py`` (``write_recording``), from the
-  rotation-shape follow-up, for one transformer per stream;
-- ``transformer-order/transformer_order.py`` (``build``), from the
-  transformer-order follow-up, for several transformers on one stream.
+- ``rotation-shape/scripts/synth_set.py`` (``write_recording``), for one
+  transformer per stream;
+- ``transformer-order/transformer_order.py`` (``build``), for several
+  transformers on one stream.
 
 Each case is written as a small DaVis recording, read with lvpyio, and stored
 twice in the archive: the exact bytes lvpyio read (every file of the recording)
@@ -23,8 +23,8 @@ Archive keys:``{case}__file__{relative path}`` (uint8 bytes, ``/`` written as
 Usage (``--research-dir`` is the folder holding ``rotation-shape/`` and
 ``transformer-order/``)::
 
-    python make_oracle.py --research-dir <followup folder>
-    python make_oracle.py --research-dir <followup folder> --out <npz>
+    python make_oracle.py --research-dir <research folder>
+    python make_oracle.py --research-dir <research folder> --out <npz>
 """
 
 from __future__ import annotations
@@ -62,7 +62,7 @@ FILE_BACKED = (
 
 
 def order_cases() -> list[tuple[str, list[str], str]]:
-    """(name, ids in manifest order, prefix scheme): transformer-order REPORT §6 (c) 1."""
+    """(name, ids in manifest order, prefix scheme) of each multi-transformer case."""
     cases = []
     for geo, short in (("rotate-cw-90", "cw90"), ("rotate-ccw-90", "ccw90")):
         for first in ("dark", "geo"):

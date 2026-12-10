@@ -1,4 +1,4 @@
-"""The GUI's mask routes refuse a mask that does not fit its camera (R2c).
+"""The GUI's mask routes refuse a mask that does not fit its camera.
 
 Same decision as ``test_mask_refusals.py``: a wrong-size mask is refused by
 name, never stretched, and with masking on a missing mask is refused. Here the

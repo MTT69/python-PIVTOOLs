@@ -1,4 +1,4 @@
-"""Hermetic tests for the stepped-board 3D polynomial model (calibration, S7).
+"""Hermetic tests for the stepped-board 3D polynomial model.
 
 Covers the new ``Polynomial3DModel`` (world->image cubic, degree-3 in X,Y x degree-1
 in Z): fit recovery, the analytic Jacobian, the Newton back-projection (flat + tilted

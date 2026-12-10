@@ -10,21 +10,21 @@ which the real recorder wrote.
 Locks in:
   * The reader's format constants equal the writer's MANIFEST, and the fixture
     copy is byte-exact.
-  * T1: every fixture frame reads bit-identical to the acquisition package's
+  * Every fixture frame reads bit-identical to the acquisition package's
     own decode; Mono12p also equals an independent byte-plane decode past the
     zero padding, BayerRG8 the 2x2 superpixel sum R+G+G+B.
   * The ``.idx`` is read as version 2 (host_ns, frame_id, camera_ns).
-  * T3: every strictness refusal raises PivrawError naming the field (missing
+  * Every strictness refusal raises PivrawError naming the field (missing
     or unknown field, field type, format_version other than the integer 2,
     slot against the file name, a foreign ``.idx``, blanked missing_indices).
   * Pairs honour ``frame_b_idx`` and ``out=``; a double-frame run refuses any
     pair but its recorded ``(2k-1, 2k)``.
   * read_pair / _read_batch through a Config, count validation and source
     diagnosis know the type. Calibration refuses it
-    (``test_calibration_frame_match.py``, T9).
+    (``test_calibration_frame_match.py``).
 
 The cases with drops, offsets or a lost first frame are read frame by frame
-only here: pairing them by trigger is ticket P2.
+only here: pairing them by trigger is ``test_pivraw_alignment.py``.
 
 Usage:
     pytest unit-tests/test_pivraw_reader.py -v
@@ -102,7 +102,7 @@ def _clean_header_cache():
 
 
 # ---------------------------------------------------------------------------
-# T1: the contract fixtures read bit-identical
+# The contract fixtures read bit-identical
 # ---------------------------------------------------------------------------
 
 
@@ -145,7 +145,8 @@ def test_every_contract_frame_reads_bit_identical(case, camera):
     """Every frame of a run without a dark equals the acquisition package's own
     decode (``expected_arrays.npz``).
 
-    Includes the cases whose pairing P2 decides (drops, offsets, a lost first
+    Includes the cases whose pairing the trigger alignment decides (drops,
+    offsets, a lost first
     frame): here they are read frame by frame only.
     """
     path = CONTRACT_DIR / case / f"Camera{camera}.pivraw"
@@ -211,7 +212,7 @@ def test_index_is_read_as_version_2(case, camera):
 
 
 # ---------------------------------------------------------------------------
-# T3: strict sidecar and index, each refusal named
+# Strict sidecar and index, each refusal named
 # ---------------------------------------------------------------------------
 
 
@@ -334,7 +335,7 @@ def test_strict_refusal_names_the_field(tmp_path, what):
 def test_empty_camera_is_a_valid_file(tmp_path):
     """A finalised camera that received nothing: n_frames 0, first_frame_id null.
 
-    The file is as the writer defines it; refusing the run is P2's alignment
+    The file is as the writer defines it; refusing the run is the trigger alignment's job
     ("camera holds no frames"), not the per-file reader's.
     """
     path = CONTRACT_DIR / "df_2cam_cam2_empty" / "Camera2.pivraw"

@@ -1,10 +1,10 @@
-"""Trigger alignment of ``.pivraw`` runs (ticket P2, decision 02-1).
+"""Trigger alignment of ``.pivraw`` runs.
 
 Ground truth is the recorder's own record of each contract fixture
 (``pivraw_contract/expected.json``): the pairs and the 1-based file frames per
 camera, or the reason the run must be refused. A run with any drop is refused
 (``dropped``). The same
-outcomes pin the acquisition app's ``export.align_run`` (A1), so the two
+outcomes pin the acquisition app's ``export.align_run``, so the two
 aligners agree case by case. Edited copies of the fixtures cover the cases the
 recorder cannot be made to write (a software tick, a flipped camera clock).
 """
@@ -71,7 +71,7 @@ def test_alignment_matches_the_decided_outcome(case):
 
 
 # ---------------------------------------------------------------------------
-# Refusals name the camera, the trigger and the reason (PC section 7, T7)
+# Refusals name the camera, the trigger and the reason
 # ---------------------------------------------------------------------------
 
 

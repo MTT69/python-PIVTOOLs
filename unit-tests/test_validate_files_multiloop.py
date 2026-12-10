@@ -1,6 +1,6 @@
 """``POST /validate_files`` checks every loop of a looped recording through its own source.
 
-14 Nov review, fault 2. With ``images.num_loops: 2`` and 3 pairs per loop the
+With ``images.num_loops: 2`` and 3 pairs per loop the
 pipeline reads 6 pairs, 3 from each loop's source. The validator read the
 global last pair (6) from loop 0's source, so a correct recording failed
 ("Last pair (6) could not be read" for TIFFs, "Entry 5 out of range" for a
