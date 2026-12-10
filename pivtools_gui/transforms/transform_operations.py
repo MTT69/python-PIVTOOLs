@@ -11,6 +11,10 @@ Reynolds-stress tensors ``T' = M T M^T``, scalars carried to their new node. The
 is re-laid out (``GRID_TRANSFORMS``) so the saved layout stays the calibrated one, x
 along the columns and the largest y in row 0. A rotation keeps the vorticity; a flip
 reverses its sign. ``rotate_180`` is exactly ``flip_ud`` then ``flip_lr``.
+The ensemble fields kept in the camera's pixel axes (the fitted peak widths
+``sig_A_*`` and ``sig_AB_*``, the predictor ``pred_x``/``pred_y``, y down the image)
+are re-laid out with the grid and keep their values: after any transform they are
+still in the camera's pixel axes, not the transformed frame.
 
 - flip_ud: mirror up-down, (x, y) -> (x, -y), (ux, uy) -> (ux, -uy), UV -> -UV
 - flip_lr: mirror left-right, (x, y) -> (-x, y), (ux, uy) -> (-ux, uy), UV -> -UV
@@ -715,7 +719,8 @@ SCALAR_FIELDS = ("b_mask", "nan_reason", "peakheight", "c_A", "c_B", "c_AB")
 # peak widths in px^2, the predictor in px per frame with y down the image). They sit
 # on the grid, which the calibration and a transform lay out alike, but their
 # components refer to the camera's pixel axes, which a transform of the calibrated
-# frame does not move: laid out again, values unchanged.
+# frame does not move: laid out again, values unchanged, so after any transform they
+# are still in the camera's pixel axes (pred_y down the image).
 CAMERA_FRAME_FIELDS = (
     "sig_AB_x",
     "sig_AB_y",
@@ -850,7 +855,9 @@ def apply_transformation_to_piv_result(pr: Any, transformation: str) -> None:
     A flip or rotation (:data:`GEOMETRIC_MAPS`) lays every grid field out again
     (:data:`GRID_TRANSFORMS`) and maps the directional fields by the same M: the
     velocity pair and any position pair as vectors, every stress-like triple as
-    M T M^T; scalars and the camera-frame ensemble fields keep their values. A velocity
+    M T M^T; scalars keep their values, and so do the camera-pixel ensemble fields
+    (:data:`CAMERA_FRAME_FIELDS`), which stay in the camera's pixel axes (``pred_y``
+    down the image) after any transform. A velocity
     operation (:data:`VELOCITY_MAPS`) maps the velocity pair and every stress-like
     triple alike and moves nothing else. ``scale_velocity:k`` multiplies the velocities
     by k and the stress-like triples by k squared; ``scale_coords:k`` multiplies any
