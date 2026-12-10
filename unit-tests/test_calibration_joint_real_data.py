@@ -31,6 +31,7 @@ import pytest
 from davis_compare import (
     MARK_TABLE,
     compare_with_davis,
+    davis_fitted_board,
     davis_marks,
     davis_pinhole_poses,
     davis_world,
@@ -72,9 +73,20 @@ CAMERA_POSITION_TOL_MM = 0.1
 # A DaVis bundled rig's camera-to-camera pose read from its views agrees to float rounding
 # (measured on Bailey: under 1e-9 mm).
 RIG_READ_TOL_MM = 1e-6
-# Our world X, Y of a dot and DaVis's WorldPos of the same mark differ by one in-plane
-# rigid motion; what is left is DaVis's float rounding of its mm (measured: under 1e-9 mm).
-FRAME_MAP_TOL_MM = 1e-6
+# For 2D Gaussian residuals the median distance is sqrt(ln 2) of the RMS distance, and unlike
+# the RMS it ignores the few marks DaVis's bundle rejected (it does not say which).
+RAYLEIGH_MEDIAN_OVER_RMS = float(np.sqrt(np.log(2.0)))
+# DaVis's marks' median residual through its fitted board against the median its FitError
+# predicts (measured on Bailey: within 10 % on both cameras).
+FIT_ERROR_MEDIAN_REL_TOL = 0.2
+# Through the drawing's WorldPos instead of the fitted board, DaVis's marks reproject at a
+# multiple of FitError (measured on Bailey: 16 and 28 times); a reader for which the drawing
+# were DaVis's board would sit near 1.
+DRAWING_OFF_FIT_ERROR_FACTOR = 4.0
+# Our released board and DaVis's fitted board, the same marks by label, after one rigid
+# motion: what is left is the two bundles' board shapes (measured on Bailey: 0.17 mm RMS). A
+# wrong label relation would misplace dots by a pitch (21.2 mm on QR7).
+BOARD_MAP_TOL_MM = 1.0
 
 
 @dataclass(frozen=True)
@@ -297,41 +309,71 @@ def test_g_davis_poses_read_as_one_rigid_rig_in_every_view(real_calibration_data
         np.testing.assert_allclose(R, stereo[0][0], atol=1e-12)
 
 
+def test_g_davis_marks_reproject_through_its_fitted_board_at_its_fit_error(
+    real_calibration_data,
+):
+    """The verifier's reading of DaVis's model and board: DaVis's own marks, projected from
+    its bundle-refined board (FittedWorldPos) through each view's pose, intrinsics and
+    distortion, land on its RawPos with the median residual its FitError predicts; from the
+    drawing (WorldPos) they land many times FitError off, so the poses are on the fitted board."""
+    run_dir = real_calibration_data / BAILEY_RUN
+    poses = davis_pinhole_poses(run_dir / "Calibration.xml")
+    table = run_dir / "camera1" / MARK_TABLE
+    board = davis_fitted_board(table)
+    for camera in (1, 2):
+        fitted, drawn = [], []
+        for view, by_camera in poses.items():
+            pose = by_camera[camera]
+            marks = davis_marks(table, camera, view)
+            on_board = np.array(
+                [board[tuple(int(v) for v in ix)] for ix in marks.index]
+            )
+            fitted.append(pose.project(on_board) - marks.px)
+            drawn.append(
+                pose.project(davis_world(table, camera, view)[:, 2:5]) - marks.px
+            )
+        median = float(np.median(np.linalg.norm(np.vstack(fitted), axis=1)))
+        expected = RAYLEIGH_MEDIAN_OVER_RMS * pose.fit_error_px
+        rms_drawn = float(np.sqrt((np.vstack(drawn) ** 2).sum(1).mean()))
+        print(
+            f"\ncamera {camera}: median {median:.3f} px from the fitted board, "
+            f"{expected:.3f} px expected from FitError {pose.fit_error_px:.3f}; "
+            f"rms {rms_drawn:.3f} px from the drawing"
+        )
+        assert abs(median / expected - 1.0) < FIT_ERROR_MEDIAN_REL_TOL
+        assert rms_drawn > DRAWING_OFF_FIT_ERROR_FACTOR * pose.fit_error_px
+
+
 def _stereo(R1, T1, R2, T2):
     """Camera 2's pose in camera 1's frame: ``R = R2 R1^T``, ``T = T2 - R T1``."""
     R = R2 @ R1.T
     return R, np.asarray(T2).ravel() - R @ np.asarray(T1).ravel()
 
 
-def _datum_to_davis(run: RealRun, grid, relation) -> Tuple[np.ndarray, np.ndarray]:
-    """``(R, t)`` taking our world (mm) to DaVis's view-1 world, fitted on the datum image:
-    our world X, Y of each dot against DaVis's WorldPos of the same mark (by label). Both
-    worlds are the board at position 1 with z toward the cameras, so the map is an in-plane
-    rotation and shift; z is kept."""
+def _board_to_davis(
+    run: RealRun, board: Dict[Tuple[int, int], np.ndarray], relation
+) -> Tuple[np.ndarray, np.ndarray]:
+    """``(R, t)`` taking our world (mm) to DaVis's view-1 world: the rigid motion that best
+    lays our released board on DaVis's fitted board (:func:`davis_fitted_board`), dot by
+    dot through the label relation. DaVis's poses are on its fitted board, so a camera
+    centre compares in that frame, not the drawing's. Bailey's board has one level, z 0."""
     M, shift = np.array(relation[0]), np.array(relation[1])
-    pitch = float(run.board["pitch_mm"])
-    labels = grid.index[(1, 0)]
-    ours = labels * pitch
-    marks = davis_marks(run.table, 1, 1)
-    world = davis_world(run.table, 1, 1)
-    row = {tuple(ix[:2]): n for n, ix in enumerate(marks.index.tolist())}
+    davis = davis_fitted_board(run.table)
     pairs = [
-        (o, world[row[k], 2:4])
-        for o, ij in zip(ours, labels, strict=True)
-        if (k := tuple(int(v) for v in M @ ij + shift)) in row
+        (xyz, davis[key])
+        for label, xyz in board.items()
+        if (key := (*(int(v) for v in M @ np.array(label) + shift), 0)) in davis
     ]
     A = np.array([p[0] for p in pairs], float)
     B = np.array([p[1] for p in pairs], float)
-    H = (A - A.mean(0)).T @ (B - B.mean(0))
-    U, _, Vt = np.linalg.svd(H)
-    R2 = Vt.T @ U.T
-    assert np.linalg.det(R2) > 0, "our world and DaVis's have opposite handedness"
-    t2 = B.mean(0) - R2 @ A.mean(0)
-    resid = np.abs(A @ R2.T + t2 - B).max()
-    assert resid < FRAME_MAP_TOL_MM, resid
-    R = np.eye(3)
-    R[:2, :2] = R2
-    return R, np.array([t2[0], t2[1], 0.0])
+    U, _, Vt = np.linalg.svd((A - A.mean(0)).T @ (B - B.mean(0)))
+    R = Vt.T @ U.T
+    assert np.linalg.det(R) > 0, "our world and DaVis's have opposite handedness"
+    t = B.mean(0) - R @ A.mean(0)
+    resid = float(np.sqrt(((A @ R.T + t - B) ** 2).sum(1).mean()))
+    print(f"\nboard map: {len(pairs)} dots, rms {resid:.3f} mm after one rigid motion")
+    assert resid < BOARD_MAP_TOL_MM, resid
+    return R, t
 
 
 @pytest.mark.xfail(
@@ -384,7 +426,7 @@ def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
     m1, m2 = result.models[1], result.models[2]
     _, T_ours = _stereo(m1.R, m1.t, m2.R, m2.t)
     _, T_davis = _stereo(davis[1].R, davis[1].T, davis[2].R, davis[2].T)
-    R_map, t_map = _datum_to_davis(run, grid, relation)
+    R_map, t_map = _board_to_davis(run, result.board, relation)
     centres = {
         c: R_map @ (-m.R.T @ m.t).ravel() + t_map for c, m in result.models.items()
     }
