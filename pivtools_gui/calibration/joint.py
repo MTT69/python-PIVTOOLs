@@ -70,6 +70,11 @@ from .camera_model import (
     require_physical_intrinsics,
 )
 from .detection.base import DetectionResult
+from .stepped_calibrate import (
+    MULTI_VIEW_MIN_VIEWS,
+    fit_pinhole,
+    fit_pinhole_single_view,
+)
 
 log = logging.getLogger(__name__)
 
@@ -88,6 +93,19 @@ _MAX_ALT_ITERS = 25
 # reprojection RMS, so the unit is px, not mm).
 _CONV_TOL_RMS_PX = 1e-4
 _CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 300, 1e-11)
+# A dot's key: a flat board's (X, Y) world-grid index, a stepped board's drawing label
+# (index i, j, level, lattice number; ``world_frame.stepped_board_keys``).
+FLAT_KEY_WIDTH = 2
+STEPPED_KEY_WIDTH = 4
+# Two images' drawing positions of one dot are the same label through the same frame, so
+# they agree to float rounding; this fraction of the pitch is far above rounding and far
+# below any real disagreement (the nearest other dot is half a pitch away or more).
+_DRAWING_AGREE_TOL_PITCH = 1e-9
+STEPPED_Z_ONLY_REFUSED = (
+    "board_release z_only measures each dot's height from one plane fitted through the "
+    "whole board and puts a dot seen only once at height 0, which moves a stepped board's "
+    "levels off the drawing's heights; use full3d or none on a stepped board"
+)
 
 
 @dataclass
@@ -748,6 +766,90 @@ def _bootstrap_camera(
     return K, dist, f"{lab}; {dropped_text}" if dropped else lab
 
 
+def _drawing_board(
+    n_dots: int,
+    row_of: Dict[Tuple[int, ...], int],
+    global_of: Dict[ViewKey, np.ndarray],
+    board_points: Dict[ViewKey, np.ndarray],
+    spacing_mm: float,
+) -> np.ndarray:
+    """The shared board of a stepped board, (n_dots, 3) world mm: each dot's drawing position
+    from the images that place it (``board_points``, row-aligned with ``global_of``).
+
+    Raises ``ValueError`` when an image has keys but no positions (or another count of them),
+    or when two images place one dot at two positions.
+    """
+    if set(board_points) != set(global_of):
+        raise ValueError(
+            "joint: the stepped board's drawing positions cover images "
+            f"{sorted(board_points)} but its labels cover {sorted(global_of)}"
+        )
+    nominal = np.full((n_dots, 3), np.nan)
+    tol = _DRAWING_AGREE_TOL_PITCH * float(spacing_mm)
+    for k, gi in global_of.items():
+        pts = np.asarray(board_points[k], dtype=np.float64).reshape(-1, 3)
+        if len(pts) != len(gi):
+            raise ValueError(
+                f"joint: ({k}) has {len(gi)} dot labels but {len(pts)} drawing positions"
+            )
+        rows = np.array([row_of[tuple(int(c) for c in g)] for g in gi], dtype=np.int64)
+        known = ~np.isnan(nominal[rows, 0])
+        off = np.abs(nominal[rows[known]] - pts[known]).max(axis=1)
+        if np.any(off > tol):
+            worst = int(np.argmax(off))
+            raise ValueError(
+                f"joint: dot {tuple(int(c) for c in gi[known][worst])} is placed "
+                f"{float(off[worst]):.3g} mm apart by two images; the images' labels "
+                "disagree"
+            )
+        nominal[rows] = pts
+    return nominal
+
+
+def _bootstrap_camera_stepped(
+    cam: int,
+    views: Sequence[int],
+    det_of: Dict[ViewKey, DetectionResult],
+    global_of: Dict[ViewKey, np.ndarray],
+    row_of: Dict[Tuple[int, ...], int],
+    nominal: np.ndarray,
+    image_size: Tuple[int, int],
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    """A camera's first lens estimate on a stepped board, as the stepped single-camera and
+    stereo fits make it, on the shared board's drawing positions.
+
+    OpenCV's own start needs a flat board, so with 3 or more views a flat start on one level
+    of every view is refined on both levels (``stepped_calibrate.fit_pinhole``); with fewer,
+    one view's two levels pin the lens from a start at the image's size
+    (``stepped_calibrate.fit_pinhole_single_view``). Views with fewer than
+    ``_MIN_VIEW_DOTS`` dots are left out. Returns ``(K, dist, how)``.
+
+    Raises:
+        ValueError: The camera has no view to fit, or OpenCV refused the fit.
+        ImpossibleIntrinsicsError: The fit returned impossible intrinsics.
+    """
+    objs, imgs = [], []
+    for v in views:
+        rows = [row_of[tuple(int(c) for c in g)] for g in global_of[(cam, v)]]
+        if len(rows) < _MIN_VIEW_DOTS:
+            continue
+        objs.append(nominal[rows].astype(np.float64))
+        imgs.append(np.asarray(det_of[(cam, v)].image_points, dtype=np.float64))
+    if not objs:
+        raise ValueError(f"joint: camera {cam} has no usable view to seed intrinsics")
+    if len(objs) >= MULTI_VIEW_MIN_VIEWS:
+        fit, how = fit_pinhole, "stepped two-stage fit"
+    else:
+        fit, how = fit_pinhole_single_view, "stepped single-view 3D fit"
+    _, K, dist, _, _ = fit(objs, imgs, image_size, camera=cam)
+    # OpenCV returns the distortion as a (1, 5) row; the solve reads it as a vector.
+    return (
+        K,
+        np.asarray(dist, dtype=np.float64).reshape(-1),
+        f"{how} ({len(objs)} views)",
+    )
+
+
 def _log_dropped_seed(cam: int, label: str, why: ValueError) -> None:
     """Log a dropped seed candidate with its traceback: the user's sentence carries
     OpenCV's description only, the log keeps its chained exception (file and line)."""
@@ -1197,6 +1299,7 @@ def run_joint(
     fix_k3: bool = True,
     max_iters: int = _MAX_ALT_ITERS,
     run_bundle: bool = True,
+    board_points: Optional[Dict[ViewKey, np.ndarray]] = None,
 ) -> JointResult:
     """Solve the joint multi-camera shared-board calibration. See module docstring.
 
@@ -1207,11 +1310,25 @@ def run_joint(
     deselects one, or no observation for it resolved) rather than calibrating a quiet subset.
     Contract: for each (camera, view), ``global_index`` rows correspond one-for-one with that
     detection's ``image_points``.
+
+    The board. A flat board's dots sit at ``index * spacing_mm + origin_mm``, z = 0, its
+    ``global_index`` rows each dot's (X, Y) world-grid index. A stepped board's dots lie on
+    two lattices at two heights, so ``global_index`` rows are each dot's drawing label
+    (``world_frame.stepped_board_keys``) and ``board_points[(camera, view)]``, row-aligned
+    with them, its drawing position in the world frame (mm, ``origin_mm`` already in it): the
+    shared board is those 3D positions, and each camera's lens is first estimated as the
+    stepped single-camera fit estimates it (:func:`_bootstrap_camera_stepped`). Two images
+    that place one dot at two positions are refused. ``board_release`` ``z_only`` measures
+    each dot's height from one plane through the whole board, which moves a stepped board's
+    levels off the drawing's heights, so it is refused on one (:data:`STEPPED_Z_ONLY_REFUSED`).
     """
     if board_release not in ("full3d", "z_only", "none"):
         raise ValueError(
             f"board_release must be full3d|z_only|none, got {board_release!r}"
         )
+    stepped = board_points is not None
+    if stepped and board_release == "z_only":
+        raise ValueError(STEPPED_Z_ONLY_REFUSED)
     if (
         distortion_model != DistortionModel.STANDARD
         or not fix_aspect_ratio
@@ -1229,14 +1346,19 @@ def run_joint(
     )
     row_of = {g: i for i, g in enumerate(keys)}
     N = len(keys)
-    nominal = np.array(
-        [[g[0] * spacing_mm + ox, g[1] * spacing_mm + oy, 0.0] for g in keys]
-    )
 
     det_of = {k: detections_by_cam[k[0]][k[1]] for k in global_index}
+    key_width = STEPPED_KEY_WIDTH if stepped else FLAT_KEY_WIDTH
     global_of = {
-        k: np.asarray(v, dtype=np.int64).reshape(-1, 2) for k, v in global_index.items()
+        k: np.asarray(v, dtype=np.int64).reshape(-1, key_width)
+        for k, v in global_index.items()
     }
+    if stepped:
+        nominal = _drawing_board(N, row_of, global_of, board_points, spacing_mm)
+    else:
+        nominal = np.array(
+            [[g[0] * spacing_mm + ox, g[1] * spacing_mm + oy, 0.0] for g in keys]
+        )
 
     # Each observation is a tuple of camera, view, row, u and v.
     observations = []
@@ -1289,18 +1411,23 @@ def run_joint(
     K_by_cam, dist_by_cam, boot_info = {}, {}, {}
     for c in cams:
         views_c = sorted(v for (cc, v) in view_keys if cc == c)
-        K, dist, how = _bootstrap_camera(
-            c,
-            views_c,
-            det_of,
-            global_of,
-            row_of,
-            nominal,
-            image_size_by_cam[c],
-            distortion_model,
-            fix_aspect_ratio,
-            fix_k3,
-        )
+        if stepped:
+            K, dist, how = _bootstrap_camera_stepped(
+                c, views_c, det_of, global_of, row_of, nominal, image_size_by_cam[c]
+            )
+        else:
+            K, dist, how = _bootstrap_camera(
+                c,
+                views_c,
+                det_of,
+                global_of,
+                row_of,
+                nominal,
+                image_size_by_cam[c],
+                distortion_model,
+                fix_aspect_ratio,
+                fix_k3,
+            )
         K_by_cam[c], dist_by_cam[c], boot_info[c] = K, dist, how
 
     # ---- seed board + poses ----

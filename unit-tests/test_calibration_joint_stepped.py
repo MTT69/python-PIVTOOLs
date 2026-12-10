@@ -12,7 +12,10 @@ front face, so a solve recovers the truth.
 
 from __future__ import annotations
 
+import dataclasses
+
 import numpy as np
+import pytest
 from fixtures import joint_flat_golden as FLAT
 from fixtures import joint_views as J
 from fixtures import joint_views_stepped as S
@@ -20,8 +23,22 @@ from fixtures import joint_views_stepped as S
 from pivtools_core.config_schema.board_preset import LATTICES
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration.global_grid import resolve_joint_grid
+from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, run_joint
 
 CAMERAS = (1, 2, 3)
+# The multi-camera tests' tolerances (the rendered-rig tests use the same): camera
+# positions within a tenth of a millimetre, focal length within 2 %.
+RIG_TOL_MM = 0.1
+FX_REL_TOL = 0.02
+# Exact projections reproject to well under this (px).
+EXACT_RMS_PX = 0.01
+# On exact projections the released board's step is the drawing's to well under this (mm).
+STEP_TOL_MM = 1e-3
+# Pixel noise of the noisy rig (px) and its seed, and the released step's standard
+# deviation over noise draws at that noise (mm, measured over ten draws).
+NOISE_PX = 0.1
+NOISE_SEED = 3
+NOISY_STEP_SD_MM = 0.0061
 # Machine precision for a solve compared with its golden, relative to each array's largest
 # entry: a few thousand float64 ulps, room for another machine's BLAS rounding and none for
 # a change of the maths.
@@ -87,3 +104,96 @@ def test_a_stepped_rig_its_fiducials_label_is_placed_on_its_drawing_labels_and_h
     level = imgs[(1, 1)].level
     assert set(np.unique(z[level == 0])) == {0.0}
     np.testing.assert_allclose(z[level == 1], -S.STEP_MM)
+
+
+def _solve(grid, board_release="full3d"):
+    return run_joint(
+        grid.detections_by_cam,
+        grid.index,
+        S.PITCH_MM,
+        datum_camera=1,
+        datum_view=0,
+        board_release=board_release,
+        image_size_by_cam={c: S.IMAGE_SIZE for c in CAMERAS},
+        board_points=grid.points,
+    )
+
+
+def refined_step_mm(board: dict) -> float:
+    """The released board's step: the mean height of the far level's dots above the plane
+    fitted through the top level's dots, sign turned so the drawing's step is positive.
+    ``board`` maps a stepped key (i, j, level, lattice) to its world mm."""
+    keys = list(board)
+    xyz = np.array([board[k] for k in keys])
+    level = np.array([k[2] for k in keys])
+    top = xyz[level == 0]
+    A = np.column_stack([top[:, 0], top[:, 1], np.ones(len(top))])
+    (a, b, c), *_ = np.linalg.lstsq(A, top[:, 2], rcond=None)
+    n = np.array([-a, -b, 1.0]) / np.linalg.norm([-a, -b, 1.0])
+    far = xyz[level == 1]
+    heights = (far - np.array([0.0, 0.0, c])) @ n
+    return float(-np.mean(heights))
+
+
+def test_a_three_camera_stepped_rig_is_solved_on_its_drawing_and_recovers_the_truth():
+    imgs, truth, dets = _labelled_rig(4)
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+
+    result = _solve(grid)
+
+    assert result.rms_px < EXACT_RMS_PX, result.rms_px
+    assert result.info["effective_board_release"] == "full3d"
+    for c in CAMERAS:
+        m = result.models[c]
+        centre = -m.R.T @ np.asarray(m.t).reshape(3)
+        np.testing.assert_allclose(centre, truth.centre(c), atol=RIG_TOL_MM)
+        assert abs(m.K[0, 0] / S.K[0, 0] - 1.0) < FX_REL_TOL
+    # The released board keeps the drawing's step.
+    assert abs(refined_step_mm(result.board) - S.STEP_MM) < STEP_TOL_MM
+    # Every dot is named by its drawing label, the same dot in every camera.
+    assert {len(k) for k in result.board} == {4}
+
+
+def test_the_released_stepped_board_keeps_the_drawings_step_within_the_noise():
+    """With 0.1 px of pixel noise the released board's step is 2.9974 +- 0.0061 mm over ten
+    noise draws (measured, four positions): unbiased, so one draw sits within three of its
+    standard deviations of the drawing's 3 mm."""
+    imgs, _, dets = _labelled_rig(4)
+    rng = np.random.default_rng(NOISE_SEED)
+    noisy = {
+        c: [
+            dataclasses.replace(
+                d,
+                image_points=d.image_points
+                + rng.normal(0.0, NOISE_PX, d.image_points.shape),
+            )
+            for d in views
+        ]
+        for c, views in dets.items()
+    }
+    grid = resolve_joint_grid(noisy, S.PARAMS, 1, None, None, [], [])
+
+    result = _solve(grid)
+
+    assert abs(refined_step_mm(result.board) - S.STEP_MM) < 3 * NOISY_STEP_SD_MM
+
+
+def test_z_only_release_is_refused_on_a_stepped_board():
+    _, _, dets = _labelled_rig(3)
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+
+    with pytest.raises(ValueError) as refusal:
+        _solve(grid, board_release="z_only")
+
+    assert str(refusal.value) == STEPPED_Z_ONLY_REFUSED
+
+
+def test_two_images_placing_one_dot_at_two_positions_are_refused():
+    _, _, dets = _labelled_rig(3)
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+    moved = dict(grid.points)
+    moved[(2, 1)] = moved[(2, 1)] + np.array([0.0, 0.0, 0.5])
+    grid = dataclasses.replace(grid, points=moved)
+
+    with pytest.raises(ValueError, match="placed 0.5 mm apart by two images"):
+        _solve(grid)

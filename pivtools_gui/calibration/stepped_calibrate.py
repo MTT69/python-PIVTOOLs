@@ -66,6 +66,10 @@ FAR_LEVEL = 1
 # ---------------------------------------------------------------------------
 
 
+# The views fit_pinhole needs: its flat start on one level solves the lens from one
+# homography per view, which takes three (fewer views use fit_pinhole_single_view).
+MULTI_VIEW_MIN_VIEWS = 3
+
 # Reprojection gate applied after the pinhole fit. A dot whose residual exceeds
 # max(_GATE_FLOOR_PX, _GATE_MEDIAN_FACTOR * median residual) is removed and the fit
 # repeated, at most _GATE_ROUNDS times. The floor keeps a tight sub-pixel fit from
@@ -500,7 +504,11 @@ def calibrate_stepped_mono(
     # recover K + distortion + pose (as DaVis' un-bundled PinholeOpenCV does from one
     # plate). Fewer views constrain distortion less well; >=3 is recommended (see the
     # manual) but a single dense two-level view is usable.
-    _fit = fit_pinhole if len(pose_obj_views) >= 3 else fit_pinhole_single_view
+    _fit = (
+        fit_pinhole
+        if len(pose_obj_views) >= MULTI_VIEW_MIN_VIEWS
+        else fit_pinhole_single_view
+    )
     fix_k2 = fix_k2_applies(few_view_fix_k2, len(pose_obj_views))
     if _fit is fit_pinhole_single_view:
         logger.warning(
