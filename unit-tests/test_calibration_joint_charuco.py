@@ -53,6 +53,7 @@ def charuco_grid(detections, params: CharucoParams = CHARUCO) -> dict:
         origin_mm=None,
         pairings=[],
         skipped=[],
+        placements=[],
     ).index
 
 
