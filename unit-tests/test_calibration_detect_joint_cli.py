@@ -268,6 +268,57 @@ def test_detect_joint_solves_with_the_saved_placements_and_keeps_their_images(
     assert handed["detect_clicked"](2, 3, {}) == (8, 8)
 
 
+def _detect_by_camera(monkeypatch, *outcomes):
+    """Every view of the n-th camera detected gets ``outcomes[n]``, in the rig's camera order."""
+    per_camera = iter(outcomes)
+
+    def _build_detector(board, params):
+        outcome = next(per_camera)
+        return SimpleNamespace(detect=lambda img: outcome)
+
+    monkeypatch.setattr(cli, "build_detector", _build_detector)
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        # A custom board has no fiducials, so every image of every camera is labelled by clicks.
+        (J.needs_clicks(), J.needs_clicks()),
+        # A camera whose board shows no fiducials is labelled through ties to another camera.
+        (J.labelled(J.rig(1, (1,))[(1, 1)]), J.needs_clicks()),
+    ],
+    ids=["custom_board", "camera_labelled_only_through_ties"],
+)
+def test_detect_joint_hands_a_camera_whose_images_need_clicks_to_the_solve(
+    tmp_path, monkeypatch, outcomes
+):
+    _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
+    _preset_settings(tmp_path)
+    _stop_at_the_solve(monkeypatch, "dotboard")
+    _detect_by_camera(monkeypatch, *outcomes)
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path))
+
+    assert solved.value.args[0]["cameras"] == [1, 2]
+
+
+def test_detect_joint_refuses_only_the_camera_that_detected_nothing(
+    tmp_path, monkeypatch
+):
+    _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
+    _preset_settings(tmp_path)
+    _stop_at_the_solve(monkeypatch, "dotboard")
+    _detect_by_camera(monkeypatch, J.needs_clicks(), J.refused())
+
+    with pytest.raises(SystemExit) as refused:
+        cli.detect_joint_command(_args(tmp_path))
+
+    msg = str(refused.value)
+    assert "no usable view of the calibration target — camera 2: view 1 refused" in msg
+    assert "camera 1" not in msg
+
+
 def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detecting(
     tmp_path, monkeypatch
 ):

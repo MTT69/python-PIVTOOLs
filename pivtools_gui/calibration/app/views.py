@@ -143,6 +143,7 @@ from pivtools_gui.calibration.joint import (
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
     clicked_detector,
+    detected_nothing,
     label_joint_images,
     run_joint_from_inputs,
     view_outcome_text,
@@ -4701,7 +4702,7 @@ def _joint_detect(
         )
         h, w = imgs[0].shape[:2]
         image_size_by_cam[cam] = (int(w), int(h))
-        if not any(d.success for d in detections[cam]):
+        if detected_nothing(detections[cam]):
             # One diagnosis per blank camera (its first view), not per view.
             _err, diag = _board_not_detected(
                 build_detector(board, params), imgs[0], detections[cam][0]
@@ -4709,10 +4710,10 @@ def _joint_detect(
             if "hint" in diag:
                 blank_hints.append(f"cam{cam} view 1: {diag['hint']}")
 
-    # A camera with NO successful view cannot be calibrated at all — that is the one fatal case
-    # (almost always a wrong path/format, not a single bad target). Individual failed views are
-    # fine: they are dropped downstream and reported per-view.
-    blank = [c for c in cameras if not any(d.success for d in detections[c])]
+    # A camera with no image the board labels or clicks can label cannot be calibrated at all —
+    # that is the one fatal case at detection (almost always a wrong path/format). Individual
+    # refused views are fine: they are dropped downstream and reported per-view.
+    blank = [c for c in cameras if detected_nothing(detections[c])]
     if blank:
         raise ValueError(
             "joint: no usable view of the calibration target — "

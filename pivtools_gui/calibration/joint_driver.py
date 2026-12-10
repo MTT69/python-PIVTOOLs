@@ -23,6 +23,7 @@ from . import click_records as CR
 from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
+from .detection.dots import NEEDS_CLICKS, OK
 from .global_grid import (
     ImageLabel,
     JointGrid,
@@ -262,6 +263,17 @@ def view_outcome_text(dets: Sequence[DetectionResult]) -> str:
         f"view {k + 1} {d.status}" + (f": {d.reason}" if d.reason else "")
         for k, d in enumerate(dets)
     )
+
+
+def detected_nothing(dets: Sequence[DetectionResult]) -> bool:
+    """True when no image of a camera was labelled by the board or can be labelled by clicks.
+
+    Such a camera is refused at detection (almost always a wrong path or format). A camera whose
+    images all need clicks is kept: a custom board, or a board whose fiducials it cannot see, is
+    labelled through datum clicks, ties and placements, and the driver refuses it by name after
+    labelling if none of its images was placed.
+    """
+    return not any(d.status in (OK, NEEDS_CLICKS) for d in dets)
 
 
 def _excluded_views(
