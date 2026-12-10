@@ -412,11 +412,13 @@ class VectorStatisticsProcessor:
         "inst_gamma": ["gamma1", "gamma2"],
     }
 
-    # Statistics computable from an UNCALIBRATED run. The quality channels
-    # (peak_mag, peak_ratio, nan_mask, nan_reason) survive only in uncalibrated
-    # vector files — calibration-apply writes ux/uy/b_mask alone — so these are
-    # the only statistics an uncalibrated target may request, and conversely
-    # they cannot be computed from a calibrated one.
+    # Statistics computable from an UNCALIBRATED run: the only ones an uncalibrated
+    # target may request. They read the quality channels (peak_mag, peak_ratio,
+    # nan_mask, nan_reason), which survive only in uncalibrated vector files
+    # (calibration-apply writes ux/uy/b_mask alone). They are measured per camera:
+    # a calibrated mono run reads its camera's uncalibrated files and places the
+    # maps on its own grid (_corr_quality_layouts); merged and stereo targets are
+    # refused (CORR_QUALITY_NOT_PER_CAMERA).
     DIAGNOSTIC_STATISTICS = {"correlation_quality"}
 
     def __init__(
