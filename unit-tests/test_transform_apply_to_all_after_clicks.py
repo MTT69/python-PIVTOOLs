@@ -321,6 +321,31 @@ def test_the_cli_after_apply_to_all_leaves_one_application(
     _assert_same_tree(_tree(base), want)
 
 
+def test_the_cli_finds_every_camera_done_after_a_preview_on_another_camera(
+    tmp_path, monkeypatch, capsys
+):
+    """A preview clicked on camera 2 saved its own list for camera 2; camera 1's list
+    applied to every camera replaces the preview, and every transformed camera's
+    list in config.yaml follows what its files now hold."""
+    want = _applied_once(tmp_path, monkeypatch, ["rotate_90_cw"])
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 2, 3, "flip_lr")
+    _click(base, 1, 1, "rotate_90_cw")
+    assert _apply_to_all(base, source_frame=1, source_camera=1)["success"]
+    config = Config(str(base / "config.yaml"))
+    assert [config.get_camera_transforms(cam) for cam in CAMERAS] == [
+        ["rotate_90_cw"],
+        ["rotate_90_cw"],
+    ]
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 0, out
+    for cam in CAMERAS:
+        assert f"Camera {cam}: {N_FRAMES} files already transformed" in out
+    _assert_same_tree(_tree(base), want)
+
+
 def test_the_cli_after_two_rounds_in_the_viewer_leaves_one_application(
     tmp_path, monkeypatch, capsys
 ):
@@ -384,6 +409,7 @@ def test_the_cli_refuses_coordinates_it_cannot_restore_before_writing_a_frame(
     changed = [p for p in before if _files(base)[p] != before[p]]
     assert not changed, f"written despite the refusal: {changed}"
     assert "grid layout record" in out
+    assert str(coords_file) in out
 
 
 def test_a_file_stamped_without_its_applied_list_is_refused(
