@@ -258,7 +258,6 @@ def plot_vector():
             lower_limit=params["lower_limit"],
             upper_limit=params["upper_limit"],
             cmap=params["cmap"],
-            raw=params["raw"],
             xlim=params["xlim"],
             ylim=params["ylim"],
             custom_title=params["custom_title"],
@@ -300,7 +299,6 @@ def plot_stats():
             lower_limit=params["lower_limit"],
             upper_limit=params["upper_limit"],
             cmap=params["cmap"],
-            raw=params["raw"],
             xlim=params["xlim"],
             ylim=params["ylim"],
             custom_title=params["custom_title"],
@@ -480,9 +478,7 @@ def plot_ensemble():
             custom_title=params["custom_title"],
         )
 
-        b64_img, W, H, extra = create_and_return_plot(
-            var_arr, mask_arr, settings, raw=params["raw"]
-        )
+        b64_img, W, H, extra = create_and_return_plot(var_arr, mask_arr, settings)
         if params["wall_units"]:
             extra = dict(extra or {})
             extra.update(
@@ -1245,7 +1241,6 @@ def get_uncalibrated_image():
             cmap=params["cmap"],
             variable_units="px",
             length_units="px",
-            raw=params["raw"],
             xlim=params["xlim"],
             ylim=params["ylim"],
             custom_title=params["custom_title"],

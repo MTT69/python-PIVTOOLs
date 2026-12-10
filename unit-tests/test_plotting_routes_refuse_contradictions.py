@@ -437,16 +437,11 @@ def test_colour_limits_come_from_the_finite_values():
     plt.close(fig)
 
 
-def test_the_marginless_image_refuses_a_field_with_no_finite_value():
-    field = np.full((ROWS, COLS), np.nan)
-    open_before = plt.get_fignums()
-
-    with pytest.raises(ValueError, match="every value of ux is NaN"):
-        SU.create_and_return_plot(
-            field, np.zeros_like(field, bool), _settings(), raw=True
-        )
-
-    assert plt.get_fignums() == open_before
+def test_the_plot_has_no_marginless_image():
+    """No client asked for it; it drew masked vectors in colour and its cursor mapped
+    against coordinates its pixels did not span."""
+    assert "raw" not in inspect.signature(SU.create_and_return_plot).parameters
+    assert "raw" not in SU.DRAWING_QUERY_FIELDS
 
 
 def test_the_plot_has_no_corners_option():

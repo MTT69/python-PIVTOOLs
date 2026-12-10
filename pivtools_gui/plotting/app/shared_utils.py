@@ -38,7 +38,7 @@ from pivtools_gui.request_fields import (
     query_whole_number,
 )
 
-from ..plot_maker import drawn_values, make_scalar_settings
+from ..plot_maker import make_scalar_settings
 
 # Unit mapping for different PIV variables
 # Used to automatically select correct units when plotting
@@ -344,7 +344,6 @@ def create_and_return_plot(
     var_arr: np.ndarray,
     mask_arr: np.ndarray,
     settings,
-    raw: bool = False,
 ) -> Tuple[str, int, int, Dict]:
     """
     Create a plot and return base64 encoded PNG with metadata.
@@ -353,7 +352,6 @@ def create_and_return_plot(
         var_arr: Variable array to plot (H, W)
         mask_arr: Boolean mask array (H, W)
         settings: Plot settings object from make_scalar_settings
-        raw: If True, create marginless image (pixel grid == data grid)
 
     Returns:
         Tuple of (base64_image, width, height, metadata_dict)
@@ -361,69 +359,6 @@ def create_and_return_plot(
     from ..plot_maker import plot_scalar_field
 
     H, W = int(var_arr.shape[0]), int(var_arr.shape[1])
-
-    if raw:
-        arr = np.asarray(var_arr).squeeze()
-        # A missing limit is the range of the finite values; with none the field is
-        # refused by name before any figure is made, never drawn under an invented
-        # range.
-        valid_data = drawn_values(arr, None, settings.variableName)
-        dpi = 100
-        fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi)
-        ax = fig.add_axes([0, 0, 1, 1])
-
-        vmin = (
-            getattr(settings, "lower_limit", None)
-            if hasattr(settings, "lower_limit")
-            else None
-        )
-        vmax = (
-            getattr(settings, "upper_limit", None)
-            if hasattr(settings, "upper_limit")
-            else None
-        )
-
-        if vmin is None:
-            vmin = float(np.min(valid_data))
-        if vmax is None:
-            vmax = float(np.max(valid_data))
-
-        cmap_name = getattr(settings, "cmap", None) or "bwr"
-        cmap = plt.cm.get_cmap(cmap_name)
-        cmap.set_bad(color="gray")
-        masked = np.ma.masked_invalid(arr)
-        ax.imshow(
-            masked, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto", origin="upper"
-        )
-        ax.set_xlim(0, W)
-        ax.set_ylim(H, 0)
-        ax.axis("off")
-
-        buf = BytesIO()
-        fig.savefig(buf, format="png", dpi=dpi)
-        buf.seek(0)
-        b64_img = base64.b64encode(buf.read()).decode("utf-8")
-        plt.close(fig)
-
-        # For raw mode, axes_bbox covers the entire image
-        # Include data limits for cursor position mapping (raw mode uses pixel indices)
-        # Normalize ylim to [0, H] for consistent cursor mapping
-        axes_bbox = {
-            "left": 0,
-            "top": 0,
-            "width": W,
-            "height": H,
-            "png_width": W,
-            "png_height": H,
-            "xlim": [0, W],
-            "ylim": [0, H],
-        }
-        return (
-            b64_img,
-            W,
-            H,
-            {"axes_bbox": axes_bbox, "raw": True, "grid_dims": {"nx": W, "ny": H}},
-        )
 
     # Full plot with decorations
     # plot_scalar_field applies settings.xlim/ylim itself, in the data's order.
@@ -525,7 +460,6 @@ DRAWING_QUERY_FIELDS = frozenset(
         "lower_limit",
         "upper_limit",
         "cmap",
-        "raw",
         "xlim_min",
         "xlim_max",
         "ylim_min",
@@ -589,8 +523,6 @@ def parse_plot_params(req) -> Dict:
     if cmap and (cmap.strip() == "" or cmap.lower() == "default"):
         cmap = None
 
-    raw_mode = query_flag(req, "raw")
-
     # Parse axis limits (optional)
     xlim_min = query_finite_number(req, "xlim_min", None)
     xlim_max = query_finite_number(req, "xlim_max", None)
@@ -652,7 +584,6 @@ def parse_plot_params(req) -> Dict:
         "upper_limit": upper_limit,
         "cmap": cmap,
         "type_name": type_name,
-        "raw": raw_mode,
         "xlim": xlim,
         "ylim": ylim,
         "custom_title": custom_title,
@@ -847,9 +778,7 @@ def load_and_plot_data(
         custom_title=plot_kwargs.get("custom_title"),
     )
 
-    b64_img, W, H, extra = create_and_return_plot(
-        var_arr, mask_arr, settings, raw=plot_kwargs.get("raw", False)
-    )
+    b64_img, W, H, extra = create_and_return_plot(var_arr, mask_arr, settings)
     if plot_kwargs.get("wall_units"):
         extra = dict(extra or {})
         extra.update(

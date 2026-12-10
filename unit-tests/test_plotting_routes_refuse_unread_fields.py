@@ -194,6 +194,11 @@ UNREAD_FIELDS = [(route, "basepath_idx", "1") for route in sorted(GUI_REQUESTS)]
     ("/check_available_data", "type_name", "ensemble"),
     ("/get_vector_at_position", "cmap", "viridis"),
     ("/get_vector_at_position", "u_tau", "0.2"),
+    # The marginless image had no caller and is gone with its field.
+    ("/plot_vector", "raw", "1"),
+    ("/plot_stats", "raw", "1"),
+    ("/plot_ensemble", "raw", "1"),
+    ("/get_uncalibrated_image", "raw", "1"),
 ]
 
 

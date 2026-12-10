@@ -449,7 +449,6 @@ def test_every_plot_field_is_read_as_sent(rig):
         "is_uncalibrated": "0",
         "is_stereo": "TRUE",
         "camera_pair": "1,2",
-        "raw": "1",
         "lower_limit": "-1.5",
         "upper_limit": "2e-1",
         "xlim_min": "-3",
@@ -467,7 +466,6 @@ def test_every_plot_field_is_read_as_sent(rig):
     assert (params["frame"], params["run"]) == (3, 2)
     assert (params["use_merged"], params["use_uncalibrated"]) == (False, False)
     assert (params["use_stereo"], params["stereo_camera_pair"]) == (True, (1, 2))
-    assert params["raw"] is True
     assert (params["lower_limit"], params["upper_limit"]) == (-1.5, 0.2)
     assert (params["xlim"], params["ylim"]) == ((-3.0, 4.0), (5.0, 6.0))
     assert (params["u_tau"], params["nu"]) == (0.25, 1e-6)
@@ -482,7 +480,7 @@ def test_absent_fields_keep_their_documented_defaults(rig):
         params = SU.parse_plot_params(request)
 
     assert (params["camera"], params["frame"], params["run"]) == (1, 1, 1)
-    assert not (params["use_merged"] or params["use_uncalibrated"] or params["raw"])
+    assert not (params["use_merged"] or params["use_uncalibrated"])
     assert (params["use_stereo"], params["stereo_camera_pair"]) == (False, None)
     assert (params["lower_limit"], params["upper_limit"]) == (None, None)
     assert (params["xlim"], params["ylim"]) == (None, None)
@@ -512,7 +510,6 @@ GARBLED_PLOT_FIELDS = [
     ("merged", "yes", {}),
     ("is_uncalibrated", "2", {}),
     ("is_stereo", "on", {}),
-    ("raw", "maybe", {}),
     ("camera_pair", "1", {"is_stereo": "1"}),
     ("camera_pair", "1,x", {"is_stereo": "1"}),
     ("camera_pair", "1,2,3", {"is_stereo": "1"}),
