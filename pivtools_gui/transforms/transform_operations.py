@@ -72,6 +72,17 @@ GRID_TRANSFORMS: Dict[str, GridPermutation] = {
     "rotate_90_ccw": GridPermutation(transpose=True, flip_rows=True, flip_cols=False),
     "rotate_180": GridPermutation(transpose=False, flip_rows=True, flip_cols=True),
 }
+# Every file a transform writes (a frame's .mat, coordinates.mat) records the rules it
+# was transformed by. Version 2: each flip and rotation is one map of the plane applied
+# to positions, velocities and stresses together (GEOMETRIC_MAPS). Files an earlier
+# PIVTOOLs transformed carry no record; one still holding that transform's pending list
+# or backups is refused, so the two rules are never composed.
+TRANSFORM_RULES_KEY = "transform_rules"
+TRANSFORM_RULES_VERSION = 2
+OLDER_TRANSFORM_RULES = (
+    "{path}: transformed by an older PIVTOOLs: clear the transforms and apply them "
+    "again."
+)
 GRID_RECORD_PASS_MISSING = (
     "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
     "transformed. Re-apply the calibration."
@@ -188,6 +199,54 @@ def read_pending_transformations(mat: Dict, mat_file: Path) -> List[str]:
     if not is_valid:
         raise ValueError(f"{mat_file}: {PENDING_KEY} holds {error}")
     return names
+
+
+# The keys a transform leaves in a file until it is cleared or applied to every frame:
+# the backups clearing restores from (the pending list is read apart).
+_TRANSFORM_BACKUP_KEYS = (
+    "piv_result_original",
+    "ensemble_result_original",
+    "coordinates_original",
+)
+
+
+def stamp_transform_rules(mat: Dict) -> None:
+    """Record on ``mat`` (a frame's or coordinates.mat's contents about to be saved
+    by a transform) that it is transformed by the current rules."""
+    mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION)
+
+
+def require_current_transform_rules(mat: Mapping, path: Path) -> None:
+    """Refuse a file holding a transform made by other rules than the current ones.
+
+    A file records the rules of the transform that wrote it (:data:`TRANSFORM_RULES_KEY`).
+    One without the record but holding a transform's pending list or backups was left
+    mid-transform by an earlier PIVTOOLs, whose flips and rotations moved the arrays and
+    not the vectors; composing the current rules on it would mix the two. A file with
+    neither is untransformed, or was transformed whole by an earlier PIVTOOLs, which left
+    nothing to tell it by.
+
+    Args:
+        mat: The file's contents (:func:`load_mat_for_transform`).
+        path: The file, for the message.
+
+    Raises:
+        ValueError: :data:`OLDER_TRANSFORM_RULES`, naming the file.
+    """
+    if TRANSFORM_RULES_KEY in mat:
+        recorded = np.asarray(mat[TRANSFORM_RULES_KEY])
+        if (
+            recorded.size == 1
+            and recorded.dtype.kind in "iu"
+            and int(recorded.item()) == TRANSFORM_RULES_VERSION
+        ):
+            return
+        raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
+    holds_transform = any(key in mat for key in _TRANSFORM_BACKUP_KEYS) or (
+        PENDING_KEY in mat and bool(_pending_names(mat[PENDING_KEY], path))
+    )
+    if holds_transform:
+        raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
 
 
 def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
@@ -404,12 +463,14 @@ def _grid_record_to_saveable(coords_mat: dict, key: str) -> np.ndarray:
 
 
 def transformed_coords_to_saveable(coords_mat: dict) -> dict:
-    """The transformed coordinates and the grid layout record, ready to save.
+    """The transformed coordinates, the grid layout record and the record of the
+    transform rules (:func:`stamp_transform_rules`), ready to save.
 
     Any backup copies are left out: this writes a tree transformed as a whole, which
     keeps no pre-transform state.
     """
     result = {"coordinates": coords_to_structured_array(coords_mat["coordinates"])}
+    stamp_transform_rules(result)
     if GRID_PERMUTATION_VARIABLE in coords_mat:
         result[GRID_PERMUTATION_VARIABLE] = _grid_record_to_saveable(
             coords_mat, GRID_PERMUTATION_VARIABLE
@@ -988,7 +1049,7 @@ def process_frame_worker(
     frame: int,
     mat_file: Path,
     transformations: List[str],
-) -> bool:
+) -> Optional[str]:
     """
     Worker function for processing a single frame in parallel.
 
@@ -1002,42 +1063,38 @@ def process_frame_worker(
         transformations: List of transformations to apply in order
 
     Returns:
-        True if successful, False if an error occurred
+        None once the frame is written; otherwise why it was not, as
+        "ExceptionType: message" (refused by :func:`require_current_transform_rules`
+        or for a field no rule covers, or not readable or writable). A refused frame
+        is left as it was.
     """
     try:
         mat = load_mat_for_transform(mat_file)
+        require_current_transform_rules(mat, mat_file)
         result_key = _get_result_key(mat)
         piv_result = mat[result_key]
 
         # Apply transformations to all non-empty runs
         if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-            num_runs = piv_result.size
-            for run_idx in range(num_runs):
-                pr = piv_result[run_idx]
-                # Only apply to non-empty runs - use centralized validation
-                try:
-                    if is_run_valid(
-                        pr, fields=("ux",), require_2d=False, reject_all_nan=True
-                    ):
-                        for trans in transformations:
-                            apply_transformation_to_piv_result(pr, trans)
-                except Exception as e:
-                    logger.warning(
-                        f"Error checking run {run_idx + 1} in frame {frame}: {e}, skipping"
-                    )
+            for pr in piv_result:
+                if is_run_valid(
+                    pr, fields=("ux",), require_2d=False, reject_all_nan=True
+                ):
+                    for trans in transformations:
+                        apply_transformation_to_piv_result(pr, trans)
         else:
             # Single run
             for trans in transformations:
                 apply_transformation_to_piv_result(piv_result, trans)
 
-        # Save back the mat file (convert structs to proper format)
+        stamp_transform_rules(mat)
         save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
 
-        return True
+        return None
 
-    except Exception as e:
+    except Exception as e:  # a worker process: the reason goes back to the caller
         logger.error(f"Error processing frame {frame}: {e}")
-        return False
+        return f"{type(e).__name__}: {e}"
 
 
 # =============================================================================

@@ -43,9 +43,11 @@ from .transform_operations import (
     mat_dict_to_saveable,
     process_frame_worker,
     read_pending_transformations,
+    require_current_transform_rules,
     restore_original_data,
     save_mat_from_transform,
     simplify_transformations,
+    stamp_transform_rules,
     transformed_coords_to_saveable,
     validate_transformations,
 )
@@ -226,10 +228,13 @@ class VectorTransformProcessor:
                     "error": f"'{piv_result_key}' not found in {mat_file.name}",
                 }
             piv_result = mat[piv_result_key]
-            # Read before anything is changed: an unreadable list refuses here.
+            # Read before anything is changed: an unreadable list, or a transform
+            # made by older rules, refuses here.
+            require_current_transform_rules(mat, mat_file)
             pending = read_pending_transformations(mat, mat_file)
 
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
+            require_current_transform_rules(coords_mat, coords_file)
             coords = coords_mat["coordinates"]
 
             # Create backups on first transformation
@@ -242,21 +247,13 @@ class VectorTransformProcessor:
             coord_runs: List[int] = []
             # Apply transformation to all non-empty runs in piv_result
             if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-                num_runs = piv_result.size
-                for run_idx in range(num_runs):
-                    pr = piv_result[run_idx]
-                    try:
-                        # Use centralized validation from vector_loading
-                        if is_run_valid(
-                            pr, fields=("ux",), require_2d=False, reject_all_nan=True
-                        ):
-                            apply_transformation_to_piv_result(pr, trans)
-                            apply_transformation_to_coordinates(
-                                coords, run_idx + 1, trans
-                            )
-                            coord_runs.append(run_idx)
-                    except Exception as e:
-                        logger.warning(f"Error transforming run {run_idx + 1}: {e}")
+                for run_idx, pr in enumerate(piv_result):
+                    if is_run_valid(
+                        pr, fields=("ux",), require_2d=False, reject_all_nan=True
+                    ):
+                        apply_transformation_to_piv_result(pr, trans)
+                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
+                        coord_runs.append(run_idx)
             else:
                 # Single run
                 apply_transformation_to_piv_result(piv_result, trans)
@@ -270,9 +267,9 @@ class VectorTransformProcessor:
             config.set_camera_transforms(camera, mat["pending_transformations"])
             config.save()
 
-            # Save back the mat file (convert structs to proper format)
+            stamp_transform_rules(mat)
+            stamp_transform_rules(coords_mat)
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
             save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
             return {
@@ -466,6 +463,7 @@ class VectorTransformProcessor:
                 }
 
             source_mat = load_mat_for_transform(source_mat_file)
+            require_current_transform_rules(source_mat, source_mat_file)
 
             transformations = read_pending_transformations(source_mat, source_mat_file)
             if not transformations:
@@ -525,6 +523,7 @@ class VectorTransformProcessor:
                 coords = None
                 if vector_files and data_dir != source_data_dir:
                     coords = load_required_coords_for_transform(data_dir)
+                    require_current_transform_rules(coords[1], coords[0])
                 camera_frame_map[cam] = {
                     "data_dir": data_dir,
                     "vector_files": vector_files,
@@ -544,8 +543,9 @@ class VectorTransformProcessor:
                     "elapsed_time": time.time() - start_time,
                 }
 
-            # Frames a worker reports as not written; the job fails naming them.
-            not_written: List[Path] = []
+            # Frames a worker reports as not written, with why; the job fails
+            # naming them.
+            not_written: List[str] = []
 
             # Start at 1 to account for the already-processed source frame
             processed_frames = 1
@@ -617,9 +617,10 @@ class VectorTransformProcessor:
                     }
 
                     for future in as_completed(futures):
-                        # The worker returns False when it could not write the frame.
-                        if not future.result():
-                            not_written.append(futures[future])
+                        # The worker returns why it could not write the frame.
+                        reason = future.result()
+                        if reason is not None:
+                            not_written.append(f"{futures[future]} ({reason})")
                         processed_frames += 1
 
                         if progress_callback:
@@ -646,7 +647,7 @@ class VectorTransformProcessor:
             if not_written:
                 # The source frame keeps its backup and pending list, so the
                 # transformation can still be cleared there.
-                names = ", ".join(str(p) for p in sorted(not_written))
+                names = ", ".join(sorted(not_written))
                 return {
                     "success": False,
                     "error": f"{len(not_written)} of {total_frames_to_process} frames "
