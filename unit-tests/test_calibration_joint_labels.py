@@ -55,6 +55,7 @@ def _resolve(
         origin_mm=origin_mm,
         pairings=list(pairings),
         skipped=list(skipped),
+        placements=[],
     )
 
 
@@ -629,6 +630,7 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
         datum_clicks=None,
         pairings=[pairing],
         skipped=[],
+        placements=[],
     )
 
     assert loaded == [(2, 1)]
@@ -668,6 +670,7 @@ def test_a_pairing_with_a_skipped_image_is_not_the_one_an_image_is_detected_from
         datum_clicks=None,
         pairings=pairings,
         skipped=skipped,
+        placements=[],
     )
     assert [out[2][0].click_labels[k]["index"] for k in range(3)] == [
         rec[role]["index"] for role in CR.CLICK_ROLES
