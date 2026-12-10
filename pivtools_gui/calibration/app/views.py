@@ -4672,20 +4672,31 @@ def joint_inputs():
 
 @calibration_bp.route("/calibration/joint/inputs/save", methods=["POST"])
 def joint_inputs_save():
-    """Persist the joint clicked-coords block (``global_grid``), the typed ``origin_mm``
-    ([X, Y] mm, or null to clear it), or both, into the sidecar ``inputs.mat``.
+    """Persist a change to the joint clicked-coords block (``global_grid``), the typed
+    ``origin_mm`` ([X, Y] mm, or null to clear it), or both, into the sidecar
+    ``inputs.mat``.
 
+    ``global_grid`` is a partial, merged over the stored block in the sidecar's own
+    read-merge-write: each key it names replaces the stored key, a key it names as null
+    is removed, and a key it does not name keeps its stored value. So the wizard sends
+    only the part it changed (the datum, the links, the extend hints), and a save can
+    never wipe a part it did not send. A key the wizard does not save (``board_release``
+    among them, which the ChArUco generate stores) is refused by name
+    (``inputs_store.JOINT_COORDS_KEY_UNKNOWN``) and nothing is written.
     A field the request does not name keeps its stored value, and the detections already
-    stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
-    refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
-    Datum clicks on a datum view whose stored detection did not label it are refused by
-    name (``inputs_store.JOINT_DATUM_NOT_LABELLED``) and nothing is written: the joint
-    detection applies no click records, so they would never be used.
+    stored by ``_joint_detect`` are untouched. Every check runs on the merged block: a
+    typed origin beside the datum's clicks is refused by name
+    (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``), datum clicks without a valid
+    ``origin_mm`` are refused by name, and datum clicks on a datum view whose stored
+    detection did not label it are refused by name
+    (``inputs_store.JOINT_DATUM_NOT_LABELLED``), as the joint detection applies no click
+    records, so they would never be used; each writes nothing.
     A ``global_grid`` for a ChArUco board is refused by name
     (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`), as the joint solve refuses it, and nothing is
     written: its coords block is the one the ChArUco generate stores.
-    Answers the stored ``origin_mm``. A request field it cannot read, a source the config
-    does not list or a refused config is the app's answer (400, or the refusal), never
+    Answers the stored ``origin_mm`` and the stored ``coords`` (the merged block, null
+    when none is stored). A request field it cannot read, a source the config does not
+    list or a refused config is the app's answer (400, or the refusal), never
     ``{success: false}``.
     """
     data = request.get_json() or {}
@@ -4707,7 +4718,16 @@ def joint_inputs_save():
         raise  # the request's or the config's to fix, answered by the app
     except (ValueError, OSError) as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
-    return jsonify({"success": True, "origin_mm": written.origin_mm}), 200
+    return (
+        jsonify(
+            {
+                "success": True,
+                "origin_mm": written.origin_mm,
+                "coords": written.coords,
+            }
+        ),
+        200,
+    )
 
 
 @calibration_bp.route("/calibration/joint/resolve_grid", methods=["POST"])
