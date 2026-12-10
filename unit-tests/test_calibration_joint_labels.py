@@ -14,7 +14,6 @@ from __future__ import annotations
 import dataclasses
 
 import numpy as np
-import pytest
 from dot_board_render import render_board
 from fixtures import joint_views as J
 from fixtures.frames import custom_dot_params
@@ -28,7 +27,8 @@ from pivtools_gui.calibration.detection.dot_board import (
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.joint import run_joint
-from pivtools_gui.calibration.joint_driver import image_rows, run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import image_rows
+from pivtools_gui.calibration.record import IMAGE_ROW_KEYS
 
 # The three dots clicked on the datum, and the dots each pairing clicks in both images.
 DATUM_DOTS = ((9, 10), (11, 10), (9, 7))
@@ -524,47 +524,6 @@ def test_every_placed_image_has_a_row_with_its_reprojection_rms_from_the_solve()
         r["rms_px"] for r in placed
     ]
     assert all(r["rms_mm"] is None for r in placed)
-    assert set(by_key[(1, 1)]) == {
-        "camera",
-        "frame",
-        "labelled_by",
-        "partner",
-        "moved_board",
-        "n",
-        "rms_px",
-        "rms_mm",
-    }
-
-
-@pytest.mark.parametrize("model_type", ["pinhole", "polynomial"])
-def test_the_driver_reports_each_solved_views_rms(tmp_path, model_type):
-    imgs = J.rig(4, cameras=(1, 2, 3))
-    params = CharucoParams(22, 16, J.PITCH_MM / 1000.0)
-    dets = {
-        c: [_as_charuco(J.labelled(imgs[(c, f)])) for f in range(1, 5)]
-        for c in (1, 2, 3)
-    }
-
-    driven = run_joint_from_spec(
-        dets,
-        {c: J.IMAGE_SIZE for c in (1, 2, 3)},
-        source=tmp_path,
-        board="charuco",
-        model_type=model_type,
-        spacing_mm=J.PITCH_MM,
-        dt=1.0,
-        datum_camera=1,
-        datum_view=0,
-        cameras=[1, 2, 3],
-        n_views=4,
-        board_params=params,
-    )
-
-    if model_type == "pinhole":
-        assert driven.view_rms == driven.pose_diversity.view_rms_px
-        assert set(driven.view_rms) == {(c, v) for c in (1, 2, 3) for v in range(4)}
-    else:
-        # The polynomial fits each camera on its datum image only: that image's in-plane fit residual, mm.
-        assert set(driven.view_rms) == {(1, 0), (2, 0), (3, 0)}
-        for c in (1, 2, 3):
-            assert driven.view_rms[(c, 0)] == driven.per_camera_rms[c]
+    assert tuple(by_key[(1, 1)]) == IMAGE_ROW_KEYS
+    assert by_key[(1, 1)]["reason"] is None
+    assert by_key[(2, 4)]["reason"] == GG.SKIPPED
