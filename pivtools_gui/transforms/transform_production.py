@@ -18,25 +18,27 @@ from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
-import numpy as np
-
 from pivtools_core.config import Config, get_config
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
+    PENDING_KEY,
     apply_transformation_to_coordinates,
-    apply_transformation_to_piv_result,
     compose_into_grid_record,
     coordinate_runs_with_data,
     load_mat_for_transform,
     load_required_coords_for_transform,
     mat_dict_to_saveable,
+    refused_frames,
     require_current_transform_rules,
-    run_has_vectors,
+    restore_original_coordinates,
+    restore_original_frame,
+    result_key_of,
     save_mat_from_transform,
     simplify_transformations,
     stamp_transform_rules,
+    transform_result_runs,
     transformed_coords_to_saveable,
 )
 
@@ -293,23 +295,24 @@ class TransformProcessor:
             total_files = len(vector_files)
             processed_files = 0
 
-            # Transform coordinates first (once), before any vector file.
+            # The coordinates are read and checked first, and every vector file is
+            # checked in memory: a file refused on its own stops the tree before
+            # anything is written. coordinates.mat is written last, once every
+            # vector file is, so a failed write never leaves the coordinates
+            # transformed over vectors that are not.
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
             require_current_transform_rules(coords_mat, coords_file)
-            logger.info("Transforming coordinates...")
-            coords = coords_mat["coordinates"]
-            coord_runs = coordinate_runs_with_data(coords)
-            for trans in transforms:
-                if isinstance(coords, np.ndarray) and coords.dtype == object:
-                    for run_idx in range(coords.size):
-                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
-                else:
-                    apply_transformation_to_coordinates(coords, 1, trans)
-            compose_into_grid_record(coords_mat, coords_file, coord_runs, transforms)
-            save_mat_from_transform(
-                coords_file, transformed_coords_to_saveable(coords_mat)
+            refused = refused_frames(
+                _transform_vector_file_worker,
+                [(f, (str(f), transforms)) for f in vector_files],
             )
-            logger.info("Coordinates transformed.")
+            if refused:
+                return {
+                    "success": False,
+                    "error": f"{len(refused)} of {total_files} files would be "
+                    f"refused, so nothing was transformed: {', '.join(refused)}",
+                    "elapsed_time": time.time() - start_time,
+                }
 
             # Transform vector files in parallel. Files a worker reports as not
             # written, with why; the tree fails naming them.
@@ -353,16 +356,30 @@ class TransformProcessor:
                 return {
                     "success": False,
                     "error": f"{len(not_written)} of {total_files} files were not "
-                    f"transformed: {', '.join(sorted(not_written))}",
+                    f"transformed: {', '.join(sorted(not_written))}. "
+                    f"{coords_file} was left as it was.",
                     "elapsed_time": elapsed_time,
                 }
+
+            # The configured list is applied to the coordinates from before any
+            # viewer transform, as it is to each vector file.
+            restore_original_coordinates(coords_mat)
+            coords = coords_mat["coordinates"]
+            coord_runs = coordinate_runs_with_data(coords)
+            for trans in transforms:
+                for run_idx in coord_runs:
+                    apply_transformation_to_coordinates(coords, run_idx + 1, trans)
+            compose_into_grid_record(coords_mat, coords_file, coord_runs, transforms)
+            save_mat_from_transform(
+                coords_file, transformed_coords_to_saveable(coords_mat)
+            )
 
             return {
                 "success": True,
                 "transforms": transforms,
                 "transformed_files": processed_files,
                 "total_files": total_files,
-                "elapsed_time": elapsed_time,
+                "elapsed_time": time.time() - start_time,
             }
 
         except Exception as e:
@@ -428,45 +445,40 @@ class TransformProcessor:
 
 
 def _transform_vector_file_worker(
-    mat_file_path: str, transforms: List[str]
+    mat_file_path: str, transforms: List[str], write: bool = True
 ) -> Optional[str]:
     """Transform one vector file in place, in a worker process.
 
-    Every run with vectors gets ``transforms``; any transform the viewer left pending
-    on the file, and its backup, is dropped, since the file now holds the configured
-    list applied whole.
+    The configured list is applied to the file's data from before any viewer
+    transform: a frame the viewer transformed is first put back from its backup, so
+    the list is applied once. Every run with vectors gets ``transforms``; the
+    viewer's pending list and backup are dropped, since the file now holds the
+    configured list applied whole.
+
+    Args:
+        mat_file_path: The vector file.
+        transforms: The transformations, in order.
+        write: False to check the file only: everything is done in memory and
+            nothing is saved (``refused_frames``).
 
     Returns:
-        None once the file is written; otherwise why it was not, as
-        "ExceptionType: message" (refused by ``require_current_transform_rules`` or
-        for a field no rule covers, or not readable or writable). A refused file is
-        left as it was.
+        None once the file is written (or, with ``write`` False, would be);
+        otherwise why it was not, as "ExceptionType: message" (refused by
+        ``require_current_transform_rules`` or for a field no rule covers, or not
+        readable or writable). A refused file is left as it was.
     """
     mat_file = Path(mat_file_path)
     try:
         mat = load_mat_for_transform(mat_file)
         require_current_transform_rules(mat, mat_file)
-        result_key = next(
-            (k for k in ("ensemble_result", "piv_result") if k in mat), None
-        )
-        if result_key is None:
+        if not any(k in mat for k in ("ensemble_result", "piv_result")):
             raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
-
-        piv_result = mat[result_key]
-        runs = (
-            piv_result
-            if isinstance(piv_result, np.ndarray) and piv_result.dtype == object
-            else [piv_result]
-        )
-        for pr in runs:
-            if run_has_vectors(pr):
-                for trans in transforms:
-                    apply_transformation_to_piv_result(pr, trans)
-
-        for key in ("pending_transformations", f"{result_key}_original"):
-            mat.pop(key, None)
-        stamp_transform_rules(mat)
-        save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
+        restore_original_frame(mat)
+        mat.pop(PENDING_KEY, None)
+        transform_result_runs(mat[result_key_of(mat)], transforms)
+        if write:
+            stamp_transform_rules(mat)
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
         return None
 
     except Exception as e:  # a worker process: the reason goes back to the caller

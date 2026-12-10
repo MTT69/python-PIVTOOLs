@@ -42,9 +42,21 @@ A file a transform writes records the rules it was written by
 import copy
 import functools
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypedDict
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypedDict,
+)
 
 import numpy as np
 from loguru import logger
@@ -60,6 +72,7 @@ from pivtools_core.coordinate_utils import (
     read_grid_permutation,
 )
 from pivtools_core.vector_loading import is_run_valid
+from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 # =============================================================================
 # Constants
@@ -960,7 +973,7 @@ def apply_transformation_to_coordinates(
         coords.y = new_y
 
 
-def _get_result_key(mat: Dict) -> str:
+def result_key_of(mat: Dict) -> str:
     """
     Determine the result key name based on what's in the mat file.
 
@@ -987,7 +1000,7 @@ def backup_original_data(
         Tuple of (updated_mat, updated_coords_mat) with _original fields added
     """
     # Determine which result key is present
-    result_key = _get_result_key(mat)
+    result_key = result_key_of(mat)
     backup_key = f"{result_key}_original"
 
     # Backup result if not already backed up
@@ -1026,13 +1039,25 @@ def restore_original_data(
             before the transform, so the restored coordinates would keep a record
             turned with them; nothing is changed.
     """
-    # Determine which result key is present
-    result_key = _get_result_key(mat)
-    backup_key = f"{result_key}_original"
+    if coords_mat is not None:
+        _require_grid_record_backup(coords_mat)
+    if restore_original_frame(mat):
+        mat[PENDING_KEY] = []
+    if coords_mat is not None:
+        restore_original_coordinates(coords_mat)
+    return mat, coords_mat
 
+
+def _require_grid_record_backup(coords_mat: Dict) -> None:
+    """Refuse coordinates whose backup cannot restore their grid layout record.
+
+    Raises:
+        ValueError: the coordinates carry a grid layout record and a copy from before
+            the transform, but no copy of the record, so the restored coordinates
+            would keep a record turned with them.
+    """
     if (
-        coords_mat is not None
-        and "coordinates_original" in coords_mat
+        "coordinates_original" in coords_mat
         and GRID_PERMUTATION_VARIABLE in coords_mat
         and GRID_PERMUTATION_BACKUP not in coords_mat
     ):
@@ -1042,25 +1067,39 @@ def restore_original_data(
             "cannot be cleared. Re-apply the calibration."
         )
 
-    # Restore result from backup
-    if backup_key in mat:
-        logger.debug(f"Restoring: {backup_key} -> {result_key}")
-        mat[result_key] = mat[backup_key]
-        del mat[backup_key]
-        # Clear transformation list
-        mat["pending_transformations"] = []
 
-    # Restore coordinates from backup
-    if coords_mat is not None and "coordinates_original" in coords_mat:
-        logger.debug("Restoring: coordinates_original -> coordinates")
-        coords_mat["coordinates"] = coords_mat["coordinates_original"]
-        del coords_mat["coordinates_original"]
-        if GRID_PERMUTATION_BACKUP in coords_mat:
-            coords_mat[GRID_PERMUTATION_VARIABLE] = coords_mat.pop(
-                GRID_PERMUTATION_BACKUP
-            )
+def restore_original_frame(mat: Dict) -> bool:
+    """Put a frame's result back from the backup its first viewer transform made
+    (``piv_result_original`` or ``ensemble_result_original``), dropping the backup.
 
-    return mat, coords_mat
+    Returns:
+        Whether the frame held a backup.
+    """
+    result_key = result_key_of(mat)
+    backup_key = f"{result_key}_original"
+    if backup_key not in mat:
+        return False
+    logger.debug(f"Restoring: {backup_key} -> {result_key}")
+    mat[result_key] = mat.pop(backup_key)
+    return True
+
+
+def restore_original_coordinates(coords_mat: Dict) -> None:
+    """Put coordinates.mat back from the backup the first viewer transform made
+    (``coordinates_original`` and the grid layout record's copy), dropping it. Left
+    as it is when it holds no backup.
+
+    Raises:
+        ValueError: the record has no copy to restore (:func:`_require_grid_record_backup`);
+            nothing is changed.
+    """
+    _require_grid_record_backup(coords_mat)
+    if "coordinates_original" not in coords_mat:
+        return
+    logger.debug("Restoring: coordinates_original -> coordinates")
+    coords_mat["coordinates"] = coords_mat.pop("coordinates_original")
+    if GRID_PERMUTATION_BACKUP in coords_mat:
+        coords_mat[GRID_PERMUTATION_VARIABLE] = coords_mat.pop(GRID_PERMUTATION_BACKUP)
 
 
 def has_original_backup(mat: Dict) -> bool:
@@ -1076,10 +1115,29 @@ def has_original_backup(mat: Dict) -> bool:
     return "piv_result_original" in mat or "ensemble_result_original" in mat
 
 
+def transform_result_runs(piv_result: Any, transformations: List[str]) -> None:
+    """Apply ``transformations`` in order to every pass of a frame's result that
+    holds a vector grid (:func:`run_has_vectors`), in place.
+
+    Raises:
+        ValueError: as :func:`apply_transformation_to_piv_result`.
+    """
+    runs = (
+        piv_result
+        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object
+        else [piv_result]
+    )
+    for pr in runs:
+        if run_has_vectors(pr):
+            for trans in transformations:
+                apply_transformation_to_piv_result(pr, trans)
+
+
 def process_frame_worker(
     frame: int,
     mat_file: Path,
     transformations: List[str],
+    write: bool = True,
 ) -> Optional[str]:
     """
     Worker function for processing a single frame in parallel.
@@ -1092,38 +1150,57 @@ def process_frame_worker(
         frame: Frame number (for logging)
         mat_file: Path to the .mat file containing piv_result or ensemble_result
         transformations: List of transformations to apply in order
+        write: False to check the frame only: everything is done in memory and
+            nothing is saved (:func:`refused_frames`).
 
     Returns:
-        None once the frame is written; otherwise why it was not, as
-        "ExceptionType: message" (refused by :func:`require_current_transform_rules`
-        or for a field no rule covers, or not readable or writable). A refused frame
-        is left as it was.
+        None once the frame is written (or, with ``write`` False, would be);
+        otherwise why it was not, as "ExceptionType: message" (refused by
+        :func:`require_current_transform_rules` or for a field no rule covers, or not
+        readable or writable). A refused frame is left as it was.
     """
     try:
         mat = load_mat_for_transform(mat_file)
         require_current_transform_rules(mat, mat_file)
-        result_key = _get_result_key(mat)
-        piv_result = mat[result_key]
-
-        # Apply transformations to every run holding a vector grid
-        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-            for pr in piv_result:
-                if run_has_vectors(pr):
-                    for trans in transformations:
-                        apply_transformation_to_piv_result(pr, trans)
-        else:
-            # Single run
-            for trans in transformations:
-                apply_transformation_to_piv_result(piv_result, trans)
-
-        stamp_transform_rules(mat)
-        save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
+        transform_result_runs(mat[result_key_of(mat)], transformations)
+        if write:
+            stamp_transform_rules(mat)
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
         return None
 
     except Exception as e:  # a worker process: the reason goes back to the caller
         logger.error(f"Error processing frame {frame}: {e}")
         return f"{type(e).__name__}: {e}"
+
+
+def refused_frames(
+    worker: Callable[..., Optional[str]], calls: Sequence[Tuple[Path, tuple]]
+) -> List[str]:
+    """Every frame a transform would refuse, found before any file is written.
+
+    Each ``(path, args)`` in ``calls`` runs ``worker(*args, write=False)`` in a
+    worker process: the frame is read, checked and transformed in memory, and nothing
+    is saved. A transform calls this on every frame first, so a frame refused on its
+    own (older rules, a field no rule covers, a field off the vector grid) stops it
+    before the vectors or the coordinates are written.
+
+    Returns:
+        "path (reason)" for each refused frame, sorted; empty when none is.
+    """
+    refused: List[str] = []
+    if not calls:
+        return refused
+    with ProcessPoolExecutor(
+        max_workers=get_max_workers(len(calls)), initializer=worker_initializer
+    ) as executor:
+        futures = {
+            executor.submit(worker, *args, write=False): path for path, args in calls
+        }
+        for future in as_completed(futures):
+            reason = future.result()
+            if reason is not None:
+                refused.append(f"{futures[future]} ({reason})")
+    return sorted(refused)
 
 
 # =============================================================================

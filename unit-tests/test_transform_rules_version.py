@@ -272,3 +272,54 @@ def test_the_batch_names_a_frame_transformed_by_older_rules_and_leaves_it(tree):
     assert not res["success"]
     assert str(old_frame) in res["error"] and OLDER_RULES in res["error"]
     assert old_frame.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# A frame refused on its own stops the transform before anything is written
+# ---------------------------------------------------------------------------
+
+
+def _refusable_frame(base: Path, cam: int, frame: int, cause: str) -> None:
+    """Make one frame one the transform refuses on its own: recording older rules,
+    holding a field no rule covers, or holding a grid field off the vector grid."""
+    path = _cam_dir(base, cam) / (VECTOR_FORMAT % frame)
+    mat = scipy.io.loadmat(str(path))
+    fields = {k: list(mat["piv_result"][k][0]) for k in mat["piv_result"].dtype.names}
+    extra = {}
+    if cause == "older_rules":
+        extra[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION - 1)
+    elif cause == "unknown_field":
+        fields["vorticity_guess"] = [np.empty((0, 0)), np.ones(SHAPE)]
+    else:
+        fields["b_mask"] = [np.empty((0, 0)), np.zeros((SHAPE[0] + 1, SHAPE[1]))]
+    scipy.io.savemat(str(path), {"piv_result": _runs(fields), **extra})
+
+
+REFUSAL_CAUSES = ("older_rules", "unknown_field", "off_grid_field")
+
+
+@pytest.mark.parametrize("cause", REFUSAL_CAUSES)
+def test_the_cli_writes_nothing_when_one_frame_is_refused(tree, cause):
+    _refusable_frame(tree, cam=1, frame=N_FRAMES, cause=cause)
+    before = _snapshot(tree)
+
+    res = TransformProcessor(
+        base_dir=tree, camera_transforms={1: ["rotate_90_cw"]}
+    ).process_camera(1)
+
+    assert not res["success"]
+    assert str(_cam_dir(tree, 1) / (VECTOR_FORMAT % N_FRAMES)) in res["error"]
+    assert _snapshot(tree) == before
+
+
+@pytest.mark.parametrize("cause", REFUSAL_CAUSES)
+def test_the_batch_writes_nothing_when_one_frame_is_refused(tree, cause):
+    assert _click(tree, "rotate_90_cw")["success"]
+    _refusable_frame(tree, cam=2, frame=N_FRAMES, cause=cause)
+    before = _snapshot(tree)
+
+    res = _batch(tree)
+
+    assert not res["success"]
+    assert str(_cam_dir(tree, 2) / (VECTOR_FORMAT % N_FRAMES)) in res["error"]
+    assert _snapshot(tree) == before
