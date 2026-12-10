@@ -13,15 +13,18 @@ that image. This module ties them together:
     label, the global labels are the datum's, counted from its clicked origin.
   - **every image the board labels by itself** is placed with no clicks
     (``world_frame.frame_grid_index``).
-  - **every other image** is tied to a labelled one by clicks on the same three dots in
-    both (a pairing, ``click_records.tie_pair``) and relabelled onto its partner's
-    labels; once tied it counts as labelled and can tie the next. The user picks the
-    order and the partner: any labelled image, any camera, any board position.
+  - **every other image** is placed by its clicked origin dot's index from the world
+    origin dot (a placement, ``click_records.place_image``), or tied to a labelled one by
+    clicks on the same three dots in both (a pairing, ``click_records.tie_pair``) and
+    relabelled onto its partner's labels; once placed or tied it counts as labelled and
+    can tie the next. The user picks the order and the partner: any labelled image, any
+    camera, any board position.
 
 :func:`tie_candidates` lists each image still needing a tie with the images it can be
-tied to now, :func:`detect_paired_images` detects each
-image that needs clicks from the clicks that label it, and :func:`resolve_joint_grid`
-applies the saved ties and places every labelled image.
+tied to now, :func:`detect_paired_images` detects each image that needs clicks from the
+clicks that label it (kept between labellings in a :class:`ClickedDetections`), and
+:func:`resolve_joint_grid` applies the saved placements and ties and places every
+labelled image.
 
 What clicks cannot catch: two click sets of the same shape, both on the wrong but
 mutually consistent dots, tie the two images by a whole-lattice shift. The joint solve's
@@ -30,12 +33,16 @@ per-image reprojection residual shows it; nothing here gates it.
 
 from __future__ import annotations
 
+import json
+import threading
+from collections import OrderedDict
 from dataclasses import dataclass
 from typing import (
     Any,
     Callable,
     Collection,
     Dict,
+    Hashable,
     List,
     Mapping,
     Optional,
@@ -807,6 +814,83 @@ def resolve_joint_grid(
     )
 
 
+# The detections from clicks a ClickedDetections keeps. A detection holds a few hundred
+# points, so even a rig of eight cameras at thirty-two positions, every image clicked, stays
+# within a few megabytes; the least recently used goes first beyond it.
+CLICKED_DETECTIONS_MAX = 256
+
+
+class ClickedDetections:
+    """Detections from clicks kept between labellings of a rig, so an image is detected
+    from its clicks again only when its click record, or the rig, changed.
+
+    Each entry is keyed by the rig (``for_rig``: whatever names the images and the
+    detection settings, such as the source path and the detection key), the image
+    ``(camera, frame)`` and its click record. The images of a rig can change on disk under
+    the same key (a Detect reads them again): :meth:`forget` drops that rig's entries
+    first. Safe to share between threads.
+    """
+
+    def __init__(self, max_entries: int = CLICKED_DETECTIONS_MAX) -> None:
+        self._entries: "OrderedDict[Tuple[Hashable, int, int, str], DetectionResult]" = OrderedDict()
+        self._max = int(max_entries)
+        self._lock = threading.Lock()
+
+    def for_rig(self, rig: Hashable) -> "RigClickedDetections":
+        """The entries of rig ``rig``."""
+        return RigClickedDetections(self, rig)
+
+    def forget(self, match: Callable[[Hashable], bool]) -> None:
+        """Drop the entries of every rig ``match(rig)`` is true of."""
+        with self._lock:
+            for key in [k for k in self._entries if match(k[0])]:
+                del self._entries[key]
+
+    def _get(self, key: Tuple[Hashable, int, int, str]) -> Optional[DetectionResult]:
+        with self._lock:
+            det = self._entries.get(key)
+            if det is not None:
+                self._entries.move_to_end(key)
+            return det
+
+    def _put(self, key: Tuple[Hashable, int, int, str], det: DetectionResult) -> None:
+        with self._lock:
+            self._entries[key] = det
+            self._entries.move_to_end(key)
+            while len(self._entries) > self._max:
+                self._entries.popitem(last=False)
+
+
+@dataclass(frozen=True)
+class RigClickedDetections:
+    """The detections from clicks a :class:`ClickedDetections` keeps for one rig."""
+
+    store: ClickedDetections
+    rig: Hashable
+
+    def _key(
+        self, image: ImageKey, record: Mapping[str, Any]
+    ) -> Tuple[Hashable, int, int, str]:
+        return (
+            self.rig,
+            int(image[0]),
+            int(image[1]),
+            json.dumps(record, sort_keys=True),
+        )
+
+    def get(
+        self, image: ImageKey, record: Mapping[str, Any]
+    ) -> Optional[DetectionResult]:
+        """The kept detection of ``image`` from click record ``record``, else None."""
+        return self.store._get(self._key(image, record))
+
+    def put(
+        self, image: ImageKey, record: Mapping[str, Any], det: DetectionResult
+    ) -> None:
+        """Keep ``det``, the detection of ``image`` from click record ``record``."""
+        self.store._put(self._key(image, record), det)
+
+
 def detect_paired_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
@@ -817,6 +901,7 @@ def detect_paired_images(
     *,
     skipped: Sequence[Sequence[int]],
     placements: Sequence[Mapping[str, Any]],
+    clicked: Optional[RigClickedDetections] = None,
 ) -> Dict[int, List[DetectionResult]]:
     """``detections_by_cam`` with each image that needs clicks detected from the clicks
     that label it, for :func:`resolve_joint_grid`.
@@ -830,7 +915,9 @@ def detect_paired_images(
     the image's labels from. A datum the board labels keeps its labels, and its clicks
     must still snap to the dots they were saved on
     (``click_records.check_labelled_record``). A skipped image is not detected. Every
-    other image is returned as it is, and only the images detected are loaded.
+    other image is returned as it is, and only the images detected are loaded. With
+    ``clicked``, an image's detection from a click record it holds is used as it is, and
+    each new one is kept there.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     skip = {(int(c), int(f)) for c, f in skipped}
@@ -866,11 +953,28 @@ def detect_paired_images(
                 for det, f in zip(dets, frames, strict=True)
             ]
             continue
+        # The detections from clicks kept for this rig: of images that need clicks only,
+        # the one kind detected from clicks again.
+        keeps = [
+            f
+            for f in recs
+            if clicked is not None
+            and 1 <= f <= len(dets)
+            and dets[f - 1].status == NEEDS_CLICKS
+        ]
+        kept = {
+            f: det for f in keeps if (det := clicked.get((cam, f), recs[f])) is not None
+        }
         out[cam] = CR.apply_clicks(
             dets,
             frames,
-            recs,
+            {f: r for f, r in recs.items() if f not in kept},
             lambda frame, cam=cam: load_image(cam, frame),
             board_params.board,
         )
+        for f in keeps:
+            if f in kept:
+                out[cam][f - 1] = kept[f]
+            else:
+                clicked.put((cam, f), recs[f], out[cam][f - 1])
     return out

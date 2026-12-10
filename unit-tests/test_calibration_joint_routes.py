@@ -541,6 +541,39 @@ def test_a_pairing_removal_names_a_malformed_image(client, value):
     assert reply["error"] == V.IMAGE_REFUSED.format(field="a", value=value)
 
 
+def test_a_clicked_image_is_detected_from_its_clicks_once_until_a_detect(
+    client, rig, monkeypatch
+):
+    """The live overlay labels the rig on every resolve: an image paired by its clicks is
+    detected from them once (the save's labelling keeps it), not on each resolve, and
+    again after a Detect reads the images afresh."""
+    clicked = []
+
+    def detect_clicked(shot, board, request):
+        clicked.append((shot.truth.camera, shot.truth.frame))
+        return J.detect_clicked(shot.truth, board, request)
+
+    monkeypatch.setattr(CR, "detect_clicked", detect_clicked)
+    monkeypatch.setattr(V, "_joint_clicked_detections", GG.ClickedDetections())
+    _detect(client)
+    status, saved = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    assert (status, saved) == (200, {"success": True})
+    # The save reads the clicks on the image, then labels the rig with them.
+    assert clicked == [(2, 2)] * 2
+    for _ in range(3):
+        assert _by_image(_resolve(client))[(2, 2)]["labelled_by"] == (
+            GG.LABELLED_BY_PAIRING
+        )
+    assert clicked == [(2, 2)] * 2
+    _detect(client)
+    assert clicked == [(2, 2)] * 3
+
+
 # ---------------------------------------------------------------------------
 # Placements
 # ---------------------------------------------------------------------------
