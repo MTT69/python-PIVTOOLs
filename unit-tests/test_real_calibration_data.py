@@ -95,13 +95,16 @@ def _check_against_davis(
 WORLD_POS_TOL_MM = 1e-9
 
 
-def _check_world_positions(result: DetectionResult, world: np.ndarray) -> int:
+def _check_world_positions(
+    result: DetectionResult, points_mm: np.ndarray, world: np.ndarray
+) -> int:
     """Assert every dot DaVis also marks (within a quarter pitch) has DaVis's world position
-    as its board-frame point; return how many were compared."""
+    as its point in ``points_mm`` (one row per detected dot); return how many were
+    compared."""
     dist, idx = cKDTree(result.image_points).query(world[:, :2])
     near = dist <= DAVIS_MATCH_PITCH * spacing_px(result.image_points)
     np.testing.assert_allclose(
-        result.board_local_points[idx[near]],
+        points_mm[idx[near]],
         world[near, 2:],
         rtol=0,
         atol=WORLD_POS_TOL_MM,
@@ -155,7 +158,8 @@ def test_andre_stepped_labels_match_davis(real_calibration_data, project, camera
     )
     # every dot DaVis also marks sits at DaVis's world position, on either face
     table = folder / "MarkPositionTable.xml"
-    assert _check_world_positions(result, davis_world(table, camera, 1)) > 0
+    world = davis_world(table, camera, 1)
+    assert _check_world_positions(result, result.board_local_points, world) > 0
 
 
 # ---------------------------------------------------------------------------
@@ -183,7 +187,49 @@ def test_type11_back_view_board_frame_is_davis_world_frame(real_calibration_data
     assert result.success, f"{result.status}: {result.reason}"
     assert result.diagnostics["side"] == "back"
     table = folder / "MarkPositionTable.xml"
-    assert _check_world_positions(result, davis_world(table, 1, 1)) > 0
+    world = davis_world(table, 1, 1)
+    assert _check_world_positions(result, result.board_local_points, world) > 0
+
+
+# ---------------------------------------------------------------------------
+# A datum on the back face: the board sets the world frame as DaVis has it
+# ---------------------------------------------------------------------------
+
+
+def _back_face_datum_world(folder: Path, preset: str, camera: int, n_cameras: int):
+    """The back-face view in ``folder`` resolved as camera 1's datum without clicks:
+    ``(detection, world mm of every detected dot, DaVis's world table)``."""
+    params = DotBoardParams(boards.load_preset(preset))
+    result = DotBoardDetector(params).detect(
+        read_im7_native(folder, camera, 1, n_cameras)
+    )
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.diagnostics["side"] == "back"
+    frame = resolve_frame(result, params)
+    davis = davis_world(folder / "MarkPositionTable.xml", camera, 1)
+    return result, world_points(frame, result, params), davis
+
+
+@pytest.mark.parametrize("project", ANDRE_PROJECTS)
+def test_an_andre_back_face_datum_takes_davis_world_without_clicks(
+    real_calibration_data, project
+):
+    """Andre's camera 2 sees the back face; taken as the datum, its world frame needs no
+    clicks and puts every mark at DaVis's WorldPos (+Z away from the camera)."""
+    folder = real_calibration_data / "andre" / project / "Properties/Calibration"
+    result, world, davis = _back_face_datum_world(
+        folder / "camera2", ANDRE_PRESET, 2, ANDRE_NUM_CAMERAS
+    )
+    assert _check_world_positions(result, world, davis) > 0
+
+
+def test_the_type11_back_face_camera_1_takes_davis_world_without_clicks(
+    real_calibration_data,
+):
+    result, world, davis = _back_face_datum_world(
+        real_calibration_data / TYPE11_FOLDER, TYPE11_PRESET, 1, TYPE11_NUM_CAMERAS
+    )
+    assert _check_world_positions(result, world, davis) > 0
 
 
 # ---------------------------------------------------------------------------
