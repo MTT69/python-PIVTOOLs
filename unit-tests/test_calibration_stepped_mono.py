@@ -290,6 +290,39 @@ def test_polynomial3d_fits_the_datum_planes_in_the_board_frame():
     assert np.sqrt(np.mean(err**2)) < FIT_RMS_PX
 
 
+@pytest.mark.parametrize(
+    "model_type, blocked, written",
+    [
+        ("pinhole", "world_frame.png", ("reprojection.png", "boards_3d.png")),
+        ("polynomial3d", "poly3d_reprojection.png", ()),
+    ],
+)
+def test_a_proof_figure_that_cannot_be_written_is_named_and_the_rest_written(
+    tmp_path, model_type, blocked, written
+):
+    """A figure whose output cannot be written (here a folder where the file goes) is
+    named in ``figures_unwritten`` with its reason; the fit completes and the other
+    figures are written."""
+    views = _front()
+    figd = tmp_path / "figures"
+    (figd / blocked).mkdir(parents=True)
+    (figd / blocked / "keep.txt").write_text("a folder where a figure goes")
+    unwritten: dict = {}
+
+    record = _calibrate(
+        views,
+        model_type=model_type,
+        images=[v.image for v in views],
+        figure_dir=figd,
+        figures_unwritten=unwritten,
+    )
+
+    assert record.per_view_rms
+    assert list(unwritten) == [blocked]
+    for name in written:
+        assert (figd / name).is_file(), name
+
+
 def _needs_clicks(d):
     """``d`` as a view the detector could not label without clicks: no dots, a reason."""
     return dataclasses.replace(

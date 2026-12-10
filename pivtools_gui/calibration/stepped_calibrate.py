@@ -291,60 +291,6 @@ def _board_meta(board: Mapping[str, Any], model_type: str) -> Dict[str, Any]:
     }
 
 
-def _write_poly3d_figure(
-    figure_dir, model, datum_obj, datum_img, images, datum_index, prefix
-) -> None:
-    """Datum-view reprojection + residual figure for the 3D polynomial fit."""
-    import matplotlib
-
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-
-    figure_dir = Path(figure_dir)
-    figure_dir.mkdir(parents=True, exist_ok=True)
-    obj = np.asarray(datum_obj, dtype=np.float64)
-    img = np.asarray(datum_img, dtype=np.float64)
-    proj = model.project(obj)
-    res = proj - img
-    z = obj[:, 2]
-
-    fig, axes = plt.subplots(1, 2, figsize=(13, 6))
-    ax = axes[0]
-    if images is not None and 0 <= datum_index < len(images):
-        ax.imshow(images[datum_index], cmap="gray")
-    sc = ax.scatter(img[:, 0], img[:, 1], c=z, cmap="coolwarm", s=12, label="detected")
-    ax.scatter(
-        proj[:, 0],
-        proj[:, 1],
-        facecolors="none",
-        edgecolors="lime",
-        s=24,
-        linewidths=0.6,
-        label="projected",
-    )
-    ax.set_title(f"poly3d datum reprojection (RMS {model.rms_px:.3f} px)")
-    ax.set_xlabel("u (px)")
-    ax.set_ylabel("v (px, image-down)")
-    ax.invert_yaxis()
-    ax.legend(loc="upper right", fontsize=8)
-    fig.colorbar(sc, ax=ax, label="world Z (mm)")
-
-    ax2 = axes[1]
-    mag = np.linalg.norm(res, axis=1)
-    q = ax2.quiver(
-        img[:, 0], img[:, 1], res[:, 0], res[:, 1], mag, cmap="viridis", angles="xy"
-    )
-    ax2.set_title("reprojection residuals")
-    ax2.set_xlabel("u (px)")
-    ax2.set_ylabel("v (px, image-down)")
-    ax2.invert_yaxis()
-    fig.colorbar(q, ax=ax2, label="|residual| (px)")
-
-    fig.tight_layout()
-    fig.savefig(figure_dir / f"{prefix}poly3d_reprojection.png", dpi=110)
-    plt.close(fig)
-
-
 def _calibrate_stepped_mono_poly3d(
     datum_obj: np.ndarray,
     datum_img: np.ndarray,
@@ -357,6 +303,7 @@ def _calibrate_stepped_mono_poly3d(
     figure_prefix: str,
     n_images: int,
     world_frame: WorldFrame,
+    figures_unwritten: Optional[Dict[str, str]],
 ) -> MonoRecord:
     """Fit a single-view 3D polynomial (world->image) on the datum view's two planes.
 
@@ -379,18 +326,19 @@ def _calibrate_stepped_mono_poly3d(
         }
     )
     if figure_dir is not None:
-        try:
-            _write_poly3d_figure(
+        from . import figures as c2figs
+
+        figures_unwritten.update(
+            c2figs.write_stepped_poly3d_figures(
                 figure_dir,
-                model,
-                datum_obj,
-                datum_img,
-                images,
-                datum_index,
-                figure_prefix,
+                model=model,
+                datum_obj=datum_obj,
+                datum_img=datum_img,
+                images=images,
+                datum_index=datum_index,
+                prefix=figure_prefix,
             )
-        except Exception:  # figures never abort the fit
-            logger.warning("stepped poly3d figure writing failed (non-fatal)")
+        )
     return MonoRecord(
         camera=int(camera),
         board_type="stepped",
@@ -416,6 +364,7 @@ def calibrate_stepped_mono(
     images: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
     figure_prefix: str = "",
+    figures_unwritten: Optional[Dict[str, str]] = None,
 ) -> MonoRecord:
     """Calibrate one camera from stepped-board poses (pinhole) or one datum view (poly).
 
@@ -446,10 +395,13 @@ def calibrate_stepped_mono(
     images : optional per-pose image list (position-aligned to ``detections``), used
         ONLY to draw the proof figures. Ignored unless ``figure_dir`` is set.
     figure_dir : optional directory; when set, the stepped proof figures (detection
-        overlays, world frame, reprojection on the fitted views, 3D boards) are written
-        there. Figure failures are non-fatal.
+        overlays, world frame, reprojection on the fitted views, 3D boards; the datum
+        reprojection for ``'polynomial3d'``) are written there.
     figure_prefix : filename prefix for the figures (``"cam1_"`` / ``"cam2_"`` in a
         stereo run; empty for mono — the empty-prefix run also gets the 3D boards plot).
+    figures_unwritten : required with ``figure_dir``; each figure that could not be
+        written (``figures.FIGURES_UNWRITABLE``) is added to it and the others are
+        written. Any other error from a figure propagates.
 
     Returns
     -------
@@ -461,9 +413,14 @@ def calibrate_stepped_mono(
     Raises
     ------
     ValueError : no detections, a datum index out of range, a datum view that is not
-        ``ok`` or shows one level, or an unknown ``model_type``.
+        ``ok`` or shows one level, an unknown ``model_type``, or ``figure_dir`` without
+        ``figures_unwritten``.
     world_frame.FrameError : the datum view needs frame clicks, or they are refused.
     """
+    if figure_dir is not None:
+        from . import figures as c2figs
+
+        c2figs.require_figures_unwritten(figure_dir, figures_unwritten)
     n_poses = len(detections)
     if n_poses == 0:
         raise ValueError("calibrate_stepped_mono: no detections provided")
@@ -514,6 +471,7 @@ def calibrate_stepped_mono(
             figure_prefix=figure_prefix,
             n_images=len(detections),
             world_frame=wf,
+            figures_unwritten=figures_unwritten,
         )
 
     # ---- Accumulate pose views (datum first) ----
@@ -627,7 +585,7 @@ def calibrate_stepped_mono(
         from . import figures as c2figs
 
         pitch = float(board["pitch_mm"])
-        try:
+        figures_unwritten.update(
             c2figs.write_stepped_figures(
                 figure_dir,
                 images=images,
@@ -649,8 +607,7 @@ def calibrate_stepped_mono(
                     None if frame is None else cam.project(frame_axes_world(wf, pitch))
                 ),
             )
-        except Exception:  # figures never abort the fit
-            logger.warning("stepped mono figure writing failed (non-fatal)")
+        )
 
     return MonoRecord(
         camera=int(camera),
@@ -703,6 +660,7 @@ def calibrate_stepped_stereo(
     images2: Optional[Sequence[np.ndarray]] = None,
     figure_dir: Optional[Path] = None,
     camera2_datum_clicks: Optional[Mapping[str, Any]] = None,
+    figures_unwritten: Optional[Dict[str, str]] = None,
 ) -> StereoRecord:
     """Calibrate a stepped-board stereo pair into one shared board frame.
 
@@ -721,7 +679,10 @@ def calibrate_stepped_stereo(
     ``camera2_datum_clicks`` (camera 2's, None where it has none) tie the two cameras'
     datum labels first (``click_records.tie_stereo_labels``): a datum labelled by its
     clicks alone is relabelled into the other camera's board labels, and camera 1's frame
-    is read from its relabelled record. ``images{1,2}`` + ``figure_dir`` are figures-only.
+    is read from its relabelled record. ``images{1,2}`` + ``figure_dir`` are figures-only;
+    each figure that could not be written is added to ``figures_unwritten`` (required
+    with ``figure_dir``) and the others are written. Any other error from a figure
+    propagates.
 
     Returns a ``StereoRecord`` whose ``world_frame`` is camera 1's.
 
@@ -732,6 +693,10 @@ def calibrate_stepped_stereo(
         (``click_records.tie_stereo_labels``, before any solve), or any
         ``calibrate_stepped_mono`` refusal.
     """
+    if figure_dir is not None:
+        from . import figures as c2figs
+
+        c2figs.require_figures_unwritten(figure_dir, figures_unwritten)
     if stereo_config not in STEREO_CONFIGS:
         raise ValueError(
             f"stereo_config must be one of {', '.join(STEREO_CONFIGS)}, "
@@ -803,6 +768,7 @@ def calibrate_stepped_stereo(
         images=images1,
         figure_dir=figure_dir,
         figure_prefix=cam1_prefix,
+        figures_unwritten=figures_unwritten,
     )
     rec2 = calibrate_stepped_mono(
         detections=detections2,
@@ -817,6 +783,7 @@ def calibrate_stepped_stereo(
         images=images2,
         figure_dir=figure_dir,
         figure_prefix=cam2_prefix,
+        figures_unwritten=figures_unwritten,
     )
 
     model1, model2 = rec1.camera_model, rec2.camera_model
@@ -897,7 +864,7 @@ def calibrate_stepped_stereo(
     if figure_dir is not None and images1 is not None and images2 is not None:
         from . import figures as c2figs
 
-        try:
+        figures_unwritten.update(
             c2figs.write_stereo_figures(
                 figure_dir,
                 model1=model1,
@@ -913,8 +880,7 @@ def calibrate_stepped_stereo(
                 cam1_num=int(cam1),
                 cam2_num=int(cam2),
             )
-        except Exception:  # figures never abort the fit
-            logger.warning("stepped stereo rig figure writing failed (non-fatal)")
+        )
 
     return StereoRecord(
         cam1=int(cam1),

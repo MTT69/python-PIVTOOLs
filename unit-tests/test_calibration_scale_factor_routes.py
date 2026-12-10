@@ -157,6 +157,26 @@ def test_generate_default_still_loads_image(env, monkeypatch):
     assert loader.calls == 1
 
 
+def test_a_proof_figure_that_cannot_be_written_is_named_in_the_answer(env, monkeypatch):
+    """The proof figure, when its output cannot be written (a folder where the file
+    goes), is named in ``figures_unwritten`` with its reason; the model is saved."""
+    client, base = env
+    monkeypatch.setattr(V, "read_calibration_image", _FrameLoader())
+    figd = rec.mono_model_dir_for_source(base, 1, "scale_factor").parent / "figures"
+    (figd / "scale_factor.png").mkdir(parents=True)
+    (figd / "scale_factor.png" / "keep.txt").write_text("a folder where a figure goes")
+
+    data = client.post("/calibration/scale_factor/generate", json=_GENERATE_BODY)
+
+    body = data.get_json()
+    assert body["success"] is True, body
+    assert list(body["figures_unwritten"]) == ["scale_factor.png"], body
+    assert body["figures_unwritten"]["scale_factor.png"].split(":")[0] in {
+        "PermissionError",
+        "IsADirectoryError",
+    }
+
+
 def test_generate_default_image_failure_is_not_rescued(env, monkeypatch):
     """A failed frame read fails the request; it never falls back to image-less."""
     client, base = env

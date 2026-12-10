@@ -16,6 +16,8 @@ detector mocked, against a tmp workspace:
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import numpy as np
 import pytest
 from fixtures.calibration_boards import dot_board
@@ -351,6 +353,61 @@ def test_generate_stereo_force_redetect_keeps_stored_clicks(env):
     assert data["frame_total"] == N_VIEWS and data["frame_total_source"] == "request"
     side = INP.load_inputs(sdir)
     assert side.clicks == clicks, "force_redetect erased the stored world-frame clicks"
+
+
+@pytest.mark.parametrize(
+    "stereo, blocked, written",
+    [
+        (False, "reprojection.png", "world_frame.png"),
+        (True, "dewarp_pair.png", "cam2_reprojection.png"),
+    ],
+    ids=["mono", "stereo"],
+)
+def test_a_proof_figure_that_cannot_be_written_is_named_in_the_answer(
+    env, stereo, blocked, written
+):
+    """A figure whose output cannot be written (here a folder where the file goes) is
+    named in the answer's ``figures_unwritten`` with its reason; the calibration is
+    saved and the other figures are written."""
+    client, base, params = env
+    cams = (1, 2) if stereo else (1,)
+    mdir = (
+        rec.stereo_model_dir_for_source(base, 1, 2, "dotboard")
+        if stereo
+        else rec.mono_model_dir_for_source(base, 1, "dotboard")
+    )
+    INP.save_inputs(
+        mdir,
+        path_type="stereo" if stereo else "mono",
+        board_type="dotboard",
+        detections={
+            c: [_detection(_tilt(f, c))[0] for f in range(1, N_VIEWS + 1)] for c in cams
+        },
+        image_size_by_cam={c: (W, H) for c in cams},
+        det_key=_mono_key(params, cameras=cams),
+        clicks={1: {1: corner_clicks(_detection(_tilt(1, 1))[0], [2.5, 5.0])}},
+    )
+    figd = mdir.parent / "figures"
+    (figd / blocked).mkdir(parents=True)
+    (figd / blocked / "keep.txt").write_text("a folder where a figure goes")
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    data = client.post(
+        "/calibration/generate_model",
+        json={
+            "source_path_idx": 0,
+            **where,
+            "image_format": FMT,
+            "frame_total": N_VIEWS,
+            "datum_frame": 1,
+            "dt": 1.0,
+        },
+    ).get_json()
+
+    assert data["success"] is True, data
+    assert list(data["figures_unwritten"]) == [blocked], data["figures_unwritten"]
+    assert written in data["figures"], data["figures"]
+    assert Path(data["model_path"]).is_file()
 
 
 # ---------------------------------------------------------------------------

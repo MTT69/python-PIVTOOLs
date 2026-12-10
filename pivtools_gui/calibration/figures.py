@@ -10,9 +10,9 @@ v2 dataclasses (``DetectionResult``, ``CameraModel``, ``WorldFrame``); v2 does n
 import v1.
 
 The public entry points are the figure-set writers a calibration calls
-(``write_mono_figures``, ``write_stepped_figures``, ``write_polynomial_figures``,
-``write_stereo_figures``, ``write_joint_figures``, ``write_joint_polynomial_figures``,
-``write_scale_factor_figure``). Each returns ``{"<figure>": "<Type>: <message>"}`` for
+(``write_mono_figures``, ``write_stepped_figures``, ``write_stepped_poly3d_figures``,
+``write_polynomial_figures``, ``write_stereo_figures``, ``write_joint_figures``,
+``write_joint_polynomial_figures``, ``write_scale_factor_figure``). Each returns ``{"<figure>": "<Type>: <message>"}`` for
 every figure it could not write (:data:`FIGURES_UNWRITABLE`, keyed by file name, or by
 the folder's path when the folder itself cannot be made) and writes the others, so the
 calibration's job can name them. Any other error from a figure is a fault of the code
@@ -93,6 +93,22 @@ def _named_if_unwritable(unwritten: Dict[str, str], name: str) -> Iterator[None]
         reason = _unwritable_reason(exc)
         logger.warning("calibration figure {} not written: {}", name, reason)
         unwritten[name] = reason
+
+
+def require_figures_unwritten(
+    figure_dir, figures_unwritten: Optional[Dict[str, str]]
+) -> None:
+    """Refuse a figure folder given without a dict to name unwritable figures in.
+
+    A calibration that writes proof figures reports each one it could not write to its
+    caller through ``figures_unwritten``; without it the report would be lost, so the
+    call is refused before any fitting.
+    """
+    if figure_dir is not None and figures_unwritten is None:
+        raise ValueError(
+            "figure_dir is given without figures_unwritten: pass a dict to receive "
+            "each proof figure that could not be written"
+        )
 
 
 def _figure_folder(figure_dir, unwritten: Dict[str, str]) -> Optional[Path]:
@@ -1432,6 +1448,86 @@ def write_mono_figures(
                     out,
                     title="dewarped board",
                 )
+    return unwritten
+
+
+def write_poly3d_reprojection_figure(
+    model, datum_obj, datum_img, image, output_path
+) -> None:
+    """Datum-view reprojection + residual figure for a stepped-board 3D polynomial fit.
+
+    Left, the detected dots coloured by world Z with the polynomial's projection of their
+    world points over the datum image (``image``, None draws no image); right, the
+    reprojection residual quiver.
+    """
+    obj = np.asarray(datum_obj, dtype=np.float64)
+    img = np.asarray(datum_img, dtype=np.float64)
+    proj = model.project(obj)
+    res = proj - img
+    z = obj[:, 2]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 6))
+    ax = axes[0]
+    if image is not None:
+        ax.imshow(image, cmap="gray")
+    sc = ax.scatter(img[:, 0], img[:, 1], c=z, cmap="coolwarm", s=12, label="detected")
+    ax.scatter(
+        proj[:, 0],
+        proj[:, 1],
+        facecolors="none",
+        edgecolors="lime",
+        s=24,
+        linewidths=0.6,
+        label="projected",
+    )
+    ax.set_title(f"poly3d datum reprojection (RMS {model.rms_px:.3f} px)")
+    ax.set_xlabel("u (px)")
+    ax.set_ylabel("v (px, image-down)")
+    ax.invert_yaxis()
+    ax.legend(loc="upper right", fontsize=8)
+    fig.colorbar(sc, ax=ax, label="world Z (mm)")
+
+    ax2 = axes[1]
+    mag = np.linalg.norm(res, axis=1)
+    q = ax2.quiver(
+        img[:, 0], img[:, 1], res[:, 0], res[:, 1], mag, cmap="viridis", angles="xy"
+    )
+    ax2.set_title("reprojection residuals")
+    ax2.set_xlabel("u (px)")
+    ax2.set_ylabel("v (px, image-down)")
+    ax2.invert_yaxis()
+    fig.colorbar(q, ax=ax2, label="|residual| (px)")
+
+    fig.tight_layout()
+    _save(fig, output_path, dpi=110)
+
+
+def write_stepped_poly3d_figures(
+    figure_dir,
+    *,
+    model,
+    datum_obj,
+    datum_img,
+    images,
+    datum_index: int,
+    prefix: str = "",
+) -> Dict[str, str]:
+    """The proof figure of a stepped-board 3D polynomial fit: its datum reprojection.
+
+    Returns the figure if it could not be written (module docstring); empty when it was.
+    """
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten)
+    if figd is None:
+        return unwritten
+    image = (
+        images[datum_index]
+        if images is not None and 0 <= datum_index < len(images)
+        else None
+    )
+    out = figd / f"{prefix}poly3d_reprojection.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_poly3d_reprojection_figure(model, datum_obj, datum_img, image, out)
     return unwritten
 
 

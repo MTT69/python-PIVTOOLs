@@ -27,7 +27,19 @@ from test_calibration_joint import (  # noqa: E402  (sibling-test reuse)
 )
 
 from pivtools_gui.calibration import figures as FIG
+from pivtools_gui.calibration.detection.charuco import (
+    CharucoBoardDetector,
+    CharucoParams,
+)
 from pivtools_gui.calibration.joint import run_joint, run_joint_polynomial
+from pivtools_gui.calibration.pipeline import Calibrator
+from pivtools_gui.calibration.stepped_calibrate import (
+    calibrate_stepped_mono,
+    calibrate_stepped_stereo,
+)
+from pivtools_gui.calibration.stereo_model import StereoCalibrator
+
+CHARUCO = CharucoParams(10, 7, 0.030, 0.5, "DICT_4X4_1000", 6)
 
 
 def _block(path: Path) -> None:
@@ -147,6 +159,38 @@ def test_a_stale_dewarp_panel_that_cannot_be_removed_is_named(tmp_path):
     )
     assert not (figd / "dewarp_cam2.png").exists()
     assert (figd / "dewarp_dots.png").is_file()
+
+
+@pytest.mark.parametrize(
+    "calibrate",
+    [
+        lambda figd: Calibrator(CharucoBoardDetector(CHARUCO), "charuco").run_mono(
+            [], figure_dir=figd
+        ),
+        lambda figd: StereoCalibrator(
+            CharucoBoardDetector(CHARUCO), "charuco"
+        ).run_stereo([], [], figure_dir=figd),
+        lambda figd: calibrate_stepped_mono(
+            detections=[], board={}, image_size=(64, 48), figure_dir=figd
+        ),
+        lambda figd: calibrate_stepped_stereo(
+            detections1=[],
+            detections2=[],
+            board={},
+            image_size1=(64, 48),
+            image_size2=(64, 48),
+            figure_dir=figd,
+        ),
+    ],
+    ids=["mono", "stereo", "stepped mono", "stepped stereo"],
+)
+def test_a_figure_folder_without_a_dict_to_name_unwritten_figures_is_refused(
+    tmp_path, calibrate
+):
+    with pytest.raises(
+        ValueError, match="figure_dir is given without figures_unwritten"
+    ):
+        calibrate(tmp_path / "figures")
 
 
 def test_a_scale_factor_figure_that_cannot_be_written_is_named(tmp_path):

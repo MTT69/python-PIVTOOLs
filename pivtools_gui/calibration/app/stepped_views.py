@@ -1706,7 +1706,11 @@ def generate_model():
     datum clicks, else the typed ``origin_mm`` in the sidecar, which a request's
     ``origin_mm`` replaces before the solve (refused beside the datum clicks,
     ``click_records.TYPED_ORIGIN_BESIDE_CLICKS``). Returns ``{job_id}``; poll for the
-    result, which reports each camera's ``datum_anchor`` (fiducials or clicks). A field
+    result, which reports each camera's ``datum_anchor`` (fiducials or clicks) and
+    ``figures_unwritten``, ``{"<figure>": "<Type>: <message>"}``: each proof figure that
+    could not be written (``figures.FIGURES_UNWRITABLE``; the calibration is saved), by
+    file name, or the figure folder by its path; empty when every figure was written. Any
+    other error from the figure writers fails the job by name. A field
     of the wrong type (a ``sequence_id`` that is not text, ``no_figures`` that is not true
     or false, a ``dt`` that is not a number above 0, an ``origin_mm`` that is not two
     numbers) is refused by name (400) before the sequence is read.
@@ -1921,6 +1925,8 @@ def generate_model():
                 job_id, status="running", stage="fitting", progress=10
             )
             fig_dir = (model_dir.parent / "figures") if make_figs else None
+            # Each proof figure that could not be written, reported in the job.
+            figures_unwritten: Dict[str, str] = {}
             if stereo:
                 cam1, cam2 = use_cams[0], use_cams[1]
                 d1 = _fit_detections(entry, cam1, records[cam1])
@@ -1953,6 +1959,7 @@ def generate_model():
                     images2=i2,
                     figure_dir=fig_dir,
                     camera2_datum_clicks=records[cam2].get(datum_frame),
+                    figures_unwritten=figures_unwritten,
                 )
                 rec.stamp_datum_view(
                     record.board_meta,
@@ -1985,6 +1992,7 @@ def generate_model():
                     method=method,
                     datum_anchor=anchors,
                     figures=_list_figures(fig_dir),
+                    figures_unwritten=figures_unwritten,
                 )
                 if model_type == "pinhole":
                     # Per-camera intrinsics so the card fills without a second fetch.
@@ -2018,6 +2026,7 @@ def generate_model():
                     origin_mm=typed_origin_mm,
                     images=entry["images"][camera],
                     figure_dir=fig_dir,
+                    figures_unwritten=figures_unwritten,
                 )
                 rec.stamp_datum_view(
                     record.board_meta,
@@ -2039,6 +2048,7 @@ def generate_model():
                     plane_rms=_plane_rms(cm),
                     datum_anchor=anchors,
                     figures=_list_figures(fig_dir),
+                    figures_unwritten=figures_unwritten,
                 )
                 if model_type == "pinhole":
                     # Intrinsics are pinhole-only; a polynomial has no K.

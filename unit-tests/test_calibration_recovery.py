@@ -994,6 +994,7 @@ def test_stereo_figures_render(stereo_render, tmp_path):
     imgs1, imgs2 = stereo_render["charuco"]
     det = CharucoBoardDetector(CHARUCO)
     figd = tmp_path / "figures"
+    unwritten: dict = {}
     rec = StereoCalibrator(det, "charuco").run_stereo(
         imgs1,
         imgs2,
@@ -1002,9 +1003,43 @@ def test_stereo_figures_render(stereo_render, tmp_path):
         clicks=None,
         spacing_mm=CHARUCO.square_size_mm,
         figure_dir=figd,
+        figures_unwritten=unwritten,
     )
     assert rec.board_meta["stereo_method"] == "stereoCalibrate"
     assert np.isfinite(rec.board_meta["stereo_rms_px"])
+    assert unwritten == {}
     pngs = [p.name for p in figd.glob("*.png")]
     assert any(n.startswith("cam2_") for n in pngs)
     assert any(("cameras_3d" in n) or ("dewarp_overlay" in n) for n in pngs)
+
+
+def test_stereo_figures_that_cannot_be_written_are_named_and_the_rest_written(
+    stereo_render, tmp_path
+):
+    """A figure whose output cannot be written (here a folder where the file goes) is
+    named in ``figures_unwritten`` with its reason, from camera 1's figure set and from
+    the stereo pair's alike; the calibration completes and every other figure is
+    written."""
+    imgs1, imgs2 = stereo_render["charuco"]
+    figd = tmp_path / "figures"
+    blocked = ("cam1_world_frame.png", "dewarp_pair.png")
+    for name in blocked:
+        (figd / name).mkdir(parents=True)
+        (figd / name / "keep.txt").write_text("a folder where a figure goes")
+    unwritten: dict = {}
+
+    rec = StereoCalibrator(CharucoBoardDetector(CHARUCO), "charuco").run_stereo(
+        imgs1,
+        imgs2,
+        1,
+        2,
+        clicks=None,
+        spacing_mm=CHARUCO.square_size_mm,
+        figure_dir=figd,
+        figures_unwritten=unwritten,
+    )
+
+    assert rec.board_meta["stereo_method"] == "stereoCalibrate"
+    assert sorted(unwritten) == sorted(blocked)
+    for name in ("cam1_reprojection.png", "cam2_world_frame.png", "cameras_3d.png"):
+        assert (figd / name).is_file(), name
