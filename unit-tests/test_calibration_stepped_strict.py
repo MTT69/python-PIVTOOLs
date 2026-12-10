@@ -267,7 +267,7 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
         },
     )
     body = r.get_json()
-    assert body["saved"] is False
+    assert body["success"] is False
     assert body["error"] == (
         "clicks not saved: inputs.mat could not be written (read-only file system)"
     )
@@ -290,7 +290,7 @@ def test_inputs_save_without_detection_says_so(client, scene):
         },
     )
     body = r.get_json()
-    assert body["saved"] is False and "detect" in body["error"].lower()
+    assert body["success"] is False and "detect" in body["error"].lower()
 
 
 def test_inputs_save_rejects_a_non_dict_camera_block(client, scene):
@@ -433,7 +433,10 @@ def test_generate_without_a_settings_file_is_refused(client, tmp_path, stereo):
     r = _generate_cams(client, sid, (1, 2), stereo)
 
     assert r.status_code == 400
-    assert r.get_json() == {"error": cs.missing_settings_message(tmp_path)}
+    assert r.get_json() == {
+        "success": False,
+        "error": cs.missing_settings_message(tmp_path),
+    }
 
 
 # ---------------------------------------------------------------------------

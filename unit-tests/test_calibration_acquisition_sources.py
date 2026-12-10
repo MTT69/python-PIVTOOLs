@@ -162,11 +162,11 @@ class _CalConfig:
 
 
 def _client(V):
-    from flask import Flask
+    """The calibration blueprint as the GUI server mounts it, with the app's error
+    handlers, which answer a run the reader refuses."""
+    from fixtures.backend_app import backend_client
 
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client()
+    return backend_client(V.calibration_bp)
 
 
 def _wait_for_job(client, url: str, timeout_s: float = 20.0) -> dict:

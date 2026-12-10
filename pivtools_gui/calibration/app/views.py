@@ -62,7 +62,6 @@ from pivtools_core.image_handling.calibration_loader import (
     validate_calibration_images,
 )
 from pivtools_core.image_handling.path_utils import infer_image_type
-from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
 from pivtools_core.paths import get_data_paths, vector_glob_from_format
 from pivtools_core.run_manifest import require_finished_run
 from pivtools_gui.calibration import boards
@@ -144,6 +143,7 @@ from pivtools_gui.config_gate import (
     answers_on_a_refused_config,
     gate_blueprint,
 )
+from pivtools_gui.errors import BAD_INPUT_ERRORS
 from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
 from pivtools_gui.utils import (
@@ -376,6 +376,12 @@ APP_ANSWERED_SETTINGS_ERRORS = (
 # before it takes an OSError or ValueError as its own refusal (a frame not read, a
 # save not made), so the user is sent to the config, never to the image or the clicks.
 APP_ANSWERED_CONFIG_ERRORS = (*APP_ANSWERED_SETTINGS_ERRORS, ConfigRefused)
+# Every error the app answers itself: the bad input it answers 400 in its own words
+# (``pivtools_gui.errors.BAD_INPUT_ERRORS``: among them a .pivraw run the reader refuses,
+# pairing strides the image type cannot be read with, a dataset selection naming no
+# dataset, a request field) and the config faults above. A route that reads the PIV
+# source's frame pairs re-raises them before it takes a ValueError as its own refusal.
+APP_ANSWERED_ERRORS = (*BAD_INPUT_ERRORS, *APP_ANSWERED_CONFIG_ERRORS)
 # What a generate refuses with its own sentence (``{success: false, error}``, 200): the
 # board, the views, the clicks or the solve, and an inputs.mat made by another PIVTOOLs
 # (ValueError); a damaged inputs.mat (InputsCorrupt); an image, sidecar or model file the
@@ -4003,17 +4009,15 @@ def apply_model():
         if stereo and not interpolator:
             interpolator = stored["rig"]["interpolator"]
         units = _apply_units(requested, full_cfg, source, board, stereo, stored)
-    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
-        # The request's or the config's to fix: ValueErrors each, answered by the app
-        # (a refused file as CONFIG_REFUSED naming it), never this route's envelope.
+    except APP_ANSWERED_ERRORS:
+        # The request's, the config's or the PIV source's to fix (the planner reads
+        # the frame-pair count: a run the reader refuses, strides it cannot pair):
+        # ValueErrors each, answered by the app (a refused file as CONFIG_REFUSED
+        # naming it), never this route's envelope.
         raise
     except cs.CalibrationSettingsMissing as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
     except _ApplyRequestError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
-    except PivrawError as exc:
-        # The planner reads the frame-pair count: a run the reader refuses is
-        # refused here, with the reader's own text.
         return jsonify({"success": False, "error": str(exc)}), 400
     except (FileNotFoundError, ValueError, IndexError) as exc:
         # The planner's messages already name the camera / model / dataset; only a
@@ -4880,6 +4884,13 @@ def _finite_or_none(x) -> Optional[float]:
     return v if np.isfinite(v) else None
 
 
+# What loading a camera's views for the joint proof figures raises for images it cannot
+# read: the disk's error (OSError), or the reader's (ValueError, a settings value the
+# reader needs left unset among them). The camera's image figures are skipped and named
+# with the reason; any other error is a fault of the code and is raised.
+FIGURE_IMAGES_UNREAD = (OSError, ValueError)
+
+
 @calibration_bp.route("/calibration/joint/generate", methods=["POST"])
 def joint_generate():
     """Run the joint solve (pinhole) or per-camera polynomial as a background job.
@@ -4887,6 +4898,11 @@ def joint_generate():
     A request field of the wrong type (a model type that is not a planar one, a board
     release that is not text, a ``dt`` that is not a number above 0, or any field
     ``_joint_setup`` reads) is refused by name (400) before any job starts.
+
+    The completed job carries ``figures_skipped``, ``{"<camera>": "<Type>: <message>"}``:
+    each camera whose views the proof figures could not read again
+    (:data:`FIGURE_IMAGES_UNREAD`), so its detection overlay and dewarp figures were not
+    written; empty when every camera's were.
     """
     data = request.get_json() or {}
     get = data.get
@@ -4992,6 +5008,8 @@ def joint_generate():
                 rec.joint_model_dir_for_source(source, board).parent / "figures"
             )
             _img_cache: dict = {}
+            # Camera -> why its image figures were skipped, reported in the job.
+            figures_skipped: Dict[str, str] = {}
 
             def image_loader(cam, view):
                 if _img_cache.get("cam") != cam:
@@ -5000,14 +5018,17 @@ def joint_generate():
                         _img_cache["imgs"] = _load_views(
                             cam, n_views, source_idx, image_format, image_type
                         )
-                    except Exception:
-                        # Visible, not silent: the calibration is unaffected, but the
-                        # image-based figures (detection overlays, dewarp) are skipped for this
-                        # camera — say so once rather than returning blank frames quietly.
+                    except FIGURE_IMAGES_UNREAD as exc:
+                        # The calibration is unaffected, but the camera's image figures
+                        # (detection overlays, dewarp) are skipped: named with the
+                        # reason in the job's figures_skipped, never blank frames.
+                        reason = f"{type(exc).__name__}: {exc}"
+                        figures_skipped[str(cam)] = reason
                         logger.warning(
-                            "joint figures: could not load images for cam%s — its "
+                            "joint figures: could not load images for cam%s (%s); its "
                             "detection/dewarp figures are skipped",
                             cam,
+                            reason,
                         )
                         _img_cache["imgs"] = []
                 imgs = _img_cache.get("imgs") or []
@@ -5053,6 +5074,7 @@ def joint_generate():
                 pose_diversity=_pose_diversity_payload(res.pose_diversity),
                 persist_skipped=persist_skipped,
                 excluded_views=[[int(c), int(f)] for c, f in res.excluded_views],
+                figures_skipped=figures_skipped,
             )
         except Exception as exc:
             # The job's top level: it fails, recording the fault's type and message as
@@ -5491,11 +5513,14 @@ def self_cal_run():
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    # A run the reader refuses is refused here, before any job, with the reader's text.
+    # A PIV source the job cannot read is refused here, before any job. What the app
+    # answers itself keeps its answer (a run the reader refuses or strides it cannot
+    # pair, 400 with the reader's text; a refused config); the check's own refusal, a
+    # base path index with no PIV source, is this route's, as its refusals above.
     try:
         c2sc.check_self_cal_source(full_cfg, base_idx)
-    except PivrawError as exc:
-        return jsonify({"success": False, "error": str(exc)}), 400
+    except APP_ANSWERED_ERRORS:
+        raise
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 200
 

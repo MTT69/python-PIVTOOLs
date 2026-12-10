@@ -28,6 +28,10 @@ it (a refused file with the CONFIG_REFUSED body naming it). The settings gate ha
 checked the request's source before the route runs; a sequence's own source, or a file
 edited while the route runs, is read by the route itself.
 
+A route's own refusal is answered in the app's body, ``{"success": false, "error":
+<message>}`` (``pivtools_gui.errors``), with any field the route adds beside it (a
+click save's ``stale`` and ``views``), so the GUI reads one shape whoever answers.
+
 Routes (prefix ``/calibration/stepped`` under the app's ``/backend``):
 - POST /detect_sequence              -> detect N poses for 1 (mono) or 2 (stereo) cameras (job)
 - GET  /detect_sequence/status/<id>  -> poll the detection job
@@ -143,6 +147,7 @@ def _lookup(sequence_id: str):
         return None, (
             jsonify(
                 {
+                    "success": False,
                     "error": (
                         f"sequence {sequence_id} not found — it may have expired or the "
                         f"backend restarted; re-run detect_sequence"
@@ -671,7 +676,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     try:
         source_idx = _source_idx(data)
     except RequestFieldRefused as exc:
-        return None, None, None, (jsonify({"error": str(exc)}), 400)
+        return None, None, None, (jsonify({"success": False, "error": str(exc)}), 400)
     # A source the config does not list, or a refused config, is the app's answer
     # (see the module docstring), never a sidecar not found.
     source = get_config().get_calibration_source(source_idx)
@@ -679,13 +684,18 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     try:
         side = try_load_inputs(model_dir)
     except (OutdatedRecordError, InputsCorrupt) as exc:
-        return None, None, None, (jsonify({"error": str(exc)}), _STALE_STATUS)
+        return (
+            None,
+            None,
+            None,
+            (jsonify({"success": False, "error": str(exc)}), _STALE_STATUS),
+        )
     if side is None or not side.detections:
         return (
             None,
             None,
             None,
-            (jsonify({"error": _NO_SAVED_DETECTIONS}), 410),
+            (jsonify({"success": False, "error": _NO_SAVED_DETECTIONS}), 410),
         )
     seq = (side.coords or {}).get("sequence") or {}
     frame_indices = [int(f) for f in seq.get("frame_indices", [])]
@@ -697,10 +707,11 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
             (
                 jsonify(
                     {
+                        "success": False,
                         "error": (
                             "saved inputs are missing the sequence descriptor; "
                             "re-run detect_sequence"
-                        )
+                        ),
                     }
                 ),
                 410,
@@ -717,10 +728,11 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
             (
                 jsonify(
                     {
+                        "success": False,
                         "error": (
                             "saved datum_frame_idx is not in the saved frame window; "
                             "re-run detect_sequence"
-                        )
+                        ),
                     }
                 ),
                 410,
@@ -732,7 +744,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return None, None, None, (jsonify({"error": str(exc)}), 400)
+        return None, None, None, (jsonify({"success": False, "error": str(exc)}), 400)
     stale = _stale_reason(
         side.det_key,
         cameras,
@@ -744,7 +756,12 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
         zero_based=bool(settings["image"]["zero_based_indexing"]),
     )
     if stale is not None:
-        return None, None, None, (jsonify({"error": stale}), _STALE_STATUS)
+        return (
+            None,
+            None,
+            None,
+            (jsonify({"success": False, "error": stale}), _STALE_STATUS),
+        )
     dets = {int(c): list(v) for c, v in side.detections.items()}
     for c in cameras:
         n_saved = len(dets.get(int(c), []))
@@ -758,11 +775,12 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
                 (
                     jsonify(
                         {
+                            "success": False,
                             "error": (
                                 f"saved detections for camera {int(c)} cover "
                                 f"{n_saved} of {len(frame_indices)} frames; "
                                 "re-run detect_sequence"
-                            )
+                            ),
                         }
                     ),
                     410,
@@ -881,7 +899,7 @@ def detect_sequence():
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     source_idx = _source_idx(data)
 
     # The frames that exist, per camera: an absent num_frames means "to the last frame",
@@ -898,7 +916,8 @@ def detect_sequence():
             return (
                 jsonify(
                     {
-                        "error": f"could not count camera {camera}'s calibration frames: {exc}"
+                        "success": False,
+                        "error": f"could not count camera {camera}'s calibration frames: {exc}",
                     }
                 ),
                 400,
@@ -908,18 +927,19 @@ def detect_sequence():
     else:
         num_frames = requested_n
     if num_frames < 1:
-        return jsonify({"error": "num_frames must be >= 1"}), 400
+        return jsonify({"success": False, "error": "num_frames must be >= 1"}), 400
     last = start_frame_idx + num_frames - 1
     short = [c for c in cameras if last > counts[c]]
     if short:
         return (
             jsonify(
                 {
+                    "success": False,
                     "error": "; ".join(
                         f"frames {start_frame_idx}..{last} requested but camera {c} has "
                         f"{counts[c]}"
                         for c in short
-                    )
+                    ),
                 }
             ),
             400,
@@ -929,6 +949,7 @@ def detect_sequence():
         return (
             jsonify(
                 {
+                    "success": False,
                     "error": f"datum_frame_idx {datum_frame_idx} must lie in {frame_indices}",
                 }
             ),
@@ -1121,7 +1142,7 @@ NO_SAVED_POSES = (
 
 def _not_saved(outcome: ClickSave) -> dict:
     """The answer of a click save that wrote nothing (``click_save.ClickSave``)."""
-    body: Dict[str, Any] = {"saved": False, "error": outcome.error}
+    body: Dict[str, Any] = {"success": False, "error": outcome.error}
     if outcome.stale:
         body["stale"] = True
     return body
@@ -1183,7 +1204,7 @@ def stepped_inputs_save():
     one (a Detect after a click save stores the pose labelled from its clicks), in the
     sidecar and in every live sequence of the same set; that write is a new detection
     set, whose stamp the answer carries.
-    Answers ``{saved, views, origin_mm, detection_stamp}``, each view's ``status``,
+    Answers ``{success, views, origin_mm, detection_stamp}``, each view's ``status``,
     ``reason``, ``record`` (null unless stored) and ``n_dots``; a pose the clicks cannot
     label, or a cleared pose whose image cannot be read, is answered with its reason and
     nothing is stored or cleared for it. A typed origin_mm beside camera 1's saved
@@ -1192,19 +1213,19 @@ def stepped_inputs_save():
 
     The clicks belong to the detection set they were made on, so the request echoes its
     ``detection_stamp``; a mismatch (re-detected meanwhile) or a sidecar without a stamp
-    returns ``{saved: false, stale: true, error}`` and writes nothing. A ``stereo_config``,
+    returns ``{success: false, stale: true, error}`` and writes nothing. A ``stereo_config``,
     a removed input or clicks in the replaced per-camera shape are refused by name, and so
     is a field of the wrong type (a stamp that is not text, clicks that are not an object,
     an origin_mm that is not two numbers), before the sidecar is read.
     """
     data = request.get_json() or {}
     if "stereo_config" in data:
-        return jsonify({"saved": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+        return jsonify({"success": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
     removed = removed_input_refusal(data)
     if removed is not None:
-        return jsonify({"saved": False, "error": removed}), 400
+        return jsonify({"success": False, "error": removed}), 400
     if _carries_old_clicks(data):
-        return jsonify({"saved": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
+        return jsonify({"success": False, "error": REQUEST_CLICKS_SHAPE_REFUSED}), 400
     # local: views imports this module first
     from .views import _request_mapping, _request_origin_mm, _request_text
 
@@ -1219,7 +1240,7 @@ def stepped_inputs_save():
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return jsonify({"saved": False, "error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     # A source index the request cannot name, or one the config does not list, is the
     # caller's to fix: answered 400 by the app, never as clicks not saved.
     source = get_config().get_calibration_source(_source_idx(data))
@@ -1228,7 +1249,7 @@ def stepped_inputs_save():
     if unreadable is not None:
         return jsonify(_not_saved(unreadable))
     if side is None or not side.detections:
-        return jsonify({"saved": False, "error": NO_SAVED_POSES})
+        return jsonify({"success": False, "error": NO_SAVED_POSES})
     stale = stamp_refusal(side, request_stamp)
     if stale is not None:
         return jsonify(_not_saved(ClickSave(None, stale, stale=True)))
@@ -1246,7 +1267,7 @@ def stepped_inputs_save():
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return jsonify({"saved": False, "error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
 
     views: Dict[str, Dict[str, dict]] = {}
     labelled: Dict[int, Dict[int, Optional[dict]]] = {}
@@ -1317,7 +1338,7 @@ def stepped_inputs_save():
         _replace_live_poses(request_stamp, written.detection_stamp, redetected)
     return jsonify(
         {
-            "saved": True,
+            "success": True,
             "views": views,
             "origin_mm": written.origin_mm,
             "detection_stamp": written.detection_stamp,
@@ -1381,7 +1402,7 @@ def restore_sequence():
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     entry, _model_dir, side, err = _entry_from_sidecar(request.args, cameras)
     if err is not None:
         # Nothing saved yet is the normal first-use state: a plain exists:false. Saved
@@ -1425,9 +1446,19 @@ def restore_sequence():
 def _pose_det(entry: dict, camera: int, frame_idx: int):
     """(detection, error_response). Validates the camera + frame against the cache."""
     if camera not in entry["cameras"]:
-        return None, (jsonify({"error": f"camera {camera} not in this sequence"}), 400)
+        return None, (
+            jsonify(
+                {"success": False, "error": f"camera {camera} not in this sequence"}
+            ),
+            400,
+        )
     if frame_idx not in entry["frame_indices"]:
-        return None, (jsonify({"error": f"frame_idx {frame_idx} not in sequence"}), 400)
+        return None, (
+            jsonify(
+                {"success": False, "error": f"frame_idx {frame_idx} not in sequence"}
+            ),
+            400,
+        )
     pos = entry["frame_indices"].index(frame_idx)
     return entry["detections"][camera][pos], None
 
@@ -1450,9 +1481,9 @@ def sequence_pose_detection():
         camera = _require_camera(request.args.get)
         frame_idx = _required_whole_number(request.args.get, "frame_idx", 1)
     except RequestFieldRefused as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     if not sequence_id:
-        return jsonify({"error": "sequence_id is required"}), 400
+        return jsonify({"success": False, "error": "sequence_id is required"}), 400
     entry, err = _lookup(sequence_id)
     if err is not None:
         return err
@@ -1490,9 +1521,9 @@ def snap_fiducial():
         cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
     except RequestFieldRefused as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     if not sequence_id:
-        return jsonify({"error": "sequence_id is required"}), 400
+        return jsonify({"success": False, "error": "sequence_id is required"}), 400
     entry, err = _lookup(sequence_id)
     if err is not None:
         return err
@@ -1513,6 +1544,7 @@ def snap_fiducial():
         return (
             jsonify(
                 {
+                    "success": False,
                     "error": (
                         f"the datum pose {entry['datum_frame_idx']} of camera {camera} is "
                         f"{det.status}: {det.reason}; pick another datum frame"
@@ -1524,7 +1556,7 @@ def snap_fiducial():
     try:
         idx = WF.snap_index(det, (cx, cy), "clicked")
     except WF.ClickOffDot as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     px = det.image_points[idx]
     gi = det.grid_indices[idx]
     return jsonify(
@@ -1685,18 +1717,20 @@ def generate_model():
     except _config_faults():
         raise  # the config's to fix (its calibration.active): see the module docstring
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     if "model_type" in data:
         if stereo and data["model_type"] == "polynomial3d":
-            return jsonify({"error": STEREO_POLYNOMIAL3D_DISABLED}), 400
-        return jsonify({"error": REQUEST_MODEL_TYPE_REFUSED}), 400
+            return jsonify(
+                {"success": False, "error": STEREO_POLYNOMIAL3D_DISABLED}
+            ), 400
+        return jsonify({"success": False, "error": REQUEST_MODEL_TYPE_REFUSED}), 400
     if "stereo_config" in data:
-        return jsonify({"error": REQUEST_STEREO_CONFIG_REFUSED}), 400
+        return jsonify({"success": False, "error": REQUEST_STEREO_CONFIG_REFUSED}), 400
     removed = removed_input_refusal(data)
     if removed is not None:
-        return jsonify({"error": removed}), 400
+        return jsonify({"success": False, "error": removed}), 400
     if _carries_old_clicks(data) or "clicks" in data:
-        return jsonify({"error": REQUEST_CLICKS_REFUSED}), 400
+        return jsonify({"success": False, "error": REQUEST_CLICKS_REFUSED}), 400
     # local: views imports this module first
     from .views import (
         _generate_dt,
@@ -1717,7 +1751,7 @@ def generate_model():
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
 
     # Resolve the detected sequence: the live in-session cache first, else the persisted
     # sidecar (a regenerate after restart / cache expiry / a fresh session with no clicks).
@@ -1741,7 +1775,12 @@ def generate_model():
     board = entry["params"].board
     if stereo and len(cameras) < 2:
         return (
-            jsonify({"error": "stereo requested but the sequence has one camera"}),
+            jsonify(
+                {
+                    "success": False,
+                    "error": "stereo requested but the sequence has one camera",
+                }
+            ),
             400,
         )
     if stereo:
@@ -1753,8 +1792,9 @@ def generate_model():
             return (
                 jsonify(
                     {
+                        "success": False,
                         "error": f"camera {mono_cam} is not in the detected sequence "
-                        f"(cameras {[int(c) for c in cameras]})"
+                        f"(cameras {[int(c) for c in cameras]})",
                     }
                 ),
                 400,
@@ -1770,7 +1810,7 @@ def generate_model():
     try:
         stored = cs.require_stored_settings(source)
     except cs.CalibrationSettingsMissing as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     # The fit applies fix_k2 when fewer than cs.FEW_VIEW_LIMIT poses enter it, as on
     # every other pinhole fit; the 3D polynomial has no k2.
     few_view_fix_k2 = cs.fit_knobs(stored)["few_view_fix_k2"]
@@ -1790,9 +1830,10 @@ def generate_model():
             return (
                 jsonify(
                     {
+                        "success": False,
                         "error": "the saved detections for this camera set were "
                         "re-detected since this sequence was detected (another tab or "
-                        "session) -- reload the saved sequence or detect again"
+                        "session) -- reload the saved sequence or detect again",
                     }
                 ),
                 409,
@@ -1804,7 +1845,7 @@ def generate_model():
         # request's source) has not read: see the module docstring.
         raise
     except ValueError as exc:
-        return jsonify({"error": str(exc)}), 400
+        return jsonify({"success": False, "error": str(exc)}), 400
     if model_dir is None:
         model_dir = _sidecar_model_dir(source, use_cams)
     if "origin_mm" in data:
@@ -1819,9 +1860,11 @@ def generate_model():
                 board_type="stepped",
             )
         except ValueError as exc:
-            return jsonify({"error": str(exc)}), 400
+            return jsonify({"success": False, "error": str(exc)}), 400
         except OSError as exc:
-            return jsonify({"error": f"origin_mm not saved: {exc}"}), 400
+            return jsonify(
+                {"success": False, "error": f"origin_mm not saved: {exc}"}
+            ), 400
     if side is None:
         side = try_load_inputs(model_dir)
     saved_clicks = side.clicks if side else {}
@@ -1842,10 +1885,11 @@ def generate_model():
             return (
                 jsonify(
                     {
+                        "success": False,
                         "error": (
                             f"camera {camera}: the datum view needs clicks ({datum.reason}); "
                             "click its origin, +X and +Y dots (+Y up the board) and save them"
-                        )
+                        ),
                     }
                 ),
                 400,
@@ -1862,7 +1906,7 @@ def generate_model():
         except cs.CalibrationSettingsMissing as exc:
             # The sequence's own source has no settings file to read its frames with;
             # one refused or missing a value reaches the app (see the module docstring).
-            return jsonify({"error": str(exc)}), 400
+            return jsonify({"success": False, "error": str(exc)}), 400
 
     job_id = job_manager.create_job(
         "calibration_stepped_generate_model", stereo=stereo, stage="starting"

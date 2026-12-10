@@ -540,14 +540,14 @@ def test_a_request_model_type_is_refused(client, stereo, model_type, message):
     sid, _ = _detect(client, [1, 2])
     r = _generate(client, sid, stereo, model_type=model_type)
     assert r.status_code == 400
-    assert r.get_json() == {"error": message}
+    assert r.get_json() == {"success": False, "error": message}
 
 
 def test_a_request_stereo_config_is_refused(client):
     sid, _ = _detect(client, [1, 2])
     r = _generate(client, sid, True, stereo_config="auto")
     assert r.status_code == 400
-    assert r.get_json() == {"error": sv.REQUEST_STEREO_CONFIG_REFUSED}
+    assert r.get_json() == {"success": False, "error": sv.REQUEST_STEREO_CONFIG_REFUSED}
 
 
 def test_a_pose_that_is_not_ok_is_left_out_of_the_fit(client):
@@ -569,7 +569,7 @@ def test_a_datum_that_needs_clicks_is_labelled_by_them(client, scene):
     saved = _inputs_save(
         client, detected["detection_stamp"], {1: {1: _clicks(scene, 1)}}
     )
-    assert saved.get_json()["saved"], saved.get_json()
+    assert saved.get_json()["success"], saved.get_json()
     done = _generated(client, sid, False, no_figures=True)
     assert done["status"] == "completed", done
     assert done["datum_anchor"] == {"1": "clicks"}
@@ -632,7 +632,7 @@ def test_a_typed_origin_mm_places_a_fiducial_labelled_datums_drawing_frame(clien
             "origin_mm": [7.0, -2.0],
         },
     ).get_json()
-    assert saved["saved"] is True and saved["origin_mm"] == [7.0, -2.0], saved
+    assert saved["success"] is True and saved["origin_mm"] == [7.0, -2.0], saved
     done = _generated(client, sid, False, no_figures=True)
     frame = REC.load_mono(done["model_path"]).world_frame
     assert frame.mode == "fiducials"
@@ -659,7 +659,9 @@ def test_a_stepped_generate_requests_origin_mm_beside_datum_clicks_is_refused(
 ):
     sid, detected = _detect(client, [1])
     stamp = detected["detection_stamp"]
-    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()[
+        "success"
+    ]
     r = _generate(client, sid, False, origin_mm=[7.0, -2.0])
     assert r.status_code == 400
     assert r.get_json()["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
@@ -707,7 +709,7 @@ def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
 
     clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=-1), up=-1)
     saved = _inputs_save(client, stamp, {1: {1: clicks}}).get_json()
-    assert saved["saved"] and saved["views"]["1"]["1"]["status"] == OK, saved
+    assert saved["success"] and saved["views"]["1"]["1"]["status"] == OK, saved
     done = _generated(client, sid, False, no_figures=True)
     assert REC.load_mono(done["model_path"]).world_frame.mode == "clicks"
 
@@ -715,7 +717,9 @@ def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
 def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
     _sid, detected = _detect(client, [1])
     stamp = detected["detection_stamp"]
-    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()["saved"]
+    assert _inputs_save(client, stamp, {1: {1: _clicks(scene, 1)}}).get_json()[
+        "success"
+    ]
     body = client.post(
         "/calibration/stepped/inputs/save",
         json={
@@ -726,7 +730,7 @@ def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(client, scene):
             "origin_mm": [7.0, -2.0],
         },
     ).get_json()
-    assert body["saved"] is False
+    assert body["success"] is False
     assert body["error"] == sv.CR.TYPED_ORIGIN_BESIDE_CLICKS
 
 
@@ -869,7 +873,7 @@ def test_saved_clicks_label_the_datum_on_a_regenerate(client, scene, tmp_path):
     client.unlabelled.add((1, 0))
     sid, done = _detect(client, [1])
     r = _inputs_save(client, done["detection_stamp"], {1: {1: _clicks(scene, 1)}})
-    assert r.get_json()["saved"], r.get_json()
+    assert r.get_json()["success"], r.get_json()
     sv._sequence_cache.clear()
 
     regen = _generated(client, None, False, no_figures=True)
@@ -883,7 +887,7 @@ def test_a_datum_labelled_by_its_clicks_reports_clicks_after_a_re_detect(client,
     client.unlabelled.add((1, 0))
     _sid, first = _detect(client, [1])
     saved = _inputs_save(client, first["detection_stamp"], {1: {1: _clicks(scene, 1)}})
-    assert saved.get_json()["saved"], saved.get_json()
+    assert saved.get_json()["success"], saved.get_json()
     sid, again = _detect(client, [1])
     assert again["poses"]["1"][0]["status"] == OK
 
@@ -910,7 +914,7 @@ def test_a_generate_request_carrying_clicks_is_refused_by_name(client, extra):
     sid, _ = _detect(client, [1])
     r = _generate(client, sid, False, **extra)
     assert r.status_code == 400
-    assert r.get_json() == {"error": sv.REQUEST_CLICKS_REFUSED}
+    assert r.get_json() == {"success": False, "error": sv.REQUEST_CLICKS_REFUSED}
 
 
 def _spy_stepped_mono(monkeypatch) -> list:
@@ -945,7 +949,7 @@ def test_a_stereo_datum_clicked_in_one_camera_only_is_refused_before_any_solve(
         {clicked: {1: _clicks(scene, clicked)}},
         camera_pair="1,2",
     )
-    assert saved.get_json()["saved"], saved.get_json()
+    assert saved.get_json()["success"], saved.get_json()
     seen = _spy_stepped_mono(monkeypatch)
 
     done = _generated(client, sid, True, no_figures=True)
@@ -979,7 +983,7 @@ def test_a_stereo_datum_tied_by_clicks_on_the_same_dots_recovers_the_rig(
         {camera: {1: _clicks(scene, camera)} for camera in (1, 2)},
         camera_pair="1,2",
     )
-    assert saved.get_json()["saved"], saved.get_json()
+    assert saved.get_json()["success"], saved.get_json()
 
     done = _generated(client, sid, True, no_figures=True)
 
@@ -1011,7 +1015,7 @@ def test_a_stereo_pose_other_than_the_datum_labelled_by_clicks_fits_its_camera_o
         {2: {2: _clicks(scene, 2, pose=1, at=_clickable(view, -1))}},
         camera_pair="1,2",
     )
-    assert saved.get_json()["saved"], saved.get_json()
+    assert saved.get_json()["success"], saved.get_json()
     seen = _spy_stepped_mono(monkeypatch)
 
     done = _generated(client, sid, True, no_figures=True)
@@ -1040,13 +1044,13 @@ def test_clearing_a_poses_clicks_replaces_its_click_labelled_detection(client, s
     client.unlabelled.add((1, 1))
     _sid, first = _detect(client, [1])
     clicks = {1: {2: _clicks(scene, 1, pose=1)}}
-    assert _inputs_save(client, first["detection_stamp"], clicks).get_json()["saved"]
+    assert _inputs_save(client, first["detection_stamp"], clicks).get_json()["success"]
     sid, again = _detect(client, [1])
     assert [p["status"] for p in again["poses"]["1"]] == [OK, OK, OK]
 
     cleared = _inputs_save(client, again["detection_stamp"], {1: {2: None}}).get_json()
 
-    assert cleared["saved"] and cleared["views"]["1"]["2"]["status"] == "cleared"
+    assert cleared["success"] and cleared["views"]["1"]["2"]["status"] == "cleared"
     stamp = cleared["detection_stamp"]
     assert stamp and stamp != again["detection_stamp"]
     model_dir = sv._sidecar_model_dir(sv.get_config().get_calibration_source(0), [1])
@@ -1068,7 +1072,7 @@ def test_clearing_a_pose_whose_image_cannot_be_read_is_refused_and_keeps_its_cli
     _sid, first = _detect(client, [1])
     clicks = {1: {2: _clicks(scene, 1, pose=1)}}
     saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
-    assert saved["saved"], saved
+    assert saved["success"], saved
     client.unreadable.add((1, 2))
 
     out = _inputs_save(client, saved["detection_stamp"], {1: {2: None}}).get_json()
@@ -1127,7 +1131,7 @@ def test_a_config_fault_reading_a_clicked_poses_image_is_not_an_unreadable_frame
     _sid, first = _detect(client, [1])
     clicks = {1: {2: _clicks(scene, 1, pose=1)}}
     saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
-    assert saved["saved"], saved
+    assert saved["success"], saved
     sv._sequence_cache.clear()
     restored = client.get(
         "/calibration/stepped/restore_sequence",
@@ -1157,7 +1161,7 @@ def test_a_config_fault_reading_a_cleared_poses_image_is_not_an_unreadable_frame
     _sid, first = _detect(client, [1])
     clicks = {1: {2: _clicks(scene, 1, pose=1)}}
     saved = _inputs_save(client, first["detection_stamp"], clicks).get_json()
-    assert saved["saved"], saved
+    assert saved["success"], saved
     monkeypatch.setattr(
         sv, "read_calibration_image", _read_raising(sv.read_calibration_image, fault)
     )
@@ -1286,7 +1290,7 @@ def test_after_a_click_save_the_restored_count_is_what_the_generate_fits(
         where = {}
     _sid, done = _detect(client, cams)
     saved = _inputs_save(client, done["detection_stamp"], clicks, **where).get_json()
-    assert saved["saved"], saved
+    assert saved["success"], saved
     sv._sequence_cache.clear()
     query = (
         {"camera_pair": "1,2", "method": "stereo"}
@@ -1352,7 +1356,7 @@ def test_a_click_save_counts_the_other_clicked_poses_without_their_images(
     first = _inputs_save(
         client, done["detection_stamp"], {1: {2: _clicks(scene, 1, pose=1)}}
     ).get_json()
-    assert first["saved"], first
+    assert first["success"], first
     reads = _no_image_reads(monkeypatch)
 
     typed = client.post(
@@ -1366,7 +1370,7 @@ def test_a_click_save_counts_the_other_clicked_poses_without_their_images(
         },
     ).get_json()
 
-    assert typed["saved"] and typed["n_fit_views"] == {"1": len(FRAMES)}, typed
+    assert typed["success"] and typed["n_fit_views"] == {"1": len(FRAMES)}, typed
     assert reads == []
 
 
@@ -1512,7 +1516,7 @@ def test_inputs_save_persists_clicks_without_generate(client, scene):
     client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
     r = _save_clicks(client, scene, done["detection_stamp"])
-    assert r.status_code == 200 and r.get_json()["saved"], r.get_json()
+    assert r.status_code == 200 and r.get_json()["success"], r.get_json()
     saved = r.get_json()["views"]
     assert {c: saved[c]["1"]["status"] for c in saved} == {"1": OK, "2": OK}
 
@@ -1546,7 +1550,7 @@ def test_inputs_save_refuses_a_stereo_config(client, scene):
         },
     )
     assert r.status_code == 400
-    assert r.get_json() == {"saved": False, "error": sv.REQUEST_STEREO_CONFIG_REFUSED}
+    assert r.get_json() == {"success": False, "error": sv.REQUEST_STEREO_CONFIG_REFUSED}
 
 
 def test_inputs_save_refuses_clicks_in_the_old_shape_by_name(client, scene):
@@ -1562,7 +1566,7 @@ def test_inputs_save_refuses_clicks_in_the_old_shape_by_name(client, scene):
         },
     )
     assert r.status_code == 400
-    assert r.get_json() == {"saved": False, "error": sv.REQUEST_CLICKS_SHAPE_REFUSED}
+    assert r.get_json() == {"success": False, "error": sv.REQUEST_CLICKS_SHAPE_REFUSED}
 
 
 def test_inputs_save_noop_without_detection(client, scene):
@@ -1570,7 +1574,7 @@ def test_inputs_save_noop_without_detection(client, scene):
     (not an HTTP error)."""
     r = _save_clicks(client, scene, "0" * 32, cams=(1,))
     body = r.get_json()
-    assert r.status_code == 200 and body["saved"] is False
+    assert r.status_code == 200 and body["success"] is False
     assert "Detect sequence" in body["error"]
 
 
@@ -1601,14 +1605,14 @@ def test_inputs_save_refuses_stale_stamp_after_redetect(client, scene, tmp_path)
 
     body = r.get_json()
     assert r.status_code == 200
-    assert body["saved"] is False and body["stale"] is True and body["error"]
+    assert body["success"] is False and body["stale"] is True and body["error"]
     assert load_inputs(_stereo_model_dir(tmp_path)).clicks == {}
 
 
 def test_inputs_save_refuses_missing_request_stamp(client, scene):
     _detect(client, [1, 2])
     body = _save_clicks(client, scene, None).get_json()
-    assert body["saved"] is False and body["stale"] is True
+    assert body["success"] is False and body["stale"] is True
 
 
 def test_inputs_save_refuses_sidecar_without_stamp(client, scene, tmp_path):
@@ -1627,7 +1631,7 @@ def test_inputs_save_refuses_sidecar_without_stamp(client, scene, tmp_path):
     )
 
     body = _save_clicks(client, scene, "0" * 32).get_json()
-    assert body["saved"] is False and body["stale"] is True
+    assert body["success"] is False and body["stale"] is True
     assert body["error"] == click_save.DETECTIONS_UNSTAMPED
 
 
@@ -1663,7 +1667,7 @@ def test_inputs_save_concurrent_cameras_both_persist(
     for t in threads:
         t.join()
 
-    assert results[1]["saved"] and results[2]["saved"], results
+    assert results[1]["success"] and results[2]["success"], results
     assert sorted(real_load(_stereo_model_dir(tmp_path)).clicks) == [1, 2]
 
 
@@ -1731,7 +1735,7 @@ def test_an_outdated_sidecar_is_refused_by_generate_and_replaced_by_detect(
 
     client.unlabelled.update({(1, 0), (2, 0)})
     _sid, done = _detect(client, [1, 2])
-    assert _save_clicks(client, scene, done["detection_stamp"]).get_json()["saved"]
+    assert _save_clicks(client, scene, done["detection_stamp"]).get_json()["success"]
     model_dir = _stereo_model_dir(tmp_path)
     _outdate(model_dir)
     sv._sequence_cache.clear()
@@ -1808,7 +1812,7 @@ def test_a_click_save_on_an_inputs_file_that_cannot_be_read_says_so(
     _sid, done = _detect(client, [1, 2])
     monkeypatch.setattr(click_save, "update_inputs", _locked)
     body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
-    assert body["saved"] is False
+    assert body["success"] is False
     assert body["error"] == (
         "clicks not saved: could not read inputs.mat at X: the file is locked"
     )
@@ -1823,7 +1827,7 @@ def test_a_click_save_the_disk_will_not_write_says_so(client, scene, monkeypatch
 
     monkeypatch.setattr(click_save, "update_inputs", _read_only)
     body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
-    assert body["saved"] is False
+    assert body["success"] is False
     assert body["error"] == (
         "clicks not saved: inputs.mat could not be written (read-only file system)"
     )
@@ -1842,7 +1846,7 @@ def test_a_click_save_on_an_outdated_sidecar_answers_its_sentence(
     r = _save_clicks(client, scene, done["detection_stamp"])
     assert r.status_code == 200
     assert r.get_json() == {
-        "saved": False,
+        "success": False,
         "stale": True,
         "error": INP.OUTDATED_INPUTS.format(path=INP.inputs_path(model_dir)),
     }
@@ -1857,7 +1861,7 @@ def test_a_click_save_on_a_damaged_sidecar_answers_its_sentence(
     model_dir = _stereo_model_dir(tmp_path)
     INP.inputs_path(model_dir).write_bytes(b"not a MAT file" * 16)
     body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
-    assert body["saved"] is False and body["stale"] is True
+    assert body["success"] is False and body["stale"] is True
     assert body["error"].startswith(
         f"inputs.mat unreadable at {INP.inputs_path(model_dir)}"
     )
@@ -1952,7 +1956,8 @@ def test_frames_the_counter_cannot_count_are_refused_naming_the_camera(
 
     assert r.status_code == 400
     assert r.get_json() == {
-        "error": f"could not count camera 1's calibration frames: {refusal}"
+        "success": False,
+        "error": f"could not count camera 1's calibration frames: {refusal}",
     }
 
 
@@ -2037,7 +2042,7 @@ def test_a_click_save_on_the_stereo_method_saves_on_the_settings_pair(client, sc
         },
     ).get_json()
 
-    assert body["saved"] and body["n_fit_views"] == {"1": 3, "2": 3}, body
+    assert body["success"] and body["n_fit_views"] == {"1": 3, "2": 3}, body
 
 
 @pytest.mark.parametrize(
@@ -2089,7 +2094,7 @@ def test_a_stepped_stereo_flag_that_disagrees_with_the_method_is_refused(client,
 _STEPPED_CAMERA_ROUTES = [
     ("POST", "/calibration/stepped/detect_sequence", {}),
     ("POST", "/calibration/stepped/generate_model", {}),
-    ("POST", "/calibration/stepped/inputs/save", {"saved": False}),
+    ("POST", "/calibration/stepped/inputs/save", {"success": False}),
     ("GET", "/calibration/stepped/restore_sequence", {}),
     ("GET", "/calibration/stepped/sequence_pose_detection", {}),
     ("POST", "/calibration/stepped/snap_fiducial", {}),
