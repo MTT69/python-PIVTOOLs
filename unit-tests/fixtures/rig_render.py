@@ -26,7 +26,7 @@ import numpy as np
 from dot_board_render import render_board_at
 
 from fixtures.calibration_boards import dot_board
-from pivtools_gui.calibration import click_records as CR
+from fixtures.walk_clicks import ClickScript
 from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
@@ -35,8 +35,6 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
     detector_board,
 )
-from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
-from pivtools_gui.calibration.world_frame import label_clicks
 
 ImageKey = Tuple[int, int]  # (camera, 1-based frame)
 
@@ -344,22 +342,16 @@ def chain_rig(n_per_pair: int, *, seed: int = 0) -> RenderedRig:
 
 
 # ---------------------------------------------------------------------------
-# Scripted clicks: the same three dots in both images of each walk step
+# Scripted clicks from the truth: the same three dots in both images of a step
 # ---------------------------------------------------------------------------
 
-
-def click_request(img: RigImage, dots: Sequence[Sequence[int]]) -> dict:
-    """The click request on three drawing dots (origin, +X, +Y), as the GUI sends it."""
-    req = {
-        role: {"px": img.px_of(ij)}
-        for role, ij in zip(CR.CLICK_ROLES, dots, strict=True)
-    }
-    req["origin_mm"] = None
-    return req
+# Clicked dots sit at least this far inside both frames (px), clear of the detector's
+# frame-edge cut.
+CLICK_MARGIN_PX = 60.0
 
 
 def shared_dots(
-    a: RigImage, b: RigImage, margin_px: float = 60.0
+    a: RigImage, b: RigImage, margin_px: float = CLICK_MARGIN_PX
 ) -> Tuple[Tuple[int, int], Tuple[int, int], Tuple[int, int]]:
     """Three dots both images show at least ``margin_px`` inside the frame: an origin, the dot
     along +X (i + 1) and the dot up the board (j - 1); the origin nearest the shared dots'
@@ -378,88 +370,43 @@ def shared_dots(
     both = inside(a) & inside(b)
     usable = [o for o in both if (o[0] + 1, o[1]) in both and (o[0], o[1] - 1) in both]
     assert usable, (
-        f"camera {a.camera} image {a.frame} and camera {b.camera} image {b.frame} share no three dots"
+        f"camera {a.camera} image {a.frame} and camera {b.camera} image {b.frame} "
+        "share no three dots"
     )
     mean = np.mean(list(both), axis=0)
     o = min(usable, key=lambda k: (np.hypot(k[0] - mean[0], k[1] - mean[1]), k))
     return o, (o[0] + 1, o[1]), (o[0], o[1] - 1)
 
 
-@dataclasses.dataclass
-class ClickScript:
-    """The clicks a user makes along the walk, scripted from the truth.
+def rig_clicks(
+    rig: RenderedRig,
+    detections: Dict[int, List[DetectionResult]],
+    dots: Optional[Callable[[RigImage, RigImage], Tuple[Sequence, Sequence]]] = None,
+    partners: Optional[Mapping[ImageKey, ImageKey]] = None,
+) -> ClickScript:
+    """The walk's clicks on a rendered rig, from the truth: each step's proposed partner, or
+    the one ``partners`` names for its image (picked from the step's candidates, as from the
+    walk's list), and ``dots(image, partner)`` choosing the drawing dots clicked in each, as
+    ``(dots in the step's image, dots in the partner)``. By default the same
+    :func:`shared_dots` in both, as an honest user clicks; a different choice models a wrong
+    pick."""
 
-    ``dots(image, partner)`` chooses the drawing dots clicked in each image of a pairing, as
-    ``(dots in the step's image, dots in its partner)``: the same dots for an honest click,
-    different ones to model a wrong pick. ``records`` holds each needs-clicks image's
-    labelling record (its first pairing's clicks, detected), for its later pairings.
-    """
+    def same(img: RigImage, partner: RigImage):
+        d = shared_dots(img, partner)
+        return d, d
 
-    rig: RenderedRig
-    detections: Dict[int, List[DetectionResult]]
-    dots: Callable[[RigImage, RigImage], Tuple[Sequence, Sequence]] = None
-    records: Dict[ImageKey, Tuple[DetectionResult, dict]] = dataclasses.field(
-        default_factory=dict
+    choose = dots or same
+
+    def pick(step: GG.WalkStep):
+        key = (partners or {}).get(step.image, step.partner)
+        assert key == step.partner or key in step.candidates, (step, key)
+        img_dots, partner_dots = choose(rig.images[step.image], rig.images[key])
+        return key, img_dots, partner_dots
+
+    return ClickScript(
+        detections=detections,
+        board=rig.board,
+        load=rig.load,
+        px_of=lambda key, ij: rig.images[key].px_of(ij),
+        pick=pick,
     )
-
-    def __post_init__(self) -> None:
-        if self.dots is None:
-
-            def same(img: RigImage, partner: RigImage):
-                d = shared_dots(img, partner)
-                return d, d
-
-            self.dots = same
-
-    def _det(self, key: ImageKey) -> DetectionResult:
-        return self.detections[key[0]][key[1] - 1]
-
-    def side(self, key: ImageKey, dots: Sequence) -> dict:
-        """One side of a pairing: ``{camera, frame, clicks}`` with its stored click record.
-
-        An image the detector labelled has its clicks snapped to its labels. An image that
-        needs clicks is detected from its first clicks, and its record is the labelled
-        record of those clicks; its later clicks are snapped onto that detection."""
-        img = self.rig.images[key]
-        req = click_request(img, dots)
-        det = self._det(key)
-        if det.status == OK:
-            rec = label_clicks(det, {r: req[r]["px"] for r in CR.CLICK_ROLES})
-        elif det.status == NEEDS_CLICKS and key not in self.records:
-            clicked = CR.detect_clicked(img.image, self.rig.board, req)
-            rec = CR.clicked_record(req, clicked)
-            self.records[key] = (clicked, rec)
-        elif det.status == NEEDS_CLICKS:
-            clicked = self.records[key][0]
-            rec = label_clicks(clicked, {r: req[r]["px"] for r in CR.CLICK_ROLES})
-        else:
-            raise AssertionError(f"camera {key[0]} image {key[1]} is {det.status}")
-        return {"camera": key[0], "frame": key[1], "clicks": rec}
-
-    def datum_clicks(self, datum: ImageKey, dots: Sequence) -> dict:
-        """The datum's click record (origin, +X, +Y), labelling it when it needs clicks."""
-        return self.side(datum, dots)["clicks"]
-
-    def walk(
-        self, params, datum_frame: int, datum_clicks: Optional[dict] = None
-    ) -> Tuple[List[dict], List[GG.WalkStep]]:
-        """Follow ``joint_walk`` step by step, as the GUI does: after each saved pairing the
-        walk is read again and the next untied step is clicked against its partner.
-        Returns the pairings in the order saved and the final walk."""
-        pairings: List[dict] = []
-        tied: set = set()
-        while True:
-            steps = GG.joint_walk(self.detections, params, datum_frame, pairings, [])
-            todo = [s for s in steps if s.partner is not None and s.image not in tied]
-            if not todo:
-                return pairings, steps
-            step = todo[0]
-            img, partner = self.rig.images[step.image], self.rig.images[step.partner]
-            img_dots, partner_dots = self.dots(img, partner)
-            pairings.append(
-                {
-                    "a": self.side(step.partner, partner_dots),
-                    "b": self.side(step.image, img_dots),
-                }
-            )
-            tied.add(step.image)

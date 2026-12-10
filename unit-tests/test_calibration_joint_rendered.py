@@ -17,6 +17,9 @@ Checked against the truth:
 
 from __future__ import annotations
 
+from datetime import date
+from pathlib import Path
+
 import numpy as np
 import pytest
 from fixtures import rig_render as RR
@@ -24,6 +27,7 @@ from fixtures import rig_render as RR
 from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.joint import _kabsch, run_joint
+from pivtools_gui.calibration.joint_driver import image_rows
 
 pytestmark = pytest.mark.slow
 
@@ -209,7 +213,7 @@ def test_c_images_tied_by_scripted_clicks_get_the_labels_their_fiducials_give(
     } == set(HIDDEN[hidden])
     assert all(dets[c][f - 1].status == NEEDS_CLICKS for c, f in HIDDEN[hidden])
 
-    script = RR.ClickScript(rig, dets)
+    script = RR.rig_clicks(rig, dets)
     pairings, steps = script.walk(rig.params, datum_frame=1)
     kinds = {s.image: s.kind for s in steps}
     assert {kinds[k] for k in HIDDEN[hidden]} >= {
@@ -248,7 +252,7 @@ def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig():
     dets = rig.detect()
     assert all(d.status == NEEDS_CLICKS for c in dets for d in dets[c])
 
-    script = RR.ClickScript(rig, dets)
+    script = RR.rig_clicks(rig, dets)
     datum_dots = RR.shared_dots(rig.images[(1, 1)], rig.images[(1, 1)])
     datum_clicks = script.datum_clicks((1, 1), datum_dots)
     pairings, steps = script.walk(rig.params, datum_frame=1)
@@ -261,3 +265,132 @@ def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig():
     assert len(grid.index) == len(rig.images)
     _assert_truth_labels(rig, grid, origin_ij=datum_dots[0])
     _assert_rig(rig, _solve(rig, grid))
+
+
+# ---------------------------------------------------------------------------
+# (e) A wrong dot picked on a moved-board link: what the per-image RMS shows
+# ---------------------------------------------------------------------------
+
+# Camera 1 at position 3 is tied by a moved-board link to itself at position 2, the user
+# clicking one column to the right in the partner. The other cameras at position 3 are
+# either hidden too (tied to camera 1 there, so the whole position hangs on the one link)
+# or labelled by their fiducials (so the position is anchored without the link).
+WRONG_LINK_IMAGE = (1, 3)
+WRONG_LINK_PARTNER = (1, 2)
+WRONG_LINK_TOPOLOGIES = {
+    "position_hangs_on_the_link": [(1, 3), (2, 3), (3, 3)],
+    "position_anchored_by_fiducials": [(1, 3)],
+}
+FIGURE_DIR = Path(__file__).resolve().parent.parent / "figures" / "debug"
+
+
+def _one_column_right(img, partner):
+    dots = RR.shared_dots(img, partner)
+    return dots, tuple((i + 1, j) for i, j in dots)
+
+
+def _wrong_link_solve(topology: str, wrong: bool):
+    """The rig with camera 1 at position 3 tied to itself at position 2, honestly or one
+    column off; returns ``(rig, grid, result, per-image rows)``."""
+
+    rig = RR.convergent_rig(RR.qr7(), 4, hide_fiducials=WRONG_LINK_TOPOLOGIES[topology])
+    dets = rig.detect()
+    script = RR.rig_clicks(
+        rig,
+        dets,
+        dots=(
+            (
+                lambda img, p: (
+                    _one_column_right(img, p)
+                    if (img.camera, img.frame) == WRONG_LINK_IMAGE
+                    else (RR.shared_dots(img, p),) * 2
+                )
+            )
+            if wrong
+            else None
+        ),
+        partners={WRONG_LINK_IMAGE: WRONG_LINK_PARTNER},
+    )
+    pairings, steps = script.walk(rig.params, datum_frame=1)
+    link = [s for s in steps if s.image == WRONG_LINK_IMAGE]
+    assert [(s.kind, s.partner) for s in link] == [
+        (GG.WALK_MOVED_BOARD, WRONG_LINK_PARTNER)
+    ]
+    grid = _resolve(rig, dets, pairings)
+    assert grid.errors == []
+    result = _solve(rig, grid)
+    rows = image_rows(grid.images, result.pose_diversity.view_rms_px, "px")
+    return rig, grid, result, rows
+
+
+def test_e_a_wrong_dot_on_a_moved_board_link_does_not_single_out_its_image(
+    make_figures,
+):
+    """Shown, not gated: the per-image RMS when a moved-board link is clicked one column off.
+
+    Measured (QR7, three cameras, four positions, rendered): the honest solve sits at
+    0.010-0.011 px on every image. When position 3 hangs on the wrong link, the whole position
+    is relabelled one column over, which its free board pose absorbs on a flat board: every
+    image stays at 0.010-0.012 px and the rig within 0.02 mm. When cameras 2 and 3 anchor
+    position 3 by their fiducials, the wrong link contradicts them and the whole solve fails
+    (overall 6.0 px, 3.2-9.9 px per image, baselines 1.4 m off), the wrong image at 6.0 px,
+    not the highest. Either way the RMS does not point at the image that was clicked
+    wrong. The test asserts only that the wrong link landed as scripted: a one-column offset
+    on exactly the images that hang on it."""
+    cases = {"honest": _wrong_link_solve("position_anchored_by_fiducials", wrong=False)}
+    for topology in WRONG_LINK_TOPOLOGIES:
+        cases[topology] = _wrong_link_solve(topology, wrong=True)
+    for name, (rig, grid, result, rows) in cases.items():
+        err = _rig_errors(rig, result)
+        print(
+            f"\n{name}: rms {result.rms_px:.4f} px, rig {err}; per image: "
+            + ", ".join(f"c{r['camera']}f{r['frame']} {r['rms_px']:.3f}" for r in rows)
+        )
+        hangs = (
+            set(WRONG_LINK_TOPOLOGIES[name]) if name in WRONG_LINK_TOPOLOGIES else set()
+        )
+        for (c, v), index in grid.index.items():
+            offset = index - rig.truth_global_index(
+                (c, v + 1), grid.detections_by_cam[c][v]
+            )
+            want = [[1, 0]] if (c, v + 1) in hangs else [[0, 0]]
+            assert np.unique(offset, axis=0).tolist() == want, (name, c, v + 1)
+    if make_figures:
+        print(f"\nfigure: {_wrong_link_figure(cases)}")
+
+
+def _wrong_link_figure(cases) -> Path:
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    fig, axes = plt.subplots(
+        1,
+        len(cases),
+        figsize=(5.2 * len(cases), 4.4),
+        sharey=True,
+        layout="constrained",
+    )
+    for ax, (name, (_, _, result, rows)) in zip(axes, cases.items(), strict=True):
+        keys = [(r["camera"], r["frame"]) for r in rows]
+        colours = ["red" if k == WRONG_LINK_IMAGE else "grey" for k in keys]
+        ax.bar(range(len(rows)), [r["rms_px"] for r in rows], color=colours)
+        ax.set_xticks(range(len(rows)), [f"c{c}f{f}" for c, f in keys], rotation=90)
+        ax.set_yscale("log")
+        ax.set_xlabel("image (camera, position)")
+        ax.set_ylabel("per-image reprojection RMS (px)")
+        ax.set_title(
+            f"{name.replace('_', ' ')}\noverall RMS {result.rms_px:.3f} px", fontsize=10
+        )
+    fig.suptitle(
+        "Rendered QR7 rig, 3 cameras x 4 positions: camera 1 at position 3 (red) tied to itself "
+        "at position 2 by a moved-board link,\nclicked honestly (left) or one column off "
+        "(middle: the position hangs on the link; right: the other cameras anchor it)",
+        fontsize=10,
+    )
+    FIGURE_DIR.mkdir(parents=True, exist_ok=True)
+    path = FIGURE_DIR / f"{date.today().isoformat()}-multicamera-wrong-link-rms.png"
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+    return path
