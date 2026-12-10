@@ -24,7 +24,7 @@ from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
 from .detection.dot_board import DotBoardParams
-from .detection.dots import REFUSED
+from .detection.dots import NEEDS_CLICKS, OK
 from .global_grid import (
     ImageLabel,
     JointGrid,
@@ -241,15 +241,6 @@ def image_rows(
     return rows
 
 
-def camera_is_blank(dets: Sequence[DetectionResult]) -> bool:
-    """Whether the detector refused every one of a camera's views.
-
-    A view that needs clicks is usable: the datum's clicks or a tie label it, which is how
-    every image of a board without fiducials (a custom board) is labelled.
-    """
-    return all(d.status == REFUSED for d in dets)
-
-
 def _check_every_camera_placed(
     grid: JointGrid,
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
@@ -280,6 +271,17 @@ def view_outcome_text(dets: Sequence[DetectionResult]) -> str:
         f"view {k + 1} {d.status}" + (f": {d.reason}" if d.reason else "")
         for k, d in enumerate(dets)
     )
+
+
+def detected_nothing(dets: Sequence[DetectionResult]) -> bool:
+    """True when no image of a camera was labelled by the board or can be labelled by clicks.
+
+    Such a camera is refused at detection (almost always a wrong path or format). A camera whose
+    images all need clicks is kept: a custom board, or a board whose fiducials it cannot see, is
+    labelled through datum clicks, ties and placements, and the driver refuses it by name after
+    labelling if none of its images was placed.
+    """
+    return not any(d.status in (OK, NEEDS_CLICKS) for d in dets)
 
 
 def _excluded_views(

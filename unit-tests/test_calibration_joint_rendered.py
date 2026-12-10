@@ -25,6 +25,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fixtures import rig_render as RR
+from fixtures.figure_dir import debug_figure_dir
 
 from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration import record as rec
@@ -342,7 +343,6 @@ WRONG_TIES = {
     "moved_board_link_against_the_fiducials": ([(1, 3)], {(1, 3): (1, 2)}, (1, 3)),
     "same_position_pick": ([(2, 1)], {(2, 1): (1, 1)}, (2, 1)),
 }
-FIGURE_DIR = Path(__file__).resolve().parent.parent / "figures" / "debug"
 
 # A non-flat board for the 3D release: a bow of BOW_MM at the centre falling to half of it at
 # the edges, plus independent per-dot height noise of DOT_Z_NOISE_MM.
@@ -537,8 +537,9 @@ def _wrong_tie_figure(cases) -> Path:
         "(red = the image clicked wrong; dotted = the floor, 0.05 px)",
         fontsize=10,
     )
-    FIGURE_DIR.mkdir(parents=True, exist_ok=True)
-    path = FIGURE_DIR / f"{date.today().isoformat()}-multicamera-wrong-tie-rms.png"
+    path = (
+        debug_figure_dir() / f"{date.today().isoformat()}-multicamera-wrong-tie-rms.png"
+    )
     fig.savefig(path, dpi=110)
     plt.close(fig)
     return path
