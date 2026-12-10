@@ -9,16 +9,21 @@ In order of precedence:
    read from the labels on the board drawing, never re-derived from pixels.
 2. **The drawing's own frame** for a LaVision preset (a drawing with fiducials): DaVis's
    board frame as it is, its origin at the preset's ``origin_index`` or at index (0, 0) of
-   the first lattice.
+   the first lattice. It is the same from either face: a camera 1 on the back face gets
+   DaVis's WorldPos, with +Z pointing away from it.
 3. **The image-anchored default** for an unclicked ChArUco board: +X is the board axis
    nearest image-right, +Y the perpendicular one nearest image-up, and the origin is the
    board's own bottom-left corner (from the corner ids, so a partial view keeps it).
 4. Otherwise (a custom dot board) the view **needs clicks**.
 
-Every frame is right-handed and its +Z = +X x +Y points toward camera 1. A clicked frame
-whose +Z points away from the camera (a mirrored frame), or whose handedness disagrees with
-the board face the detection saw, is refused. ``origin_mm`` (the world X, Y of the origin)
-is honoured on every path.
+Every frame is a proper (right-handed) rotation of the board frame. On a dot board its
++Z = +X x +Y is the board's own +Z, out of the front face as in DaVis, so it points toward
+camera 1 when camera 1 sees the front face and away from it when camera 1 sees the back.
+Clicks choose the origin and the turn about Z: a click set whose labels put +Z into the
+front face (a mirrored frame), or whose turn on the image disagrees with the board face the
+detection saw, is refused. The ChArUco default is anchored to camera 1's image, so its +Z
+points toward camera 1. ``origin_mm`` (the world X, Y of the origin) is honoured on every
+path.
 
 The board frame every detection is read in: a dot board's is the drawing's (DaVis's world
 frame for a LaVision plate, :func:`~.detection.dot_board.board_frame_points`); a ChArUco
@@ -72,6 +77,16 @@ MIN_PLANE_POINTS = 4
 # that is nearer one point than any other on a regular grid.
 SNAP_FRACTION = 0.5
 
+# A clicked frame keeps the board frame's +Z (out of the front face, as DaVis has it), so
+# a click set whose labels turn +Z into the front face is a mirror of what the user means.
+MIRRORED_CLICKS = (
+    "the clicks make a mirrored frame: +X x +Y points into the board's front face, and "
+    "the world +Z leaves the front face as in DaVis; click +Y on the other side of the "
+    "origin"
+)
+# How +Y turns from +X on the screen of a camera that sees each face of the board.
+_TURN_SEEN_FROM = {FRONT_SIDE: "counter-clockwise", BACK_SIDE: "clockwise"}
+
 # Image-down unit vectors of the two image axes the default frame is anchored to.
 _IMAGE_RIGHT = np.array([1.0, 0.0])
 _IMAGE_UP = np.array([0.0, -1.0])
@@ -88,8 +103,8 @@ class FrameError(ValueError):
     """The world frame cannot be resolved for this view.
 
     ``status`` is ``needs_clicks`` (click the origin, +X and +Y) or ``refused`` (the clicks
-    or the view cannot give a right-handed frame toward camera 1); ``reason`` is one plain
-    sentence saying which and why.
+    or the view cannot give a proper frame of the board); ``reason`` is one plain sentence
+    saying which and why.
     """
 
     def __init__(self, status: str, reason: str) -> None:
@@ -167,11 +182,6 @@ def _side_seen(detection: DetectionResult, board_params: BoardParams) -> str:
     pitch = board_params.dot_spacing_mm
     z = np.asarray(detection.board_local_points, dtype=np.float64)[:, 2]
     return BACK_SIDE if bool(np.any(z < -step - AXIS_TOL_PITCH * pitch)) else FRONT_SIDE
-
-
-def _toward_sign(side: str) -> int:
-    """+1 when the board frame's +z points toward a camera that sees ``side``, else -1."""
-    return 1 if side == FRONT_SIDE else -1
 
 
 def _has_fiducials(board: Mapping[str, Any]) -> bool:
@@ -384,13 +394,11 @@ def _plane_arrows(
 def _drawing_frame(
     detection: DetectionResult, board_params: DotBoardParams, origin_mm: np.ndarray
 ) -> WorldFrame:
-    """A preset's own frame (DaVis's), refused as needs-clicks when the camera sees the back."""
-    if _side_seen(detection, board_params) != FRONT_SIDE:
-        raise FrameError(
-            NEEDS_CLICKS,
-            "camera 1 sees the back face of the board, so the drawing's own frame would "
-            "put +Z away from it; click the origin, +X and +Y dots",
-        )
+    """A preset's own frame, DaVis's as it is, from either face.
+
+    The world coordinates equal DaVis's WorldPos on the face the camera sees, so a camera
+    on the back face has +Z pointing away from it.
+    """
     rotation = np.eye(3)
     origin_board = np.zeros(3)
     arrows, note = _plane_arrows(
@@ -572,20 +580,18 @@ def _clicked_frame(
             "the +X and +Y clicks are nearly in line on the image; click +Y along the "
             "other grid line",
         )
-    # Image-down pixels: +X x +Y points toward the camera when +Y turns counter-clockwise
-    # from +X on the screen, i.e. their image-down cross product is negative.
-    if cross > 0.0:
-        raise FrameError(
-            REFUSED,
-            "the clicks make a mirrored frame: +X x +Y points away from the camera; click "
-            "+Y on the other side of the origin",
-        )
     rotation = _rotation(ex, ey)
-    if int(rotation[2, 2]) != _toward_sign(side):
+    if rotation[2, 2] < 0.0:
+        raise FrameError(REFUSED, MIRRORED_CLICKS)
+    # Image-down pixels: +X x +Y points toward the camera when +Y turns counter-clockwise
+    # from +X on the screen, i.e. their image-down cross product is negative. The
+    # clicked +Z leaves the front face, so it points toward a camera on the front only.
+    if (cross < 0.0) != (side == FRONT_SIDE):
         raise FrameError(
             REFUSED,
-            f"the clicks' handedness disagrees with the board face the camera sees (the "
-            f"{side} face): +X x +Y would point away from it; check the clicked dots",
+            f"the clicks' turn on the image disagrees with the board face the camera "
+            f"sees (the {side} face): seen from the {side}, +Y turns "
+            f"{_TURN_SEEN_FROM[side]} from +X; check the clicked dots",
         )
     return _frame(
         FRAME_CLICKS,

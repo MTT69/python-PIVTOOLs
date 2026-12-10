@@ -108,3 +108,41 @@ def test_a_batch_on_a_recording_the_reader_refuses_answers_400_with_its_reason(
 
     assert res.status_code == 400, res.get_data(as_text=True)
     assert res.get_json() == {"success": False, "error": str(error)}
+
+
+class _BatchProcessor:
+    """A processor whose source frame holds a pending flip and whose batch raises
+    ``FAULT`` part-way."""
+
+    def __init__(self, **_kwargs) -> None:
+        pass
+
+    def get_transform_status(self, frame, camera):
+        return {"success": True, "pending_transformations": ["flip_ud"]}
+
+    def transform_all_frames(self, **_kwargs):
+        raise FAULT
+
+
+class _InlineThread:
+    """Runs the batch job in the request, so its recorded failure can be read back."""
+
+    def __init__(self, target, **_kwargs) -> None:
+        self._target = target
+        self.daemon = True
+
+    def start(self) -> None:
+        self._target()
+
+
+def test_a_batch_job_that_fails_records_the_error_type_and_message(client, monkeypatch):
+    """As the routes answer a fault: "TypeError: ..." rather than the bare message."""
+    monkeypatch.setattr(TV, "VectorTransformProcessor", _BatchProcessor)
+    monkeypatch.setattr(TV.threading, "Thread", _InlineThread)
+
+    res = client.post("/transform_all_frames", json=_body())
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    job = TV.job_manager.get_job(res.get_json()["job_id"])
+    assert job["status"] == "failed"
+    assert job["error"] == f"TypeError: {FAULT}"

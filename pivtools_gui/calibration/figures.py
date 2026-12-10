@@ -3,7 +3,7 @@
 Generated at fit-time inside ``run_mono`` / ``run_stereo`` while the per-view poses,
 the per-view detections, and the world frame are still in scope (the record stays
 lean — per-view arrays are drawn here and never persisted). Every figure is wrapped
-so a drawing failure is logged (visible, per CLAUDE.md "no silent fallbacks") but
+so a drawing failure is logged (visible, never a silent fallback) but
 never aborts the calibration.
 
 All figures are static matplotlib PNGs (Agg) — no interactive HTML, no extra deps.
@@ -394,7 +394,7 @@ def write_world_frame_figure(
         om = np.asarray(wf.origin_mm, np.float64).reshape(2)
         sub = (
             f"{wf.mode} frame, origin at ({om[0]:g}, {om[1]:g}) mm, "
-            f"spacing={float(spacing):g} mm, +Z toward camera 1"
+            f"spacing={float(spacing):g} mm, +Z = +X x +Y"
         )
         if arrows_px is None:
             sub += f"\nframe arrows not drawn: {wf.arrows_note}"

@@ -40,7 +40,6 @@ from pivtools_gui.stereo_reconstruction.self_calibration import (
 )
 
 from .camera_model import CameraModel
-from .frame_match import check_calibration_frames
 from .record import StereoRecord
 
 logger = logging.getLogger(__name__)
@@ -134,29 +133,16 @@ def _to_pair_gray(pair: np.ndarray) -> np.ndarray:
     return pair  # already (2, H, W)
 
 
-def check_self_cal_frames(
-    config: Config,
-    calibration_source: Path,
-    base_path_idx: int,
-    cam1: int,
-    cam2: int,
-) -> Tuple[str, ...]:
-    """Refuse self-calibration on PIV images not in the stereo model's pixel frame.
+def check_self_cal_source(config: Config, base_path_idx: int) -> None:
+    """Refuse self-calibration on a PIV source it cannot read, before any job starts.
 
-    Self-calibration correlates the two cameras' particle images through the model,
-    so a rotated, dark-treated or foreign image set corrupts it as it corrupts an
-    apply. Run before any job starts, by the CLI command and the GUI route alike.
-    The pair count is resolved here too, as :func:`load_particle_pairs` resolves it
-    first, so a ``.pivraw`` run the reader refuses is refused before the job.
-
-    Returns:
-        The frame check's warnings (``frame_match.check_calibration_frames``), for
-        the caller to show with the result.
+    Run by the CLI command and the GUI route alike. The pair count is resolved
+    here, as :func:`load_particle_pairs` resolves it first, so a ``.pivraw`` run
+    the reader refuses is refused before the job.
 
     Raises:
         ValueError: ``base_path_idx`` has no PIV source path.
         PivrawError: The .pivraw reader refuses the run.
-        CalibrationFrameMismatch: The frame check refuses the calibration.
     """
     sources = config.source_paths
     if not 0 <= base_path_idx < len(sources):
@@ -165,12 +151,6 @@ def check_self_cal_frames(
             f"({len(sources)} configured)"
         )
     config.require_frame_pairs()
-    return check_calibration_frames(
-        config,
-        calibration_source,
-        sorted({int(cam1), int(cam2)}),
-        [sources[base_path_idx]],
-    )
 
 
 def load_particle_pairs(
@@ -190,6 +170,11 @@ def load_particle_pairs(
 
     Ported from the v1 ``self_calibration_service.load_source_images``, importing the
     core/cli loaders directly so calibration does not depend on the v1 service.
+
+    Raises:
+        ValueError: ``n_images`` is not positive, or the source has no frame pairs.
+        Any error of the image reader (``read_pair``), as raised: a sampled frame
+            that cannot be read stops the load, never skipped.
     """
     from pivtools_core.image_handling.load_images import (
         load_mask_for_camera,
@@ -200,6 +185,11 @@ def load_particle_pairs(
     if n_images <= 0:
         raise ValueError(f"n_images must be a positive integer (got {n_images!r})")
     total = int(config.num_frame_pairs)
+    if total < 1:
+        raise ValueError(
+            f"the PIV source has no frame pairs to load for self-calibration "
+            f"(num_frame_pairs {total})"
+        )
     if n_images >= total:
         indices = list(range(1, total + 1))
     else:
@@ -209,20 +199,16 @@ def load_particle_pairs(
     cam1_path = build_piv_camera_path(config, base_path_idx, cam1)
     cam2_path = build_piv_camera_path(config, base_path_idx, cam2)
 
+    # Every sampled pair is read or the load stops with the reader's error (which
+    # names the file): a skipped frame would fit the sheet to fewer, different frames
+    # than asked, as main PIV refuses an unreadable pair rather than skip it.
     pairs1: List[np.ndarray] = []
     pairs2: List[np.ndarray] = []
     for idx in indices:
-        try:
-            pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config))
-            pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config))
-            pairs1.append(pair1.astype(np.float32))
-            pairs2.append(pair2.astype(np.float32))
-        except Exception as e:  # one bad frame must not abort the whole load
-            logger.warning("self-cal: failed to load frame %s: %s", idx, e)
-            continue
-
-    if not pairs1:
-        raise ValueError("no particle images could be loaded for self-calibration")
+        pair1 = _to_pair_gray(read_pair(idx, cam1_path, cam1, config))
+        pair2 = _to_pair_gray(read_pair(idx, cam2_path, cam2, config))
+        pairs1.append(pair1.astype(np.float32))
+        pairs2.append(pair2.astype(np.float32))
 
     stack1 = np.stack(pairs1)  # (N, 2, H, W)
     stack2 = np.stack(pairs2)

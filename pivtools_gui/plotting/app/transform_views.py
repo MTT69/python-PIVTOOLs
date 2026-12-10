@@ -375,9 +375,9 @@ def transform_all_frames():
             else:
                 job_manager.fail_job(job_id, result.get("error", "Unknown error"))
 
-        except Exception as e:
+        except Exception as e:  # the job's thread: recorded for the status poll
             logger.exception(f"Transformation job {job_id} failed: {e}")
-            job_manager.fail_job(job_id, str(e))
+            job_manager.fail_job(job_id, f"{type(e).__name__}: {e}")
 
     # Start job in background thread
     thread = threading.Thread(target=run_transformation)

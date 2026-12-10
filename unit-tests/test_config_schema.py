@@ -474,7 +474,7 @@ def test_active_paths_must_name_existing_datasets(template, active, path):
     assert issue_at(validate(doc), path) is not None
 
 
-# --------------------------------------------------------------------------- the plan's refusals
+# --------------------------------------------------------------------------- refused settings
 
 
 def test_the_gpu_backend_is_refused(template):

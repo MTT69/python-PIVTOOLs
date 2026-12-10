@@ -10,7 +10,6 @@ explicit single-unit override.
 from __future__ import annotations
 
 import pytest
-from fixtures.vector_sets import plain_piv_source_fields
 
 from pivtools_core.config import ActivePathsError, Config
 from pivtools_core.paths import get_data_paths
@@ -23,17 +22,18 @@ class _FakeCfg:
     """Minimal stand-in for Config exposing only what plan_apply_units reads.
 
     The dataset check is Config's own (``resolve_active_paths``), bound here, so
-    the planner's selection is refused exactly as production refuses it.
+    the planner's selection is refused exactly as production refuses it. It
+    numbers datasets by ``source_paths``, so each base path has one.
     """
 
     resolve_active_paths = Config.resolve_active_paths
 
     def __init__(self, base_paths, camera_numbers, num_frame_pairs):
         self.base_paths = base_paths
+        self.source_paths = [b.with_name(f"{b.name}_images") for b in base_paths]
         self.camera_numbers = camera_numbers
         self.num_frame_pairs = num_frame_pairs
         self.data = {"paths": {}}
-        self.__dict__.update(plain_piv_source_fields(camera_numbers, base_paths))
 
 
 def _make_source(tmp_path, cams=(1, 2)):

@@ -62,7 +62,7 @@ NTNU = FIXTURES / "REF_background_check_1006.set"
 REC_145749 = FIXTURES / "Recording_Date=261030_Time=145749.set"
 LVPYIO = json.loads((FIXTURES / "lvpyio_attributes.json").read_text())
 
-# NTNU's four cameras, from attr-decode REPORT §2 C2 (ground truth independent
+# NTNU's four cameras (ground truth independent
 # of lvpyio: the four Settings_Acquisition_Camera files and the rig's notes).
 NTNU_CAMERAS = [
     (1, "Camera 1", "Camera.ImagerMX25M: 290187", "Imager MX 25M", (0, 1)),
@@ -84,8 +84,8 @@ LVPYIO_INVENTED_BUFFER_KEYS = {
     "ExpPathValue_Date",
     "ExpPathValue_Time",
 }
-LVPYIO_DROPPED_FRAME_KEYS = {"AcqTime"}  # B2: the same time is in Acq.Time
-# B3: lvpyio's attribute transform, observed (not modelled) on DaVis 11.4 files
+LVPYIO_DROPPED_FRAME_KEYS = {"AcqTime"}  # the same time is in Acq.Time
+# lvpyio's attribute transform, observed (not modelled) on DaVis 11.4 files
 # that say Acq.AttributesTransformed = '0'.
 LVPYIO_REWRITTEN_FRAME_KEYS = {
     "Acq.AttributesTransformed",
@@ -113,7 +113,7 @@ PIV_PLIF_KEYS = [
 
 
 def test_ntnu_cameras_come_from_its_labels(clean_set_cache):
-    """§6 item 5, and attr-decode REPORT C2."""
+    """NTNU's cameras come from its DaVis camera labels."""
     info = read_set_info(NTNU)
     assert [
         (c.number, c.label, c.camera_id, c.model, c.frames) for c in info.cameras
@@ -136,7 +136,7 @@ def test_ntnu_cameras_come_from_its_labels(clean_set_cache):
 
 def test_ntnu_split_is_the_labels_where_the_shape_rule_is_ambiguous(clean_set_cache):
     """The control: the same shapes give several splits at 4 cameras, so the
-    shape rule cannot produce NTNU's layout (attr-decode REPORT C2)."""
+    shape rule cannot produce NTNU's layout."""
     info = read_set_info(NTNU)
     assert len(valid_stream_splits([f.shape for f in info.frames], 4)) > 1
     assert set_camera_streams(NTNU, 4) == [(0, 1), (2, 3), (4,), (5,)]
@@ -164,7 +164,7 @@ def test_ntnu_single_frame_camera_cannot_pair_but_reads_alone(clean_set_cache):
 
 
 def test_145749_partial_labels_group_from_the_labelled_image(clean_set_cache):
-    """§6 item 9 on real bytes: image 501 carries the camera keys, image 502
+    """Partial labels on real bytes: image 501 carries the camera keys, image 502
     does not (DaVis 11.4 stopped writing them), and A/B sit in one stream file."""
     info = read_set_info(REC_145749)
     [cam] = info.cameras
@@ -207,8 +207,8 @@ def _differences(mine, theirs):
 def test_production_attributes_equal_lvpyio_but_for_classified_keys(
     set_path, clean_set_cache
 ):
-    """§6 item 10 on the committed cuts: every key of every image and frame
-    equals lvpyio 1.3.1's, except the keys of REPORT §2 B1-B3."""
+    """On the committed cuts every key of every image and frame equals lvpyio
+    1.3.1's, except the keys lvpyio invents, drops, adds or rewrites (above)."""
     rec = read_set_attributes(set_path)
     oracle = LVPYIO["recordings"][set_path.stem]["images"]
     assert rec.n_entries == len(oracle)
@@ -235,7 +235,7 @@ def test_production_attributes_equal_lvpyio_but_for_classified_keys(
 
 
 def test_oracle_comparison_fails_when_frames_are_bound_wrongly(clean_set_cache):
-    """The negative control of REPORT §3: frame k compared with lvpyio's frame
+    """The negative control: frame k compared with lvpyio's frame
     k + 1 disagrees on the camera keys, so the comparison above can fail."""
     rec = read_set_attributes(NTNU)
     oracle = LVPYIO["recordings"][NTNU.stem]["images"][0]["frames"]
@@ -272,7 +272,7 @@ def _merge_set(tmp_path, order):
 def test_files_bound_to_one_frame_merge_and_the_later_declared_wins(
     tmp_path, clean_set_cache, order, winner
 ):
-    """§6 item 4: the union of both frame-bound files, the buffer-bound file
+    """The union of both frame-bound files, the buffer-bound file
     apart, and for the shared key the file declared later, whatever N says."""
     rec = read_set_attributes(_merge_set(tmp_path, order))
     assert rec.frame_attributes(0, 0) == {"k": winner, "only7": "a", "only2": "b"}
@@ -282,7 +282,8 @@ def test_files_bound_to_one_frame_merge_and_the_later_declared_wins(
 def test_declared_attr_file_that_is_missing_is_refused_by_name(
     tmp_path, clean_set_cache
 ):
-    """§6 item 8. lvpyio returns empty attributes here without a message."""
+    """A declared .attr file that is missing is refused by name. lvpyio returns
+    empty attributes here without a message."""
     s = build_labelled_set(tmp_path, PIV_PLIF_KEYS, PIV_PLIF_SHAPES)
     (s.with_suffix("") / "MetaData4.attr").unlink()
     with pytest.raises(FileNotFoundError, match=r"MetaData4\.attr, which is missing"):
@@ -349,7 +350,7 @@ def test_labelled_piv_plus_plif_rig_splits_by_label(tmp_path, clean_set_cache):
 
 
 def test_partial_labels_group_from_the_labelled_images(tmp_path, clean_set_cache):
-    """§6 item 9: images 2..n without camera keys group from image 1."""
+    """Images 2..n without camera keys group from image 1."""
     s = build_labelled_set(
         tmp_path, PIV_PLIF_KEYS, PIV_PLIF_SHAPES, n_images=3, labelled={0}
     )
@@ -361,7 +362,7 @@ def test_partial_labels_group_from_the_labelled_images(tmp_path, clean_set_cache
 def test_a_label_that_changes_between_images_is_refused_naming_both(
     tmp_path, clean_set_cache
 ):
-    """§6 item 9: image 2 with a different label raises, naming both images."""
+    """Image 2 with a different label raises, naming both images."""
     s = build_labelled_set(tmp_path, [("Camera 1", "Camera.X: 1", "1: X")], n_images=2)
     write_attr(
         s.with_suffix("") / "MetaData0.attr",
@@ -440,7 +441,8 @@ def test_impossible_camera_layouts_are_refused(tmp_path, clean_set_cache, keys):
 
 
 def test_no_attribute_reader_keeps_the_shape_rule(tmp_path, clean_set_cache):
-    """§6 item 7 (test_set_stream_split.py holds the rest)."""
+    """A recording with no attribute reader keeps the shape rule
+    (test_set_stream_split.py holds the rest)."""
     s = build_raw16_set(tmp_path, [(6, 8)] + [(4, 6)] * 4)
     info = read_set_info(s)
     assert info.cameras is None and info.attribute_files == ()
@@ -533,7 +535,7 @@ def test_stream_table_says_size_unknown_for_an_unknown_transformer(
 def test_labelled_wrong_count_suggests_the_labels_and_their_double_frame_cameras(
     clean_set_cache,
 ):
-    """§6 item 6: count 4, the double-frame cameras 1 and 2 pre-selected."""
+    """Count 4, the double-frame cameras 1 and 2 pre-selected."""
     [x] = rule_set_streams(
         _set_inp(NTNU, camera_count=1, camera_numbers=(1,), pair_reader=True)
     )
@@ -703,7 +705,7 @@ def test_found_line_says_when_cameras_come_from_shapes(tmp_path, clean_set_cache
 
 
 def test_scan_sentence_counts_stream_files_not_frame_streams(clean_set_cache):
-    """D5 note: 145749 holds one stream file with A and B, two frame streams."""
+    """145749 holds one stream file with A and B, two frame streams."""
     folder = REC_145749.with_suffix("")
     assert scan_sentence(scan_source(folder)) == (
         f"{folder.as_posix()} is the data folder of {REC_145749.as_posix()} "

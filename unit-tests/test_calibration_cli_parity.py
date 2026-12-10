@@ -383,7 +383,6 @@ def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
     """What apply-stereo plans and reconstructs with, for one unit: the planner's
     ``camera_pair`` and ``model_type`` and the reconstruction's ``interpolator``."""
     unit = {
-        "frame_warnings": [],
         "record": SimpleNamespace(
             sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
         ),
@@ -589,10 +588,9 @@ EXPLICIT_DIRS = {"all_paths": False, "uncalibrated_dir": "u", "calibrated_dir": 
 def test_apply_calibration_scale_factor_without_settings_plans_image_less(
     tmp_path, monkeypatch, flags, planned
 ):
-    """A scale factor typed in without calibration images has no settings.yaml,
-    which is how the calibration frame check tells it apart: its apply plans with
-    no value from the defaults template, only what the flags name (the single
-    record present; an explicit run reads no result type)."""
+    """A scale factor typed in without calibration images has no settings.yaml:
+    its apply plans with no value from the defaults template, only what the flags
+    name (the single record present; an explicit run reads no result type)."""
     src = _bare_source(tmp_path, monkeypatch)
     seen = _mono_apply_plan(monkeypatch, method="scale_factor", **flags)
     assert seen == planned
