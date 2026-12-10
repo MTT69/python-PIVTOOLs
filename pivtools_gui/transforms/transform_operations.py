@@ -1192,34 +1192,41 @@ def transform_result_runs(piv_result: Any, transformations: List[str]) -> None:
 
 
 def process_frame_worker(
-    frame: int,
     mat_file: Path,
     transformations: List[str],
     write: bool = True,
 ) -> Optional[str]:
-    """
-    Worker function for processing a single frame in parallel.
+    """Transform one vector file in place, in a worker process.
 
-    This function must be at module level for pickle serialization
-    when using ProcessPoolExecutor. It rewrites the vectors only: the run's
-    coordinates.mat is shared by every frame, so the caller transforms it once.
+    The list is applied to the file's data from before any viewer transform: a frame
+    the viewer transformed is first put back from its backup
+    (:func:`restore_original_frame`), so the list is applied once whatever was
+    clicked on the frame. Every run with vectors gets ``transformations``; the
+    viewer's pending list and backup are dropped, since the file now holds the list
+    applied whole. It rewrites the vectors only: the run's coordinates.mat is shared
+    by every frame, so the caller transforms it once. At module level so a
+    ProcessPoolExecutor can pickle it.
 
     Args:
-        frame: Frame number (for logging)
-        mat_file: Path to the .mat file containing piv_result or ensemble_result
-        transformations: List of transformations to apply in order
-        write: False to check the frame only: everything is done in memory and
+        mat_file: The file holding piv_result or ensemble_result.
+        transformations: The transformations, in order.
+        write: False to check the file only: everything is done in memory and
             nothing is saved (:func:`refused_frames`).
 
     Returns:
-        None once the frame is written (or, with ``write`` False, would be);
+        None once the file is written (or, with ``write`` False, would be);
         otherwise why it was not, as "ExceptionType: message" (refused by
         :func:`require_current_transform_rules` or for a field no rule covers, or not
-        readable or writable). A refused frame is left as it was.
+        readable or writable). A refused file is left as it was.
     """
+    mat_file = Path(mat_file)
     try:
         mat = load_mat_for_transform(mat_file)
         require_current_transform_rules(mat, mat_file)
+        if not any(k in mat for k in ("ensemble_result", "piv_result")):
+            raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
+        restore_original_frame(mat)
+        mat.pop(PENDING_KEY, None)
         transform_result_runs(mat[result_key_of(mat)], transformations)
         if write:
             stamp_transform_rules(mat)
@@ -1227,7 +1234,7 @@ def process_frame_worker(
         return None
 
     except Exception as e:  # a worker process: the reason goes back to the caller
-        logger.error(f"Error processing frame {frame}: {e}")
+        logger.error(f"Error transforming {mat_file}: {e}")
         return f"{type(e).__name__}: {e}"
 
 

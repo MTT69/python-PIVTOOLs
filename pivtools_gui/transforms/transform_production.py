@@ -18,22 +18,16 @@ from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
-    PENDING_KEY,
     apply_transformation_to_coordinates,
     compose_into_grid_record,
     coordinate_runs_with_data,
-    load_mat_for_transform,
     load_required_coords_for_transform,
-    mat_dict_to_saveable,
+    process_frame_worker,
     refused_frames,
     require_current_transform_rules,
     restore_original_coordinates,
-    restore_original_frame,
-    result_key_of,
     save_mat_from_transform,
     simplify_transformations,
-    stamp_transform_rules,
-    transform_result_runs,
     transformed_coords_to_saveable,
 )
 
@@ -275,8 +269,8 @@ class TransformProcessor:
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
             require_current_transform_rules(coords_mat, coords_file)
             refused = refused_frames(
-                _transform_vector_file_worker,
-                [(f, (str(f), transforms)) for f in vector_files],
+                process_frame_worker,
+                [(f, (f, transforms)) for f in vector_files],
             )
             if refused:
                 return {
@@ -297,8 +291,8 @@ class TransformProcessor:
                 futures = {}
                 for mat_file in vector_files:
                     future = executor.submit(
-                        _transform_vector_file_worker,
-                        str(mat_file),
+                        process_frame_worker,
+                        mat_file,
                         transforms,
                     )
                     futures[future] = mat_file
@@ -414,45 +408,3 @@ class TransformProcessor:
             "success": all(r.get("success", False) for r in tree_results.values()),
             "tree_results": tree_results,
         }
-
-
-def _transform_vector_file_worker(
-    mat_file_path: str, transforms: List[str], write: bool = True
-) -> Optional[str]:
-    """Transform one vector file in place, in a worker process.
-
-    The configured list is applied to the file's data from before any viewer
-    transform: a frame the viewer transformed is first put back from its backup, so
-    the list is applied once. Every run with vectors gets ``transforms``; the
-    viewer's pending list and backup are dropped, since the file now holds the
-    configured list applied whole.
-
-    Args:
-        mat_file_path: The vector file.
-        transforms: The transformations, in order.
-        write: False to check the file only: everything is done in memory and
-            nothing is saved (``refused_frames``).
-
-    Returns:
-        None once the file is written (or, with ``write`` False, would be);
-        otherwise why it was not, as "ExceptionType: message" (refused by
-        ``require_current_transform_rules`` or for a field no rule covers, or not
-        readable or writable). A refused file is left as it was.
-    """
-    mat_file = Path(mat_file_path)
-    try:
-        mat = load_mat_for_transform(mat_file)
-        require_current_transform_rules(mat, mat_file)
-        if not any(k in mat for k in ("ensemble_result", "piv_result")):
-            raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
-        restore_original_frame(mat)
-        mat.pop(PENDING_KEY, None)
-        transform_result_runs(mat[result_key_of(mat)], transforms)
-        if write:
-            stamp_transform_rules(mat)
-            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-        return None
-
-    except Exception as e:  # a worker process: the reason goes back to the caller
-        logger.error(f"Error transforming {mat_file_path}: {e}")
-        return f"{type(e).__name__}: {e}"
