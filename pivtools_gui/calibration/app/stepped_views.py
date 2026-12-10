@@ -192,6 +192,28 @@ def _request_stereo(data: dict) -> bool:
     return request_stereo(data.get)
 
 
+# What a stepped request names its cameras and its source by. A ``cameras`` list or a
+# ``source_idx`` is refused by name, never dropped while the route acts on others.
+STEPPED_CAMERAS_NOT_READ = (
+    "a stepped request names its camera by camera, or its stereo pair by camera_pair"
+)
+STEPPED_SOURCE_IDX_NOT_READ = (
+    "a request names its calibration source by source_path_idx"
+)
+
+
+def _refuse_unread_stepped_fields(data: Mapping[str, Any]) -> None:
+    """Refuse the fields no stepped route reads: ``cameras`` and ``source_idx``.
+
+    Raises:
+        RequestFieldRefused: The request sends either (``views.FIELD_NOT_READ``).
+    """
+    from .views import _refuse_unread  # local: views imports this module first
+
+    _refuse_unread(data.get, "cameras", STEPPED_CAMERAS_NOT_READ)
+    _refuse_unread(data.get, "source_idx", STEPPED_SOURCE_IDX_NOT_READ)
+
+
 def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
     """Resolve the camera list: the stereo pair when the request acts on it
     (:func:`_request_stereo`), else the mono camera.
@@ -202,10 +224,13 @@ def _resolve_cameras(data: dict, stereo: bool) -> List[int]:
 
     Raises:
         CameraRefused: The request names no camera (pair), or one that is not a camera.
+        RequestFieldRefused: The request sends ``cameras`` or ``source_idx``
+            (:func:`_refuse_unread_stepped_fields`).
     """
     # local: views imports this module first
     from .views import _require_camera, _require_camera_pair
 
+    _refuse_unread_stepped_fields(data)
     if stereo:
         return list(_require_camera_pair(data.get))
     return [_require_camera(data.get)]
@@ -1112,7 +1137,11 @@ def _not_saved(outcome: ClickSave) -> dict:
 
 def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
     """``{camera: {frame: checked request | None}}`` from a body's ``clicks``; ValueError
-    naming the first malformed camera, frame or field."""
+    naming the first malformed camera, frame or field (a key that is not a whole number
+    from 1 as ``views.CLICKS_CAMERA_KEY`` or ``views.CLICKS_FRAME_KEY``)."""
+    # local: views imports this module first
+    from .views import CLICKS_CAMERA_KEY, CLICKS_FRAME_KEY, _whole_number
+
     if not isinstance(raw, dict):
         raise ValueError(
             'clicks must be {"<camera>": {"<frame>": click request or null}}, got '
@@ -1120,13 +1149,13 @@ def _click_requests(raw: Any, cameras: List[int], frames: List[int]) -> dict:
         )
     out: Dict[int, Dict[int, Optional[dict]]] = {}
     for cam_key, views in raw.items():
-        camera = int(cam_key)
+        camera = _whole_number(cam_key, CLICKS_CAMERA_KEY, 1)
         if camera not in cameras:
             raise ValueError(f"clicks name camera {camera}, not one of {cameras}")
         if not isinstance(views, dict):
             raise ValueError(f"clicks of camera {camera} must map frames to requests")
         for frame_key, req in views.items():
-            frame = int(frame_key)
+            frame = _whole_number(frame_key, CLICKS_FRAME_KEY.format(camera=camera), 1)
             if frame not in frames:
                 raise ValueError(
                     f"clicks of camera {camera}: frame {frame} is not in the detected "
@@ -1418,6 +1447,7 @@ def sequence_pose_detection():
 
     sequence_id = request.args.get("sequence_id")
     try:
+        _refuse_unread_stepped_fields(request.args)
         camera = _require_camera(request.args.get)
         frame_idx = _required_whole_number(request.args.get, "frame_idx", 1)
     except RequestFieldRefused as exc:
@@ -1456,6 +1486,7 @@ def snap_fiducial():
 
     data = request.get_json() or {}
     try:
+        _refuse_unread_stepped_fields(data)
         sequence_id = _request_text(data.get, "sequence_id")
         cx, cy = _request_click(data, "click_x"), _request_click(data, "click_y")
         camera = _require_camera(data.get)
