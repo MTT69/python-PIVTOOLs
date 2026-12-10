@@ -1,17 +1,10 @@
-#!/usr/bin/env python3
 """
 Vector Transform Processor
 
-Standalone processor for applying geometric transformations to PIV vector fields.
-Can be run via CLI or called from GUI with progress callbacks.
-
-Similar pattern to MultiViewCalibrator from planar_calibration_production.py.
-
-Usage (CLI):
-    python -m pivtools_gui.transforms.vector_transform_processor \\
-        --base-path /data/experiment \\
-        --transformations flip_ud rotate_90_cw \\
-        --camera 1
+The vector viewer's transforms: a transform previewed on the frame on screen, kept
+reversible by a backup, then applied to every frame with progress callbacks. The
+command line transforms a run with ``pivtools-cli transform``
+(transform_production.TransformProcessor).
 """
 
 import time
@@ -28,7 +21,6 @@ from pivtools_core.paths import get_data_paths
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
-    VALID_TRANSFORMATIONS,
     apply_transformation_to_coordinates,
     apply_transformation_to_piv_result,
     backup_original_data,
@@ -40,6 +32,7 @@ from .transform_operations import (
     load_required_coords_for_transform,
     mat_dict_to_saveable,
     process_frame_worker,
+    read_applied_transformations,
     read_pending_transformations,
     refused_frames,
     require_current_transform_rules,
@@ -62,7 +55,6 @@ class VectorTransformProcessor:
     - Single frame transformation with preview/backup capability
     - Batch transformation across all frames and cameras
     - Progress callbacks for GUI integration
-    - CLI mode for batch processing
 
     Example (programmatic):
         processor = VectorTransformProcessor(
@@ -75,12 +67,6 @@ class VectorTransformProcessor:
             source_camera=1,
             progress_callback=my_progress_handler,
         )
-
-    Example (CLI):
-        python -m pivtools_gui.transforms.vector_transform_processor \\
-            --base-path /data/experiment \\
-            --transformations flip_ud \\
-            --camera 1
     """
 
     def __init__(
@@ -178,12 +164,14 @@ class VectorTransformProcessor:
         Creates a backup on first transformation, allowing later restoration.
         Subsequent transformations are cumulative.
 
-        The frame's new pending list is saved to config.yaml before any vector
-        file is written: :meth:`Config.save` checks the change first, so a list
-        the config refuses leaves the frame, its coordinates and config.yaml as
-        they were. Should a vector file then fail to write, config.yaml holds the
-        list the frame was meant to get; the frame keeps its old list, so a retry
-        computes and saves the same list again.
+        The camera's list in config.yaml, against the data the run was made
+        with (what the frame's backup already holds, then its new pending list,
+        simplified), is saved before any vector file is written:
+        :meth:`Config.save` checks the change first, so a list the config refuses
+        leaves the frame, its coordinates and config.yaml as they were. Should a
+        vector file then fail to write, config.yaml holds the list the frame was
+        meant to get; the frame keeps its old list, so a retry computes and saves
+        the same list again.
 
         Args:
             frame: Frame number (1-based)
@@ -261,13 +249,21 @@ class VectorTransformProcessor:
             compose_into_grid_record(coords_mat, coords_file, coord_runs, [trans])
 
             # config.yaml first (the CLI reads the list from there): save()
-            # refuses before writing, so a refused list writes no vector file.
+            # refuses before writing, so a refused list writes no vector file. It
+            # holds the list against the data the run was made with: what the
+            # frame's backup holds, then the preview.
+            applied = read_applied_transformations(mat, mat_file)
             config = get_config()
-            config.set_camera_transforms(camera, mat["pending_transformations"])
+            config.set_camera_transforms(
+                camera,
+                simplify_transformations([*applied, *mat["pending_transformations"]]),
+            )
             config.save()
 
-            stamp_transform_rules(mat)
-            stamp_transform_rules(coords_mat)
+            stamp_transform_rules(mat, applied)
+            stamp_transform_rules(
+                coords_mat, read_applied_transformations(coords_mat, coords_file)
+            )
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
             save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
 
@@ -287,8 +283,10 @@ class VectorTransformProcessor:
         """
         Restore original data for a frame (undo all transformations).
 
-        config.yaml's list for the camera is cleared before the restored files
-        are written, as :meth:`transform_single_frame` saves its list first.
+        config.yaml's list for the camera is set to what the restored frame
+        holds (its record of applied transformations, so cleared when it holds
+        none) before the restored files are written, as
+        :meth:`transform_single_frame` saves its list first.
 
         Args:
             frame: Frame number (1-based)
@@ -301,8 +299,8 @@ class VectorTransformProcessor:
             - error: str (if failed)
 
         Raises:
-            ConfigRefused: config.yaml refuses the cleared list, or is refused on
-                read; no file is written.
+            ConfigRefused: config.yaml refuses the list, or is refused on read;
+                no file is written.
         """
         try:
             paths = self._get_data_paths(camera)
@@ -324,11 +322,17 @@ class VectorTransformProcessor:
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
 
             # Restore from backups
-            mat, coords_mat = restore_original_data(mat, coords_mat)
+            mat, coords_mat = restore_original_data(mat, coords_mat, coords_file)
 
-            # config.yaml first: save() refuses before writing anything.
+            # config.yaml first: save() refuses before writing anything. It
+            # holds what the restored frame holds, against the data the run was
+            # made with.
+            applied = read_applied_transformations(mat, mat_file)
             config = get_config()
-            config.clear_camera_transforms(camera)
+            if applied:
+                config.set_camera_transforms(camera, applied)
+            else:
+                config.clear_camera_transforms(camera)
             config.save()
 
             # Save back (convert structs to proper format)
@@ -393,13 +397,15 @@ class VectorTransformProcessor:
         Apply the source frame's transformations to every frame of every camera.
 
         The list applied is the source frame's pending list, the transforms clicked
-        on it in the viewer. config.yaml's list for the source camera is set to it,
-        so the CLI applies the same one. Other frames may hold transforms clicked on
-        them, and each click also turned its run's coordinates, so every frame and
-        each tree's coordinates are put back from their backups and the list is
-        applied once to the original data (:func:`process_frame_worker`,
+        on it in the viewer. Other frames may hold transforms clicked on them, and
+        each click also turned its run's coordinates, so every frame and each
+        tree's coordinates are put back from their backups and the list is applied
+        once to what the backup holds (:func:`process_frame_worker`,
         :func:`restore_original_coordinates`); the backups and pending lists are
-        dropped.
+        dropped, and each file records the list now applied to it against the data
+        the run was made with. Each transformed camera's list in config.yaml is
+        set to what its tree's coordinates.mat now records, so the CLI finds the
+        files already transformed with it; a camera left out keeps its list.
 
         Every frame and each tree's coordinates are restored and transformed in
         memory first, so a refusal writes nothing. Then config.yaml is saved, then
@@ -428,7 +434,7 @@ class VectorTransformProcessor:
             - error: str (if failed)
 
         Raises:
-            ConfigRefused: config.yaml refuses the source camera's list, or is
+            ConfigRefused: config.yaml refuses a transformed camera's list, or is
                 refused on read; no file is written.
         """
         start_time = time.time()
@@ -491,7 +497,8 @@ class VectorTransformProcessor:
                     continue
                 coords_file, coords_mat = load_required_coords_for_transform(data_dir)
                 require_current_transform_rules(coords_mat, coords_file)
-                restore_original_coordinates(coords_mat)
+                restore_original_coordinates(coords_mat, coords_file)
+                coords_applied = read_applied_transformations(coords_mat, coords_file)
                 coords = coords_mat["coordinates"]
                 coord_runs = coordinate_runs_with_data(coords)
                 for trans in transformations:
@@ -500,9 +507,17 @@ class VectorTransformProcessor:
                 compose_into_grid_record(
                     coords_mat, coords_file, coord_runs, transformations
                 )
-                trees.append((cam, vector_files, coords_file, coords_mat))
+                trees.append(
+                    (
+                        cam,
+                        vector_files,
+                        coords_file,
+                        coords_mat,
+                        [*coords_applied, *transformations],
+                    )
+                )
 
-            total_frames = sum(len(files) for _, files, _, _ in trees)
+            total_frames = sum(len(files) for _, files, _, _, _ in trees)
             if total_frames == 0:
                 return {
                     "success": False,
@@ -516,8 +531,8 @@ class VectorTransformProcessor:
             refused = refused_frames(
                 process_frame_worker,
                 [
-                    (mat_file, (mat_file, transformations))
-                    for _, files, _, _ in trees
+                    (mat_file, (mat_file, transformations, False))
+                    for _, files, _, _, _ in trees
                     for mat_file in files
                 ],
             )
@@ -529,12 +544,19 @@ class VectorTransformProcessor:
                     "elapsed_time": time.time() - start_time,
                 }
 
-            # config.yaml next (the CLI reads the list from there): save() refuses
-            # before writing, so a refused list writes no vector file.
-            if any(cam == source_camera for cam, _, _, _ in trees):
-                config = get_config()
-                config.set_camera_transforms(source_camera, transformations)
-                config.save()
+            # config.yaml next (the CLI reads the lists from there): each
+            # transformed camera's list becomes what its tree's coordinates will
+            # record, so the CLI finds the tree already transformed with it.
+            # save() refuses before writing, so a refused list writes no vector
+            # file.
+            config = get_config()
+            for cam, _, _, _, coords_list in trees:
+                camera_list = simplify_transformations(coords_list)
+                if camera_list:
+                    config.set_camera_transforms(cam, camera_list)
+                else:
+                    config.clear_camera_transforms(cam)
+            config.save()
 
             # Frames a worker reports as not written, with why; the job fails
             # naming them.
@@ -547,7 +569,7 @@ class VectorTransformProcessor:
             # Each tree: its frames, then its coordinates once every frame is
             # written, so a failed write never leaves the coordinates transformed
             # over frames that are not.
-            for cam, vector_files, coords_file, coords_mat in trees:
+            for cam, vector_files, coords_file, coords_mat, coords_list in trees:
                 tree_not_written: List[str] = []
                 with ProcessPoolExecutor(
                     max_workers=get_max_workers(len(vector_files)),
@@ -555,13 +577,13 @@ class VectorTransformProcessor:
                 ) as executor:
                     futures = {
                         executor.submit(
-                            process_frame_worker, mat_file, transformations
+                            process_frame_worker, mat_file, transformations, False
                         ): mat_file
                         for mat_file in vector_files
                     }
                     for future in as_completed(futures):
                         # The worker returns why it could not write the frame.
-                        reason = future.result()
+                        reason = future.result().refused
                         if reason is not None:
                             tree_not_written.append(f"{futures[future]} ({reason})")
                         processed_frames += 1
@@ -585,7 +607,8 @@ class VectorTransformProcessor:
                 else:
                     logger.info(f"Transforming coordinates for camera {cam}")
                     save_mat_from_transform(
-                        coords_file, transformed_coords_to_saveable(coords_mat)
+                        coords_file,
+                        transformed_coords_to_saveable(coords_mat, coords_list),
                     )
 
                 processed_cameras += 1
@@ -624,107 +647,3 @@ class VectorTransformProcessor:
                 "error": str(e),
                 "elapsed_time": time.time() - start_time,
             }
-
-
-# =============================================================================
-# CLI Entry Point
-# =============================================================================
-
-if __name__ == "__main__":
-    import argparse
-    import sys
-
-    parser = argparse.ArgumentParser(
-        description="Apply geometric transformations to PIV vector fields"
-    )
-    parser.add_argument(
-        "--base-path",
-        type=Path,
-        required=True,
-        help="Base directory containing PIV data",
-    )
-    parser.add_argument(
-        "--transformations",
-        nargs="+",
-        required=True,
-        choices=VALID_TRANSFORMATIONS,
-        help="Transformations to apply (in order)",
-    )
-    parser.add_argument(
-        "--camera",
-        type=int,
-        help="Camera number (omit to process all cameras)",
-    )
-    parser.add_argument(
-        "--type",
-        default="instantaneous",
-        choices=["instantaneous", "ensemble"],
-        help="Data type to transform",
-    )
-    parser.add_argument(
-        "--merged",
-        action="store_true",
-        help="Transform merged data",
-    )
-    parser.add_argument(
-        "--verbose",
-        action="store_true",
-        help="Verbose output",
-    )
-
-    args = parser.parse_args()
-
-    def cli_progress_callback(info: Dict):
-        """Print progress to terminal."""
-        progress = info.get("progress", 0)
-        processed = info.get("processed_frames", 0)
-        total = info.get("total_frames", 0)
-        camera = info.get("current_camera", "?")
-        print(
-            f"\rCamera {camera}: {progress}% ({processed}/{total} frames)",
-            end="",
-            flush=True,
-        )
-
-    print("PIVTools Vector Transformation")
-    print(f"Base path: {args.base_path}")
-    print(f"Transformations: {' -> '.join(args.transformations)}")
-    print(f"Camera: {args.camera or 'all'}")
-    print(f"Type: {args.type}")
-    print()
-
-    processor = VectorTransformProcessor(
-        base_path=args.base_path,
-        transformations=args.transformations,
-        camera=args.camera,
-        type_name=args.type,
-        use_merged=args.merged,
-    )
-
-    # For CLI, we need a "source frame" - use frame 1
-    # First apply transformations to frame 1 to set up pending list
-    print("Applying to initial frame...")
-    for trans in args.transformations:
-        result = processor.transform_single_frame(
-            frame=1, camera=args.camera or 1, transformation=trans
-        )
-        if not result["success"]:
-            print(f"Error: {result['error']}")
-            sys.exit(1)
-
-    print("Applying to all frames...")
-    result = processor.transform_all_frames(
-        source_frame=1,
-        source_camera=args.camera or 1,
-        progress_callback=cli_progress_callback,
-    )
-
-    print()  # New line after progress
-
-    if result["success"]:
-        print(f"Success: {result['total_frames']} frames transformed")
-        print(f"Elapsed time: {result['elapsed_time']:.1f}s")
-        sys.exit(0)
-    else:
-        print(f"Error: {result['error']}")
-        sys.exit(1)

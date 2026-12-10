@@ -345,7 +345,7 @@ def test_the_transform_route_answers_a_refused_list_with_the_config_refusal(run)
     frame = cam1 / (VECTOR_FORMAT % 1)
     mat = load_mat_for_transform(frame)
     mat["pending_transformations"] = [REFUSED_OPERATION]
-    stamp_transform_rules(mat)
+    stamp_transform_rules(mat, [])
     save_mat_from_transform(frame, mat_dict_to_saveable(mat))
     before = _bytes_of(cam1, base)
     app = Flask(__name__)
@@ -397,7 +397,7 @@ def _write_pending(data_dir: Path, value) -> None:
     on a frame stamped with the current transform rules."""
     frame = data_dir / (VECTOR_FORMAT % 1)
     mat = load_mat_for_transform(frame)
-    stamp_transform_rules(mat)
+    stamp_transform_rules(mat, [])
     saveable = mat_dict_to_saveable(
         {k: v for k, v in mat.items() if k != "pending_transformations"}
     )
