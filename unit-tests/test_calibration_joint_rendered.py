@@ -5,8 +5,9 @@ A rigid rig of cameras with known poses images the board at several board positi
 ``global_grid.detect_paired_images`` (each image that needs clicks detected from its pairing's
 clicks), ``global_grid.resolve_joint_grid`` (the global labels) and the rigid-rig solve:
 the production driver from the saved pairings (``joint_driver.run_joint_from_inputs``), or
-``joint.run_joint`` directly where a test reads the released board. Ties are scripted from the truth (``fixtures.tie_clicks``): each image that
-needs clicks is tied to a labelled image on the same three dots, as a user ties them.
+``joint.run_joint`` directly where a test reads the released board. Ties are scripted from
+the truth (``fixtures.tie_clicks``): each image that needs clicks is tied to a labelled image
+on the same three dots, as a user ties them.
 
 Checked against the truth:
 
@@ -31,6 +32,7 @@ from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.joint import _kabsch, run_joint
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
+    clicked_detector,
     image_rows,
     run_joint_from_inputs,
 )
@@ -49,7 +51,13 @@ RIG_TOL_MM = 0.1
 
 def _resolve(rig, dets, pairings=(), datum_clicks=None):
     paired = GG.detect_paired_images(
-        dets, rig.params, rig.load, 1, datum_clicks, list(pairings)
+        dets,
+        rig.params,
+        clicked_detector(rig.load, rig.params),
+        1,
+        datum_clicks,
+        list(pairings),
+        [],
     )
     return GG.resolve_joint_grid(
         paired, rig.params, 1, datum_clicks, None, list(pairings), []
@@ -79,7 +87,7 @@ def _drive(rig, dets, tmp_path, pairings=(), datum_clicks=None):
         rig.image_size_by_cam(),
         inputs=inputs,
         datum_frame=1,
-        load_image=rig.load,
+        detect_clicked=clicked_detector(rig.load, rig.params),
         source=tmp_path,
         board="dotboard",
         model_type="pinhole",

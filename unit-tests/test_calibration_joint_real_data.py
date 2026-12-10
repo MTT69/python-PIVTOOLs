@@ -3,8 +3,9 @@
 Every image goes through the production dot detector at native bit depth, then the
 multi-camera labelling (``global_grid.detect_paired_images`` and
 ``global_grid.resolve_joint_grid``) and, where the board allows it, the rigid-rig solve
-(``joint_driver.run_joint_from_inputs``, from the saved pairings). DaVis's ``MarkPositionTable.xml`` is the comparison for the labels and
-its ``Calibration.xml`` for the camera positions: a second, closed calibration, not truth.
+(``joint_driver.run_joint_from_inputs``, from the saved pairings). DaVis's
+``MarkPositionTable.xml`` is the comparison for the labels and its ``Calibration.xml`` for
+the camera positions: a second, closed calibration, not truth.
 
 * Stepped boards (Andre's three projects and Zefanya on the 309-15-3, a two-camera Type 11
   run): every image the fiducials label is labelled with no clicks, identically to DaVis,
@@ -45,7 +46,11 @@ from pivtools_gui.calibration.detection.dot_board import (
     DotBoardParams,
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
-from pivtools_gui.calibration.joint_driver import JointInputs, run_joint_from_inputs
+from pivtools_gui.calibration.joint_driver import (
+    JointInputs,
+    clicked_detector,
+    run_joint_from_inputs,
+)
 
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
@@ -228,7 +233,9 @@ def bailey(real_calibration_data):
     run = RealRun(real_calibration_data, BAILEY)
     dets = run.detect()
     pairings = _davis_ties(run, dets).tie_all(run.params)
-    paired = GG.detect_paired_images(dets, run.params, run.load, 1, None, pairings)
+    paired = GG.detect_paired_images(
+        dets, run.params, clicked_detector(run.load, run.params), 1, None, pairings, []
+    )
     grid = GG.resolve_joint_grid(paired, run.params, 1, None, None, pairings, [])
     return run, dets, pairings, grid
 
@@ -344,7 +351,7 @@ def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
         run.image_size_by_cam(),
         inputs=JointInputs(pairings=list(pairings)),
         datum_frame=1,
-        load_image=run.load,
+        detect_clicked=clicked_detector(run.load, run.params),
         source=tmp_path,
         board="dotboard",
         model_type="pinhole",
