@@ -2,21 +2,37 @@
 Pure transformation functions for PIV vector fields.
 
 This module contains the low-level transformation operations that can be
-applied to piv_result and coordinate data. Functions are designed to be
-picklable for use with multiprocessing.
+applied to piv_result, ensemble_result and coordinate data. Functions are designed
+to be picklable for use with multiprocessing.
 
-Supported transformations:
-- flip_ud: Flip data vertically (upside down)
-- flip_lr: Flip data horizontally (left-right)
-- rotate_90_cw: Rotate 90 degrees clockwise
-- rotate_90_ccw: Rotate 90 degrees counter-clockwise
-- rotate_180: Rotate 180 degrees
-- swap_ux_uy: Swap ux and uy velocity components
-- invert_ux_uy: Negate ux and uy velocity components
+Each flip and rotation is one map ``M`` of the plane about the coordinate origin,
+applied to every stored field: positions ``p' = M p``, velocities ``u' = M u``,
+Reynolds-stress tensors ``T' = M T M^T``, scalars carried to their new node. The grid
+is re-laid out (``GRID_TRANSFORMS``) so the saved layout stays the calibrated one, x
+along the columns and the largest y in row 0. A rotation keeps the vorticity; a flip
+reverses its sign. ``rotate_180`` is exactly ``flip_ud`` then ``flip_lr``.
+
+- flip_ud: mirror up-down, (x, y) -> (x, -y), (ux, uy) -> (ux, -uy), UV -> -UV
+- flip_lr: mirror left-right, (x, y) -> (-x, y), (ux, uy) -> (-ux, uy), UV -> -UV
+- rotate_90_cw: turn 90 degrees clockwise, (x, y) -> (y, -x), (ux, uy) -> (uy, -ux),
+  UU <-> VV, UV -> -UV
+- rotate_90_ccw: turn 90 degrees anticlockwise, (x, y) -> (-y, x),
+  (ux, uy) -> (-uy, ux), UU <-> VV, UV -> -UV
+- rotate_180: turn 180 degrees, (x, y) -> (-x, -y), (ux, uy) -> (-ux, -uy),
+  stresses unchanged
+
+Velocity operations act on velocities and stresses only, never on positions:
+
+- swap_ux_uy: swap ux and uy (UU <-> VV)
+- invert_ux_uy, invert_ux, invert_uy: negate the named components (UV follows)
 
 Parametric transformations (require :factor suffix, e.g., "scale_velocity:1000"):
-- scale_velocity: Multiply ux, uy, uz by factor (for unit conversions like m/s to mm/s)
+- scale_velocity: Multiply ux, uy, uz by factor, the stresses by its square
 - scale_coords: Multiply x, y coordinates by factor (for unit conversions like m to mm)
+
+A file a transform writes records the rules it was written by
+(``TRANSFORM_RULES_KEY``); a file left mid-transform by other rules is refused
+(:func:`require_current_transform_rules`) until its transforms are cleared.
 """
 
 import copy
@@ -1272,6 +1288,10 @@ def simplify_transformations(ops: List[str]) -> List[str]:
         []
         >>> simplify_transformations(["flip_ud", "flip_ud"])
         []
+        >>> simplify_transformations(["flip_ud", "flip_lr"])
+        ["rotate_180"]
+        >>> simplify_transformations(["swap_ux_uy", "rotate_90_cw"])
+        ["swap_ux_uy", "rotate_90_cw"]
         >>> simplify_transformations(["scale_velocity:2", "scale_velocity:0.5"])
         []
 

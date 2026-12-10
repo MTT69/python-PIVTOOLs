@@ -1205,7 +1205,17 @@ SCHEMA = Block(
                 "source_endpoint": Field(
                     "str", template="regular", choices=SOURCE_ENDPOINTS
                 ),
-            }
+            },
+            doc=(
+                "Flips and rotations turn or mirror the whole calibrated field about the\n"
+                "coordinate origin: positions, velocities and Reynolds stresses together,\n"
+                "so a rotation keeps the vorticity and a flip reverses its sign.\n"
+                "flip_ud (x,y)->(x,-y); flip_lr (x,y)->(-x,y); rotate_90_cw (x,y)->(y,-x);\n"
+                "rotate_90_ccw (x,y)->(-y,x); rotate_180 (x,y)->(-x,-y) = flip_ud + flip_lr.\n"
+                "swap_ux_uy, invert_ux_uy, invert_ux, invert_uy act on velocities only;\n"
+                "scale_velocity:<k> and scale_coords:<k> scale. Runs transformed by an\n"
+                "older PIVTOOLs must be cleared and transformed again."
+            ),
         ),
         # Optional top-level lists the GUI keeps; no processing step reads them.
         "post_processing": Field(
