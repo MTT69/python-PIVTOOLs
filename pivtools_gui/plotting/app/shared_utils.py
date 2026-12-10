@@ -25,7 +25,9 @@ from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     PEAK_STACK_INDEX_VAR,
     PEAK_STACK_VAR,
+    ResultFileError,
     find_non_empty_run,
+    load_result_mat,
 )
 from pivtools_gui.request_fields import RequestFieldRefused
 
@@ -690,6 +692,46 @@ def peak_mag_as_drawn(pr: Any) -> np.ndarray:
     return drawn
 
 
+def run_coordinates(
+    coords_path: Path, run: int, shape: Tuple[int, ...]
+) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+    """The (x, y) grids of pass ``run`` (1-based) in ``coords_path``, a
+    ``coordinates.mat``, for a field of ``shape``.
+
+    The one reader of a run's coordinates for the image and its cursor, so both place
+    the field on the same grid.
+
+    Returns:
+        None when the file is absent: a run written without one, drawn and read on
+        array indices.
+
+    Raises:
+        ResultFileError: The file exists but cannot be used: it cannot be read, holds
+            no ``coordinates`` struct, its struct lacks ``x`` or ``y``, it holds no pass
+            ``run``, or the pass's grids are not of ``shape``. The message names the
+            file. Never answered with other coordinates in its place.
+    """
+    if not coords_path.exists():
+        return None
+    coords = load_result_mat(coords_path, "coordinates")
+    first = coords.flat[0] if isinstance(coords, np.ndarray) and coords.size else coords
+    for axis in ("x", "y"):
+        if axis not in getattr(first, "_fieldnames", ()):
+            raise ResultFileError(
+                f"{coords_path}: the 'coordinates' struct has no '{axis}' field"
+            )
+    try:
+        cx, cy = extract_coordinates(coords, run)
+    except ValueError as err:  # the run is not in the file: its message says so
+        raise ResultFileError(f"{coords_path}: {err}") from err
+    if cx.shape != tuple(shape) or cy.shape != tuple(shape):
+        raise ResultFileError(
+            f"{coords_path}: pass {run} has x {cx.shape} and y {cy.shape} grids, but "
+            f"the field is {tuple(shape)}"
+        )
+    return cx, cy
+
+
 def load_and_plot_data(
     mat_path: Path,
     coords_path: Optional[Path],
@@ -724,12 +766,10 @@ def load_and_plot_data(
         var_arr, mask_arr = extract_var_and_mask(pr, var, mat_path)
 
     cx = cy = None
-    if coords_path and coords_path.exists():
-        mat = loadmat(str(coords_path), struct_as_record=False, squeeze_me=True)
-        if "coordinates" not in mat:
-            raise ValueError("Variable 'coordinates' not found in coords mat")
-        coords = mat["coordinates"]
-        cx, cy = extract_coordinates(coords, effective_run)
+    if coords_path is not None:
+        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
+        if coords is not None:
+            cx, cy = coords
 
     var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, var, plot_kwargs)
 

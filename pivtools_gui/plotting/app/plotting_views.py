@@ -24,7 +24,6 @@ from scipy.io import loadmat
 
 from pivtools_core.config import get_config
 from pivtools_core.config_schema import ConfigRefused
-from pivtools_core.coordinate_utils import extract_coordinates
 from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.run_manifest import require_finished_run, unfinished_run_reason
 from pivtools_core.vector_loading import (
@@ -54,6 +53,7 @@ from .shared_utils import (
     load_piv_result,
     parse_plot_params,
     peak_mag_as_drawn,
+    run_coordinates,
     split_var_source,
     units_for_var,
     validate_and_get_paths,
@@ -321,11 +321,7 @@ def plot_ensemble():
         data_dir = Path(paths["data_dir"])
 
         ensemble_file = data_dir / "ensemble_result.mat"
-        coords_path = (
-            data_dir / "coordinates.mat"
-            if (data_dir / "coordinates.mat").exists()
-            else None
-        )
+        coords_path = data_dir / "coordinates.mat"
 
         if not ensemble_file.exists():
             return (
@@ -364,13 +360,9 @@ def plot_ensemble():
         mask_arr = b_mask_for(pr, var_arr, ensemble_file)
 
         cx = cy = None
-        if coords_path and coords_path.exists():
-            coords_mat = loadmat(
-                str(coords_path), struct_as_record=False, squeeze_me=True
-            )
-            if "coordinates" in coords_mat:
-                coords = coords_mat["coordinates"]
-                cx, cy = extract_coordinates(coords, effective_run)
+        coords = run_coordinates(coords_path, effective_run, var_arr.shape)
+        if coords is not None:
+            cx, cy = coords
 
         var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, raw_var, params)
 
@@ -1326,29 +1318,15 @@ def get_vector_at_position():
                 coords_file = data_dir / "coordinates.mat"
         else:
             coords_file = data_dir / "coordinates.mat"
-        cx_arr = cy_arr = None
-        physical_coord_used = False
-
-        try:
-            if coords_file.exists():
-                coords_mat = loadmat(
-                    str(coords_file), struct_as_record=False, squeeze_me=True
-                )
-                if "coordinates" in coords_mat:
-                    coords_struct = coords_mat["coordinates"]
-                    cx, cy = extract_coordinates(coords_struct, effective_run)
-                    cx_arr, cy_arr = np.asarray(cx), np.asarray(cy)
-                    if cx_arr.shape == var_arr.shape:
-                        physical_coord_used = True
-        except Exception as e:
-            logger.debug(f"Coordinates load failed: {e}")
+        coords = run_coordinates(coords_file, effective_run, var_arr.shape)
 
         # The plot draws array row 0 at the top; mirror that here for the cursor->coordinate
         # mapping. Reported values stay raw (no reflection, no negation).
         xlim = params.get("xlim")
         ylim = params.get("ylim")
 
-        if physical_coord_used and cx_arr is not None and cy_arr is not None:
+        if coords is not None:
+            cx_arr, cy_arr = coords
             target_x, target_y = cursor_target(
                 cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
             )
@@ -1436,30 +1414,17 @@ def get_stats_value_at_position():
             raise ValueError("Unexpected variable array shape")
         H, W = var_arr.shape
 
-        coords_file = mean_stats_dir / "coordinates.mat"
-        cx_arr = cy_arr = None
-        physical_coord_used = False
-
-        try:
-            if coords_file.exists():
-                coords_mat = loadmat(
-                    str(coords_file), struct_as_record=False, squeeze_me=True
-                )
-                if "coordinates" in coords_mat:
-                    coords_struct = coords_mat["coordinates"]
-                    cx, cy = extract_coordinates(coords_struct, effective_run)
-                    cx_arr, cy_arr = np.asarray(cx), np.asarray(cy)
-                    if cx_arr.shape == var_arr.shape:
-                        physical_coord_used = True
-        except Exception as e:
-            logger.debug(f"Coordinates load failed: {e}")
+        coords = run_coordinates(
+            mean_stats_dir / "coordinates.mat", effective_run, var_arr.shape
+        )
 
         # The plot draws array row 0 at the top; mirror that here for the cursor->coordinate
         # mapping. Reported values stay raw (no reflection, no negation).
         xlim = params.get("xlim")
         ylim = params.get("ylim")
 
-        if physical_coord_used and cx_arr is not None and cy_arr is not None:
+        if coords is not None:
+            cx_arr, cy_arr = coords
             target_x, target_y = cursor_target(
                 cx_arr, cy_arr, x_percent, y_percent, xlim, ylim
             )
