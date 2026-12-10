@@ -396,7 +396,6 @@ def _n_fit_views(
     return {
         str(c): _n_fit_labelled(
             entry,
-            int(c),
             entry["detections"][c],
             clicks.get(c, {}),
         )
@@ -406,7 +405,6 @@ def _n_fit_views(
 
 def _n_fit_labelled(
     seq: Mapping[str, Any],
-    camera: int,
     detections: Sequence[DetectionResult],
     records: Mapping[int, dict],
 ) -> int:
@@ -1150,9 +1148,11 @@ def stepped_inputs_save():
     clears it; absent leaves it).
 
     A pose that needs clicks is labelled from them; a pose the fiducials labelled keeps
-    its labels, and its clicks are taken only on camera 1's datum, as the world frame
-    (``click_records.view_record``). A stored pose has its record (each click with the
-    label of its dot) in the model dir's ``inputs.mat``; detect and generate read it. A
+    its labels, and its clicks are taken on camera 1's datum, as the world frame, and in
+    a stereo pair on either camera's datum, as the dots the other camera's clicks there
+    are tied to (``click_records.view_record``, ``click_records.tie_stereo_labels``). A
+    stored pose has its record (each click with the label of its dot) in the model dir's
+    ``inputs.mat``; detect and generate read it. A
     cleared pose is detected again without clicks, and that detection replaces its stored
     one (a Detect after a click save stores the pose labelled from its clicks), in the
     sidecar and in every live sequence of the same set; that write is a new detection
@@ -1256,9 +1256,17 @@ def stepped_inputs_save():
                 out[str(frame)] = CR.view_payload(CR.VIEW_CLEARED, "", None, 0)
                 continue
             stored = side.detections[camera][seq["frame_indices"].index(frame)]
-            frame_view = camera == cameras[0] and frame == int(seq["datum_frame_idx"])
+            datum = frame == int(seq["datum_frame_idx"])
             try:
-                det, record = CR.view_record(stored, _image, params, req, frame_view)
+                det, record = CR.view_record(
+                    stored,
+                    _image,
+                    params,
+                    req,
+                    frame_view=camera == cameras[0] and datum,
+                    # A stepped stereo pair is tied at the datum view alone.
+                    tie_view=len(cameras) == 2 and datum,
+                )
             except CR.ClicksRefused as exc:
                 out[str(frame)] = CR.view_payload(REFUSED, str(exc), None, 0)
                 continue
@@ -1274,9 +1282,7 @@ def stepped_inputs_save():
         kind=("stepped", "stepped"),
         frames=[int(f) for f in seq["frame_indices"]],
         redetected=redetected,
-        count_fit=lambda camera, dets, records: _n_fit_labelled(
-            seq, camera, dets, records
-        ),
+        count_fit=lambda _camera, dets, records: _n_fit_labelled(seq, dets, records),
     )
     written = outcome.written
     if written is None:
@@ -1873,6 +1879,7 @@ def generate_model():
                     images1=i1,
                     images2=i2,
                     figure_dir=fig_dir,
+                    camera2_datum_clicks=records[cam2].get(datum_frame),
                 )
                 rec.stamp_datum_view(
                     record.board_meta,

@@ -6,7 +6,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
 - The world frame is read from what the click route saved: camera 1's datum clicks
   (kept with the drawing's labels on a view the detector labelled), else a typed
   ``origin_mm``. A generate request naming clicks, camera 2's clicks or origin_mm is
-  refused by name; clicks on a labelled view other than camera 1's datum are refused;
+  refused by name; clicks on a labelled view other than camera 1's datum are refused on
+  a mono save and kept (with the drawing's labels) on a stereo one, where they tie the
+  other camera's clicks;
   a typed origin_mm beside saved datum clicks is refused; ``load_model`` returns the
   saved clicks and origin_mm, with or without a model.
 - Stereo responses take ``method`` / ``num_pairs_used`` from the record or raise; every
@@ -19,9 +21,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   an error.
 - A frame input saved while the model was solving refuses the generate: the model would
   carry a frame the sidecar no longer holds.
-- A stereo generate whose cameras label a view differently (one by fiducials, one by
-  clicks), or both by clicks, is refused before any solve, from fresh or stored
-  detections.
+- A stereo generate with a view one camera labels by its clicks and the other camera has
+  no clicks at is refused before any solve, naming the camera and the view, from fresh
+  or stored detections.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
 - The joint origin: ``joint/inputs/save`` stores a typed ``origin_mm`` alone or with the
   coords (absent keeps it, null clears it), refuses it beside the datum's clicks either
@@ -150,27 +152,36 @@ def test_clicks_saved_on_camera_1s_labelled_datum_keep_the_drawing_labels(env):
     assert INP.load_inputs(_mono_dir(base)).clicks == {1: {1: view["record"]}}
 
 
-@pytest.mark.parametrize(
-    "stereo, clicks",
-    [
-        (False, {"1": {"2": _frame_request()}}),
-        (True, {"2": {"1": _frame_request(2)}}),
-    ],
-    ids=["another-view", "camera-2-datum"],
-)
-def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused(
-    env, stereo, clicks
-):
+def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused(env):
     client, base, _params = env
 
-    body = _save_frame(client, stereo=stereo, clicks=clicks).get_json()
+    body = _save_frame(client, clicks={"1": {"2": _frame_request()}}).get_json()
 
     ((camera, views),) = body["views"].items()
     (view,) = views.values()
     assert (view["status"], view["reason"]) == ("refused", CR.LABELLED_VIEW_NOT_FRAME)
-    assert (
-        INP.load_inputs(_stereo_dir(base) if stereo else _mono_dir(base)).clicks == {}
-    )
+    assert INP.load_inputs(_mono_dir(base)).clicks == {}
+
+
+@pytest.mark.parametrize("camera, frame", [(2, 1), (2, 3), (1, 3)])
+def test_a_stereo_pair_keeps_clicks_on_a_labelled_view_as_the_dots_it_is_tied_by(
+    env, camera, frame
+):
+    """Every view of a flat pair is matched across the cameras, so clicks on a labelled
+    view of either camera are the dots the other camera's clicks there are tied to."""
+    client, base, _params = env
+    px = _clicks_from_detection(_detection(_tilt(frame, camera))[0])
+    request = {**{role: {"px": px[role]} for role in CR.CLICK_ROLES}, "origin_mm": None}
+    clicks = {str(camera): {str(frame): request}}
+
+    body = _save_frame(client, stereo=True, clicks=clicks).get_json()
+
+    view = body["views"][str(camera)][str(frame)]
+    assert view["status"] == "ok", view
+    assert [view["record"][k]["index"] for k in CR.CLICK_ROLES] == CORNER_LABELS
+    assert INP.load_inputs(_stereo_dir(base)).clicks == {
+        camera: {frame: view["record"]}
+    }
 
 
 @pytest.mark.parametrize("stereo", [False, True])
@@ -369,6 +380,17 @@ def test_stereo_regenerates_from_the_saved_clicks_and_detections(env):
     assert again["detections_cached"] is True
 
 
+def _tie_clicks(*views) -> dict:
+    """The click route's ``clicks`` with each ``(camera, frame)`` in ``views`` clicked on its
+    corner dots, and camera 1's datum clicks."""
+    clicks: dict = {"1": {"1": _frame_request()}}
+    for camera, frame in views:
+        px = _clicks_from_detection(_detection(_tilt(frame, camera))[0])
+        request = {**{r: {"px": px[r]} for r in CR.CLICK_ROLES}, "origin_mm": None}
+        clicks.setdefault(str(camera), {})[str(frame)] = request
+    return clicks
+
+
 def _clicked(det):
     """``det`` as its clicks alone would have labelled it."""
     return dataclasses.replace(det, anchored_by=CR.ANCHORED_BY_CLICKS)
@@ -393,25 +415,28 @@ def _label_by_clicks(monkeypatch, *views) -> None:
     [
         (
             [(2, 2)],
-            CR.MIXED_LABELLING.format(where="view 2", fiducial=1, clicked=2),
+            CR.CLICKS_MISSING.format(where="view 2", clicked=2, other=1),
         ),
         (
-            [(1, 2), (2, 2), (1, 3)],
+            [(1, 1), (2, 2), (2, 3)],
             "; ".join(
                 [
-                    CR.CLICKED_PAIR_UNPROVEN.format(where="view 2", first=1, second=2),
-                    CR.MIXED_LABELLING.format(where="view 3", fiducial=2, clicked=1),
+                    CR.CLICKS_MISSING.format(where="view 1", clicked=1, other=2),
+                    CR.CLICKS_MISSING.format(
+                        where="view 2 and view 3", clicked=2, other=1
+                    ),
                 ]
             ),
         ),
     ],
-    ids=["one-camera-clicked", "both-clicked-and-mixed"],
+    ids=["one-view", "views-in-both-cameras"],
 )
-def test_a_stereo_generate_refuses_views_the_cameras_label_differently_before_any_solve(
+def test_a_stereo_generate_refuses_views_clicked_in_one_camera_only_before_any_solve(
     env, monkeypatch, clicked, problem
 ):
     client, _base, _params = env
-    _save_frame(client, stereo=True)
+    saved = _save_frame(client, stereo=True, clicks=_tie_clicks(*clicked)).get_json()
+    assert saved["success"], saved
     _label_by_clicks(monkeypatch, *clicked)
     seen = _spy_mono(monkeypatch)
 
@@ -424,13 +449,14 @@ def test_a_stereo_generate_refuses_views_the_cameras_label_differently_before_an
     assert seen == []
 
 
-def test_a_stereo_regenerate_refuses_stored_detections_the_cameras_label_differently(
+def test_a_stereo_regenerate_refuses_stored_detections_clicked_in_one_camera_only(
     env, monkeypatch
 ):
     """The stored detections keep what labelled them, so a regenerate from them is
     refused the same way."""
     client, base, _params = env
-    _save_frame(client, stereo=True)
+    saved = _save_frame(client, stereo=True, clicks=_tie_clicks((2, 2))).get_json()
+    assert saved["success"], saved
     assert _gen(client, method="stereo", camera_pair=[1, 2]).get_json()["success"]
     side = INP.load_inputs(_stereo_dir(base))
     side.detections[2][1] = _clicked(side.detections[2][1])
@@ -445,7 +471,7 @@ def test_a_stereo_regenerate_refuses_stored_detections_the_cameras_label_differe
     body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
 
     assert body["error"] == CR.STEREO_LABELLING_REFUSED.format(
-        problems=CR.MIXED_LABELLING.format(where="view 2", fiducial=1, clicked=2)
+        problems=CR.CLICKS_MISSING.format(where="view 2", clicked=2, other=1)
     )
     assert seen == []
 

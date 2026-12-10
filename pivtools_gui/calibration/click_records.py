@@ -14,15 +14,21 @@ differ by a reflection through the board plane and a translation, which the imag
 unmarked dots does not show), so it is read as the back face.
 
 A view the fiducials label keeps its drawing labels; clicks on it are read only as the
-world frame, on camera 1's datum view (:func:`labelled_record`).
+world frame, on camera 1's datum view, or, in a stereo pair, as the dots the other camera's
+clicks are tied to (:func:`labelled_record`).
 
 A view the board's fiducials cannot label is labelled from its clicks on the drawing's
 lattices with no extent: the origin dot is index (0, 0) of its level's lattice and every
 other dot is counted from it, so no dot is lost off the edge of a drawing the clicks do not
 place. The world position of the origin dot is the record's ``origin_mm``, applied by the
-frame, never by the labels. Such labels count from that view's own clicked origin, so a
-stereo pair, which matches the two cameras' dots by their labels, refuses a view one camera
-labels this way (:func:`check_stereo_labelling`).
+frame, never by the labels. Such labels count from that view's own clicked origin.
+
+A stereo pair matches the two cameras' dots by their labels, so at a view the solve pairs
+where either camera is labelled by its clicks, the user clicks the SAME origin, +X and +Y
+dots in both cameras, and the two click records tie the cameras' labels
+(:func:`tie_stereo_labels`): two cameras labelled by clicks on the same dots carry the same
+labels; a camera labelled by its clicks beside one labelled by its fiducials is relabelled
+into the board's labels, which the fiducial camera's clicks land on.
 
 A click request, as the GUI sends it per (camera, view)::
 
@@ -43,6 +49,7 @@ on a dot-board view the fiducials labelled.
 from __future__ import annotations
 
 import copy
+import dataclasses
 from typing import Any, Callable, List, Mapping, Optional, Sequence, Tuple, Union
 
 import numpy as np
@@ -57,6 +64,7 @@ from .detection.dot_board import (
     FRONT_SIDE,
     DotBoardDetector,
     DotBoardParams,
+    board_frame_points,
 )
 from .detection.dots import ANCHORED_BY_CLICKS, NEEDS_CLICKS, OK, REFUSED
 from .detection.dots.clicks import CLICK_KEYS, CLICKED_LEVEL, click_xy
@@ -89,11 +97,12 @@ MIRRORED_CLICKS = (
 
 
 # Clicks on a view the fiducials labelled do not label it; they are read only as the
-# world frame, on the view that sets it.
+# world frame, on the view that sets it, or as the dots a stereo pair ties its cameras by.
 LABELLED_VIEW_NOT_FRAME = (
     "this view is labelled by the board's fiducials, and clicks on such a view are read "
-    "only as the world frame, on camera 1's datum view; clear these clicks or click on the "
-    "datum view"
+    "only on camera 1's datum view, where they set the world frame, or in a stereo pair "
+    "at a view the two cameras are tied at (every view of a flat board, the datum view "
+    "of a stepped one); clear these clicks or click on such a view"
 )
 # The same for a ChArUco board, whose corners every view labels by their ids.
 CHARUCO_VIEW_NOT_FRAME = (
@@ -110,18 +119,37 @@ TYPED_ORIGIN_BESIDE_CLICKS = (
 )
 
 # A stereo pair matches the two cameras' dots by their labels. A view labelled by its
-# clicks alone is numbered from its own clicked origin, which nothing yet ties to the
-# drawing or to the other camera's clicked origin.
+# clicks alone is numbered from its own clicked origin, so its labels are tied to the other
+# camera's by the user's clicks on the same origin, +X and +Y dots in both cameras
+# (:func:`tie_stereo_labels`); a view that cannot be tied is refused before any solve.
 STEREO_LABELLING_REFUSED = (
     "a stereo pair matches the two cameras dot for dot by their labels, and {problems}"
 )
-MIXED_LABELLING = (
-    "at {where}, camera {fiducial} is labelled by its fiducials and camera {clicked} by "
-    "clicks, so the two cameras number the same dot differently"
+CLICKS_MISSING = (
+    "at {where}, camera {clicked} is labelled by its clicks and camera {other} has no "
+    "clicks there; click the same origin, +X and +Y dots in camera {other} at {where}"
 )
-CLICKED_PAIR_UNPROVEN = (
-    "at {where}, cameras {first} and {second} are both labelled by clicks, and nothing "
-    "shows their clicked origins are the same dot"
+# A view labelled by clicks always has its click record; without one, its stored
+# detection outlived its clicks.
+CLICK_RECORD_MISSING = (
+    "at {where}, camera {camera} is labelled by clicks that are no longer saved; detect "
+    "the view again and click it"
+)
+NOT_SAME_DOTS = (
+    "at {where}, the clicks in camera {first} and camera {second} cannot be on the same "
+    "origin, +X and +Y dots: {why}; click the same three dots in both cameras"
+)
+FACES_DIFFER = (
+    "at {where}, camera {first} sees the {side1} face of the board and camera {second} "
+    "the {side2} face, so no dot is seen by both and clicks cannot tie their labels"
+)
+# Why two click records cannot be on the same three dots (NOT_SAME_DOTS).
+OPPOSITE_TURNS = "they turn opposite ways on the board"
+OTHER_BOARD_LABELS = "they land on dots with different board labels"
+NOT_ALONG_AXES = "the +X and +Y dots of camera {camera} are not along a row and a column of the board"
+OFF_LATTICE = (
+    "camera {clicked}'s dots do not fall on the board's lattices when its labels are laid "
+    "on camera {other}'s"
 )
 
 # The status a click-save route answers for a view whose record it cleared.
@@ -326,26 +354,30 @@ def view_record(
     params: BoardParams,
     request: Mapping[str, Any],
     frame_view: bool,
+    tie_view: bool,
 ) -> Tuple[DetectionResult, dict]:
     """``(detection, record)`` of one view the user clicked, from its detection without clicks.
 
     A dot-board view that needs clicks is detected from them (:func:`detect_clicked`, its
     image from ``load_image``) and its record holds the labels they land on. A labelled
     view (by the board's fiducials, or a ChArUco board's corner ids) keeps its detection,
-    and its clicks are accepted only on the view that sets the world frame
-    (``frame_view``: camera 1's datum view) as :func:`labelled_record`. A refused view,
-    or clicks that cannot be read, raise ``ClicksRefused`` naming why.
+    and its clicks are accepted as :func:`labelled_record` only where they are read: on
+    the view that sets the world frame (``frame_view``: camera 1's datum view), or on a
+    dot board at a view a stereo pair ties its two cameras at (``tie_view``: every view of
+    a flat pair, the datum view of a stepped one), where they are the dots the other
+    camera's clicks are tied to (:func:`tie_stereo_labels`). A ChArUco board's corner ids
+    label both cameras, so its clicks are read only on the frame view. A refused view, or
+    clicks that cannot be read, raise ``ClicksRefused`` naming why.
     """
     if detection.status == NEEDS_CLICKS:
         det = detect_clicked(load_image(), params.board, request)
         return det, clicked_record(request, det)
     if detection.status != OK:
         raise ClicksRefused(f"the view was not detected: {detection.reason}")
-    if not frame_view:
+    charuco = isinstance(params, CharucoParams)
+    if not (frame_view or (tie_view and not charuco)):
         raise ClicksRefused(
-            CHARUCO_VIEW_NOT_FRAME
-            if isinstance(params, CharucoParams)
-            else LABELLED_VIEW_NOT_FRAME
+            CHARUCO_VIEW_NOT_FRAME if charuco else LABELLED_VIEW_NOT_FRAME
         )
     return detection, labelled_record(request, detection, params)
 
@@ -580,48 +612,263 @@ def _places(names: Sequence[str]) -> str:
     return names[0] if len(names) == 1 else f"{', '.join(names[:-1])} and {names[-1]}"
 
 
-def check_stereo_labelling(
-    pairs: Sequence[Tuple[str, DetectionResult, DetectionResult]],
+def _pitches(n: int) -> str:
+    """``1 pitch``, ``n pitches``."""
+    return "1 pitch" if n == 1 else f"{n} pitches"
+
+
+@dataclasses.dataclass(frozen=True)
+class StereoView:
+    """One view a stereo solve pairs across its two cameras.
+
+    ``where`` names it ("view 3", "the datum view"); ``view1`` and ``view2`` are camera
+    1's and camera 2's detections there, ``clicks1`` and ``clicks2`` their saved click
+    records (None for a camera without one).
+    """
+
+    where: str
+    view1: DetectionResult
+    clicks1: Optional[Mapping[str, Any]]
+    view2: DetectionResult
+    clicks2: Optional[Mapping[str, Any]]
+
+
+# A problem with one view: its sentence and the fields that fill it, less ``where``.
+_Problem = Tuple[str, Tuple[Tuple[str, Any], ...]]
+
+
+def _problem(template: str, **fields: Any) -> _Problem:
+    return template, tuple(sorted(fields.items()))
+
+
+@dataclasses.dataclass(frozen=True)
+class _LabelMap:
+    """The in-plane rigid map of board-frame mm taking one camera's labels at a view onto
+    the other's: ``xy' = rotation @ xy + shift_mm``, a quarter turn about the board's z and
+    a shift, on the board ``side`` both cameras see."""
+
+    rotation: np.ndarray
+    shift_mm: np.ndarray
+    board: Mapping[str, Any]
+    side: str
+
+    def labels(
+        self, index: np.ndarray, lattice: np.ndarray, level: np.ndarray
+    ) -> Optional[Tuple[np.ndarray, np.ndarray]]:
+        """``(index, lattice)`` of labelled dots carried through the map, each on its own
+        level; None when one does not land on a site of its level's lattice."""
+        board, side = self.board, self.side
+        xy = board_frame_points(board, side, index, lattice, level)[:, :2]
+        xy = xy @ self.rotation.T + self.shift_mm
+        pitch = float(board["pitch_mm"])
+        ox, oy = (float(v) for v in board.get("origin_index") or (0, 0))
+        levels = board["sides"][side]["levels"]
+        offsets = np.array(
+            [levels[lv].get("offset_mm") or (0.0, 0.0) for lv in level],
+            dtype=np.float64,
+        ).reshape(-1, 2)
+        # Inverse of board_frame_points: x = off_x + i p - ox p, y = oy p - (off_y + j p).
+        i = (xy[:, 0] - offsets[:, 0]) / pitch + ox
+        j = oy - (xy[:, 1] + offsets[:, 1]) / pitch
+        ij = np.column_stack([i, j])
+        whole = np.rint(ij)
+        if not np.allclose(ij, whole, rtol=0.0, atol=WF.AXIS_TOL_PITCH):
+            return None
+        names = np.array([levels[lv]["lattice"] for lv in level], dtype="<U1")
+        return whole.astype(np.int64), names
+
+
+def _record_xy(record: Mapping[str, Any], board: Mapping[str, Any], side: str) -> dict:
+    """Board-frame mm (x, y) of the dot each click of ``record`` is labelled with."""
+    out = {}
+    for role in CLICK_ROLES:
+        entry = record[role]
+        out[role] = board_frame_points(
+            board,
+            side,
+            np.asarray([entry["index"]]),
+            np.asarray([str(entry["lattice"])]),
+            np.asarray([int(entry["level"])]),
+        )[0, :2]
+    return out
+
+
+def _axis_unit(delta: np.ndarray, pitch: float) -> Optional[np.ndarray]:
+    """The board axis unit a clicked offset runs along, None when it is along neither."""
+    along = np.abs(delta) > WF.AXIS_TOL_PITCH * pitch
+    if int(along.sum()) != 1:
+        return None
+    unit = np.zeros(2)
+    k = int(np.argmax(along))
+    unit[k] = float(np.sign(delta[k]))
+    return unit
+
+
+def _with_labels(record: Mapping[str, Any], labels: Mapping[str, Any]) -> dict:
+    """``record`` with each click carrying the label its role has in ``labels`` (another
+    camera's record of the same three dots); its pixels and origin_mm are kept."""
+    out = copy.deepcopy(dict(record))
+    for role in CLICK_ROLES:
+        out[role].update({k: copy.deepcopy(labels[role][k]) for k in LABEL_FIELDS})
+    return out
+
+
+def _relabel_view(
+    view: DetectionResult, lmap: _LabelMap, labels: Mapping[str, Any]
+) -> Optional[DetectionResult]:
+    """``view`` with every dot's label carried through ``lmap``; None when a dot does not
+    land on its level's lattice. Its pixels and levels are kept, its board-frame points
+    are those of the new labels, and its ``click_labels`` (the clicked dots, which the map
+    carries onto the dots of the other camera's clicks) are those of ``labels``."""
+    moved = lmap.labels(view.grid_indices, view.lattice, view.level)
+    if moved is None:
+        return None
+    index, lattice = moved
+    return dataclasses.replace(
+        view,
+        grid_indices=index,
+        lattice=lattice,
+        board_local_points=board_frame_points(
+            lmap.board, lmap.side, index, lattice, view.level
+        ),
+        click_labels=(
+            None
+            if view.click_labels is None
+            else [
+                {k: copy.deepcopy(labels[role][k]) for k in LABEL_FIELDS}
+                for role in CLICK_ROLES
+            ]
+        ),
+    )
+
+
+def _tie_view(
+    view: StereoView, camera1: int, camera2: int, params: DotBoardParams
+) -> Tuple[StereoView, List[_Problem]]:
+    """One view tied (:func:`tie_stereo_labels`), or the problems that refuse it."""
+    clicked = (labelled_by_clicks(view.view1), labelled_by_clicks(view.view2))
+    records = (view.clicks1, view.clicks2)
+    if not any(clicked) and None in records:
+        return view, []
+    cameras = (camera1, camera2)
+    if None in records:
+        problems = []
+        for k in (0, 1):
+            if records[k] is None and clicked[k]:
+                problems.append(_problem(CLICK_RECORD_MISSING, camera=cameras[k]))
+            elif records[k] is None:
+                problems.append(
+                    _problem(CLICKS_MISSING, clicked=cameras[1 - k], other=cameras[k])
+                )
+        return view, problems
+
+    board = params.board
+    pitch = params.dot_spacing_mm
+    pair = dict(first=camera1, second=camera2)
+    sides = (WF.side_seen(view.view1, params), WF.side_seen(view.view2, params))
+    if sides[0] != sides[1]:
+        return view, [_problem(FACES_DIFFER, **pair, side1=sides[0], side2=sides[1])]
+    levels = tuple(int(r["origin"]["level"]) for r in records)
+    if levels[0] != levels[1]:
+        why = (
+            f"the origin is on level {levels[0]} in camera {camera1} and on level "
+            f"{levels[1]} in camera {camera2}"
+        )
+        return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
+    xy = [_record_xy(r, board, sides[0]) for r in records]
+    units = []
+    for k, p in enumerate(xy):
+        found = [
+            _axis_unit(p[role] - p["origin"], pitch) for role in ("x_axis", "y_axis")
+        ]
+        if any(u is None for u in found) or float(found[0] @ found[1]) != 0.0:
+            why = NOT_ALONG_AXES.format(camera=cameras[k])
+            return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
+        units.append(np.column_stack(found))
+    for role in ("x_axis", "y_axis"):
+        n = [int(np.rint(np.linalg.norm(p[role] - p["origin"]) / pitch)) for p in xy]
+        if n[0] != n[1]:
+            why = (
+                f"the {ROLE_NAMES[role]} dot is {_pitches(n[0])} from the origin in "
+                f"camera {camera1} and {_pitches(n[1])} in camera {camera2}"
+            )
+            return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
+
+    # The map from the clicked camera's labels to the other's (camera 2's onto camera 1's
+    # when neither or both are clicked, where it must be the identity).
+    src = 0 if clicked[0] and not clicked[1] else 1
+    dst = 1 - src
+    rotation = np.rint(units[dst] @ units[src].T)
+    if np.linalg.det(rotation) < 0.0:
+        return view, [_problem(NOT_SAME_DOTS, **pair, why=OPPOSITE_TURNS)]
+    shift = xy[dst]["origin"] - rotation @ xy[src]["origin"]
+    if clicked[0] == clicked[1]:
+        same = np.array_equal(rotation, np.eye(2)) and bool(
+            np.all(np.abs(shift) <= WF.AXIS_TOL_PITCH * pitch)
+        )
+        if not same:
+            return view, [_problem(NOT_SAME_DOTS, **pair, why=OTHER_BOARD_LABELS)]
+        return view, []
+    lmap = _LabelMap(rotation, shift, board, sides[0])
+    views = [view.view1, view.view2]
+    relabelled = _relabel_view(views[src], lmap, records[dst])
+    if relabelled is None:
+        why = OFF_LATTICE.format(clicked=cameras[src], other=cameras[dst])
+        return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
+    views[src] = relabelled
+    tied = list(records)
+    # The map carries the clicked camera's three dots exactly onto the other camera's:
+    # their origins by its shift, and +X and +Y by its turn, the same pitches out.
+    tied[src] = _with_labels(records[src], records[dst])
+    return StereoView(view.where, views[0], tied[0], views[1], tied[1]), []
+
+
+def tie_stereo_labels(
+    views: Sequence[StereoView],
     camera1: int,
     camera2: int,
-) -> None:
-    """Refuse a stereo pair the two cameras label differently at a view the solve pairs.
+    params: BoardParams,
+) -> List[StereoView]:
+    """The views a stereo solve pairs, with the two cameras' labels tied at each.
 
-    ``pairs`` holds ``(where, camera 1's view, camera 2's view)`` for each view the stereo
-    solve matches across the cameras, ``where`` naming it ("view 3"). The solve matches
-    the dots by their labels, so both views must carry the board's own labels: a view
-    labelled by its clicks alone counts from its clicked origin, and nothing ties that
-    origin to the drawing or to the other camera's clicks. Raises ``ValueError``
-    (:data:`STEREO_LABELLING_REFUSED`) naming every such view: one camera labelled by
-    fiducials and the other by clicks (:data:`MIXED_LABELLING`), or both by clicks
-    (:data:`CLICKED_PAIR_UNPROVEN`).
+    The solve matches the dots by their labels. A dot-board view labelled by its clicks
+    alone counts from its clicked origin; the user ties it to the other camera by
+    clicking the same origin, +X and +Y dots in both cameras, so the two click records
+    name the same three dots:
+
+    - both cameras labelled by clicks: their labels agree by construction, and the views
+      are returned as they are;
+    - one camera labelled by clicks and the other by the board's fiducials: the fiducial
+      camera's clicks carry the board labels of the three dots, which fixes the quarter
+      turn and shift from the clicked camera's labels to the board's; the clicked view and
+      its click record are relabelled into the board's labels (pixels and levels kept);
+    - both labelled by the board's fiducials: nothing to tie; when both cameras carry
+      clicks there, the clicks must land on the same board labels.
+
+    A ChArUco board's corner ids label both cameras, so its views are returned as they
+    are. Raises ``ValueError`` (:data:`STEREO_LABELLING_REFUSED`) naming every view that
+    cannot be tied, before any solve: a view one camera labels by clicks and the other
+    camera has no clicks at (:data:`CLICKS_MISSING`), a view labelled by clicks whose
+    record is gone (:data:`CLICK_RECORD_MISSING`), cameras that see opposite faces
+    (:data:`FACES_DIFFER`), or two click records that cannot be the same three dots
+    (:data:`NOT_SAME_DOTS`: another level, another number of pitches from the origin,
+    opposite turns, other board labels, or dots off the board's lattices once moved). A
+    wrong-dot click whose three dots still agree in level, pitches and turn is not seen
+    here.
     """
-    groups: dict = {}
-    for where, view1, view2 in pairs:
-        clicked1, clicked2 = labelled_by_clicks(view1), labelled_by_clicks(view2)
-        if clicked1 and clicked2:
-            key: tuple = ("both",)
-        elif clicked1 or clicked2:
-            key = ("mixed", camera2 if clicked1 else camera1)
-        else:
-            continue
-        groups.setdefault(key, []).append(where)
-    if not groups:
-        return
-    problems = []
-    for key, names in groups.items():
-        if key[0] == "both":
-            problems.append(
-                CLICKED_PAIR_UNPROVEN.format(
-                    where=_places(names), first=camera1, second=camera2
-                )
-            )
-        else:
-            fiducial = key[1]
-            clicked = camera2 if fiducial == camera1 else camera1
-            problems.append(
-                MIXED_LABELLING.format(
-                    where=_places(names), fiducial=fiducial, clicked=clicked
-                )
-            )
-    raise ValueError(STEREO_LABELLING_REFUSED.format(problems="; ".join(problems)))
+    if not isinstance(params, DotBoardParams):
+        return list(views)
+    out: List[StereoView] = []
+    by_problem: dict = {}
+    for view in views:
+        tied, problems = _tie_view(view, camera1, camera2, params)
+        out.append(tied)
+        for problem in problems:
+            by_problem.setdefault(problem, []).append(view.where)
+    if not by_problem:
+        return out
+    sentences = [
+        template.format(where=_places(wheres), **dict(fields))
+        for (template, fields), wheres in by_problem.items()
+    ]
+    raise ValueError(STEREO_LABELLING_REFUSED.format(problems="; ".join(sentences)))
