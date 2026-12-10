@@ -28,7 +28,8 @@ from pivtools_gui.calibration.detection.dot_board import (
 )
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK
 from pivtools_gui.calibration.joint import run_joint
-from pivtools_gui.calibration.joint_driver import image_rows, run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import image_rows
+from pivtools_gui.calibration.record import IMAGE_ROW_KEYS
 
 # The three dots clicked on the datum, and the dots each pairing clicks in both images.
 DATUM_DOTS = ((9, 10), (11, 10), (9, 7))
@@ -178,7 +179,7 @@ def test_a_moved_board_pairing_places_the_clicked_image_on_the_truth():
 
 
 def test_a_chain_of_ties_from_one_labelled_image_places_every_image():
-    """Two cameras, three positions, only camera 1 at position 1 labelled; pairings saved in walk order, each tied
+    """Two cameras, three positions, only camera 1 at position 1 labelled; pairings saved in tie order, each tied
     image the labelled side of the next. Saved in reverse, they resolve all the same."""
     imgs = J.rig(3)
     dets = {c: [J.needs_clicks() for _ in range(3)] for c in (1, 2)}
@@ -296,6 +297,76 @@ def test_a_labelled_sides_click_off_every_dot_refuses_the_pairing():
     )
 
 
+def test_a_pairing_whose_clicks_are_not_the_ones_the_image_was_detected_from_is_refused():
+    """Camera 2's image was labelled by clicks on PAIR_DOTS; the pairing's clicks on it are three dots of the same
+    shape one pitch back. Its labels from those clicks agree with the pairing's record (both count from a clicked
+    origin), so only the pixels tell the two apart: the pairing is refused naming the click, never placed a pitch
+    off."""
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    det, _ = J.clicked(imgs[(2, 1)], *PAIR_DOTS)
+    dets[2][0] = det
+    other = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    _, other_rec = J.clicked(imgs[(2, 1)], *other)
+    lab_rec = J.labelled_record(dets[1][0], imgs[(1, 1)], *other)
+    grid = _resolve(dets, [J.pairing((1, 1), lab_rec, (2, 1), other_rec)])
+    why = "the origin click now lands on a different dot; re-click"
+    assert grid.errors == [
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 1", second="camera 2 image 1", why=why
+        )
+    ]
+    assert _row(grid, (2, 1)).labelled_by == GG.LABELLED_BY_NONE
+    assert (2, 0) not in grid.index
+
+
+def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
+    imgs = J.rig(1, cameras=(1, 2))
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks()] for c in (1, 2)}
+    dets[1][0], _ = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    _, shifted = J.clicked(imgs[(1, 1)], *((i + 1, j) for i, j in DATUM_DOTS))
+    grid = _resolve(dets, datum_clicks=shifted, params=params)
+    assert grid.errors == [
+        GG.DATUM_FRAME_REFUSED.format(
+            camera=1,
+            frame=1,
+            why="the origin click now lands on a different dot; re-click",
+        )
+    ]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_a_preset_no_image_of_which_its_fiducials_label_is_labelled_from_the_datums_clicks():
+    """No image of the rig shows the preset's fiducials: the datum's clicks label it, as on a custom board, and the
+    ties carry those labels to every other image."""
+    imgs = J.rig(2)
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    pairings = [
+        _tie(imgs, dets, (1, 1), (2, 1)),
+        _tie(imgs, dets, (1, 1), (1, 2)),
+        _tie(imgs, dets, (1, 2), (2, 2)),
+    ]
+    grid = _resolve(dets, pairings, datum_clicks=datum_rec)
+    assert grid.errors == []
+    assert grid.frame.mode == "clicks"
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0])
+    assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
+
+
+def test_a_preset_whose_only_fiducial_labelled_image_is_skipped_is_labelled_from_the_datums_clicks():
+    imgs = J.rig(2, cameras=(1, 2))
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    dets[2][1] = J.labelled(imgs[(2, 2)])
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    grid = _resolve(dets, datum_clicks=datum_rec, skipped=[[2, 2]])
+    assert grid.errors == []
+    assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0], keys=[(1, 1)])
+
+
 def test_a_pairing_naming_an_image_the_rig_does_not_have_is_refused():
     imgs, dets = _labelled_rig(1, cameras=(1, 2))
     pairing = _tie(imgs, dets, (1, 1), (2, 1))
@@ -377,6 +448,101 @@ def _as_charuco(det):
     )
 
 
+def _charuco_rig(cameras=(1, 2)):
+    imgs = J.rig(2, cameras)
+    params = CharucoParams(22, 16, J.PITCH_MM / 1000.0)
+    dets = {c: [_as_charuco(J.labelled(imgs[(c, f)])) for f in (1, 2)] for c in cameras}
+    return dets, params
+
+
+def _failed_charuco_view():
+    return dataclasses.replace(
+        J.refused(), board_type="charuco", reason="too few ChArUco corners"
+    )
+
+
+def test_a_charuco_view_that_was_not_detected_is_left_out_naming_why():
+    """One bad view never aborts the labelling: the rest is placed and the failed view's row says why."""
+    dets, params = _charuco_rig()
+    dets[2][1] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == []
+    assert set(grid.index) == {(1, 0), (1, 1), (2, 0)}
+    row = _row(grid, (2, 2))
+    assert (row.labelled_by, row.reason) == (
+        GG.LABELLED_BY_NONE,
+        "too few ChArUco corners",
+    )
+
+
+def test_a_charuco_datum_that_was_not_detected_is_refused_naming_it():
+    """The world frame needs the datum image: nothing is placed without it."""
+    dets, params = _charuco_rig()
+    dets[1][0] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_a_rig_without_camera_1_takes_its_frame_from_its_lowest_camera():
+    dets, params = _charuco_rig(cameras=(2, 3))
+    dets[2][0] = _failed_charuco_view()
+    grid = _resolve(dets, params=params)
+    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=2, frame=1)]
+
+
+def test_a_datum_frame_the_rig_does_not_have_is_refused_naming_it():
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    grid = _resolve(dets, datum_frame=3)
+    assert grid.errors == [GG.DATUM_MISSING.format(camera=1, frame=3)]
+    assert grid.index == {}
+
+
+def test_a_malformed_typed_origin_is_the_datums_refusal():
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    grid = _resolve(dets, origin_mm=[1.0])
+    assert len(grid.errors) == 1
+    assert grid.errors[0].startswith(
+        GG.DATUM_FRAME_REFUSED.format(camera=1, frame=1, why="")
+    )
+    assert "origin_mm" in grid.errors[0]
+    assert grid.frame is None and grid.index == {}
+
+
+def test_an_image_whose_dots_are_not_whole_pitches_is_left_out_naming_it():
+    """A board whose features are not on one lattice cannot be placed on the joint grid."""
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    det = dets[2][1]
+    off = np.asarray(det.board_local_points, dtype=np.float64).copy()
+    off[-1, 0] += J.PITCH_MM / 2
+    dets[2][1] = dataclasses.replace(det, board_local_points=off)
+    grid = _resolve(dets)
+    assert len(grid.errors) == 1 and grid.errors[0].startswith("camera 2 image 2: ")
+    assert (2, 1) not in grid.index and (1, 1) in grid.index
+    assert _row(grid, (2, 2)).reason == grid.errors[0][len("camera 2 image 2: ") :]
+
+
+@pytest.mark.parametrize(
+    "target, error",
+    [
+        ("resolve_frame", KeyError("a programming error")),
+        ("frame_grid_index", ValueError("operands could not be broadcast together")),
+    ],
+)
+def test_a_bug_under_the_world_frame_is_raised_not_shown_as_the_users_to_fix(
+    monkeypatch, target, error
+):
+    """Only a refusal of the user's inputs is reported as one: any other error out of the frame code is a bug."""
+
+    def _raise(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(GG, target, _raise)
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    with pytest.raises(type(error), match=str(error.args[0])):
+        _resolve(dets)
+
+
 # ---------------------------------------------------------------------------
 # Detection from the pairing clicks
 # ---------------------------------------------------------------------------
@@ -454,47 +620,6 @@ def test_every_placed_image_has_a_row_with_its_reprojection_rms_from_the_solve()
         r["rms_px"] for r in placed
     ]
     assert all(r["rms_mm"] is None for r in placed)
-    assert set(by_key[(1, 1)]) == {
-        "camera",
-        "frame",
-        "labelled_by",
-        "partner",
-        "moved_board",
-        "n",
-        "rms_px",
-        "rms_mm",
-    }
-
-
-@pytest.mark.parametrize("model_type", ["pinhole", "polynomial"])
-def test_the_driver_reports_each_solved_views_rms(tmp_path, model_type):
-    imgs = J.rig(4, cameras=(1, 2, 3))
-    params = CharucoParams(22, 16, J.PITCH_MM / 1000.0)
-    dets = {
-        c: [_as_charuco(J.labelled(imgs[(c, f)])) for f in range(1, 5)]
-        for c in (1, 2, 3)
-    }
-
-    driven = run_joint_from_spec(
-        dets,
-        {c: J.IMAGE_SIZE for c in (1, 2, 3)},
-        source=tmp_path,
-        board="charuco",
-        model_type=model_type,
-        spacing_mm=J.PITCH_MM,
-        dt=1.0,
-        datum_camera=1,
-        datum_view=0,
-        cameras=[1, 2, 3],
-        n_views=4,
-        board_params=params,
-    )
-
-    if model_type == "pinhole":
-        assert driven.view_rms == driven.pose_diversity.view_rms_px
-        assert set(driven.view_rms) == {(c, v) for c in (1, 2, 3) for v in range(4)}
-    else:
-        # The polynomial fits each camera on its datum image only: that image's in-plane fit residual, mm.
-        assert set(driven.view_rms) == {(1, 0), (2, 0), (3, 0)}
-        for c in (1, 2, 3):
-            assert driven.view_rms[(c, 0)] == driven.per_camera_rms[c]
+    assert tuple(by_key[(1, 1)]) == IMAGE_ROW_KEYS
+    assert by_key[(1, 1)]["reason"] is None
+    assert by_key[(2, 4)]["reason"] == GG.SKIPPED

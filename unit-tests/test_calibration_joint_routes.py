@@ -1,0 +1,615 @@
+"""The multi-camera routes: the live labelling, the saved inputs and the solve, as the GUI drives them.
+
+Drives the REAL Flask handlers, the REAL inputs sidecar and the REAL joint solve on a synthetic rig
+(``fixtures.joint_views``: exact projections of the QR7 preset). Only the image reader and the detector are stood
+in: each "image" the reader hands over is a blank frame carrying its truth, the detector answers the rig's planned
+detection of it, and detection from clicks is the truth stand-in ``joint_views.detect_clicked``.
+
+The rig: two cameras at four board positions. Every image is labelled by the board's fiducials, but camera 2 at
+position 2 needs clicks. The settings' Datum view is position 2, so camera 1's datum image is (1, 2).
+"""
+
+from __future__ import annotations
+
+from typing import Dict, Tuple
+
+import numpy as np
+import pytest
+from fixtures import joint_views as J
+from fixtures.backend_app import backend_client
+from fixtures.calibration_boards import charuco_board
+
+import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
+from pivtools_core.image_handling.calibration_loader import FrameCount
+from pivtools_gui.calibration import boards
+from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import global_grid as GG
+from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
+
+PRESET = "lavision-qr7-560-21.2"
+FMT = "cal_%03d.tif"
+CAMERAS = (1, 2)
+N_FRAMES = 4
+DATUM_FRAME = 2
+# The dots the datum clicks and each pairing click, in every image that shows them.
+DATUM_DOTS = ((8, 11), (10, 11), (8, 9))
+PAIR_DOTS = ((10, 11), (12, 11), (10, 8))
+# A rig solved on exact projections reprojects to well under this (px).
+EXACT_RMS_PX = 0.05
+
+
+class _Shot(np.ndarray):
+    """A blank calibration image that carries the truth it stands for."""
+
+    truth: J.Image
+
+
+def _shot(image: J.Image) -> _Shot:
+    shot = np.zeros(J.IMAGE_SIZE[::-1], dtype=np.uint16).view(_Shot)
+    shot.truth = image
+    return shot
+
+
+class _FakeConfig:
+    camera_count = len(CAMERAS)
+    camera_numbers = list(CAMERAS)
+
+    def __init__(self, base):
+        self._base = base
+        self.calibration = {"active": "planar"}
+
+    def get_calibration_source(self, idx):
+        return self._base
+
+
+class _Inline:
+    """``threading.Thread`` stand-in: the job runs to its end inside the request."""
+
+    def __init__(self, target, daemon=None):
+        self._target = target
+
+    def start(self):
+        self._target()
+
+
+class Rig:
+    """The rig the routes see: its truth images and the detection planned for each."""
+
+    def __init__(self):
+        self.images = J.rig(N_FRAMES, CAMERAS)
+        self.detections: Dict[Tuple[int, int], object] = {
+            k: J.labelled(img) for k, img in self.images.items()
+        }
+        self.detections[(2, 2)] = J.needs_clicks()
+
+    def detect(self, board, params, imgs, spacing_mm=None, on_done=None):
+        out = []
+        for shot in imgs:
+            out.append(self.detections[(shot.truth.camera, shot.truth.frame)])
+            if on_done is not None:
+                on_done()
+        return out
+
+
+def _settings(source, board=None, datum_frame=DATUM_FRAME, model_type="pinhole"):
+    cs.save_settings(
+        source,
+        {
+            "image": {"image_format": FMT, "image_type": "standard"},
+            "board": board or boards.preset_board(PRESET),
+            "rig": {"dt": 1e-3, "datum_frame": datum_frame},
+            "methods": {"planar": {"model_type": model_type}},
+        },
+    )
+
+
+@pytest.fixture
+def rig():
+    return Rig()
+
+
+@pytest.fixture
+def client(tmp_path, monkeypatch, rig):
+    _settings(tmp_path)
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(
+        V,
+        "_load_one",
+        lambda cam, frame, src, fmt=None, typ=None, normalize_uint8=True: _shot(
+            rig.images[(cam, frame)]
+        ),
+    )
+    monkeypatch.setattr(V, "_detect_parallel", rig.detect)
+    monkeypatch.setattr(
+        V,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(N_FRAMES, "files"),
+    )
+    monkeypatch.setattr(
+        CR,
+        "detect_clicked",
+        lambda shot, board, request: J.detect_clicked(shot.truth, board, request),
+    )
+    monkeypatch.setattr(V.threading, "Thread", _Inline)
+    return backend_client(V.calibration_bp)
+
+
+def _post(client, route, **body):
+    reply = client.post(
+        f"/calibration/joint/{route}",
+        json={"method": "planar", "source_path_idx": 0, **body},
+    )
+    return reply.status_code, reply.get_json()
+
+
+def _detect(client):
+    status, body = _post(client, "resolve_grid", refresh=True)
+    assert status == 200 and body["success"], body
+    return body
+
+
+def _resolve(client):
+    status, body = _post(client, "resolve_grid")
+    assert status == 200 and body["success"], body
+    return body
+
+
+def _model(client):
+    reply = client.get(
+        "/calibration/joint/model",
+        query_string={"method": "planar", "source_path_idx": 0, "cameras": "1,2"},
+    )
+    assert reply.status_code == 200, reply.get_json()
+    return reply.get_json()
+
+
+def _by_image(body):
+    return {(r["camera"], r["frame"]): r for r in body["images"]}
+
+
+def _datum_request(rig, image=(1, DATUM_FRAME)):
+    return {**J.request(rig.images[image], *DATUM_DOTS), "origin_mm": None}
+
+
+def _pairing_side(rig, image, dots=PAIR_DOTS):
+    return {
+        "camera": image[0],
+        "frame": image[1],
+        "clicks": J.request(rig.images[image], *dots),
+    }
+
+
+def _job(job_id):
+    job = V.job_manager.get_job(job_id)
+    assert job["status"] == "completed", job
+    return job
+
+
+INPUT_KEYS = ("datum_clicks", "origin_mm", "pairings", "skipped")
+
+
+# ---------------------------------------------------------------------------
+# The whole labelling, end to end
+# ---------------------------------------------------------------------------
+
+
+def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client, rig):
+    # Zero clicks: every image the fiducials label is placed; the one that needs clicks waits for its pairing.
+    body = _detect(client)
+    assert sorted(body) == sorted(
+        ["success", "images", "errors", "clicks_ignored", "persist_skipped"]
+    )
+    assert body["errors"] == [] and body["clicks_ignored"] is None
+    images = _by_image(body)
+    assert sorted(images) == [(c, f) for c in CAMERAS for f in range(1, N_FRAMES + 1)]
+    for key, row in images.items():
+        assert sorted(row) == sorted(
+            [
+                "camera",
+                "frame",
+                "status",
+                "labelled_by",
+                "partner",
+                "moved_board",
+                "n",
+                "points",
+                "global_index",
+                "reason",
+                "needs_tie",
+                "candidates",
+            ]
+        )
+        if key != (2, 2):
+            assert row["labelled_by"] == GG.LABELLED_BY_FIDUCIALS
+            assert len(row["global_index"]) == len(row["points"]) == row["n"]
+            assert (row["needs_tie"], row["candidates"]) == (False, [])
+    assert images[(2, 2)]["labelled_by"] == GG.LABELLED_BY_NONE
+    assert images[(2, 2)]["global_index"] is None
+    # It may be tied to any labelled image, any camera, any position.
+    assert images[(2, 2)]["needs_tie"] is True
+    assert images[(2, 2)]["candidates"] == sorted(
+        [list(k) for k in images if k != (2, 2)]
+    )
+
+    # The datum's clicks are read on camera 1's image at the Datum view and stored with that frame.
+    status, saved = _post(
+        client, "datum/save", clicks=_datum_request(rig), origin_mm=None
+    )
+    assert (status, saved) == (200, {"success": True})
+    model = _model(client)
+    assert model["datum_clicks"]["frame"] == DATUM_FRAME
+    assert model["exists"] is False
+
+    # The pairing ties camera 2 at position 2 to camera 1 there: it is labelled with camera 1's labels.
+    status, saved = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    assert (status, saved) == (200, {"success": True})
+    tied = _by_image(_resolve(client))[(2, 2)]
+    assert (tied["needs_tie"], tied["candidates"]) == (False, [])
+    assert (tied["labelled_by"], tied["partner"], tied["moved_board"]) == (
+        GG.LABELLED_BY_PAIRING,
+        [1, 2],
+        False,
+    )
+    origin = rig.images[(2, 2)].px_of(DATUM_DOTS[0])
+    k = tied["points"].index(origin)
+    assert tied["global_index"][k] == [0, 0]
+
+    # A skip leaves the image out.
+    status, saved = _post(client, "skip", camera=2, frame=3, skipped=True)
+    assert (status, saved) == (200, {"success": True})
+    skipped = _by_image(_resolve(client))
+    assert skipped[(2, 3)]["labelled_by"] == GG.LABELLED_BY_SKIPPED
+    assert (skipped[(2, 3)]["needs_tie"], skipped[(2, 3)]["candidates"]) == (False, [])
+
+    # The solve reads everything from the settings and the saved inputs.
+    status, started = _post(client, "generate")
+    assert status == 200 and started["success"], started
+    job = _job(started["job_id"])
+    rows = {(r["camera"], r["frame"]): r for r in job["images"]}
+    assert rows[(2, 3)]["labelled_by"] == GG.LABELLED_BY_SKIPPED
+    assert rows[(2, 2)]["labelled_by"] == GG.LABELLED_BY_PAIRING
+    placed = [r for k, r in rows.items() if k != (2, 3)]
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in placed), placed
+
+    model = _model(client)
+    assert model["exists"] is True
+    assert model["images"] == job["images"]
+    assert model["skipped"] == [[2, 3]]
+    assert [(p["a"]["camera"], p["a"]["frame"]) for p in model["pairings"]] == [(1, 2)]
+    assert model["datum_clicks"]["frame"] == DATUM_FRAME
+
+
+def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tmp_path):
+    _detect(client)
+    _post(client, "datum/save", clicks=_datum_request(rig), origin_mm=None)
+    _settings(tmp_path, datum_frame=1)
+    sentence = DATUM_CLICKS_ON_ANOTHER_IMAGE.format(clicked=DATUM_FRAME, now=1)
+
+    body = _resolve(client)
+    assert body["errors"][0] == sentence
+    datum = _by_image(body)[(1, 1)]
+    assert datum["labelled_by"] == GG.LABELLED_BY_FIDUCIALS
+
+    status, refused = _post(client, "generate")
+    assert (status, refused) == (200, {"success": False, "error": sentence})
+
+    # Clearing them is accepted whatever the Datum view is now.
+    status, cleared = _post(client, "datum/save", clicks=None, origin_mm=None)
+    assert (status, cleared) == (200, {"success": True})
+    assert _resolve(client)["errors"] == []
+    assert _model(client)["datum_clicks"] is None
+
+
+# ---------------------------------------------------------------------------
+# resolve_grid
+# ---------------------------------------------------------------------------
+
+
+def test_resolve_grid_cached_only_answers_no_cached_detections(client):
+    status, body = _post(client, "resolve_grid", cached_only=True)
+    assert (status, body) == (200, {"success": False, "reason": "no_cached_detections"})
+
+
+@pytest.mark.parametrize(
+    "field", ["datum_camera", "datum_view", "datum_frame", "global_grid"]
+)
+def test_resolve_grid_refuses_the_datum_and_links_by_name(client, field):
+    status, body = _post(client, "resolve_grid", **{field: 1})
+    assert status == 400
+    assert field in body["error"]
+
+
+# ---------------------------------------------------------------------------
+# datum/save
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("missing", ["clicks", "origin_mm"])
+def test_a_datum_save_must_name_both_clicks_and_origin(client, missing):
+    body = {"clicks": None, "origin_mm": None}
+    del body[missing]
+    status, reply = _post(client, "datum/save", **body)
+    assert status == 400
+    assert reply["error"] == V.JOINT_DATUM_SAVE_NAMES_BOTH
+
+
+def test_datum_clicks_beside_a_typed_origin_are_refused(client, rig):
+    _detect(client)
+    status, reply = _post(
+        client, "datum/save", clicks=_datum_request(rig), origin_mm=[5.0, 5.0]
+    )
+    assert (status, reply) == (
+        200,
+        {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS},
+    )
+
+
+def test_datum_clicks_before_a_detection_are_refused(client, rig):
+    status, reply = _post(
+        client, "datum/save", clicks=_datum_request(rig), origin_mm=None
+    )
+    assert (status, reply) == (200, {"success": False, "error": V.JOINT_NOT_DETECTED})
+
+
+def test_a_typed_origin_is_saved_and_answered(client):
+    _detect(client)
+    status, reply = _post(client, "datum/save", clicks=None, origin_mm=[12.5, -3.0])
+    assert (status, reply) == (200, {"success": True})
+    model = _model(client)
+    assert (model["datum_clicks"], model["origin_mm"]) == (None, [12.5, -3.0])
+
+
+def test_clearing_the_datum_replaces_an_inputs_file_made_by_an_older_pivtools(
+    client, tmp_path
+):
+    _detect(client)
+    model_dir = rec.joint_model_dir_for_source(tmp_path, "dotboard")
+    _rewrite_version(model_dir, INP.SCHEMA_VERSION - 1)
+    refused = _model(client)
+    assert "older PIVTOOLs" in refused["error"]
+    assert all(refused[k] in (None, []) for k in INPUT_KEYS)
+
+    status, reply = _post(client, "datum/save", clicks=None, origin_mm=None)
+    assert (status, reply) == (200, {"success": True})
+    assert "error" not in _model(client)
+
+
+# ---------------------------------------------------------------------------
+# skip
+# ---------------------------------------------------------------------------
+
+
+def test_the_datum_image_cannot_be_skipped(client):
+    _detect(client)
+    status, reply = _post(client, "skip", camera=1, frame=DATUM_FRAME, skipped=True)
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.DATUM_SKIPPED.format(camera=1, frame=DATUM_FRAME),
+        },
+    )
+
+
+def test_a_skip_must_say_skip_or_put_back(client):
+    status, reply = _post(client, "skip", camera=2, frame=3)
+    assert status == 400
+    assert reply["error"] == V.SKIPPED_REQUIRED
+
+
+def test_an_image_the_rig_does_not_have_is_refused(client):
+    _detect(client)
+    status, reply = _post(client, "skip", camera=2, frame=N_FRAMES + 1, skipped=True)
+    assert status == 200 and not reply["success"]
+    assert f"camera 2 image {N_FRAMES + 1}" in reply["error"]
+
+
+def test_a_skip_leaves_out_that_image_alone_and_back_puts_it_back(client, rig):
+    """At position 3 no image is labelled by itself. Skipping camera 1 there leaves camera 2 there to be tied, with
+    every labelled image but the skipped one as its candidates."""
+    rig.detections[(1, 3)] = J.needs_clicks()
+    rig.detections[(2, 3)] = J.needs_clicks()
+    _detect(client)
+
+    _post(client, "skip", camera=1, frame=3, skipped=True)
+    assert _model(client)["skipped"] == [[1, 3]]
+    images = _by_image(_resolve(client))
+    assert (images[(1, 3)]["needs_tie"], images[(1, 3)]["candidates"]) == (False, [])
+    assert images[(2, 3)]["needs_tie"] is True
+    labelled = [[c, f] for c in CAMERAS for f in (1, 4)] + [[1, 2]]
+    assert images[(2, 3)]["candidates"] == sorted(labelled)
+
+    _post(client, "skip", camera=1, frame=3, skipped=False)
+    assert _model(client)["skipped"] == []
+    assert _by_image(_resolve(client))[(1, 3)]["needs_tie"] is True
+
+
+# ---------------------------------------------------------------------------
+# pairing/save and pairing/remove
+# ---------------------------------------------------------------------------
+
+
+def test_a_pairing_of_an_image_with_itself_is_refused(client, rig):
+    side = _pairing_side(rig, (2, 2))
+    status, reply = _post(client, "pairing/save", a=side, b=side)
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": V.JOINT_PAIRS_ITSELF.format(image="camera 2 image 2"),
+        },
+    )
+
+
+def test_a_pairing_of_three_dots_of_another_shape_is_refused_and_not_saved(client, rig):
+    """The +X click one dot from the origin in one image and two in the other: not the same three dots."""
+    _detect(client)
+    other_shape = ((10, 11), (11, 11), (10, 8))
+    status, reply = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2), other_shape),
+    )
+    assert status == 200 and not reply["success"]
+    assert "camera 2 image 2" in reply["error"], reply["error"]
+    assert _model(client)["pairings"] == []
+
+
+def test_a_charuco_rig_is_not_paired(client, rig, tmp_path):
+    _settings(tmp_path, board=charuco_board())
+    status, reply = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    assert (status, reply) == (200, {"success": False, "error": CR.CHARUCO_NOT_PAIRED})
+
+
+def test_a_pairing_saved_again_replaces_the_saved_one(client, rig):
+    _detect(client)
+    for _ in range(2):
+        _post(
+            client,
+            "pairing/save",
+            a=_pairing_side(rig, (2, 2)),
+            b=_pairing_side(rig, (1, 2)),
+        )
+    assert len(_model(client)["pairings"]) == 1
+
+
+def test_removing_a_pairing_removes_every_pairing_that_tied_through_it(client, rig):
+    """Camera 2 at position 3 is tied to camera 2 at position 2, which only the first pairing ties."""
+    rig.detections[(2, 3)] = J.needs_clicks()
+    _detect(client)
+    first = (_pairing_side(rig, (1, 2)), _pairing_side(rig, (2, 2)))
+    second = (_pairing_side(rig, (2, 2)), _pairing_side(rig, (2, 3)))
+    for a, b in (first, second):
+        status, reply = _post(client, "pairing/save", a=a, b=b)
+        assert (status, reply) == (200, {"success": True})
+    assert len(_model(client)["pairings"]) == 2
+
+    status, reply = _post(client, "pairing/remove", a=[2, 2], b=[1, 2])
+    assert (status, reply) == (200, {"success": True})
+    assert _model(client)["pairings"] == []
+
+
+def test_removing_a_pairing_that_is_not_saved_is_refused(client):
+    _detect(client)
+    status, reply = _post(client, "pairing/remove", a=[1, 2], b=[2, 2])
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": V.JOINT_NO_SUCH_PAIRING.format(
+                first="camera 1 image 2", second="camera 2 image 2"
+            ),
+        },
+    )
+
+
+@pytest.mark.parametrize("value", [[1], [0, 2], [1, 2.5], "1,2", None])
+def test_a_pairing_removal_names_a_malformed_image(client, value):
+    status, reply = _post(client, "pairing/remove", a=value, b=[2, 2])
+    assert status == 400
+    assert reply["error"] == V.IMAGE_REFUSED.format(field="a", value=value)
+
+
+# ---------------------------------------------------------------------------
+# generate and model
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("field", V.JOINT_GENERATE_FIELDS_NOT_READ)
+def test_generate_refuses_what_the_settings_say_by_name(client, field):
+    status, reply = _post(client, "generate", **{field: 1})
+    assert status == 400
+    assert field in reply["error"]
+
+
+def test_a_labelling_the_saved_inputs_refuse_fails_the_job_by_name(
+    client, rig, tmp_path
+):
+    """A pairing whose images are both unlabelled ties nothing: the job fails, solving nothing."""
+    rig.detections[(1, 2)] = J.needs_clicks()
+    _settings(tmp_path, datum_frame=1)
+    _detect(client)
+    model_dir = rec.joint_model_dir_for_source(tmp_path, "dotboard")
+    a = CR.clicked_record(
+        J.request(rig.images[(1, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(1, 2)], *PAIR_DOTS)[0],
+    )
+    b = CR.clicked_record(
+        J.request(rig.images[(2, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(2, 2)], *PAIR_DOTS)[0],
+    )
+    INP.update_inputs(
+        model_dir,
+        lambda prev: {
+            "path_type": "joint",
+            "board_type": "dotboard",
+            "pairings": [J.pairing((1, 2), a, (2, 2), b)],
+        },
+    )
+
+    status, started = _post(client, "generate")
+    assert status == 200 and started["success"], started
+    job = V.job_manager.get_job(started["job_id"])
+    assert job["status"] == "failed"
+    assert "the multi-camera labels are refused" in job["error"]
+    assert _model(client)["exists"] is False
+
+
+def test_a_polynomial_model_answers_every_cameras_rows(client, rig, tmp_path):
+    """The polynomial fits each camera on its datum image: the model's rows are each camera's record's in turn."""
+    _settings(tmp_path, model_type="polynomial")
+    _detect(client)
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+
+    status, started = _post(client, "generate")
+    assert status == 200 and started["success"], started
+    job = _job(started["job_id"])
+
+    model = _model(client)
+    assert model["exists"] is True and model["model_type"] == "polynomial"
+    assert [(r["camera"], r["frame"]) for r in model["images"]] == [
+        (c, f) for c in CAMERAS for f in range(1, N_FRAMES + 1)
+    ]
+    assert model["images"] == job["images"]
+    on_datum = [r for r in model["images"] if r["frame"] == DATUM_FRAME]
+    assert all(r["rms_mm"] is not None for r in on_datum)
+
+
+def test_every_model_reply_carries_the_saved_inputs(client):
+    model = _model(client)
+    assert model["exists"] is False
+    assert {k: model[k] for k in INPUT_KEYS} == {
+        "datum_clicks": None,
+        "origin_mm": None,
+        "pairings": [],
+        "skipped": [],
+    }
+
+
+def _rewrite_version(model_dir, version) -> None:
+    """Rewrite a saved sidecar's ``schema_version``."""
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = version
+    savemat(str(path), mat, oned_as="row")

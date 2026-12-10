@@ -25,13 +25,9 @@ and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite
   no clicks at is refused before any solve, naming the camera and the view, from fresh
   or stored detections.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
-- The joint origin: ``joint/inputs/save`` stores a typed ``origin_mm`` alone or with the
-  coords (absent keeps it, null clears it), refuses it beside the datum's clicks either
-  way round, and ``joint/inputs`` returns it; the overlay and the solve read it.
-- Joint datum clicks are saved only on a datum view its detection labelled.
-- The joint coords save is a partial: each key it names replaces the stored key, null
-  removes it, the rest are kept, per source; every check runs on the merged block; a
-  key the wizard does not save (``board_release`` among them) is refused by name.
+- The joint overlay and generate report each image's status and reason and the images
+  left out of the solve; the typed origin saved in the joint sidecar is what the overlay
+  and the solve read; an outdated joint sidecar is refused until a Detect replaces it.
 - ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
@@ -70,10 +66,10 @@ import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection import dots
-from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams, detector_board
 from pivtools_gui.calibration.pipeline import Calibrator
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
@@ -884,11 +880,24 @@ _JOINT_WAIT_S = 120.0
 _JOINT_FAILED_REASON = "too few ChArUco corners"
 
 
-def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
-    """Real joint routes over the synthetic ChArUco rig with one failed view (``failed_view``,
-    (camera, 0-based view)).
+class _JointConfig(_FakeConfig):
+    camera_numbers = [1, 2, 3]
 
-    ``_joint_env`` supplies the source path and the per-(frame, camera) tagged images;
+
+def _joint_route(
+    tmp_path,
+    monkeypatch,
+    failed_view=_JOINT_FAILED_VIEW,
+    model_type="pinhole",
+    datum_frame=1,
+):
+    """Real joint routes over the synthetic ChArUco rig with one failed view (``failed_view``,
+    (camera, 0-based view)), and the request body every joint route takes.
+
+    The config names the rig's three cameras and the settings everything else a generate
+    reads (the view count, ``rig.dt``, the Datum view, ``model_type``). ``_joint_env``
+    supplies the source
+    path and the per-(frame, camera) tagged images;
     ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
     Figure writing is stubbed to write nothing (it is orthogonal to the reported fields).
     """
@@ -900,13 +909,20 @@ def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
     from pivtools_gui.calibration.detection.base import DetectionResult
 
     _joint_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(V, "get_config", lambda: _JointConfig(tmp_path))
     cs.save_settings(
         tmp_path,
         {
-            "image": {"image_format": FMT, "image_type": "standard"},
+            "image": {
+                "image_format": FMT,
+                "image_type": "standard",
+                "n_views": CH_VIEWS,
+            },
             "board": charuco_board(
                 squares_h=15, squares_v=10, square_size=CH_SPACING / 1000.0
             ),
+            "rig": {"dt": 1.0, "datum_frame": datum_frame},
+            "methods": {"planar": {"model_type": model_type}},
         },
     )
     dets = _dataset(seed=3, flat=False)
@@ -929,18 +945,7 @@ def _joint_route(tmp_path, monkeypatch, failed_view=_JOINT_FAILED_VIEW):
     monkeypatch.setattr(FIG, "write_joint_figures", lambda *a, **k: {})
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
-    body = {
-        "source_path_idx": 0,
-        "method": "planar",
-        "model_type": "pinhole",
-        "cameras": [1, 2, 3],
-        "n_views": CH_VIEWS,
-        "image_format": FMT,
-        "datum_camera": 1,
-        "datum_view": 0,
-        "dt": 1.0,
-    }
-    return app.test_client(), body
+    return app.test_client(), {"source_path_idx": 0, "method": "planar"}
 
 
 def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
@@ -949,13 +954,13 @@ def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
     client, body = _joint_route(tmp_path, monkeypatch)
     out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
     assert out["success"], out
-    by_view = {(v["camera"], v["view"]): v for v in out["views"]}
-    failed = by_view[_JOINT_FAILED_VIEW]
+    by_image = {(v["camera"], v["frame"]): v for v in out["images"]}
+    cam, view = _JOINT_FAILED_VIEW
+    failed = by_image[(cam, view + 1)]
     assert failed["status"] == "refused"
-    assert failed["reason"] == f"refused: {_JOINT_FAILED_REASON}"
-    assert {v["status"] for k, v in by_view.items() if k != _JOINT_FAILED_VIEW} == {
-        "ok"
-    }
+    assert failed["reason"] == _JOINT_FAILED_REASON
+    assert failed["global_index"] is None
+    assert {v["status"] for k, v in by_image.items() if k != (cam, view + 1)} == {"ok"}
 
 
 def test_joint_resolve_grid_on_a_damaged_sidecar_answers_its_sentence(
@@ -997,40 +1002,19 @@ def test_joint_resolve_grid_on_a_sidecar_the_disk_will_not_give_up_says_so(
     }
 
 
-def test_joint_resolve_grid_reports_an_undetected_datum_view_as_its_reason(
+def test_joint_resolve_grid_reports_an_undetected_datum_as_its_refusal(
     tmp_path, monkeypatch
 ):
-    """The datum view failed detection: the overlay still answers with every view's dots,
-    nothing is placed, and the datum view's reason says to pick another datum view."""
+    """The datum image failed detection: the overlay still answers with every image's
+    dots, nothing is placed, and the refusal names the datum image."""
     client, body = _joint_route(tmp_path, monkeypatch, failed_view=(1, 0))
-    out = client.post(
-        "/calibration/joint/resolve_grid",
-        json={**body, "datum_camera": 1, "datum_view": 0},
-    ).get_json()
+    out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
     assert out["success"], out
-    assert out["errors"] == []
-    assert out["n_resolved"] == 0
-    by_view = {(v["camera"], v["view"]): v for v in out["views"]}
-    datum = by_view[(1, 0)]
-    assert datum["status"] == "refused"
-    assert "camera 1 frame 1 was not detected" in datum["reason"]
-    assert "pick another datum view" in datum["reason"]
-    assert all(v["n"] > 0 for k, v in by_view.items() if k != (1, 0))
-
-
-def test_joint_resolve_grid_reports_a_datum_on_another_camera_as_its_reason(
-    tmp_path, monkeypatch
-):
-    client, body = _joint_route(tmp_path, monkeypatch)
-    out = client.post(
-        "/calibration/joint/resolve_grid",
-        json={**body, "datum_camera": 2, "datum_view": 0},
-    ).get_json()
-    assert out["success"], out
-    assert out["errors"] == []
-    assert out["n_resolved"] == 0
-    reason = {(v["camera"], v["view"]): v["reason"] for v in out["views"]}[(2, 0)]
-    assert "pick the datum view on camera 1" in reason
+    assert out["errors"] == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    by_image = {(v["camera"], v["frame"]): v for v in out["images"]}
+    assert by_image[(1, 1)]["status"] == "refused"
+    assert all(v["global_index"] is None for v in by_image.values())
+    assert all(v["n"] > 0 for k, v in by_image.items() if k != (1, 1))
 
 
 def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_reason(
@@ -1117,8 +1101,7 @@ def test_joint_model_polynomial_reports_missing_and_unreadable_cameras(
 
     from pivtools_gui.calibration import record as REC
 
-    client, body = _joint_route(tmp_path, monkeypatch)
-    body["model_type"] = "polynomial"
+    client, body = _joint_route(tmp_path, monkeypatch, model_type="polynomial")
     resp = client.post("/calibration/joint/generate", json=body).get_json()
     assert resp["success"] is True, resp
     status = _wait_joint(client, resp["job_id"])
@@ -1167,378 +1150,36 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 # ---------------------------------------------------------------------------
 
 TYPED_ORIGIN = [12.5, -3.0]
-# The joint wizard's coords with the datum's world-frame clicks (pixels + their origin_mm).
-JOINT_DATUM_COORDS = {
-    "cameras": [1],
-    "datum_camera": 1,
-    "datum_view": 0,
-    "datum_clicks": {
-        "origin": [100.0, 400.0],
-        "x_axis": [140.0, 400.0],
-        "y_axis": [100.0, 360.0],
-        "origin_mm": [0.0, 0.0],
-    },
-    "anchors": [],
-}
 
 
-def _joint_save(client, **body):
-    payload = {"method": "planar", "source_path_idx": 0, **body}
-    return client.post("/calibration/joint/inputs/save", json=payload).get_json()
-
-
-def _joint_inputs(client, source_path_idx: int = 0) -> dict:
-    return client.get(
-        "/calibration/joint/inputs",
-        query_string={"source_path_idx": source_path_idx, "method": "planar"},
-    ).get_json()
-
-
-def _dot_board_joint(tmp_path, monkeypatch):
-    """The joint inputs routes on a dot-board source (no detection is run)."""
-    _joint_env(tmp_path, monkeypatch)
-    cs.save_settings(
-        tmp_path,
-        {
-            "image": {"image_format": FMT, "image_type": "standard"},
-            "board": dot_board(pitch_mm=SPACING_MM),
+def _save_origin(client, origin_mm) -> dict:
+    return client.post(
+        "/calibration/joint/datum/save",
+        json={
+            "method": "planar",
+            "source_path_idx": 0,
+            "clicks": None,
+            "origin_mm": origin_mm,
         },
-    )
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client()
-
-
-def test_a_joint_origin_saved_alone_is_stored_kept_by_a_coords_save_and_cleared_by_null(
-    tmp_path, monkeypatch
-):
-    # A dot board: its wizard saves the coords block (a ChArUco board's is refused).
-    client = _dot_board_joint(tmp_path, monkeypatch)
-
-    assert _joint_save(client, origin_mm=TYPED_ORIGIN) == {
-        "success": True,
-        "origin_mm": TYPED_ORIGIN,
-        "coords": None,
-    }
-    assert _joint_inputs(client) == {"coords": None, "origin_mm": TYPED_ORIGIN}
-
-    coords = {"cameras": [1, 2, 3], "datum_camera": 1, "datum_view": 0}
-    assert _joint_save(client, global_grid=coords)["origin_mm"] == TYPED_ORIGIN
-    assert _joint_inputs(client) == {"coords": coords, "origin_mm": TYPED_ORIGIN}
-
-    assert _joint_save(client, origin_mm=None) == {
-        "success": True,
-        "origin_mm": None,
-        "coords": coords,
-    }
-    assert _joint_inputs(client) == {"coords": coords, "origin_mm": None}
-
-
-def test_joint_inputs_of_a_source_with_nothing_saved_are_null(tmp_path, monkeypatch):
-    client, _body = _joint_route(tmp_path, monkeypatch)
-    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
-
-
-@pytest.mark.parametrize(
-    "body, message",
-    [
-        ({}, "the request names neither global_grid nor origin_mm to save"),
-        ({"global_grid": None}, "global_grid must be an object"),
-    ],
-    ids=["nothing", "null-coords"],
-)
-def test_a_joint_inputs_save_naming_nothing_or_a_malformed_value_is_refused(
-    tmp_path, monkeypatch, body, message
-):
-    client, _body = _joint_route(tmp_path, monkeypatch)
-    out = _joint_save(client, **body)
-    assert out["success"] is False and message in out["error"], out
-    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
-
-
-def test_a_joint_inputs_save_with_a_malformed_origin_is_refused_by_name(
-    tmp_path, monkeypatch
-):
-    """A typed origin that is not two numbers is the request's to fix: 400 by name, and
-    nothing is written."""
-    client, _body = _joint_route(tmp_path, monkeypatch)
-    r = _json_app_client().post(
-        "/calibration/joint/inputs/save",
-        json={"method": "planar", "source_path_idx": 0, "origin_mm": [1.0]},
-    )
-    out = r.get_json()
-    assert r.status_code == 400, out
-    assert "origin_mm must be two finite numbers" in out["error"], out
-    assert _joint_inputs(client) == {"coords": None, "origin_mm": None}
-
-
-def test_a_typed_joint_origin_beside_the_datum_clicks_is_refused_either_way(
-    tmp_path, monkeypatch
-):
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_DATUM_COORDS)["success"]
-
-    refused = _joint_save(client, origin_mm=TYPED_ORIGIN)
-
-    assert refused == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
-    assert _joint_inputs(client)["origin_mm"] is None
-
-    assert _joint_save(
-        client, global_grid={"datum_clicks": None}, origin_mm=TYPED_ORIGIN
-    )["success"]
-    again = _joint_save(client, global_grid=JOINT_DATUM_COORDS)
-    assert again == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
-    cleared = {k: v for k, v in JOINT_DATUM_COORDS.items() if k != "datum_clicks"}
-    assert _joint_inputs(client) == {"coords": cleared, "origin_mm": TYPED_ORIGIN}
-
-
-def test_joint_datum_clicks_are_saved_only_on_a_datum_its_detection_labelled(
-    tmp_path, monkeypatch
-):
-    """The joint detection applies no click records: datum clicks on a view it left
-    waiting for clicks are refused by name and not written; on a view its fiducials
-    labelled they are saved."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    waiting = DetectionResult(
-        success=False,
-        board_type="dotboard",
-        image_points=np.empty((0, 2)),
-        board_local_points=np.empty((0, 3)),
-        status="needs_clicks",
-        reason="fiducials not found",
-    )
-    INP.save_inputs(
-        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
-        path_type="joint",
-        board_type="dotboard",
-        detections={1: [_detection(TILTS[0])[0], waiting]},
-    )
-
-    on_waiting = {**JOINT_DATUM_COORDS, "datum_view": 1}
-    assert _joint_save(client, global_grid=on_waiting) == {
-        "success": False,
-        "error": INP.JOINT_DATUM_NOT_LABELLED.format(
-            camera=1, frame=2, status="needs_clicks"
-        ),
-    }
-    assert _joint_inputs(client)["coords"] is None
-
-    assert _joint_save(client, global_grid=JOINT_DATUM_COORDS)["success"]
-    assert _joint_inputs(client)["coords"] == JOINT_DATUM_COORDS
-
-
-# ---------------------------------------------------------------------------
-# The joint coords save is a partial: it changes only the keys it names
-# ---------------------------------------------------------------------------
-
-# Camera 2 tied to the datum view by two shared dots, and its confirmed extend direction
-# (string camera keys, as JSON carries them).
-JOINT_LINK_ANCHORS = [
-    {
-        "camera": 2,
-        "view": 0,
-        "correspondences": [
-            {"pixel": [20.0, 30.0], "same_as": [1, 0], "ref_pixel": [300.0, 400.0]},
-            {"pixel": [60.0, 30.0], "same_as": [1, 0], "ref_pixel": [340.0, 400.0]},
-        ],
-    }
-]
-JOINT_EXTENDS = {"2": [1.0, 0.0]}
-JOINT_FULL_COORDS = {
-    **JOINT_DATUM_COORDS,
-    "anchors": JOINT_LINK_ANCHORS,
-    "camera_extends": JOINT_EXTENDS,
-}
-MOVED_DATUM_CLICKS = {
-    "origin": [120.0, 380.0],
-    "x_axis": [160.0, 380.0],
-    "y_axis": [120.0, 340.0],
-    "origin_mm": [0.0, 0.0],
-}
-
-
-@pytest.mark.parametrize(
-    "partial",
-    [
-        {"datum_camera": 1, "datum_view": 0, "datum_clicks": MOVED_DATUM_CLICKS},
-        {"datum_clicks": MOVED_DATUM_CLICKS},
-        {"anchors": []},
-        {"camera_extends": {"2": [0.0, 1.0]}},
-    ],
-    ids=["datum", "datum-clicks-only", "links", "extend-hints"],
-)
-def test_a_joint_coords_save_keeps_every_stored_key_it_does_not_name(
-    tmp_path, monkeypatch, partial
-):
-    """The wizard saves one part at a time (the datum, the links, the extend hints): the
-    part it sends replaces those keys, and the stored anchors, extend hints and datum
-    clicks it does not send are kept. The reply carries the stored block."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    out = _joint_save(client, global_grid=partial)
-
-    merged = {**JOINT_FULL_COORDS, **partial}
-    assert _joint_inputs(client) == {"coords": merged, "origin_mm": None}
-    assert out == {"success": True, "origin_mm": None, "coords": merged}
-
-
-def test_null_joint_datum_clicks_clear_only_the_datum_clicks(tmp_path, monkeypatch):
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    assert _joint_save(client, global_grid={"datum_clicks": None})["success"]
-
-    kept = {k: v for k, v in JOINT_FULL_COORDS.items() if k != "datum_clicks"}
-    assert _joint_inputs(client)["coords"] == kept
-
-
-def _two_dot_board_sources(tmp_path, monkeypatch):
-    """The joint inputs routes over two dot-board sources, ``source_path_idx`` 0 and 1."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    sources = {idx: tmp_path / f"source{idx}" for idx in (0, 1)}
-    for source in sources.values():
-        source.mkdir()
-        cs.save_settings(
-            source,
-            {
-                "image": {"image_format": FMT, "image_type": "standard"},
-                "board": dot_board(pitch_mm=SPACING_MM),
-            },
-        )
-    monkeypatch.setattr(V, "_source_path", lambda idx: sources[int(idx)])
-    return client
-
-
-def test_joint_coords_saves_to_two_sources_never_cross(tmp_path, monkeypatch):
-    client = _two_dot_board_sources(tmp_path, monkeypatch)
-    other = {**JOINT_DATUM_COORDS, "datum_view": 1, "anchors": []}
-    assert _joint_save(client, source_path_idx=0, global_grid=JOINT_FULL_COORDS)[
-        "success"
-    ]
-    assert _joint_save(client, source_path_idx=1, global_grid=other)["success"]
-
-    assert _joint_save(client, source_path_idx=0, global_grid={"anchors": []})[
-        "success"
-    ]
-    assert _joint_save(client, source_path_idx=1, global_grid={"datum_clicks": None})[
-        "success"
-    ]
-
-    assert _joint_inputs(client, 0)["coords"] == {**JOINT_FULL_COORDS, "anchors": []}
-    assert _joint_inputs(client, 1)["coords"] == {
-        k: v for k, v in other.items() if k != "datum_clicks"
-    }
-
-
-def test_a_joint_datum_view_change_is_checked_against_the_stored_datum_clicks(
-    tmp_path, monkeypatch
-):
-    """A save naming only the datum view moves the stored datum clicks with it: on a view
-    the joint detection did not label they would never be used, so the save is refused
-    by name and nothing is written."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    waiting = DetectionResult(
-        success=False,
-        board_type="dotboard",
-        image_points=np.empty((0, 2)),
-        board_local_points=np.empty((0, 3)),
-        status="needs_clicks",
-        reason="fiducials not found",
-    )
-    INP.save_inputs(
-        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
-        path_type="joint",
-        board_type="dotboard",
-        detections={1: [_detection(TILTS[0])[0], waiting]},
-    )
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    refused = _joint_save(client, global_grid={"datum_view": 1})
-
-    assert refused == {
-        "success": False,
-        "error": INP.JOINT_DATUM_NOT_LABELLED.format(
-            camera=1, frame=2, status="needs_clicks"
-        ),
-    }
-    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
-
-
-def test_a_typed_joint_origin_beside_the_stored_datum_clicks_is_refused_with_a_partial(
-    tmp_path, monkeypatch
-):
-    """A coords save that does not name the datum clicks keeps them, so a typed origin
-    sent beside it is still beside them: refused, and nothing is written."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    refused = _joint_save(client, global_grid={"anchors": []}, origin_mm=TYPED_ORIGIN)
-
-    assert refused == {"success": False, "error": CR.TYPED_ORIGIN_BESIDE_CLICKS}
-    assert _joint_inputs(client) == {"coords": JOINT_FULL_COORDS, "origin_mm": None}
-
-
-def test_a_joint_coords_key_the_block_does_not_hold_is_refused_by_name(
-    tmp_path, monkeypatch
-):
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    refused = _joint_save(client, global_grid={"anchors": [], "anchor": []})
-
-    assert refused["success"] is False, refused
-    assert refused == {
-        "success": False,
-        "error": INP.JOINT_COORDS_KEY_UNKNOWN.format(
-            keys="'anchor'", known=", ".join(sorted(INP.JOINT_COORDS_KEYS))
-        ),
-    }
-    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
-
-
-def test_the_board_release_is_not_saved_through_the_joint_coords(tmp_path, monkeypatch):
-    """The joint wizard saves six keys; the board release is the ChArUco generate's to
-    store, so a save naming it is refused by name and nothing is written."""
-    client = _dot_board_joint(tmp_path, monkeypatch)
-    assert _joint_save(client, global_grid=JOINT_FULL_COORDS)["success"]
-
-    refused = _joint_save(client, global_grid={"board_release": "full3d"})
-
-    assert refused["success"] is False, refused
-    assert refused == {
-        "success": False,
-        "error": INP.JOINT_COORDS_KEY_UNKNOWN.format(
-            keys="'board_release'", known=", ".join(sorted(INP.JOINT_COORDS_KEYS))
-        ),
-    }
-    assert INP.JOINT_COORDS_KEYS == {
-        "datum_camera",
-        "datum_view",
-        "datum_clicks",
-        "anchors",
-        "cameras",
-        "camera_extends",
-    }
-    assert _joint_inputs(client)["coords"] == JOINT_FULL_COORDS
+    ).get_json()
 
 
 def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatch):
     client, body = _joint_route(tmp_path, monkeypatch)
-    assert _joint_save(client, origin_mm=TYPED_ORIGIN)["success"]
+    assert _save_origin(client, TYPED_ORIGIN) == {"success": True}
     seen: list = []
-    partial = V.resolve_global_grid_partial
+    label = V.label_joint_images
 
-    def _resolve(detections, spec, params, origin_mm):
-        seen.append(("overlay", origin_mm))
-        return partial(detections, spec, params, origin_mm)
+    def _label(detections, params, load, datum_frame, inputs):
+        seen.append(("overlay", inputs.origin_mm))
+        return label(detections, params, load, datum_frame, inputs)
 
     def _solve(*args, **kwargs):
-        seen.append(("solve", kwargs["origin_mm"]))
+        seen.append(("solve", kwargs["inputs"].origin_mm))
         raise RuntimeError("stop after the origin")
 
-    monkeypatch.setattr(V, "resolve_global_grid_partial", _resolve)
-    monkeypatch.setattr(V, "run_joint_from_spec", _solve)
+    monkeypatch.setattr(V, "label_joint_images", _label)
+    monkeypatch.setattr(V, "run_joint_from_inputs", _solve)
 
     assert client.post("/calibration/joint/resolve_grid", json=body).get_json()[
         "success"
@@ -1547,7 +1188,7 @@ def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatc
     status = _wait_joint(client, job["job_id"])
 
     assert status["status"] == "failed" and "stop after the origin" in status["error"]
-    assert seen == [("overlay", tuple(TYPED_ORIGIN)), ("solve", tuple(TYPED_ORIGIN))]
+    assert seen == [("overlay", TYPED_ORIGIN), ("solve", TYPED_ORIGIN)]
 
 
 def _outdate(model_dir) -> None:
@@ -1567,10 +1208,10 @@ def test_an_outdated_joint_sidecar_is_refused_until_a_detect_replaces_it(
     to detect again; the Detect (a refreshed resolve) replaces it without its inputs,
     and the solve runs."""
     client, body = _joint_route(tmp_path, monkeypatch)
-    assert _joint_save(client, origin_mm=TYPED_ORIGIN)["success"]
+    assert _save_origin(client, TYPED_ORIGIN) == {"success": True}
     joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
     _outdate(joint_dir)
-    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(joint_dir))
+    sentence = INP.OUTDATED_JOINT_INPUTS.format(path=INP.inputs_path(joint_dir))
 
     overlay = client.post("/calibration/joint/resolve_grid", json=body).get_json()
     assert overlay == {"success": False, "error": sentence}
@@ -1587,7 +1228,7 @@ def test_an_outdated_joint_sidecar_is_refused_until_a_detect_replaces_it(
         why=f"{INP.inputs_path(joint_dir)} was made by an older PIVTOOLs"
     )
     side = INP.load_inputs(joint_dir)
-    assert side.origin_mm is None and side.coords is None and side.detections
+    assert side.origin_mm is None and side.datum_clicks is None and side.detections
 
     job = client.post("/calibration/joint/generate", json=body).get_json()
     assert _wait_joint(client, job["job_id"])["status"] == "completed"

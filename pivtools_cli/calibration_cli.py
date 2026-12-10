@@ -17,8 +17,10 @@ In ``detect-charuco`` and ``detect-stereo``, a dot-board view that needs clicks 
 custom board, or a preset whose fiducials are out of view) is labelled from the clicks
 made in the GUI, stored in the model's ``inputs.mat``; the CLI reads them there and
 makes none of its own. On either board, origin, +X and +Y clicks saved there on camera
-1's datum view set the world frame. Any saved model can be applied here, however it was
-calibrated.
+1's datum view set the world frame. ``detect-joint`` labels the rig's images from what the
+GUI saved in the joint ``inputs.mat``: camera 1's datum clicks on the settings' Datum view
+(``rig.datum_frame``), the pairings that tie the images the board does not label, and the
+skipped images. Any saved model can be applied here, however it was calibrated.
 
 Config surface
 --------------
@@ -86,25 +88,18 @@ from pivtools_gui.calibration.board_setup import (
 )
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.global_grid import (
-    Anchor,
-    Correspondence,
-    GlobalGridSpec,
-)
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsRecord,
-    joint_datum_origin_mm,
-    joint_datum_view,
     joint_det_key,
-    joint_origin_mm,
     load_inputs_for_detection,
     save_inputs,
     try_load_inputs,
 )
 from pivtools_gui.calibration.joint_driver import (
-    run_joint_from_spec,
+    JointInputs,
+    run_joint_from_inputs,
     view_outcome_text,
 )
 from pivtools_gui.calibration.pipeline import Calibrator, build_scale_factor_record
@@ -807,102 +802,6 @@ def detect_stereo_command(args):
     return path
 
 
-def _global_grid_spec_from_cfg(gg: dict) -> GlobalGridSpec:
-    """Build a ``GlobalGridSpec`` from the ``calibration.global_grid`` config block (dotboard).
-
-    The datum clicks (origin/+X/+Y pixels) and the per-view anchor correspondences are the
-    same record the GUI persists; this is the headless reader. ChArUco needs no spec (corner
-    ids give the global grid), so this is dotboard-only. Geometry is required: a missing datum
-    click raises rather than guessing an origin.
-    """
-    dc = dict(gg.get("datum_clicks", {}) or {})
-    for key in ("origin", "x_axis", "y_axis"):
-        if dc.get(key) is None:
-            raise SystemExit(
-                f"detect-joint: calibration.global_grid.datum_clicks.{key} is unset — set the "
-                f"origin/+X/+Y pixels on the datum view first"
-            )
-    try:
-        origin_mm = joint_datum_origin_mm(dc)
-    except ValueError as exc:
-        raise SystemExit(f"detect-joint: calibration.global_grid: {exc}") from exc
-    datum_clicks = {
-        "origin": np.asarray(dc["origin"], dtype=float),
-        "x_axis": np.asarray(dc["x_axis"], dtype=float),
-        "y_axis": np.asarray(dc["y_axis"], dtype=float),
-        "origin_mm": np.asarray(
-            [0.0, 0.0] if origin_mm is None else origin_mm, dtype=float
-        ),
-    }
-    anchors = []
-    for i, a in enumerate(gg.get("anchors", []) or []):
-        try:
-            camera, view = int(a["camera"]), int(a["view"])
-        except (KeyError, TypeError, ValueError) as exc:
-            raise SystemExit(
-                f"detect-joint: calibration.global_grid.anchors[{i}] needs integer 'camera' "
-                f"and 'view' ({exc})"
-            ) from exc
-        corr = []
-        for j, c in enumerate(a.get("correspondences", []) or []):
-            where = f"calibration.global_grid.anchors[{i}].correspondences[{j}]"
-            if c.get("pixel") is None:
-                raise SystemExit(f"detect-joint: {where} is missing 'pixel'")
-            same = c.get("same_as")
-            if same is None:
-                raise SystemExit(
-                    f"detect-joint: {where} is missing 'same_as' ('origin' or [camera, view])"
-                )
-            if same != "origin":
-                if not (isinstance(same, (list, tuple)) and len(same) == 2):
-                    raise SystemExit(
-                        f"detect-joint: {where}.same_as must be 'origin' or [camera, view], "
-                        f"got {same!r}"
-                    )
-                same = (int(same[0]), int(same[1]))
-            ref = c.get("ref_pixel")
-            # A cross-view link must name the SAME physical dot in the reference view, else the
-            # global index it inherits is wrong — so ref_pixel is mandatory for a view link.
-            if same != "origin" and ref is None:
-                raise SystemExit(
-                    f"detect-joint: {where}.same_as is view {same} but 'ref_pixel' is missing "
-                    f"(click the same physical dot in that view)"
-                )
-            corr.append(
-                Correspondence(
-                    pixel=np.asarray(c["pixel"], dtype=float),
-                    same_as=same,
-                    ref_pixel=None if ref is None else np.asarray(ref, dtype=float),
-                )
-            )
-        if not corr:
-            raise SystemExit(
-                f"detect-joint: calibration.global_grid.anchors[{i}] has no correspondences"
-            )
-        anchors.append(Anchor(camera=camera, view=view, correspondences=corr))
-    # Optional coarse rig arrangement: {camera: [dx, dy]} global-index direction this camera's
-    # view extends, used only to break the lattice-symmetry tie for a camera's first view when
-    # the overlap is a single collinear strip. Absent/zero is fine (the resolver then needs a
-    # non-collinear pair or a prior).
-    camera_extends = {}
-    for k, v in (gg.get("camera_extends") or {}).items():
-        try:
-            camera_extends[int(k)] = (float(v[0]), float(v[1]))
-        except (KeyError, TypeError, ValueError, IndexError) as exc:
-            raise SystemExit(
-                f"detect-joint: calibration.global_grid.camera_extends[{k!r}] must be "
-                f"[dx, dy] numbers ({exc})"
-            ) from exc
-    datum_camera, datum_view = joint_datum_view(gg)
-    return GlobalGridSpec(
-        datum_camera=datum_camera,
-        datum_view=datum_view,
-        datum_clicks=datum_clicks,
-        anchors=anchors,
-        camera_extends=camera_extends,
-    )
-
-
 def _persist_joint_detections(
     model_dir: Path,
     *,
@@ -948,9 +847,14 @@ def _persist_joint_detections(
 def detect_joint_command(args) -> "Path | List[Path]":
     """Joint multi-camera shared-board calibration — the DaVis-equivalent solve.
 
-    Reads the global-grid spec from the sidecar ``inputs.mat`` (dotboard, written by the GUI
-    wizard) or derives it from corner ids (ChArUco), detects every view of every camera, and
-    resolves one global dot index across all of them. Then, by ``model_type``:
+    Detects every view of every camera and labels them from the inputs the GUI saved in
+    the joint ``inputs.mat`` (``joint_driver.run_joint_from_inputs``): the board labels
+    the images it can by itself (a preset's fiducials, a ChArUco board's corner ids),
+    camera 1's datum clicks on the settings' Datum view (``rig.datum_frame``) set the
+    world frame (else the board's frame, offset by the typed origin), the saved pairings
+    tie the other images, and the skipped images are left out. Datum clicks made on
+    another image than the Datum view, or any refusal of the labelling, refuse the solve.
+    Then, by ``model_type``:
 
     - ``pinhole`` (default): the joint solve — per-camera intrinsics + ONE released board + all
       poses in a single shared frame — written as one unified ``JointRecord`` at the rig-level
@@ -958,7 +862,8 @@ def detect_joint_command(args) -> "Path | List[Path]":
     - ``polynomial``: a per-camera single-plane polynomial on the datum view, fitted against the
       SHARED global frame (no released board, no bundle), written as per-camera mono records.
 
-    Geometry (spacing, datum clicks, anchors) is required, never defaulted.
+    The cameras are ``--cameras``, else the config's. Geometry (spacing) is required,
+    never defaulted.
     """
     config = get_config()
     cfg = _cfg2(config)
@@ -966,47 +871,39 @@ def detect_joint_command(args) -> "Path | List[Path]":
     board = _sidecar_board(source, "detect-joint")
     settings = _source_settings(source)
     scfg = _settings_cfg(source)
-    # Clicked coords (datum + anchors + camera_extends + cameras) come from the sidecar
-    # inputs.mat the GUI wizard writes — not config. Same dict shape, so the gg.get(...) reads
-    # below and _global_grid_spec_from_cfg are unchanged. ChArUco needs no clicks (corner ids
-    # give the grid); a missing dotboard datum is caught by _global_grid_spec_from_cfg.
-    # --force reads past a sidecar made by an older PIVTOOLs or damaged and replaces it.
+    # --force reads past a sidecar made by an older PIVTOOLs or damaged and replaces it;
+    # its saved inputs are then unused.
     force = bool(getattr(args, "force", False))
     side = _detect_inputs(
         rec.joint_model_dir_for_source(source, board), force, "detect-joint"
     )
-    gg = dict(side.coords) if (side and side.coords) else {}
-    # The world X, Y mm of the origin the GUI stored: the datum clicks' own, else the typed
-    # one (the same reader as the GUI routes).
-    try:
-        origin_mm = joint_origin_mm(side)
-    except CR.ClicksRefused as exc:
-        raise SystemExit(f"detect-joint: {exc}") from exc
+    inputs = JointInputs.of(side)
+    datum_frame = int(scfg["datum_frame"])
+    clicked = inputs.datum_clicks
+    # Both refused before any image is read: the labelling would refuse them only after
+    # the whole rig was detected.
+    if clicked is not None and inputs.origin_mm is not None:
+        raise SystemExit(f"detect-joint: {CR.TYPED_ORIGIN_BESIDE_CLICKS}")
+    _, moved = inputs.datum_clicks_at(datum_frame)
+    if moved is not None:
+        raise SystemExit(f"detect-joint: {moved}")
 
-    cams_arg = (
+    cameras = (
         [int(x) for x in str(args.cameras).split(",") if x.strip()]
         if args.cameras
-        else None
+        else [int(c) for c in config.camera_numbers]
     )
-    cameras = cams_arg or [int(c) for c in (gg.get("cameras") or [])]
     if not cameras:
         raise SystemExit(
-            "detect-joint: set the rig cameras in the joint wizard (or --cameras 1,2,3)"
+            "detect-joint: no cameras: set the rig's cameras in the config (or --cameras "
+            "1,2,3)"
         )
-    # Same precedence as the GUI route (_joint_setup): flag > sidecar coords > default.
-    # getattr: the command is also driven by hand-built namespaces (tests) without the flags.
-    arg_dc = getattr(args, "datum_camera", None)
-    arg_dv = getattr(args, "datum_view", None)
-    datum_camera = int(
-        arg_dc if arg_dc is not None else gg.get("datum_camera", cameras[0])
-    )
-    datum_view = int(arg_dv if arg_dv is not None else gg.get("datum_view", 0))
     model_type = args.model_type or cs.planar_model_type(settings)
     if model_type not in ("pinhole", "polynomial"):
         raise SystemExit(
             f"detect-joint: model_type must be pinhole|polynomial, got {model_type!r}"
         )
-    board_release = args.board_release or gg.get("board_release", "full3d")
+    board_release = args.board_release or "full3d"
     if board_release not in ("full3d", "z_only", "none"):
         raise SystemExit(
             f"detect-joint: board_release must be full3d|z_only|none, got {board_release!r}"
@@ -1046,6 +943,12 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # the real image size (the joint solve seeds the principal point from it).
     detections: Dict[int, List[DetectionResult]] = {}
     image_size_by_cam: Dict[int, Tuple[int, int]] = {}
+    # The images the saved clicks are read on (camera 1's datum image and each pairing's
+    # two), kept from the detection pass for the detection from their clicks.
+    clicked_images = {(min(cameras), datum_frame)} | {
+        (int(p[s]["camera"]), int(p[s]["frame"])) for p in inputs.pairings for s in "ab"
+    }
+    kept: Dict[Tuple[int, int], np.ndarray] = {}
     for cam in cameras:
         detector = build_detector(board, params)
         images = _load_views(
@@ -1059,8 +962,10 @@ def detect_joint_command(args) -> "Path | List[Path]":
         if not images:
             raise SystemExit(f"detect-joint: no images loaded for cam{cam}")
         dets: List[DetectionResult] = []
-        for img in images:
+        for frame, img in enumerate(images, start=FIRST_CALIBRATION_FRAME):
             dets.append(replace(detector.detect(img), spacing_mm=spacing))
+            if (cam, frame) in clicked_images:
+                kept[(cam, frame)] = img
         detections[cam] = dets
         h, w = images[0].shape[:2]
         image_size_by_cam[cam] = (int(w), int(h))
@@ -1090,7 +995,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
             )
         )
 
-    # Persist the detections into the sidecar (merging, so saved coords are untouched) so a
+    # Persist the detections into the sidecar (merging, so the saved inputs are kept) so a
     # later GUI/CLI run can reuse them. det_key is computed from the same fields the GUI uses
     # (source-independent), so the GUI's reuse guard matches a CLI-written sidecar — real parity.
     _persist_joint_detections(
@@ -1111,35 +1016,35 @@ def detect_joint_command(args) -> "Path | List[Path]":
         replace_unreadable=force,
     )
 
-    spec = None if board == "charuco" else _global_grid_spec_from_cfg(gg)
-
-    # The resolve -> solve -> save core is the driver shared with the GUI routes (CLI/GUI
-    # parity); only image loading above is CLI-specific.
-    res = run_joint_from_spec(
-        detections,
-        image_size_by_cam,
-        source=source,
-        board=board,
-        model_type=model_type,
-        spacing_mm=spacing,
-        dt=gen_dt,
-        datum_camera=datum_camera,
-        datum_view=datum_view,
-        board_release=board_release,
-        origin_mm=origin_mm,
-        spec=spec,
-        cameras=cameras,
-        distortion_model=dm,
-        fix_aspect_ratio=fix_aspect,
-        n_views=n_views,
-        board_params=params,
-    )
+    # The labelling and the resolve -> solve -> save core are the driver shared with the GUI
+    # routes (CLI/GUI parity); only image loading above is CLI-specific.
+    try:
+        res = run_joint_from_inputs(
+            detections,
+            image_size_by_cam,
+            inputs=inputs,
+            datum_frame=datum_frame,
+            load_image=lambda camera, frame: kept[(camera, frame)],
+            source=source,
+            board=board,
+            model_type=model_type,
+            spacing_mm=spacing,
+            dt=gen_dt,
+            board_release=board_release,
+            cameras=cameras,
+            distortion_model=dm,
+            fix_aspect_ratio=fix_aspect,
+            n_views=n_views,
+            board_params=params,
+        )
+    except ValueError as exc:
+        raise SystemExit(f"detect-joint: {exc}") from exc
 
     if res.excluded_views:
         listed = ", ".join(f"cam{c} frame {f}" for c, f in res.excluded_views)
         print(
-            f"[calibration] joint: excluded from the solve (no detection or not anchored "
-            f"to the global grid): {listed}"
+            f"[calibration] joint: excluded from the solve (no detection, skipped or not "
+            f"labelled): {listed}"
         )
     if res.model_type == "polynomial":
         for cam, p in zip(res.cameras, res.paths, strict=True):
@@ -1734,23 +1639,10 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--cameras",
         default=None,
-        help="comma-separated cameras, e.g. '1,2,3' (else calibration.global_grid.cameras)",
+        help="comma-separated cameras, e.g. '1,2,3' (else the config's cameras)",
     )
     p.add_argument("--image-format", default=None)
     p.add_argument("--n-views", type=int, default=None)
-    p.add_argument(
-        "--datum-camera",
-        type=int,
-        default=None,
-        help="camera whose datum view pins the world frame (else the joint wizard's "
-        "saved choice, else the first camera)",
-    )
-    p.add_argument(
-        "--datum-view",
-        type=int,
-        default=None,
-        help="0-based view whose board plane is world z=0 (else the saved choice, else 0)",
-    )
     p.add_argument(
         "--dt",
         type=float,
@@ -1779,8 +1671,9 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--force",
         action="store_true",
-        help="replace an inputs.mat made by an older PIVTOOLs or damaged; its stored "
-        "clicks and origin are unused (every view is always detected)",
+        help="replace an inputs.mat made by an older PIVTOOLs or damaged; its saved "
+        "datum clicks, origin, pairings and skips are unused (every view is always "
+        "detected)",
     )
     _add_geometry_args(p)
     p.set_defaults(func=detect_joint_command)

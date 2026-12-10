@@ -23,6 +23,7 @@ model can never be silently misread.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -553,6 +554,64 @@ def format_excluded_views(excluded: Sequence[Tuple[int, int]]) -> str:
     on load; a string round-trips unchanged. Frames are 1-based, as the user sees them.
     """
     return ",".join(f"{int(c)}:{int(f)}" for c, f in excluded)
+
+
+# One row per image of a multi-camera calibration, stored in its record's
+# ``board_meta["image_rows"]`` (:func:`format_image_rows`): how the image was labelled, its
+# dot count, its solve residual in px (pinhole) or mm (polynomial), and why it is left out.
+IMAGE_ROW_KEYS = (
+    "camera",
+    "frame",
+    "labelled_by",
+    "partner",
+    "moved_board",
+    "n",
+    "rms_px",
+    "rms_mm",
+    "reason",
+)
+IMAGE_ROWS_MISSING = (
+    "{path} holds no per-image rows, so it was made by an older PIVTOOLs: generate the "
+    "multi-camera model again"
+)
+IMAGE_ROWS_MALFORMED = "{path} holds malformed per-image rows: {why}"
+
+
+def format_image_rows(rows: Sequence[Dict[str, Any]]) -> str:
+    """The per-image rows as the one JSON string ``board_meta["image_rows"]`` holds.
+
+    A string, as ``excluded_views`` is one: ``squeeze_me`` would reshape a struct array of
+    one row, and JSON keeps each row's nulls."""
+    return json.dumps([{k: row[k] for k in IMAGE_ROW_KEYS} for row in rows])
+
+
+def parse_image_rows(board_meta: Dict[str, Any], path: Any) -> List[Dict[str, Any]]:
+    """The per-image rows of a multi-camera record (:func:`format_image_rows`).
+
+    Raises:
+        ValueError: The record holds none (:data:`IMAGE_ROWS_MISSING`), or they are not a
+            list of rows with exactly :data:`IMAGE_ROW_KEYS`.
+    """
+    if "image_rows" not in board_meta:
+        raise ValueError(IMAGE_ROWS_MISSING.format(path=path))
+    value = board_meta["image_rows"]
+    if not isinstance(value, str):
+        raise ValueError(
+            IMAGE_ROWS_MALFORMED.format(path=path, why=f"not text: {value!r}")
+        )
+    try:
+        rows = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(IMAGE_ROWS_MALFORMED.format(path=path, why=exc)) from exc
+    if not isinstance(rows, list) or not all(
+        isinstance(r, dict) and tuple(r) == IMAGE_ROW_KEYS for r in rows
+    ):
+        raise ValueError(
+            IMAGE_ROWS_MALFORMED.format(
+                path=path, why=f"each row must hold {', '.join(IMAGE_ROW_KEYS)}"
+            )
+        )
+    return rows
 
 
 def parse_excluded_views(value: Any) -> List[Tuple[int, int]]:

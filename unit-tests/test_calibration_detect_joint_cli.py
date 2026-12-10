@@ -1,153 +1,52 @@
-"""S1·Phase 4 — the ``detect-joint`` CLI command + the global_grid config reader.
+"""The ``detect-joint`` CLI command: what it reads from the GUI's saved inputs and the settings, and its guard rails.
 
-Exercised: ``_global_grid_spec_from_cfg`` (the headless reader that turns the
-``global_grid`` block into a ``GlobalGridSpec``) and ``detect_joint_command``'s
-image-free guard rails (a board the CLI does not detect, missing cameras, the
-pinhole model-fidelity checks), and the origin it solves with: the typed one the GUI
-stored, refused beside the datum's clicks before any image is read.
-The image-driven end-to-end solves were deleted 2026-07-29 — they depended on a
-``stereo_charuco`` synthetic set that was never generated (see git history to
-recover them if it ever is); the dotboard click path is covered at the resolver
-level in ``test_calibration_global_grid``.
+``detect_joint_command`` labels the rig's images from the joint ``inputs.mat`` (camera 1's datum clicks with the
+frame they were made on, a typed origin, the pairings, the skipped images) and the settings' Datum view
+(``rig.datum_frame``); no flag names the datum. Exercised without images: the image loader and the detector are
+stubbed and the solve stopped where it is called, so each case checks what the command hands the shared driver or
+the refusal it gives before reading an image. The labelling and the solve themselves are pinned by the driver's own
+tests (``test_calibration_joint_driver``).
 """
 
 from __future__ import annotations
 
+import argparse
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from fixtures.calibration_boards import charuco_board, dot_board, stepped_board
+from fixtures import joint_views as J
+from fixtures.calibration_boards import charuco_board, stepped_board
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_core import calibration_settings as cs
+from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
 
 # ---------------------------------------------------------------------------
-# _global_grid_spec_from_cfg — config block -> GlobalGridSpec
-# ---------------------------------------------------------------------------
-
-
-def test_spec_from_cfg_parses_datum_and_cross_camera_anchor():
-    gg = {
-        "datum_camera": 1,
-        "datum_view": 0,
-        "datum_clicks": {
-            "origin": [10.0, 20.0],
-            "x_axis": [110.0, 20.0],
-            "y_axis": [10.0, 120.0],
-            "origin_mm": [5.0, -3.0],
-        },
-        "anchors": [
-            {
-                "camera": 2,
-                "view": 0,
-                "correspondences": [
-                    {
-                        "pixel": [50.0, 60.0],
-                        "same_as": [1, 0],
-                        "ref_pixel": [200.0, 210.0],
-                    },
-                    {
-                        "pixel": [80.0, 60.0],
-                        "same_as": [1, 0],
-                        "ref_pixel": [240.0, 210.0],
-                    },
-                ],
-            },
-        ],
-    }
-    spec = cli._global_grid_spec_from_cfg(gg)
-    assert spec.datum_camera == 1 and spec.datum_view == 0
-    np.testing.assert_allclose(spec.datum_clicks["origin"], [10.0, 20.0])
-    np.testing.assert_allclose(spec.datum_clicks["origin_mm"], [5.0, -3.0])
-    assert len(spec.anchors) == 1
-    a = spec.anchors[0]
-    assert (a.camera, a.view) == (2, 0)
-    assert len(a.correspondences) == 2
-    # same_as must be coerced from a YAML list to a (camera, view) tuple.
-    assert a.correspondences[0].same_as == (1, 0)
-    assert isinstance(a.correspondences[0].same_as, tuple)
-    np.testing.assert_allclose(a.correspondences[0].ref_pixel, [200.0, 210.0])
-
-
-def test_spec_from_cfg_handles_origin_literal_and_no_ref_pixel():
-    gg = {
-        "datum_camera": 1,
-        "datum_view": 0,
-        "datum_clicks": {
-            "origin": [0.0, 0.0],
-            "x_axis": [1.0, 0.0],
-            "y_axis": [0.0, 1.0],
-            "origin_mm": None,
-        },
-        "anchors": [
-            {
-                "camera": 1,
-                "view": 1,
-                "correspondences": [
-                    {"pixel": [5.0, 6.0], "same_as": "origin"},
-                ],
-            },
-        ],
-    }
-    spec = cli._global_grid_spec_from_cfg(gg)
-    # A null origin_mm is the world origin on the origin dot.
-    np.testing.assert_allclose(spec.datum_clicks["origin_mm"], [0.0, 0.0])
-    corr = spec.anchors[0].correspondences[0]
-    assert corr.same_as == "origin"
-    assert corr.ref_pixel is None
-
-
-def test_spec_from_cfg_raises_on_missing_datum_click():
-    gg = {
-        "datum_camera": 1,
-        "datum_view": 0,
-        "datum_clicks": {"origin": None, "x_axis": [1.0, 0.0], "y_axis": [0.0, 1.0]},
-    }
-    with pytest.raises(SystemExit, match="datum_clicks.origin"):
-        cli._global_grid_spec_from_cfg(gg)
-
-
-def test_spec_from_cfg_refuses_datum_clicks_without_origin_mm():
-    """An absent origin_mm is not read as (0, 0)."""
-    gg = {
-        "datum_camera": 1,
-        "datum_view": 0,
-        "datum_clicks": {
-            "origin": [0.0, 0.0],
-            "x_axis": [1.0, 0.0],
-            "y_axis": [0.0, 1.0],
-        },
-    }
-    with pytest.raises(SystemExit, match="datum_clicks.origin_mm is missing"):
-        cli._global_grid_spec_from_cfg(gg)
-
-
-# ---------------------------------------------------------------------------
-# detect_joint_command — end-to-end on the two-camera ChArUco set
+# detect_joint_command
 # ---------------------------------------------------------------------------
 
 
 class _FakeConfig:
-    """Minimal config double for detect-joint: the pointer block + rig camera count.
+    """Minimal config double for detect-joint: the pointer block and the rig's cameras.
 
-    Image sourcing + board geometry now live in the SOURCE's settings sidecar
-    (written by ``_write_settings``); the clicked-coords block lives in the
-    sidecar ``inputs.mat``. ChArUco needs no clicks (corner ids give the grid)
-    and its cameras come from ``--cameras`` here.
+    Image sourcing and board geometry live in the source's settings sidecar (written by
+    ``_write_settings``), the saved inputs in the joint ``inputs.mat``.
     """
 
     camera_count = 2
 
-    def __init__(self):
+    def __init__(self, camera_numbers=(1, 2)):
         self.calibration = {"active": "planar"}
+        self.camera_numbers = list(camera_numbers)
 
 
-def _write_settings(src, fit=None, board=None):
+def _write_settings(src, fit=None, board=None, datum_frame=1):
     """The settings sidecar the command reads: a ChArUco board unless ``board``."""
     cs.save_settings(
         src,
@@ -159,7 +58,7 @@ def _write_settings(src, fit=None, board=None):
                 "use_camera_subfolders": True,
                 "camera_subfolders": ["cam1", "cam2"],
             },
-            "rig": {"dt": 1.0},
+            "rig": {"dt": 1.0, "datum_frame": datum_frame},
             "fit": fit or {},
             "board": board
             or charuco_board(squares_h=10, squares_v=7, square_size=0.030),
@@ -188,13 +87,6 @@ def _install(monkeypatch, cfg):
     monkeypatch.setattr(cli, "_cfg2", lambda c: c.calibration)
 
 
-# The e2e solves (charuco end-to-end, polynomial per-camera, cameras override,
-# drop-failed-view, blank-camera-fatal) were deleted 2026-07-29: they skipif'd on
-# a ``stereo_charuco`` synthetic set that was never generated on any machine, so
-# they had never run anywhere. If that fixture set is ever rendered, recover them
-# from git history — the guard tests below run without images and stay.
-
-
 def test_detect_joint_rejects_a_stepped_board(tmp_path, monkeypatch):
     """The settings board is a stepped one, which the CLI does not detect."""
     cfg = _FakeConfig()
@@ -205,12 +97,20 @@ def test_detect_joint_rejects_a_stepped_board(tmp_path, monkeypatch):
 
 
 def test_detect_joint_requires_cameras(tmp_path, monkeypatch):
-    """No sidecar coords and no ``--cameras`` -> the rig is undefined and the solve refuses."""
-    cfg = _FakeConfig()
-    _install(monkeypatch, cfg)
+    """No cameras in the config and no ``--cameras``: the rig is undefined and the solve refuses."""
+    _install(monkeypatch, _FakeConfig(camera_numbers=()))
     _write_settings(tmp_path)
-    with pytest.raises(SystemExit, match="set the rig cameras"):
+    with pytest.raises(SystemExit, match="set the rig's cameras in the config"):
         cli.detect_joint_command(_args(tmp_path))
+
+
+@pytest.mark.parametrize("flag", ["--datum-camera", "--datum-view"])
+def test_no_flag_names_the_datum(flag):
+    """The datum is camera 1's image at the settings' Datum view: a flag naming it is refused by the parser."""
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["detect-joint", flag, "1"])
 
 
 # The model-fidelity guards (these fire before any image is loaded, so no source is needed).
@@ -241,23 +141,23 @@ def test_detect_joint_rejects_bad_board_release(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The joint origin the GUI stored is the one the CLI solves with
+# What the GUI saved is what the CLI solves with
 # ---------------------------------------------------------------------------
 
 TYPED_ORIGIN = [12.5, -3.0]
 
 
 class _Solved(Exception):
-    """Stops the command at the solve, carrying what it was handed."""
+    """Stops the command at the solve, carrying the keywords it was handed."""
 
 
 def _stop_at_the_solve(monkeypatch, board_type):
-    """Images, detection and the detection persist stubbed; the solve records its origin."""
+    """Images, detection and the detection persist stubbed; the solve records what it is handed."""
     loaded: list = []
 
     def _load_views(*args, **kwargs):
         loaded.append(kwargs.get("camera"))
-        return [np.zeros((8, 8), np.uint8)]
+        return [np.zeros((8, 8), np.uint8) for _ in range(3)]
 
     detected = DetectionResult(
         success=True,
@@ -274,26 +174,94 @@ def _stop_at_the_solve(monkeypatch, board_type):
     monkeypatch.setattr(cli, "_persist_joint_detections", lambda *a, **k: None)
 
     def _solve(*args, **kwargs):
-        raise _Solved(kwargs["origin_mm"])
+        raise _Solved(kwargs)
 
-    monkeypatch.setattr(cli, "run_joint_from_spec", _solve)
+    monkeypatch.setattr(cli, "run_joint_from_inputs", _solve)
     return loaded
+
+
+def _preset_settings(tmp_path, datum_frame=1):
+    _write_settings(
+        tmp_path,
+        board=boards.preset_board("lavision-qr7-560-21.2"),
+        datum_frame=datum_frame,
+    )
+
+
+def _datum_clicks(frame):
+    """Camera 1's datum click record as the GUI saves it, with the frame it was clicked on."""
+    image = J.rig(1, (1,))[(1, 1)]
+    record = J.labelled_record(J.labelled(image), image, (9, 10), (11, 10), (9, 7))
+    return {**record, "frame": frame}
+
+
+def _save_joint(source, board_type, **inputs):
+    INP.save_inputs(
+        rec.joint_model_dir_for_source(source, board_type),
+        path_type="joint",
+        board_type=board_type,
+        **inputs,
+    )
 
 
 def test_detect_joint_solves_with_the_stored_typed_origin(tmp_path, monkeypatch):
     _install(monkeypatch, _FakeConfig())
     _write_settings(tmp_path)
-    INP.save_joint_inputs(
-        rec.joint_model_dir_for_source(tmp_path, "charuco"),
-        board_type="charuco",
-        origin_mm=TYPED_ORIGIN,
-    )
+    _save_joint(tmp_path, "charuco", origin_mm=TYPED_ORIGIN)
     _stop_at_the_solve(monkeypatch, "charuco")
 
     with pytest.raises(_Solved) as solved:
         cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
 
-    assert solved.value.args[0] == tuple(TYPED_ORIGIN)
+    assert solved.value.args[0]["inputs"].origin_mm == TYPED_ORIGIN
+
+
+def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_config_cameras(
+    tmp_path, monkeypatch
+):
+    pairing = J.pairing((1, 2), _datum_clicks(2), (2, 2), _datum_clicks(2))
+    for side in "ab":
+        del pairing[side]["clicks"]["frame"]
+    _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
+    _preset_settings(tmp_path, datum_frame=2)
+    _save_joint(
+        tmp_path,
+        "dotboard",
+        datum_clicks=_datum_clicks(2),
+        pairings=[pairing],
+        skipped=[[2, 3]],
+    )
+    loaded = _stop_at_the_solve(monkeypatch, "dotboard")
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path))
+
+    handed = solved.value.args[0]
+    assert handed["cameras"] == [1, 2] and loaded == [1, 2]
+    assert handed["datum_frame"] == 2
+    assert handed["inputs"].datum_clicks == _datum_clicks(2)
+    assert handed["inputs"].pairings == [pairing]
+    assert handed["inputs"].skipped == [[2, 3]]
+    # The images the saved clicks are read on are kept from the detection pass.
+    for camera, frame in ((1, 2), (2, 2)):
+        assert handed["load_image"](camera, frame).shape == (8, 8)
+
+
+def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detecting(
+    tmp_path, monkeypatch
+):
+    _install(monkeypatch, _FakeConfig())
+    _preset_settings(tmp_path, datum_frame=1)
+    _save_joint(tmp_path, "dotboard", datum_clicks=_datum_clicks(2))
+    loaded = _stop_at_the_solve(monkeypatch, "dotboard")
+
+    with pytest.raises(SystemExit) as refused:
+        cli.detect_joint_command(_args(tmp_path))
+
+    assert str(
+        refused.value
+    ) == "detect-joint: " + DATUM_CLICKS_ON_ANOTHER_IMAGE.format(clicked=2, now=1)
+    assert loaded == []
 
 
 def test_detect_joint_refuses_a_typed_origin_beside_the_datum_clicks_before_detecting(
@@ -301,21 +269,9 @@ def test_detect_joint_refuses_a_typed_origin_beside_the_datum_clicks_before_dete
 ):
     """Only a hand-edited sidecar holds both; the command names it before any image."""
     _install(monkeypatch, _FakeConfig())
-    _write_settings(tmp_path, board=dot_board(pitch_mm=10.0))
-    INP.save_inputs(
-        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
-        path_type="joint",
-        board_type="dotboard",
-        coords={
-            "cameras": [1, 2],
-            "datum_clicks": {
-                "origin": [10.0, 40.0],
-                "x_axis": [14.0, 40.0],
-                "y_axis": [10.0, 36.0],
-                "origin_mm": [0.0, 0.0],
-            },
-        },
-        origin_mm=TYPED_ORIGIN,
+    _preset_settings(tmp_path)
+    _save_joint(
+        tmp_path, "dotboard", datum_clicks=_datum_clicks(1), origin_mm=TYPED_ORIGIN
     )
     loaded = _stop_at_the_solve(monkeypatch, "dotboard")
 
@@ -343,12 +299,12 @@ def test_detect_joint_force_replaces_an_outdated_sidecar(tmp_path, monkeypatch, 
     _install(monkeypatch, _FakeConfig())
     _write_settings(tmp_path)
     joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
-    INP.save_joint_inputs(joint_dir, board_type="charuco", origin_mm=TYPED_ORIGIN)
+    _save_joint(tmp_path, "charuco", origin_mm=TYPED_ORIGIN)
     _outdate(joint_dir)
     persist = cli._persist_joint_detections
     loaded = _stop_at_the_solve(monkeypatch, "charuco")
     monkeypatch.setattr(cli, "_persist_joint_detections", persist)
-    sentence = INP.OUTDATED_INPUTS.format(path=INP.inputs_path(joint_dir))
+    sentence = INP.OUTDATED_JOINT_INPUTS.format(path=INP.inputs_path(joint_dir))
 
     with pytest.raises(SystemExit) as refused:
         cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
@@ -360,7 +316,7 @@ def test_detect_joint_force_replaces_an_outdated_sidecar(tmp_path, monkeypatch, 
     with pytest.raises(_Solved) as solved:
         cli.detect_joint_command(_args(tmp_path, cameras="1,2", force=True))
 
-    assert solved.value.args[0] == INP.joint_origin_mm(None)  # none saved: (0, 0)
+    assert solved.value.args[0]["inputs"].origin_mm is None
     why = f"{INP.inputs_path(joint_dir)} was made by an older PIVTOOLs"
     assert INP.STORED_CLICKS_NOT_USED.format(why=why) in capsys.readouterr().out
     side = INP.load_inputs(joint_dir)

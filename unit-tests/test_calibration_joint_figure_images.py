@@ -139,14 +139,14 @@ def test_a_figure_folder_that_cannot_be_written_is_named_in_the_job(
     tmp_path, monkeypatch, model_type, writer
 ):
     real_writer = getattr(FIG, writer)
-    client, body = _joint_route(tmp_path, monkeypatch)
+    client, body = _joint_route(tmp_path, monkeypatch, model_type=model_type)
     monkeypatch.setattr(FIG, writer, real_writer)
     model_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
     figure_dir = model_dir.parent / "figures"
     figure_dir.parent.mkdir(parents=True, exist_ok=True)
     figure_dir.write_text("a file where the figure folder goes")
 
-    status = _completed(client, {**body, "model_type": model_type})
+    status = _completed(client, body)
 
     assert list(status["figures_unwritten"]) == [str(figure_dir)], status
     reason = status["figures_unwritten"][str(figure_dir)]
@@ -166,7 +166,7 @@ def test_a_figure_folder_that_cannot_be_written_is_named_in_the_job(
 def test_a_figure_that_cannot_be_written_is_named_in_the_job_and_the_others_written(
     tmp_path, monkeypatch, model_type, blocked
 ):
-    client, body = _joint_route(tmp_path, monkeypatch)
+    client, body = _joint_route(tmp_path, monkeypatch, model_type=model_type)
     monkeypatch.setattr(FIG, "write_joint_figures", REAL_JOINT_FIGURES)
     monkeypatch.setattr(
         FIG, "write_joint_polynomial_figures", REAL_JOINT_POLYNOMIAL_FIGURES
@@ -175,7 +175,7 @@ def test_a_figure_that_cannot_be_written_is_named_in_the_job_and_the_others_writ
     (figure_dir / blocked).mkdir(parents=True)
     (figure_dir / blocked / "keep.txt").write_text("a folder where a figure goes")
 
-    status = _completed(client, {**body, "model_type": model_type})
+    status = _completed(client, body)
 
     assert list(status["figures_unwritten"]) == [blocked], status
     written = {p.name for p in figure_dir.glob("*.png") if p.is_file()}
@@ -185,7 +185,7 @@ def test_a_figure_that_cannot_be_written_is_named_in_the_job_and_the_others_writ
 def test_a_stale_dewarp_panel_that_cannot_be_removed_is_named_in_the_job(
     tmp_path, monkeypatch
 ):
-    client, body = _joint_route(tmp_path, monkeypatch)
+    client, body = _joint_route(tmp_path, monkeypatch, model_type="polynomial")
     monkeypatch.setattr(
         FIG, "write_joint_polynomial_figures", REAL_JOINT_POLYNOMIAL_FIGURES
     )
@@ -194,7 +194,7 @@ def test_a_stale_dewarp_panel_that_cannot_be_removed_is_named_in_the_job(
     stale.mkdir(parents=True)
     (stale / "keep.txt").write_text("a folder that cannot be removed as a file")
 
-    status = _completed(client, {**body, "model_type": "polynomial"})
+    status = _completed(client, body)
 
     assert list(status["figures_unwritten"]) == ["dewarp_cam1.png"], status
     assert status["figures_unwritten"]["dewarp_cam1.png"].startswith(

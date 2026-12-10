@@ -56,10 +56,8 @@ from pivtools_gui.calibration.stepped_calibrate import (
     fit_pinhole_single_view,
 )
 
-# The joint datum the tests solve on: 0-based in the joint request, as the joint wizard
-# numbers views; the GUI numbers frames from 1.
-JOINT_DATUM_VIEW = 1
-JOINT_DATUM_FRAME = JOINT_DATUM_VIEW + 1
+# The joint datum the tests solve on: the settings' Datum view (1-based), camera 1's.
+JOINT_DATUM_FRAME = 2
 JOINT_DATUM_CAMERA = 1
 
 
@@ -73,11 +71,12 @@ def _joint_generate(client, body: dict) -> None:
 def test_each_camera_of_a_polynomial_joint_model_loads_in_the_model_summary(
     tmp_path, monkeypatch
 ):
-    client, body = _joint_route(tmp_path, monkeypatch)
-    body.update(model_type="polynomial", datum_view=JOINT_DATUM_VIEW)
+    client, body = _joint_route(
+        tmp_path, monkeypatch, model_type="polynomial", datum_frame=JOINT_DATUM_FRAME
+    )
     _joint_generate(client, body)
 
-    for cam in body["cameras"]:
+    for cam in (1, 2, 3):
         model = client.get(
             "/calibration/model",
             query_string={
@@ -93,10 +92,9 @@ def test_each_camera_of_a_polynomial_joint_model_loads_in_the_model_summary(
 
 
 def test_a_pinhole_joint_record_names_its_datum_view_once(tmp_path, monkeypatch):
-    """The geometry block's datum view is the request's datum, numbered from 1, and the
-    joint summary answers it."""
-    client, body = _joint_route(tmp_path, monkeypatch)
-    body.update(datum_view=JOINT_DATUM_VIEW)
+    """The geometry block's datum view is the settings' Datum view, numbered from 1, and
+    the joint summary answers it."""
+    client, body = _joint_route(tmp_path, monkeypatch, datum_frame=JOINT_DATUM_FRAME)
     _joint_generate(client, body)
 
     path = rec.resolve_joint_path(
