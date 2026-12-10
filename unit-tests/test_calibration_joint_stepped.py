@@ -19,13 +19,16 @@ import pytest
 from fixtures import joint_flat_golden as FLAT
 from fixtures import joint_views as J
 from fixtures import joint_views_stepped as S
+from fixtures import rig_render as RR
 from scipy.io import loadmat, savemat
 
 from pivtools_core.config_schema.board_preset import LATTICES
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.boards import load_preset
+from pivtools_gui.calibration.detection.dots import OK
 from pivtools_gui.calibration.global_grid import resolve_joint_grid
-from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, run_joint
+from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, _kabsch, run_joint
 from pivtools_gui.calibration.joint_driver import (
     STEPPED_POLYNOMIAL_REFUSED,
     JointInputs,
@@ -304,3 +307,86 @@ def test_a_joint_record_whose_dot_keys_are_neither_width_is_refused(tmp_path):
 
     with pytest.raises(ValueError, match="board_index is 841 x 3 for 841 board points"):
         rec.load_joint(path)
+
+
+# The tolerances of the rendered flat rig (test_calibration_joint_rendered.py) on solves
+# from detected points: focal length within 2 %, overall RMS under 0.5 px, camera baselines
+# and rig shape within 0.1 mm.
+RENDERED_FX_REL_TOL = 0.02
+RENDERED_RMS_TOL_PX = 0.5
+RENDERED_RIG_TOL_MM = 0.1
+RENDERED_POSITIONS = 4
+# The released board's step against the drawing on the rendered rig (mm; measured 2e-4).
+RENDERED_STEP_TOL_MM = 0.01
+# The 309-15-3's 3 mm dots and fiducial rings are read at twice the flat rig's pixel
+# scale (at its 1024 x 768, 1434 px focal length most rings are missed).
+RENDERED_SCALE = 2
+RENDERED_CAMERA_X_MM = {1: -100.0, 2: 100.0, 3: 0.0}
+
+
+def _rendered_stepped_rig() -> RR.RenderedRig:
+    """The 309-15-3 seen by a convergent three-camera rig: position 1 as drawn (the
+    world frame), the rest tilted and shifted, as ``rig_render.convergent_rig`` places
+    them, at ``RENDERED_SCALE`` times its pixel scale."""
+    board = load_preset(S.PRESET)
+    size = (RR.SIZE[0] * RENDERED_SCALE, RR.SIZE[1] * RENDERED_SCALE)
+    K = RR.camera_matrix(RR.FOCAL_PX * RENDERED_SCALE, size)
+    centre = RR.board_centre_mm(board)
+    cameras = {
+        c: RR.aimed_camera(centre + [dx, 0.0, RR.STANDOFF_MM], centre, K)
+        for c, dx in RENDERED_CAMERA_X_MM.items()
+    }
+    rng = np.random.default_rng(0)
+    poses = {1: (np.eye(3), np.zeros(3))}
+    for f in range(2, RENDERED_POSITIONS + 1):
+        poses[f] = RR.board_pose(rng, centre, centre)
+    return RR.render_rig(board, cameras, poses, size=size)
+
+
+def test_a_rendered_three_camera_stepped_rig_solves_to_the_true_rig(tmp_path):
+    """Every image of the rendered rig through the production detector, labelled by its
+    fiducials, then the driver."""
+    rig = _rendered_stepped_rig()
+    dets = rig.detect()
+    assert all(d.status == OK for c in dets for d in dets[c])
+
+    driven = run_joint_from_inputs(
+        dets,
+        rig.image_size_by_cam(),
+        inputs=JointInputs(),
+        datum_frame=1,
+        detect_clicked=clicked_detector(rig.load, rig.params),
+        source=tmp_path,
+        board="stepped",
+        model_type="pinhole",
+        spacing_mm=rig.pitch_mm,
+        dt=1.0,
+        cameras=rig.camera_ids,
+        n_views=rig.n_frames,
+        board_params=rig.params,
+    )
+    result = rec.load_joint(driven.paths[0])
+
+    cams = rig.camera_ids
+    truth = np.array([rig.cameras[c].centre for c in cams])
+    solved = np.array(
+        [(-result.models[c].R.T @ result.models[c].t).ravel() for c in cams]
+    )
+    baseline = max(
+        abs(np.linalg.norm(solved[a] - solved[b]) - np.linalg.norm(truth[a] - truth[b]))
+        for a in range(len(cams))
+        for b in range(a + 1, len(cams))
+    )
+    R, t = _kabsch(solved, truth)
+    shape = float(np.abs(solved @ R.T + t - truth).max())
+    fx = max(abs(result.models[c].K[0, 0] / rig.cameras[c].K[0, 0] - 1.0) for c in cams)
+    step = S.refined_step_mm(result.board)
+    print(
+        f"\nrendered stepped rig: rms {result.rms_px:.4f} px, baseline {baseline:.4f} mm, "
+        f"shape {shape:.4f} mm, fx {fx:.5f}, released step {step:.4f} mm"
+    )
+    assert result.rms_px < RENDERED_RMS_TOL_PX
+    assert fx < RENDERED_FX_REL_TOL
+    assert baseline < RENDERED_RIG_TOL_MM
+    assert shape < RENDERED_RIG_TOL_MM
+    assert abs(step - S.STEP_MM) < RENDERED_STEP_TOL_MM
