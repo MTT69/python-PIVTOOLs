@@ -397,3 +397,26 @@ class TestValidateTransformations:
         """scale_velocity:1000 should pass."""
         valid, err = validate_transformations(["scale_velocity:1000"])
         assert valid
+
+
+# ===========================================================================
+# Tests: a refused re-layout leaves the result as it was
+# ===========================================================================
+
+
+class TestRefusedRelayoutChangesNothing:
+    """A grid field off the vector grid refuses a flip or rotation before any field
+    of the pass is laid out again or mapped."""
+
+    @pytest.mark.parametrize("name", ["rotate_90_cw", "flip_ud"])
+    def test_an_off_grid_mask_leaves_every_field_as_it_was(self, name):
+        pr = _make_piv_result(shape=(3, 4), with_stresses=True)
+        pr.ux = np.arange(12, dtype=np.float64).reshape(3, 4)
+        pr.b_mask = np.zeros((4, 4))
+        before = {k: np.array(v, copy=True) for k, v in vars(pr).items()}
+
+        with pytest.raises(ValueError, match="b_mask"):
+            apply_transformation_to_piv_result(pr, name)
+
+        for key, value in before.items():
+            np.testing.assert_array_equal(getattr(pr, key), value, err_msg=key)

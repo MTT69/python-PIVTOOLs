@@ -23,6 +23,11 @@ from .config_schema.spec import (
     VIDEO_FRAME_SIZES,
 )
 from .image_handling.path_utils import CONTAINER_IMAGE_TYPES
+from .transform_rules import (
+    OLDER_TRANSFORM_LIST,
+    TRANSFORM_RULES_VERSION,
+    TRANSFORMS_RULES_VERSION_KEY,
+)
 
 if TYPE_CHECKING:
     from .image_handling.readers.pivraw_reader import PivrawAlignment
@@ -2855,6 +2860,28 @@ class Config:
         """Return full transforms configuration block."""
         return self.data["transforms"]
 
+    def _stale_transform_lists(self) -> List[Issue]:
+        """One issue per camera list saved under other transform rules than the
+        current ones (:data:`TRANSFORM_RULES_VERSION`): the block records an older
+        version, a newer one, or none (a config.yaml an older PIVTOOLs wrote). An
+        empty list is never stale: it means the same under any rules."""
+        recorded = self.transforms.get(TRANSFORMS_RULES_VERSION_KEY)
+        if recorded == TRANSFORM_RULES_VERSION:
+            return []
+        if recorded is not None and recorded > TRANSFORM_RULES_VERSION:
+            message = (
+                f"this transform list was saved by a newer PIVTOOLs (transform rules "
+                f"{recorded}, this one follows {TRANSFORM_RULES_VERSION}): update "
+                "PIVTOOLs to apply it"
+            )
+        else:
+            message = OLDER_TRANSFORM_LIST
+        return [
+            Issue(f"transforms.cameras.{camera}.operations", message)
+            for camera, entry in self.transforms["cameras"].items()
+            if entry["operations"]
+        ]
+
     @property
     def transforms_cameras(self) -> dict:
         """Return per-camera transform operations.
@@ -2864,7 +2891,17 @@ class Config:
         dict
             Dictionary with camera numbers (int) as keys and operation lists as values.
             E.g., {1: ['flip_ud', 'rotate_90_cw'], 2: ['flip_lr']}
+
+        Raises
+        ------
+        ConfigRefused
+            A non-empty list was saved under other transform rules
+            (:meth:`_stale_transform_lists`): the same names would now transform
+            differently.
         """
+        stale = self._stale_transform_lists()
+        if stale:
+            raise ConfigRefused(stale)
         return {
             camera: entry["operations"]
             for camera, entry in self.transforms["cameras"].items()
@@ -2882,12 +2919,18 @@ class Config:
         -------
         list
             List of transformation operation names (already simplified)
+
+        Raises
+        ------
+        ConfigRefused
+            As :attr:`transforms_cameras`.
         """
         cameras = self.transforms_cameras
         return cameras.get(camera, [])
 
     def set_camera_transforms(self, camera: int, operations: list):
-        """Set transform operations for a specific camera.
+        """Set transform operations for a specific camera, recording that the
+        lists are saved under the current transform rules.
 
         Parameters
         ----------
@@ -2895,27 +2938,35 @@ class Config:
             Camera number (1-based)
         operations : list
             List of transformation operation names
-        """
-        if "transforms" not in self.data:
-            self.data["transforms"] = {"cameras": {}}
-        if "cameras" not in self.data["transforms"]:
-            self.data["transforms"]["cameras"] = {}
 
+        Raises
+        ------
+        ConfigRefused
+            Another list, or this camera's, was saved under other transform rules
+            (:meth:`_stale_transform_lists`); recording the current rules beside it
+            would give it their meaning. Nothing is changed.
+        """
+        stale = self._stale_transform_lists()
+        if stale:
+            raise ConfigRefused(stale)
         # Use integer key - YAML handles this correctly
-        self.data["transforms"]["cameras"][camera] = {"operations": operations}
+        self.transforms["cameras"][camera] = {"operations": operations}
+        self.transforms[TRANSFORMS_RULES_VERSION_KEY] = TRANSFORM_RULES_VERSION
 
     def clear_camera_transforms(self, camera: int):
-        """Clear all transforms for a specific camera.
+        """Clear all transforms for a specific camera. Once no list saved under
+        other transform rules is left, the block records the current rules.
 
         Parameters
         ----------
         camera : int
             Camera number (1-based)
         """
-        if "transforms" in self.data and "cameras" in self.data["transforms"]:
-            cameras = self.data["transforms"]["cameras"]
-            if camera in cameras:
-                cameras[camera]["operations"] = []
+        cameras = self.transforms["cameras"]
+        if camera in cameras:
+            cameras[camera]["operations"] = []
+        if not self._stale_transform_lists():
+            self.transforms[TRANSFORMS_RULES_VERSION_KEY] = TRANSFORM_RULES_VERSION
 
     @property
     def transforms_base_path_idx(self) -> int:

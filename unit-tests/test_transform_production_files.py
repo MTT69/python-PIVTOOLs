@@ -602,6 +602,44 @@ def test_the_vorticity_moves_with_the_flow_and_flips_sign_in_a_mirror(
 
 
 # --------------------------------------------------------------------------
+# A transform the viewer left on a frame, then the CLI with the same list
+# --------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("run", ["calibrated_instantaneous", "calibrated_ensemble"])
+def test_the_cli_applies_the_list_once_over_a_frame_the_viewer_transformed(
+    tmp_path, monkeypatch, run
+):
+    """A click in the viewer transforms frame 1 and saves its list to config.yaml; the
+    CLI then applies that list to the original data, frame 1 included, exactly as on a
+    run the viewer never touched, and leaves no backup behind."""
+    kind, _ = RUNS[run]
+    written = {}
+    for label in ("viewer_then_cli", "cli_alone"):
+        base = tmp_path / label
+        base.mkdir()
+        workspace = _workspace_in(base, monkeypatch)
+        data_dir = _build(workspace, run)
+        if label == "viewer_then_cli":
+            res = VectorTransformProcessor(
+                base_path=workspace,
+                transformations=["rotate_90_cw"],
+                camera=1,
+                type_name=kind,
+            ).transform_single_frame(frame=1, camera=1, transformation="rotate_90_cw")
+            assert res["success"], res
+            code = _cli_transform("--camera", "1", "--type-name", kind)
+        else:
+            code = _cli_transform(
+                "-o", "rotate_90_cw", "--camera", "1", "--type-name", kind
+            )
+        assert code == 0
+        written[label] = _run_contents(data_dir)
+
+    _assert_same_run(written["viewer_then_cli"], written["cli_alone"])
+
+
+# --------------------------------------------------------------------------
 # A pass with no valid vector is laid out with its coordinates
 # --------------------------------------------------------------------------
 

@@ -42,6 +42,7 @@ from .transform_operations import (
     mat_dict_to_saveable,
     process_frame_worker,
     read_pending_transformations,
+    refused_frames,
     require_current_transform_rules,
     restore_original_data,
     run_has_vectors,
@@ -541,9 +542,30 @@ class VectorTransformProcessor:
                     "elapsed_time": time.time() - start_time,
                 }
 
+            # Every frame of every camera is checked in memory before any file is
+            # written, so a frame refused on its own stops the batch with nothing
+            # changed beyond the source frame (which keeps its backup).
+            refused = refused_frames(
+                process_frame_worker,
+                [
+                    (mat_file, (frame, mat_file, transformations))
+                    for cam in all_cameras
+                    for frame, mat_file in camera_frame_map[cam]["vector_files"]
+                ],
+            )
+            if refused:
+                return {
+                    "success": False,
+                    "error": f"{len(refused)} frames would be refused, so no frame "
+                    f"was transformed: {', '.join(refused)}",
+                    "elapsed_time": time.time() - start_time,
+                }
+
             # Frames a worker reports as not written, with why; the job fails
             # naming them.
             not_written: List[str] = []
+            # The coordinates left as they were, their camera's frames not all written.
+            coords_left: List[str] = []
 
             # Start at 1 to account for the already-processed source frame
             processed_frames = 1
@@ -563,42 +585,18 @@ class VectorTransformProcessor:
                     }
                 )
 
-            # Process each camera
+            # Process each camera: its frames, then its coordinates once every
+            # frame is written, so a failed write never leaves the coordinates
+            # transformed over frames that are not.
             for cam in all_cameras:
                 cam_data = camera_frame_map[cam]
-                data_dir = cam_data["data_dir"]
                 vector_files = cam_data["vector_files"]
 
                 if not vector_files:
                     processed_cameras += 1
                     continue
 
-                if cam_data["coords"] is not None:
-                    logger.info(f"Transforming coordinates for camera {cam}")
-                    coords_file, coords_mat = cam_data["coords"]
-                    coords = coords_mat["coordinates"]
-                    coord_runs = coordinate_runs_with_data(coords)
-
-                    # Apply transformations to all runs in coordinates
-                    if isinstance(coords, np.ndarray) and coords.dtype == object:
-                        num_coord_runs = coords.size
-                        for run_idx in range(num_coord_runs):
-                            for trans in transformations:
-                                apply_transformation_to_coordinates(
-                                    coords, run_idx + 1, trans
-                                )
-                    else:
-                        for trans in transformations:
-                            apply_transformation_to_coordinates(coords, 1, trans)
-
-                    compose_into_grid_record(
-                        coords_mat, coords_file, coord_runs, transformations
-                    )
-                    save_mat_from_transform(
-                        coords_file, transformed_coords_to_saveable(coords_mat)
-                    )
-
-                # Process frames in parallel
+                cam_not_written: List[str] = []
                 num_workers = get_max_workers(len(vector_files))
 
                 with ProcessPoolExecutor(
@@ -618,7 +616,7 @@ class VectorTransformProcessor:
                         # The worker returns why it could not write the frame.
                         reason = future.result()
                         if reason is not None:
-                            not_written.append(f"{futures[future]} ({reason})")
+                            cam_not_written.append(f"{futures[future]} ({reason})")
                         processed_frames += 1
 
                         if progress_callback:
@@ -636,6 +634,27 @@ class VectorTransformProcessor:
                                 }
                             )
 
+                if cam_not_written:
+                    not_written.extend(cam_not_written)
+                    if cam_data["coords"] is not None:
+                        coords_left.append(str(cam_data["coords"][0]))
+                elif cam_data["coords"] is not None:
+                    logger.info(f"Transforming coordinates for camera {cam}")
+                    coords_file, coords_mat = cam_data["coords"]
+                    coords = coords_mat["coordinates"]
+                    coord_runs = coordinate_runs_with_data(coords)
+                    for trans in transformations:
+                        for run_idx in coord_runs:
+                            apply_transformation_to_coordinates(
+                                coords, run_idx + 1, trans
+                            )
+                    compose_into_grid_record(
+                        coords_mat, coords_file, coord_runs, transformations
+                    )
+                    save_mat_from_transform(
+                        coords_file, transformed_coords_to_saveable(coords_mat)
+                    )
+
                 processed_cameras += 1
                 logger.info(
                     f"Completed camera {cam} ({processed_cameras}/{len(all_cameras)})"
@@ -649,7 +668,12 @@ class VectorTransformProcessor:
                 return {
                     "success": False,
                     "error": f"{len(not_written)} of {total_frames_to_process} frames "
-                    f"were not transformed: {names}",
+                    f"were not transformed: {names}"
+                    + (
+                        f". Left as they were: {', '.join(coords_left)}"
+                        if coords_left
+                        else ""
+                    ),
                     "elapsed_time": elapsed_time,
                 }
             self._commit_source_frame(source_mat_file, source_mat, source_data_dir)
