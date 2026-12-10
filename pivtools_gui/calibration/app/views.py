@@ -2127,7 +2127,7 @@ def restore_detections():
     What is on disk is always answered HTTP 200, like ``stepped/restore_sequence``:
     this fires on every tab open, and a 404 on first use would be noise, not
     information. A request field the route cannot read (``RequestFieldRefused``) and a
-    source or settings value the app answers (``APP_ANSWERED_SETTINGS_ERRORS``) are
+    config, source or settings value the app answers (``APP_ANSWERED_CONFIG_ERRORS``) are
     the caller's to fix, answered by the app (400, or the refused file's answer).
 
     - ``exists: false`` — nothing usable on disk: first use, unreadable sidecar, or
@@ -2147,7 +2147,7 @@ def restore_detections():
     _refuse_unread(data.get, "image_type", RESTORE_IMAGE_TYPE_NOT_READ)
     try:
         cfg, board, params, detector = _resolve_board(data.get)
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise
     except ValueError as exc:
         # Incomplete board geometry (no dot spacing entered yet) is the routine
@@ -3159,7 +3159,7 @@ def scale_factor_generate():
             _list_figures(fig_dir) if (make_figs and image is not None) else []
         )
         return jsonify(resp)
-    except (RequestFieldRefused, *APP_ANSWERED_SETTINGS_ERRORS):
+    except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
     except GENERATE_REFUSALS as exc:
         logger.warning("calibration scale_factor_generate refused: %s", exc)
