@@ -594,9 +594,11 @@ ROWS: List[Row] = [
 
 # The fields a route does not read, by row label: each is refused by name whatever its
 # value, never dropped unread. The stepped routes name their cameras by ``camera`` or
-# ``camera_pair`` and their source by ``source_path_idx`` alone.
+# ``camera_pair`` and their source by ``source_path_idx`` alone; the frame preview is
+# encoded at one JPEG quality, which no request chooses.
 _STEPPED_UNREAD = ("cameras", "source_idx")
 UNREAD: Dict[str, Tuple[str, ...]] = {
+    "GET /calibration/frame": ("quality",),
     "POST /calibration/restore_detections": ("image_type",),
     "POST /calibration/restore_detections stereo": ("image_type",),
     "POST /calibration/set_datum": ("run",),
@@ -754,11 +756,9 @@ def test_a_request_field_of_the_wrong_kind_is_refused_by_name(
     assert repr(value) in answer["error"], answer
 
 
-def test_a_frame_is_served_at_one_jpeg_quality_whatever_the_request_says(
-    backend, monkeypatch
-):
-    """No caller chooses the preview's JPEG quality, so the route reads none: a
-    ``quality`` in the query is not a field of the route."""
+def test_a_frame_is_encoded_at_the_encoders_one_quality(backend, monkeypatch):
+    """No caller chooses the preview's JPEG quality: the route passes none, so the
+    encoder's one quality is used."""
     served = []
 
     def _encode(arr, img_format="png", **kwargs):
@@ -768,7 +768,7 @@ def test_a_frame_is_served_at_one_jpeg_quality_whatever_the_request_says(
     monkeypatch.setattr(V, "numpy_to_base64", _encode)
     r = backend.get(
         "/calibration/frame",
-        query_string={"camera": 1, "idx": 1, "source_path_idx": 0, "quality": 10},
+        query_string={"camera": 1, "idx": 1, "source_path_idx": FLAT_SOURCE},
     )
     assert r.status_code == 200, r.get_json()
     assert served == [{}]

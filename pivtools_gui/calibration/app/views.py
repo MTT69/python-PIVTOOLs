@@ -1807,6 +1807,9 @@ def detect_datum():
 PREVIEW_FORMATS = ("jpeg", "png")
 PREVIEW_DEFAULT_FORMAT = "jpeg"
 PREVIEW_FORMAT_REFUSED = "format must be a preview format ({formats}), got {value!r}"
+PREVIEW_QUALITY_NOT_READ = (
+    "the preview is encoded at the encoder's one JPEG quality, which no request chooses"
+)
 
 
 @calibration_bp.route("/calibration/frame", methods=["GET"])
@@ -1823,9 +1826,12 @@ def frame_json():
     the config does not list is refused in the config's words (400), as on every route.
     The preview is encoded as the request's ``format``, one of :data:`PREVIEW_FORMATS`
     (JPEG when it names none); any other is refused by name (400), never served as
-    another. JPEG is encoded at the encoder's one quality; no request chooses it.
+    another. JPEG is encoded at the encoder's one quality; a request naming a
+    ``quality`` is refused by name (:data:`PREVIEW_QUALITY_NOT_READ`), never served at
+    another quality than it asked for.
     """
     _cfg()
+    _refuse_unread(request.args.get, "quality", PREVIEW_QUALITY_NOT_READ)
     try:
         camera = _require_camera(request.args.get)
     except CameraRefused as exc:
