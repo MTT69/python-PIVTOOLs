@@ -78,8 +78,9 @@ docs/
 # Paper submission (published separately to SoftwareX + Pure DOI)
 paper_submission/
 
-# Claude worktrees
+# Claude worktrees, and each machine's own Claude Code settings
 .claude/worktrees/
+.claude/settings.local.json
 
 # Packaging artifacts
 dist/

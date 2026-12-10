@@ -17,6 +17,12 @@ from fixtures.backend_app import backend_client
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core.config import CalibrationSourceError
+from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
+    GridPermutation,
+    grid_permutation_record,
+    read_grid_permutation,
+)
 from pivtools_core.run_manifest import UnfinishedRunError
 
 _NUM_FRAME_PAIRS = 10
@@ -320,3 +326,47 @@ def test_a_datum_with_one_coordinate_is_refused_by_name(env, given, missing):
         given="y" if missing == "x" else "x", missing=missing
     )
     np.testing.assert_allclose(np.asarray(_read_coords(coords_path, 1).x), gx)
+
+
+def test_the_layout_record_of_a_calibrated_mono_run_is_kept(env):
+    """A calibrated mono run records how its calibration laid out each pass; moving
+    the datum changes positions, not the layout, so the record is written back as it
+    was (statistics needs it to place the correlation-quality maps)."""
+    client, base = env
+    coords_path = _inst_coords_path(base)
+    gx, gy = _grid()
+    _write_coords(coords_path, [(gx, gy), (gx, gy)])
+    turned = GridPermutation(transpose=True, flip_rows=True, flip_cols=False)
+    mat = scipy.io.loadmat(str(coords_path))
+    scipy.io.savemat(
+        str(coords_path),
+        {
+            "coordinates": mat["coordinates"],
+            GRID_PERMUTATION_VARIABLE: grid_permutation_record({1: turned}, 2),
+        },
+    )
+
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), "x": 1.0, "y": 2.0},
+    )
+
+    assert r.status_code == 200, r.get_json()
+    assert read_grid_permutation(coords_path) == {1: turned}
+    np.testing.assert_allclose(np.asarray(_read_coords(coords_path, 2).x), gx - 1.0)
+
+
+def test_a_file_without_a_layout_record_is_not_given_one(env):
+    """Uncalibrated, merged and stereo coordinates carry no layout record: the rewrite
+    leaves them without one."""
+    client, base = env
+    coords_path = _inst_coords_path(base)
+    _write_coords(coords_path, [_grid()])
+
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), "x_offset": 1.0},
+    )
+
+    assert r.status_code == 200, r.get_json()
+    assert GRID_PERMUTATION_VARIABLE not in scipy.io.loadmat(str(coords_path))

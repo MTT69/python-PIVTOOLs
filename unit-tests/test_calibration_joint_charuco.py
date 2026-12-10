@@ -231,8 +231,8 @@ def test_charuco_joint_model_world_frame_is_the_board_plane():
     """CHARACTERISATION: ``models[c]`` must map BOARD-frame world mm -> pixels.
 
     ``apply.py`` back-projects pixels onto the sheet plane with ``z_world`` defaulting to
-    0.0, documented and implemented as the calibration-board plane. That only holds if the
-    model's world frame IS the board frame. The solve's internal gauge is free -- many
+    0.0, the world Z = 0 plane, which for a ChArUco board is the board plane. That only
+    holds if the model's world frame IS the board frame. The solve's internal gauge is free -- many
     parameterisations fit the corners identically -- but the OUTPUT frame is not, and
     nothing else in the suite pins it.
 
