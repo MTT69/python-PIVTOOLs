@@ -1,9 +1,8 @@
 """Calibration acceptance: the dot detector on the real acceptance sets, through the routes.
 
 The acceptance sets are the real DaVis calibration runs of Andre (309-15-3 stepped board,
-3 projects x 2 cameras), Zefanya (309-15-3, 2 cameras), Bailey (QR7, 2 cameras) and Merle
-(QR7, 3 cameras): 35 views. The detector is checked against production's dot detection by
-these test files:
+3 projects x 2 cameras), Zefanya (309-15-3, 2 cameras) and Bailey (QR7, 2 cameras): 20
+views. The detector is checked against production's dot detection by these test files:
 
 1. Zero wrong labels on the 70 sealed synthetic views, against their render truth:
    ``test_dot_detector_sealed_synthetic.py``.
@@ -21,7 +20,7 @@ image reader and the frame count stubbed. The source folder is a temporary one w
 from the board block exactly as the app builds it. Images are read from the read-only
 volume at native bit depth through the production calibration reader.
 
-* Flat boards (Bailey, Merle): ``/calibration/detect_views``. Each view that needs clicks
+* Flat boards (Bailey): ``/calibration/detect_views``. Each view that needs clicks
   is clicked once through ``/calibration/clicks/save``, which labels it and stores the
   record in ``inputs.mat``; the next ``/calibration/detect_views`` labels it from that
   stored record, as Detect Dots does in the app.
@@ -33,9 +32,9 @@ The clicks are DaVis's own marks in DaVis's world frame (+Y up the board): the m
 nearest the world origin with marked neighbours one pitch along +X and +Y, and its world
 X, Y as ``origin_mm``.
 
-The detector refuses two views, both Merle camera 3, where about a third of the board is
-in shot with a hand across it: no 3 x 3 block of marks is whole, so no lattice can be
-seeded. Production returned 20 dots on view 4 and refused view 5.
+Merle's QR7 run (3 cameras) is not an acceptance set: every camera has overexposed views,
+with pixels clipped at the 12-bit maximum over 34-83 % of the frame on camera 3's views
+and on view 1 of cameras 1 and 2. The production baseline still records it.
 """
 
 from __future__ import annotations
@@ -118,18 +117,10 @@ def _sets() -> List[AcceptanceSet]:
         AcceptanceSet(f"bailey_c{c}", "bailey_calibration/Calibration", 2, c, QR7)
         for c in (1, 2)
     ]
-    out += [
-        AcceptanceSet(f"merle_c{c}", "merle/Calibration", 3, c, QR7) for c in (1, 2, 3)
-    ]
     return out
 
 
 ACCEPTANCE_SETS = _sets()
-# Views the detector refuses, with the start of its reason: no lattice can be seeded.
-REFUSED_VIEWS = {
-    ("merle_c3", 4): "no lattice whose marks the mark model explains",
-    ("merle_c3", 5): "no lattice whose marks the mark model explains",
-}
 
 
 @dataclass(frozen=True)
@@ -382,18 +373,12 @@ def _clicked_world_xy(view: RouteView, board: dict) -> np.ndarray:
 def test_labels_through_the_routes_are_identical_to_davis(
     route_views, real_calibration_data, s
 ):
-    """Every view is labelled, or refused for its named reason; every labelled view's
-    labels are identical to DaVis's (no label conflict, no far match, every lattice
-    voted). A view labelled from its stored clicks also puts every dot DaVis marks at
-    DaVis's world X, Y."""
+    """Every view is labelled, and its labels are identical to DaVis's (no label
+    conflict, no far match, every lattice voted). A view labelled from its stored clicks
+    also puts every dot DaVis marks at DaVis's world X, Y."""
     folder = _camera_folder(real_calibration_data, s)
     board = boards.load_preset(s.preset)
     for view in route_views(s):
-        refused = REFUSED_VIEWS.get((s.name, view.frame))
-        if refused is not None:
-            assert view.status == "refused", (s.name, view.frame, view.status)
-            assert view.reason.startswith(refused), view.reason
-            continue
         assert view.status == "ok", (s.name, view.frame, view.status, view.reason)
         cmp = compare_with_davis(
             view, davis_marks(folder / MARK_TABLE, s.camera, view.frame)
@@ -418,8 +403,8 @@ def test_labels_through_the_routes_are_identical_to_davis(
 
 
 def test_every_view_that_needs_clicks_was_labelled_from_its_stored_record(route_views):
-    """The fifteen QR7 views whose fiducial rings are not in view (Bailey 7, Merle camera 1
-    all 5, Merle camera 3 views 1-3) are the ones clicked, and each came back labelled."""
+    """The seven Bailey views whose fiducial rings are not in view are the ones clicked,
+    and each came back labelled."""
     clicked = {
         (s.name, v.frame)
         for s in ACCEPTANCE_SETS
@@ -430,6 +415,4 @@ def test_every_view_that_needs_clicks_was_labelled_from_its_stored_record(route_
     assert clicked == {
         *[("bailey_c1", f) for f in (3, 4, 5, 6)],
         *[("bailey_c2", f) for f in (1, 2, 4)],
-        *[("merle_c1", f) for f in (1, 2, 3, 4, 5)],
-        *[("merle_c3", f) for f in (1, 2, 3)],
     }

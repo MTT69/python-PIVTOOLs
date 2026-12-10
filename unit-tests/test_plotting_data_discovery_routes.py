@@ -104,7 +104,13 @@ def _availability(client, base):
 def test_nothing_produced_reports_no_sources(env):
     client, base = env
     available = _availability(client, base)
-    assert not any(src["exists"] for src in available.values())
+    # A stereo source lists one entry per stereo pair; this config holds none.
+    entries = [
+        entry
+        for src in available.values()
+        for entry in (src if isinstance(src, list) else [src])
+    ]
+    assert not any(entry["exists"] for entry in entries)
 
 
 def test_counts_a_complete_uncalibrated_run(env):

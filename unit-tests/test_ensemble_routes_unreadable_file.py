@@ -105,8 +105,9 @@ def test_without_a_coordinates_file_the_cursor_reports_the_node_under_it(
     tmp_path, monkeypatch
 ):
     """With no coordinates file the plot is an index grid (row 0 on top), so the cursor
-    picks the node at its fraction of the grid and reports that node's stored x and y.
-    A non-finite corner elsewhere in the grid does not leak into the answer."""
+    picks the node at its fraction of the grid and reports the index coordinates the
+    axes show there (x the column, y the rows up from the last), never the x and y the
+    result stores, which the plot does not draw (one of them non-finite here)."""
     ny, nx = 4, 6
     x, y = np.meshgrid(np.linspace(60.0, 0.0, nx), np.linspace(0.0, 30.0, ny))
     x[0, 0] = y[0, 0] = np.nan
@@ -140,5 +141,5 @@ def test_without_a_coordinates_file_the_cursor_reports_the_node_under_it(
     i, j = ny - 1, 3  # round(0.6 * 5) = 3
     assert (body["i"], body["j"]) == (i, j)
     assert (body["x"], body["y"], body["ux"]) == pytest.approx(
-        (x[i, j], y[i, j], ux[i, j])
+        (j, ny - 1 - i, ux[i, j])
     )

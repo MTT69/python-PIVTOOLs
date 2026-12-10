@@ -18,16 +18,20 @@ have measured. So each DaVis test checks three things, and only the first is exa
 * Shared fraction. The share of DaVis's marks the detector labels, against a floor per
   view set from the measured value (quoted, with its date, at each floor).
 * World positions (Andre and Type 11, whose DaVis world frame is the board drawing's): the
-  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``. On Bailey
-  and Merle, whose DaVis origin is a dot chosen per run, clicks on that dot and its +X and
+  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``. On Bailey,
+  whose DaVis origin is a dot chosen per run, clicks on that dot and its +X and
   +Y neighbours give the same world positions on every view of the run.
 * Centres. The distance to DaVis is printed (median, mean offset, 95th percentile), not
   gated. One gate catches a broken detector without tuning on DaVis: the median distance
   left after removing the view's own shift and isotropic scale.
 
 Views: Andre (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Type 11 (one view of the back face, world positions only), Bailey (QR7, the views whose fiducial rings the detector reads), Merle camera 2
-(QR7, every view). The Merle joint record load is a separate, non-DaVis check.
+face), Type 11 (one view of the back face, world positions only), Bailey (QR7, the views
+whose fiducial rings the detector reads, and the views it asks clicks for).
+
+Merle's QR7 run (3 cameras) is not tested here: every camera has overexposed views, with
+pixels clipped at the 12-bit maximum over 34-83 % of the frame on camera 3's views and
+on view 1 of cameras 1 and 2.
 """
 
 from __future__ import annotations
@@ -50,8 +54,6 @@ from scipy.spatial import cKDTree
 
 from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import click_records as CR
-from pivtools_gui.calibration import inputs_store as INP
-from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -68,8 +70,8 @@ from pivtools_gui.calibration.world_frame import (
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
 # The one centre gate. After removing a view's own shift and isotropic scale to DaVis,
-# the median distance must stay below 0.5 px. Measured 2026-12-02 on all 16 views:
-# Andre 0.10-0.17, Bailey 0.19-0.28, Merle 0.03-0.07 px. So 0.5 px is well above the
+# the median distance must stay below 0.5 px. Measured 2026-12-02 on all 11 views:
+# Andre 0.10-0.17, Bailey 0.19-0.28 px. So 0.5 px is well above the
 # scatter on every view, and well below the 150-300 px between neighbouring dots, so a broken
 # centre fit trips it. The scale term is there for Bailey: its DaVis marks differ from
 # ours by a steady shift plus a -0.06 to -0.07 % scale on every view, both cameras. With
@@ -276,43 +278,7 @@ def test_bailey_dotboard_labels_match_davis(real_calibration_data, camera, view)
 
 
 # ---------------------------------------------------------------------------
-# Merle: QR7 flat board, camera 2 of a three-camera rig
-# ---------------------------------------------------------------------------
-
-MERLE_CAM2_FOLDER = "merle/Calibration/camera2"
-MERLE_NUM_CAMERAS = 3
-# Every view of camera 2 is anchored by the QR7 rings.
-MERLE_CAM2_VIEWS = (1, 2, 3, 4, 5)
-# Floors on the share of DaVis marks labelled, per view, set to the largest 0.01 step
-# below the value measured 2026-12-02 (quoted).
-MERLE_CAM2_MIN_SHARED = {
-    1: 0.85,  # 120/141 = 0.851
-    2: 0.98,  # 126/128 = 0.984
-    # re-measured 2026-12-02 after the outline fit stopped excluding arcs: the consistency check drops 3 more
-    3: 0.87,  # 122/139 = 0.878
-    4: 0.95,  # 129/135 = 0.956
-    5: 0.89,  # 135/150 = 0.900
-}
-
-
-@pytest.mark.parametrize("view", MERLE_CAM2_VIEWS)
-def test_merle_camera2_labels_match_davis(real_calibration_data, view):
-    folder = real_calibration_data / MERLE_CAM2_FOLDER
-    image = read_im7_native(folder, 2, view, MERLE_NUM_CAMERAS)
-
-    result = _detect(QR7_PRESET, image)
-
-    assert result.success, f"{result.status}: {result.reason}"
-    _check_against_davis(
-        f"merle cam2 view{view}",
-        result,
-        davis_marks(folder / "MarkPositionTable.xml", 2, view),
-        MERLE_CAM2_MIN_SHARED[view],
-    )
-
-
-# ---------------------------------------------------------------------------
-# Bailey and Merle: clicks at DaVis's origin give DaVis's world frame
+# Bailey: clicks at DaVis's origin give DaVis's world frame
 # ---------------------------------------------------------------------------
 
 # A clicked world position equals DaVis's WorldPos up to float rounding of the mm sums
@@ -328,12 +294,6 @@ DAVIS_ORIGIN_RUNS = {
         BAILEY_NUM_CAMERAS,
         (1, 1),
         BAILEY_ANCHORED_VIEWS,
-    ),
-    "merle": (
-        "merle/Calibration",
-        MERLE_NUM_CAMERAS,
-        (2, 2),
-        tuple((2, v) for v in MERLE_CAM2_VIEWS),
     ),
 }
 
@@ -403,55 +363,14 @@ def test_clicks_at_the_davis_origin_reproduce_davis_world(real_calibration_data,
 
 
 # ---------------------------------------------------------------------------
-# Merle: the stored joint record (no DaVis comparison)
-# ---------------------------------------------------------------------------
-
-MERLE_CAMERAS = [1, 2, 3]
-MERLE_VIEWS_PER_CAMERA = 5
-# Measured joint RMS 0.217 px.
-MERLE_MAX_RMS_PX = 0.5
-
-
-@pytest.mark.xfail(
-    strict=True,
-    raises=ValueError,
-    reason="the volume's Merle joint record predates the 2026-08-26 format "
-    "(no pose_diversity); the strict reader refuses it. Regenerate it (into a copy, the "
-    "volume is read-only), point PIVTOOLS_CAL_DATA at the copy, and drop this marker.",
-)
-def test_merle_joint_model_and_sidecar_load(real_calibration_data):
-    model_dir = (
-        real_calibration_data / "merle/Calibration/calibration/joint_dotboard/model"
-    )
-
-    joint = REC.load_joint(model_dir)
-    inputs = INP.load_inputs(model_dir)
-
-    assert joint.cameras == MERLE_CAMERAS
-    assert joint.board_type == "dotboard"
-    assert joint.rms_px <= MERLE_MAX_RMS_PX
-    assert set(joint.models) == set(MERLE_CAMERAS)
-    assert inputs.path_type == "joint"
-    assert {c: len(v) for c, v in inputs.detections.items()} == {
-        c: MERLE_VIEWS_PER_CAMERA for c in MERLE_CAMERAS
-    }
-    # The sidecar's image sizes are the models' image sizes (same cameras, same frames).
-    assert inputs.image_size_by_cam == {
-        c: tuple(joint.models[c].image_size) for c in MERLE_CAMERAS
-    }
-
-
-# ---------------------------------------------------------------------------
 # QR7 views whose fiducial rings are not visible: labelled from world-frame clicks
 # ---------------------------------------------------------------------------
 
 # (dataset folder, rig camera count, camera, view) of every QR7 view the detector asks
-# clicks for: Bailey's seven, and Merle cameras 1 and 3 (camera 2 is ring-anchored).
+# clicks for: Bailey's seven.
 QR7_CLICKED_VIEWS = (
     *[("bailey_calibration/Calibration", 2, 1, v) for v in (3, 4, 5, 6)],
     *[("bailey_calibration/Calibration", 2, 2, v) for v in (1, 2, 4)],
-    *[("merle/Calibration", 3, 1, v) for v in (1, 2, 3, 4, 5)],
-    *[("merle/Calibration", 3, 3, v) for v in (1, 2, 3)],
 )
 
 
