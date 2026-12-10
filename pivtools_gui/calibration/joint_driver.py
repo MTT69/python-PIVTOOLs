@@ -153,6 +153,7 @@ def label_joint_images(
         datum_frame,
         datum_clicks,
         inputs.pairings,
+        inputs.skipped,
     )
     grid = resolve_joint_grid(
         paired,

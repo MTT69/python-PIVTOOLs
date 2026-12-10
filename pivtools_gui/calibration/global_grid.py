@@ -602,12 +602,14 @@ def detect_paired_images(
     datum_frame: int,
     datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
 ) -> Dict[int, List[DetectionResult]]:
     """``detections_by_cam`` with each image that needs clicks detected from the clicks
     that label it, for :func:`resolve_joint_grid`.
 
     The rig's lowest camera's image at ``datum_frame`` is detected from ``datum_clicks``,
-    and every other image that needs clicks from its first pairing's clicks on it
+    and every other image that needs clicks from its first pairing's clicks on it, a
+    pairing with a skipped image (``[camera, frame]``) not counted, as it ties nothing
     (``click_records.apply_clicks``, ``load_image(camera, frame)`` giving its image, frames
     1-based); a click that now lands on another dot refuses the image, naming the click.
     A datum the board labels keeps its labels, and its clicks must still snap to the dots
@@ -618,7 +620,10 @@ def detect_paired_images(
     records: Dict[int, Dict[int, Mapping[str, Any]]] = {}
     if datum_clicks is not None:
         records[cams[0]] = {int(datum_frame): datum_clicks}
+    skip = {(int(c), int(f)) for c, f in skipped}
     for p in pairings:
+        if any(k in skip for k in pairing_images(p)):
+            continue
         for side in ("a", "b"):
             key = (int(p[side]["camera"]), int(p[side]["frame"]))
             det = _image_detection(detections_by_cam, key)

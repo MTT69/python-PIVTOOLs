@@ -574,7 +574,13 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
         return r.image
 
     out = GG.detect_paired_images(
-        dets, J.PARAMS, load, datum_frame=1, datum_clicks=None, pairings=[pairing]
+        dets,
+        J.PARAMS,
+        load,
+        datum_frame=1,
+        datum_clicks=None,
+        pairings=[pairing],
+        skipped=[],
     )
 
     assert loaded == [(2, 1)]
@@ -584,6 +590,43 @@ def test_each_paired_image_that_needs_clicks_is_detected_from_its_first_pairings
     ]
     assert out[2][1] is base
     assert out[1] == dets[1]
+
+
+def test_a_pairing_with_a_skipped_image_is_not_the_one_an_image_is_detected_from(
+    monkeypatch,
+):
+    """Camera 2's image needs clicks and is in two pairings: first with a skipped image, on other dots, then with a
+    labelled one. The skipped pairing ties nothing, so the image is detected from the live pairing's clicks and
+    placed on the truth."""
+    monkeypatch.setattr(CR, "detect_clicked", J.detect_clicked)
+    imgs, dets = _labelled_rig(2, cameras=(1, 2))
+    dets[2][0] = J.needs_clicks()
+    other = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    _, other_rec = J.clicked(imgs[(2, 1)], *other)
+    skipped_pair = J.pairing(
+        (1, 2), J.labelled_record(dets[1][1], imgs[(1, 2)], *other), (2, 1), other_rec
+    )
+    _, rec = J.clicked(imgs[(2, 1)], *PAIR_DOTS)
+    live_pair = J.pairing(
+        (1, 1), J.labelled_record(dets[1][0], imgs[(1, 1)], *PAIR_DOTS), (2, 1), rec
+    )
+    pairings, skipped = [skipped_pair, live_pair], [[1, 2]]
+
+    out = GG.detect_paired_images(
+        dets,
+        J.PARAMS,
+        lambda camera, frame: imgs[(camera, frame)],
+        datum_frame=1,
+        datum_clicks=None,
+        pairings=pairings,
+        skipped=skipped,
+    )
+    assert [out[2][0].click_labels[k]["index"] for k in range(3)] == [
+        rec[role]["index"] for role in CR.CLICK_ROLES
+    ]
+    grid = _resolve(out, pairings, skipped=skipped)
+    assert grid.errors == []
+    _assert_placed(grid, imgs, keys=[(1, 1), (2, 1)])
 
 
 # ---------------------------------------------------------------------------
