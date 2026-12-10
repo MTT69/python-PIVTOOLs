@@ -22,6 +22,7 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
+    clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
 )
@@ -76,14 +77,15 @@ def solve(tmp_path: Path) -> Dict[str, np.ndarray]:
     def load(camera: int, frame: int):
         return imgs[(camera, frame)]
 
-    grid = label_joint_images(dets, J.PARAMS, load, 1, inputs)
+    detect = clicked_detector(load, J.PARAMS)
+    grid = label_joint_images(dets, J.PARAMS, detect, 1, inputs)
     assert not grid.errors, grid.errors
     out = run_joint_from_inputs(
         dets,
         {c: J.IMAGE_SIZE for c in CAMERAS},
         inputs=inputs,
         datum_frame=1,
-        load_image=load,
+        detect_clicked=detect,
         source=tmp_path,
         board="dotboard",
         model_type="pinhole",

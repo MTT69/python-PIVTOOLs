@@ -29,6 +29,7 @@ from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, run_joint
 from pivtools_gui.calibration.joint_driver import (
     STEPPED_POLYNOMIAL_REFUSED,
     JointInputs,
+    clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
 )
@@ -97,7 +98,7 @@ def test_a_stepped_rig_its_fiducials_label_is_placed_on_its_drawing_labels_and_h
     imgs, _, dets = _labelled_rig(3)
     origin_mm = (40.0, -25.0)
 
-    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, origin_mm, [], [])
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, origin_mm, [], [], placements=[])
 
     assert grid.errors == []
     assert set(grid.index) == {(c, f - 1) for c, f in imgs}
@@ -129,7 +130,7 @@ def _solve(grid, board_release="full3d"):
 
 def test_a_three_camera_stepped_rig_is_solved_on_its_drawing_and_recovers_the_truth():
     imgs, truth, dets = _labelled_rig(4)
-    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [], placements=[])
 
     result = _solve(grid)
 
@@ -163,11 +164,17 @@ def test_the_released_stepped_board_keeps_the_drawings_step_within_the_noise():
         ]
         for c, views in dets.items()
     }
-    grid = resolve_joint_grid(noisy, S.PARAMS, 1, None, None, [], [])
+    grid = resolve_joint_grid(noisy, S.PARAMS, 1, None, None, [], [], placements=[])
 
     result = _solve(grid)
 
     assert abs(S.refined_step_mm(result.board) - S.STEP_MM) < 3 * NOISY_STEP_SD_MM
+
+
+def _detector(imgs):
+    """Clicked detection on the rig's images (``click_records.detect_clicked`` patched
+    to the truth stand-in)."""
+    return clicked_detector(lambda camera, frame: imgs[(camera, frame)], S.PARAMS)
 
 
 def _tied_rig(n_frames: int, tied, partner, dots, partner_dots=None):
@@ -199,7 +206,7 @@ def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
         {c: S.IMAGE_SIZE for c in dets},
         inputs=inputs,
         datum_frame=1,
-        load_image=lambda camera, frame: imgs[(camera, frame)],
+        detect_clicked=_detector(imgs),
         source=tmp_path,
         board="stepped",
         model_type=model_type,
@@ -228,9 +235,7 @@ def test_a_stepped_rig_with_an_image_tied_on_the_far_level_is_solved_and_saved(
     monkeypatch.setattr(CR, "detect_clicked", S.detect_clicked)
     imgs, truth, dets, inputs = _tied_rig(4, (3, 2), (1, 2), FAR_LEVEL_DOTS)
 
-    grid = label_joint_images(
-        dets, S.PARAMS, lambda camera, frame: imgs[(camera, frame)], 1, inputs
-    )
+    grid = label_joint_images(dets, S.PARAMS, _detector(imgs), 1, inputs)
     out = _run(tmp_path, imgs, dets, inputs)
 
     assert grid.errors == []
@@ -252,9 +257,7 @@ def test_a_tie_with_its_origin_on_two_levels_is_refused_by_name(monkeypatch):
         3, (3, 2), (1, 2), FAR_LEVEL_DOTS, partner_dots=NEAR_LEVEL_DOTS
     )
 
-    grid = label_joint_images(
-        dets, S.PARAMS, lambda camera, frame: imgs[(camera, frame)], 1, inputs
-    )
+    grid = label_joint_images(dets, S.PARAMS, _detector(imgs), 1, inputs)
 
     assert (3, 1) not in grid.index
     assert len(grid.errors) == 1
@@ -264,7 +267,7 @@ def test_a_tie_with_its_origin_on_two_levels_is_refused_by_name(monkeypatch):
 
 def test_z_only_release_is_refused_on_a_stepped_board():
     _, _, dets = _labelled_rig(3)
-    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [], placements=[])
 
     with pytest.raises(ValueError) as refusal:
         _solve(grid, board_release="z_only")
@@ -274,7 +277,7 @@ def test_z_only_release_is_refused_on_a_stepped_board():
 
 def test_two_images_placing_one_dot_at_two_positions_are_refused():
     _, _, dets = _labelled_rig(3)
-    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [], placements=[])
     moved = dict(grid.points)
     moved[(2, 1)] = moved[(2, 1)] + np.array([0.0, 0.0, 0.5])
     grid = dataclasses.replace(grid, points=moved)
