@@ -263,6 +263,27 @@ class GridPermutation:
             a = a[:, ::-1]
         return np.ascontiguousarray(a)
 
+    def then(self, other: "GridPermutation") -> "GridPermutation":
+        """This reordering followed by ``other``, as one reordering.
+
+        ``self.then(other).apply(a)`` equals ``other.apply(self.apply(a))``. Flipping
+        the rows and then transposing equals transposing and then flipping the
+        columns (and the columns likewise the rows), so ``other``'s transpose moves to
+        the front by swapping the two flips already made; the flips commute.
+        """
+        transpose, flip_rows, flip_cols = (
+            self.transpose,
+            self.flip_rows,
+            self.flip_cols,
+        )
+        if other.transpose:
+            transpose, flip_rows, flip_cols = not transpose, flip_cols, flip_rows
+        return GridPermutation(
+            transpose=transpose,
+            flip_rows=flip_rows != other.flip_rows,
+            flip_cols=flip_cols != other.flip_cols,
+        )
+
 
 IDENTITY_PERMUTATION = GridPermutation(
     transpose=False, flip_rows=False, flip_cols=False
@@ -345,40 +366,43 @@ def grid_permutation_record(
     return rec
 
 
-def _flag(value: np.ndarray, path: Path, pass_idx: int, name: str) -> bool:
+def _flag(
+    value: np.ndarray, path: Path, variable: str, pass_idx: int, name: str
+) -> bool:
     """One recorded 0/1 flag, or ValueError naming it."""
     v = np.asarray(value).ravel()
     if v.size != 1 or v[0] not in (0, 1):
         raise ValueError(
-            f"{path}: {GRID_PERMUTATION_VARIABLE} pass {pass_idx} {name} must be 0 or "
+            f"{path}: {variable} pass {pass_idx} {name} must be 0 or "
             f"1, got {np.asarray(value).tolist()}. Re-apply the calibration."
         )
     return bool(v[0])
 
 
-def read_grid_permutation(coords_path: Path) -> Dict[int, GridPermutation]:
+def read_grid_permutation(
+    coords_path: Path, variable: str = GRID_PERMUTATION_VARIABLE
+) -> Dict[int, GridPermutation]:
     """The recorded permutation of each pass of a calibrated mono run.
 
     Returns ``{pass_idx: GridPermutation}`` (0-based) for every pass the record fills;
-    a pass with empty fields (no vectors) is absent.
+    a pass with empty fields (no vectors) is absent. ``variable`` names another copy
+    in the same format (the vector transforms keep one from before a transform).
 
     Raises:
-        ValueError: the file has no ``grid_permutation`` (made before the record
-            existed, :data:`GRID_PERMUTATION_MISSING`), or a recorded flag is not 0 or 1.
+        ValueError: the file has no ``variable`` (made before the record existed,
+            :data:`GRID_PERMUTATION_MISSING`), or a recorded flag is not 0 or 1.
     """
     coords_path = Path(coords_path)
-    mat = scipy.io.loadmat(str(coords_path), variable_names=[GRID_PERMUTATION_VARIABLE])
-    if GRID_PERMUTATION_VARIABLE not in mat:
+    mat = scipy.io.loadmat(str(coords_path), variable_names=[variable])
+    if variable not in mat:
         raise ValueError(
-            GRID_PERMUTATION_MISSING.format(
-                path=coords_path, variable=GRID_PERMUTATION_VARIABLE
-            )
+            GRID_PERMUTATION_MISSING.format(path=coords_path, variable=variable)
         )
-    rec = mat[GRID_PERMUTATION_VARIABLE].reshape(-1)
+    rec = mat[variable].reshape(-1)
     missing = [f for f in _PERMUTATION_FLAGS if f not in (rec.dtype.names or ())]
     if missing:
         raise ValueError(
-            f"{coords_path}: {GRID_PERMUTATION_VARIABLE} has no field(s) "
+            f"{coords_path}: {variable} has no field(s) "
             f"{', '.join(missing)}. Re-apply the calibration."
         )
     out: Dict[int, GridPermutation] = {}
@@ -386,7 +410,10 @@ def read_grid_permutation(coords_path: Path) -> Dict[int, GridPermutation]:
         if all(np.asarray(rec[f][i]).size == 0 for f in _PERMUTATION_FLAGS):
             continue
         out[i] = GridPermutation(
-            **{f: _flag(rec[f][i], coords_path, i, f) for f in _PERMUTATION_FLAGS}
+            **{
+                f: _flag(rec[f][i], coords_path, variable, i, f)
+                for f in _PERMUTATION_FLAGS
+            }
         )
     return out
 

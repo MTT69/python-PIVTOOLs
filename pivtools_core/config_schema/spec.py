@@ -1081,8 +1081,8 @@ SCHEMA = Block(
                     template=False,
                     doc=(
                         "Run the diagnostic statistics (correlation_quality) against uncalibrated\n"
-                        "vectors, writing to statistics/uncalibrated/. The quality channels exist\n"
-                        "only in uncalibrated files, so this is the sole route to them."
+                        "vectors, writing to statistics/uncalibrated/. A calibrated camera run with\n"
+                        "enabled_methods.correlation_quality computes them too; merged/stereo cannot."
                     ),
                 ),
                 "workflow": Field(

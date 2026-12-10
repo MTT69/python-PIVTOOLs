@@ -122,8 +122,8 @@ statistics:
   type_name: instantaneous
   source_endpoint: regular
   # Run the diagnostic statistics (correlation_quality) against uncalibrated
-  # vectors, writing to statistics/uncalibrated/. The quality channels exist
-  # only in uncalibrated files, so this is the sole route to them.
+  # vectors, writing to statistics/uncalibrated/. A calibrated camera run with
+  # enabled_methods.correlation_quality computes them too; merged/stereo cannot.
   process_uncalibrated: false
 instantaneous_piv:
   window_size:
