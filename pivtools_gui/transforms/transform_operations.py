@@ -42,13 +42,25 @@ A file a transform writes records the rules it was written by
 import copy
 import functools
 import warnings
+from concurrent.futures import ProcessPoolExecutor, as_completed
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple, TypedDict
+from typing import (
+    Any,
+    Callable,
+    Dict,
+    Iterable,
+    List,
+    Mapping,
+    Optional,
+    Sequence,
+    Tuple,
+    TypedDict,
+)
 
 import numpy as np
 from loguru import logger
-from scipy.io import loadmat, savemat
+from scipy.io import loadmat, savemat, whosmat
 
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import (
@@ -59,7 +71,9 @@ from pivtools_core.coordinate_utils import (
     grid_permutation_record,
     read_grid_permutation,
 )
+from pivtools_core.transform_rules import TRANSFORM_RULES_VERSION
 from pivtools_core.vector_loading import is_run_valid
+from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 # =============================================================================
 # Constants
@@ -93,15 +107,25 @@ GRID_TRANSFORMS: Dict[str, GridPermutation] = {
     "rotate_180": GridPermutation(transpose=False, flip_rows=True, flip_cols=True),
 }
 # Every file a transform writes (a frame's .mat, coordinates.mat) records the rules it
-# was transformed by. Version 2: each flip and rotation is one map of the plane applied
-# to positions, velocities and stresses together (GEOMETRIC_MAPS). Files an earlier
-# PIVTOOLs transformed carry no record; one still holding that transform's pending list
-# or backups is refused, so the two rules are never composed.
+# was transformed by (TRANSFORM_RULES_VERSION). Files an earlier PIVTOOLs transformed
+# carry no record. What is checked: a file recording other rules is refused, and so
+# is one with no record still holding a transform's pending list or backups (left
+# mid-transform). A run an earlier PIVTOOLs transformed whole, with no record, no
+# pending list and no backup, cannot be told from an untransformed one and is
+# accepted. Its usual source, a camera list in config.yaml saved by an earlier
+# PIVTOOLs, is refused where it is read (Config.transforms_cameras).
 TRANSFORM_RULES_KEY = "transform_rules"
-TRANSFORM_RULES_VERSION = 2
 OLDER_TRANSFORM_RULES = (
     "{path}: transformed by an older PIVTOOLs: clear the transforms and apply them "
     "again."
+)
+NEWER_TRANSFORM_RULES = (
+    "{path}: transformed by a newer PIVTOOLs (transform rules {recorded}, this one "
+    "follows {current}): update PIVTOOLs to transform it further."
+)
+DAMAGED_TRANSFORM_RULES = (
+    "{path}: its record of the transform rules ({recorded!r}) is not a whole number, "
+    "so the rules it was transformed by are unknown: re-run the step that made it."
 )
 GRID_RECORD_PASS_MISSING = (
     "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
@@ -240,33 +264,73 @@ def require_current_transform_rules(mat: Mapping, path: Path) -> None:
     """Refuse a file holding a transform made by other rules than the current ones.
 
     A file records the rules of the transform that wrote it (:data:`TRANSFORM_RULES_KEY`).
-    One without the record but holding a transform's pending list or backups was left
-    mid-transform by an earlier PIVTOOLs, whose flips and rotations moved the arrays and
-    not the vectors; composing the current rules on it would mix the two. A file with
-    neither is untransformed, or was transformed whole by an earlier PIVTOOLs, which left
-    nothing to tell it by.
+    The record is read as a whole number, so the current version re-saved as a double
+    (as MATLAB saves a number) is accepted. One without the record but holding a
+    transform's pending list or backups was left mid-transform by an earlier PIVTOOLs,
+    whose flips and rotations moved the arrays and not the vectors; composing the
+    current rules on it would mix the two. A file with neither is untransformed, or was
+    transformed whole by an earlier PIVTOOLs, which left nothing to tell it by.
 
     Args:
         mat: The file's contents (:func:`load_mat_for_transform`).
         path: The file, for the message.
 
     Raises:
-        ValueError: :data:`OLDER_TRANSFORM_RULES`, naming the file.
+        ValueError: naming the file and the cause: :data:`OLDER_TRANSFORM_RULES` (for
+            coordinates.mat, also naming the frames in its folder holding that
+            transform), :data:`NEWER_TRANSFORM_RULES` or
+            :data:`DAMAGED_TRANSFORM_RULES`.
     """
     if TRANSFORM_RULES_KEY in mat:
         recorded = np.asarray(mat[TRANSFORM_RULES_KEY])
+        value = recorded.item() if recorded.size == 1 else recorded
         if (
-            recorded.size == 1
-            and recorded.dtype.kind in "iu"
-            and int(recorded.item()) == TRANSFORM_RULES_VERSION
+            recorded.size != 1
+            or recorded.dtype.kind not in "iuf"
+            or not np.isfinite(value)
+            or value != int(value)
         ):
+            raise ValueError(DAMAGED_TRANSFORM_RULES.format(path=path, recorded=value))
+        version = int(value)
+        if version == TRANSFORM_RULES_VERSION:
             return
+        if version > TRANSFORM_RULES_VERSION:
+            raise ValueError(
+                NEWER_TRANSFORM_RULES.format(
+                    path=path, recorded=version, current=TRANSFORM_RULES_VERSION
+                )
+            )
         raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
     holds_transform = any(key in mat for key in _TRANSFORM_BACKUP_KEYS) or (
         PENDING_KEY in mat and bool(_pending_names(mat[PENDING_KEY], path))
     )
     if holds_transform:
-        raise ValueError(OLDER_TRANSFORM_RULES.format(path=path))
+        message = OLDER_TRANSFORM_RULES.format(path=path)
+        if Path(path).name == COORDINATES_FILENAME:
+            message += " " + _frames_holding_transform_text(Path(path).parent)
+        raise ValueError(message)
+
+
+def _frames_holding_transform_text(data_dir: Path) -> str:
+    """Which frames of ``data_dir`` hold a transform (a backup, or a non-empty pending
+    list), for the refusal of its coordinates.mat: the frames to clear. Read with
+    ``scipy.io.whosmat``, which lists a file's variables without loading them."""
+    holding = []
+    for frame_file in sorted(data_dir.glob("*.mat")):
+        if frame_file.name == COORDINATES_FILENAME:
+            continue
+        for name, shape, _ in whosmat(str(frame_file)):
+            if name in _TRANSFORM_BACKUP_KEYS or (
+                name == PENDING_KEY and int(np.prod(shape)) > 0
+            ):
+                holding.append(frame_file.name)
+                break
+    if not holding:
+        return (
+            "No frame in its folder holds that transform, so it cannot be cleared: "
+            "re-run the step that made the run."
+        )
+    return f"The transform is held by {', '.join(holding)}: clear it there."
 
 
 def save_mat_from_transform(mat_file: Path, mat_dict: dict) -> None:
@@ -832,11 +896,15 @@ def _require_known_fields(pr: Any) -> None:
 def _relayout_grid_fields(pr: Any, base_name: str) -> None:
     """Lay every field on the grid out again by the flip or rotation ``base_name``.
 
+    Every field's shape is checked before any is laid out, so a refusal leaves the
+    pass as it was.
+
     Raises:
         ValueError: a filled grid field is not the shape of the result's ux, naming it.
     """
     permutation = GRID_TRANSFORMS[base_name]
     grid_shape = np.asarray(pr.ux).shape
+    fields = {}
     for name in _GRID_FIELDS:
         if not hasattr(pr, name):
             continue
@@ -848,7 +916,10 @@ def _relayout_grid_fields(pr: Any, base_name: str) -> None:
                 f"the result's {name} is {arr.shape} but its ux is {grid_shape}, so "
                 "it does not sit on the vector grid and cannot be transformed with it"
             )
-        setattr(pr, name, permutation.apply(arr))
+        fields[name] = arr
+    laid_out = {name: permutation.apply(arr) for name, arr in fields.items()}
+    for name, arr in laid_out.items():
+        setattr(pr, name, arr)
 
 
 def _scale(pr: Any, names: Iterable[str], factor: float) -> None:
@@ -960,7 +1031,7 @@ def apply_transformation_to_coordinates(
         coords.y = new_y
 
 
-def _get_result_key(mat: Dict) -> str:
+def result_key_of(mat: Dict) -> str:
     """
     Determine the result key name based on what's in the mat file.
 
@@ -987,7 +1058,7 @@ def backup_original_data(
         Tuple of (updated_mat, updated_coords_mat) with _original fields added
     """
     # Determine which result key is present
-    result_key = _get_result_key(mat)
+    result_key = result_key_of(mat)
     backup_key = f"{result_key}_original"
 
     # Backup result if not already backed up
@@ -1026,13 +1097,25 @@ def restore_original_data(
             before the transform, so the restored coordinates would keep a record
             turned with them; nothing is changed.
     """
-    # Determine which result key is present
-    result_key = _get_result_key(mat)
-    backup_key = f"{result_key}_original"
+    if coords_mat is not None:
+        _require_grid_record_backup(coords_mat)
+    if restore_original_frame(mat):
+        mat[PENDING_KEY] = []
+    if coords_mat is not None:
+        restore_original_coordinates(coords_mat)
+    return mat, coords_mat
 
+
+def _require_grid_record_backup(coords_mat: Dict) -> None:
+    """Refuse coordinates whose backup cannot restore their grid layout record.
+
+    Raises:
+        ValueError: the coordinates carry a grid layout record and a copy from before
+            the transform, but no copy of the record, so the restored coordinates
+            would keep a record turned with them.
+    """
     if (
-        coords_mat is not None
-        and "coordinates_original" in coords_mat
+        "coordinates_original" in coords_mat
         and GRID_PERMUTATION_VARIABLE in coords_mat
         and GRID_PERMUTATION_BACKUP not in coords_mat
     ):
@@ -1042,25 +1125,39 @@ def restore_original_data(
             "cannot be cleared. Re-apply the calibration."
         )
 
-    # Restore result from backup
-    if backup_key in mat:
-        logger.debug(f"Restoring: {backup_key} -> {result_key}")
-        mat[result_key] = mat[backup_key]
-        del mat[backup_key]
-        # Clear transformation list
-        mat["pending_transformations"] = []
 
-    # Restore coordinates from backup
-    if coords_mat is not None and "coordinates_original" in coords_mat:
-        logger.debug("Restoring: coordinates_original -> coordinates")
-        coords_mat["coordinates"] = coords_mat["coordinates_original"]
-        del coords_mat["coordinates_original"]
-        if GRID_PERMUTATION_BACKUP in coords_mat:
-            coords_mat[GRID_PERMUTATION_VARIABLE] = coords_mat.pop(
-                GRID_PERMUTATION_BACKUP
-            )
+def restore_original_frame(mat: Dict) -> bool:
+    """Put a frame's result back from the backup its first viewer transform made
+    (``piv_result_original`` or ``ensemble_result_original``), dropping the backup.
 
-    return mat, coords_mat
+    Returns:
+        Whether the frame held a backup.
+    """
+    result_key = result_key_of(mat)
+    backup_key = f"{result_key}_original"
+    if backup_key not in mat:
+        return False
+    logger.debug(f"Restoring: {backup_key} -> {result_key}")
+    mat[result_key] = mat.pop(backup_key)
+    return True
+
+
+def restore_original_coordinates(coords_mat: Dict) -> None:
+    """Put coordinates.mat back from the backup the first viewer transform made
+    (``coordinates_original`` and the grid layout record's copy), dropping it. Left
+    as it is when it holds no backup.
+
+    Raises:
+        ValueError: the record has no copy to restore (:func:`_require_grid_record_backup`);
+            nothing is changed.
+    """
+    _require_grid_record_backup(coords_mat)
+    if "coordinates_original" not in coords_mat:
+        return
+    logger.debug("Restoring: coordinates_original -> coordinates")
+    coords_mat["coordinates"] = coords_mat.pop("coordinates_original")
+    if GRID_PERMUTATION_BACKUP in coords_mat:
+        coords_mat[GRID_PERMUTATION_VARIABLE] = coords_mat.pop(GRID_PERMUTATION_BACKUP)
 
 
 def has_original_backup(mat: Dict) -> bool:
@@ -1076,54 +1173,99 @@ def has_original_backup(mat: Dict) -> bool:
     return "piv_result_original" in mat or "ensemble_result_original" in mat
 
 
+def transform_result_runs(piv_result: Any, transformations: List[str]) -> None:
+    """Apply ``transformations`` in order to every pass of a frame's result that
+    holds a vector grid (:func:`run_has_vectors`), in place.
+
+    Raises:
+        ValueError: as :func:`apply_transformation_to_piv_result`.
+    """
+    runs = (
+        piv_result
+        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object
+        else [piv_result]
+    )
+    for pr in runs:
+        if run_has_vectors(pr):
+            for trans in transformations:
+                apply_transformation_to_piv_result(pr, trans)
+
+
 def process_frame_worker(
-    frame: int,
     mat_file: Path,
     transformations: List[str],
+    write: bool = True,
 ) -> Optional[str]:
-    """
-    Worker function for processing a single frame in parallel.
+    """Transform one vector file in place, in a worker process.
 
-    This function must be at module level for pickle serialization
-    when using ProcessPoolExecutor. It rewrites the vectors only: the run's
-    coordinates.mat is shared by every frame, so the caller transforms it once.
+    The list is applied to the file's data from before any viewer transform: a frame
+    the viewer transformed is first put back from its backup
+    (:func:`restore_original_frame`), so the list is applied once whatever was
+    clicked on the frame. Every run with vectors gets ``transformations``; the
+    viewer's pending list and backup are dropped, since the file now holds the list
+    applied whole. It rewrites the vectors only: the run's coordinates.mat is shared
+    by every frame, so the caller transforms it once. At module level so a
+    ProcessPoolExecutor can pickle it.
 
     Args:
-        frame: Frame number (for logging)
-        mat_file: Path to the .mat file containing piv_result or ensemble_result
-        transformations: List of transformations to apply in order
+        mat_file: The file holding piv_result or ensemble_result.
+        transformations: The transformations, in order.
+        write: False to check the file only: everything is done in memory and
+            nothing is saved (:func:`refused_frames`).
 
     Returns:
-        None once the frame is written; otherwise why it was not, as
-        "ExceptionType: message" (refused by :func:`require_current_transform_rules`
-        or for a field no rule covers, or not readable or writable). A refused frame
-        is left as it was.
+        None once the file is written (or, with ``write`` False, would be);
+        otherwise why it was not, as "ExceptionType: message" (refused by
+        :func:`require_current_transform_rules` or for a field no rule covers, or not
+        readable or writable). A refused file is left as it was.
     """
+    mat_file = Path(mat_file)
     try:
         mat = load_mat_for_transform(mat_file)
         require_current_transform_rules(mat, mat_file)
-        result_key = _get_result_key(mat)
-        piv_result = mat[result_key]
-
-        # Apply transformations to every run holding a vector grid
-        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-            for pr in piv_result:
-                if run_has_vectors(pr):
-                    for trans in transformations:
-                        apply_transformation_to_piv_result(pr, trans)
-        else:
-            # Single run
-            for trans in transformations:
-                apply_transformation_to_piv_result(piv_result, trans)
-
-        stamp_transform_rules(mat)
-        save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-
+        if not any(k in mat for k in ("ensemble_result", "piv_result")):
+            raise ValueError(f"{mat_file} holds no piv_result or ensemble_result")
+        restore_original_frame(mat)
+        mat.pop(PENDING_KEY, None)
+        transform_result_runs(mat[result_key_of(mat)], transformations)
+        if write:
+            stamp_transform_rules(mat)
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
         return None
 
     except Exception as e:  # a worker process: the reason goes back to the caller
-        logger.error(f"Error processing frame {frame}: {e}")
+        logger.error(f"Error transforming {mat_file}: {e}")
         return f"{type(e).__name__}: {e}"
+
+
+def refused_frames(
+    worker: Callable[..., Optional[str]], calls: Sequence[Tuple[Path, tuple]]
+) -> List[str]:
+    """Every frame a transform would refuse, found before any file is written.
+
+    Each ``(path, args)`` in ``calls`` runs ``worker(*args, write=False)`` in a
+    worker process: the frame is read, checked and transformed in memory, and nothing
+    is saved. A transform calls this on every frame first, so a frame refused on its
+    own (older rules, a field no rule covers, a field off the vector grid) stops it
+    before the vectors or the coordinates are written.
+
+    Returns:
+        "path (reason)" for each refused frame, sorted; empty when none is.
+    """
+    refused: List[str] = []
+    if not calls:
+        return refused
+    with ProcessPoolExecutor(
+        max_workers=get_max_workers(len(calls)), initializer=worker_initializer
+    ) as executor:
+        futures = {
+            executor.submit(worker, *args, write=False): path for path, args in calls
+        }
+        for future in as_completed(futures):
+            reason = future.result()
+            if reason is not None:
+                refused.append(f"{futures[future]} ({reason})")
+    return sorted(refused)
 
 
 # =============================================================================
