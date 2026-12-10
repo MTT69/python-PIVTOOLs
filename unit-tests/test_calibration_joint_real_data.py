@@ -36,6 +36,7 @@ from davis_compare import (
     davis_world,
     read_im7_native,
 )
+from fixtures.figure_dir import debug_figure_dir
 from fixtures.tie_clicks import TieScript
 
 from pivtools_gui.calibration import global_grid as GG
@@ -419,7 +420,6 @@ def test_g_bailey_camera_positions_match_davis_within_a_tenth_of_a_mm(
 # Debug figure
 # ---------------------------------------------------------------------------
 
-FIGURE_DIR = Path(__file__).resolve().parent.parent / "figures" / "debug"
 # Display: every FIGURE_STRIDE-th pixel, grey levels stretched between these percentiles.
 FIGURE_STRIDE = 8
 FIGURE_PERCENTILES = (1, 99)
@@ -496,8 +496,9 @@ def _bailey_figure(run: RealRun, grid, pairings: Sequence[dict], rows) -> Path:
         "link; RMS = reprojection RMS of the rigid-rig solve",
         fontsize=11,
     )
-    FIGURE_DIR.mkdir(parents=True, exist_ok=True)
-    path = FIGURE_DIR / f"{date.today().isoformat()}-multicamera-ties-bailey.png"
+    path = (
+        debug_figure_dir() / f"{date.today().isoformat()}-multicamera-ties-bailey.png"
+    )
     fig.savefig(path, dpi=110)
     plt.close(fig)
     return path
