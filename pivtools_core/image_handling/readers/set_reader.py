@@ -279,7 +279,7 @@ _IMS_REQUIRED_WORDS: Dict[int, Tuple[str, Tuple[int, ...], str]] = {
         "At 8 lvpyio keeps only the low byte of each decoded pixel, and it opens "
         "no other value",
     ),
-    # Only the measured 0 (Morgan, 17 Nov 2026). lvpyio reads 1 as it reads 0
+    # Only 0, the one value measured on real files. lvpyio reads 1 as it reads 0
     # and fails or crashes on 2 or more, but no real file has 1 or more
     # (HYPOTHESIS: planes per frame).
     14: (
@@ -1032,7 +1032,7 @@ def _block_unknown_transformers(
 
     With camera labels, the camera owning such a stream is blocked: every one of
     its streams carries the reason in ``blocked`` and refuses to read, while the
-    other cameras read (decided 17 Nov). Without labels, cameras are mapped to
+    other cameras read. Without labels, cameras are mapped to
     streams by shape and this stream's is unknown, so the recording is refused.
 
     Raises:

@@ -1326,7 +1326,7 @@ def _check_no_drops(
 ) -> None:
     """Every selected camera holds every trigger of the run.
 
-    Pairs are never dropped (Morgan, 17 Nov 2026): a run that lost a frame is
+    Pairs are never dropped: a run that lost a frame is
     recorded again, not paired around the gap. The run's triggers are
     ``[0, max(requested, last + 1))``: run.yaml ``config.record.n`` and every
     trigger up to ``last``, the highest one any selected camera accounts for.
@@ -1413,7 +1413,7 @@ def align_pivraw_run(
     ``Camera<k>.pivraw`` in the folder (the run import, which selects them
     all).
 
-    Pairs are never dropped (Morgan, 17 Nov 2026): a run in which a selected
+    Pairs are never dropped: a run in which a selected
     camera lost any frame is refused with reason ``dropped`` and is recorded
     again. Nothing is skipped or paired around a gap.
 

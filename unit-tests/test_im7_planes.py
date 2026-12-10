@@ -1,7 +1,7 @@
 """``.im7`` camera reads take one plane per frame (``size_z`` = 1).
 
 The ``.im7`` counterpart of ``.ims`` header word 14 (planes per frame, which
-must be 0, Morgan 2026-11-17) is ``size_z``, whose single-plane value is 1.
+must be 0) is ``size_z``, whose single-plane value is 1.
 Every camera and PIV ``.im7`` on the surveyed drives has ``size_z`` 1; the only
 ``size_z`` 2 files are DaVis's float dewarped-image output (drive survey D).
 """

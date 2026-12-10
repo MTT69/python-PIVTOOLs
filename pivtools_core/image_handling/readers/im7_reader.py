@@ -65,7 +65,7 @@ PACK_LZ4 = 20
 # (1 = valid). Measured on all 10 real ones, single-frame pack-1 calibration
 # images in one DaVis project's Properties/Calibration and Calibration History
 # folders, 24-53 % masked, equal to lvpyio's frame.masks[0] (D3, 2026-11-17).
-# They are ignored by decision 17 Nov 2026, not refused.
+# They are ignored, not refused.
 IM7_VERSION_BUFFER = 0
 # Version 1, pack 20, measured byte for byte on the real files (D3, 2026-11-17):
 # per frame an int64 compressed size and one LZ4 block; a table of size_f int64
@@ -78,7 +78,7 @@ IM7_VERSION_PER_FRAME = 1
 # Planes per frame (header size_z) of a camera image. Every camera and PIV .im7
 # on the four surveyed drives has 1; the only size_z 2 files are DaVis's float
 # dewarped-image output (drive survey D, 2026-11-16). A camera read refuses any
-# other value, as .ims header word 14 must be 0 (Morgan, 17 Nov 2026).
+# other value, as a .ims read refuses header word 14 (planes) other than 0.
 IM7_CAMERA_PLANES = 1
 # The version-1 footer: the last 256 bytes, whose int64 slots 0, 1 and 7 hold
 # the start of the attribute records, the frame table and the mask table.
@@ -727,7 +727,7 @@ def _read_trailer(f, header: IM7Header, path: Path) -> IM7Scales:
     per-frame masks are then checked (:func:`_check_masks_per_frame`), once
     per file stamp (:data:`_MASKS_CHECKED`). A version-0 file's single DaVis
     mask, present on some real calibration images, is neither applied nor
-    checked, by decision 17 Nov 2026 (see :data:`IM7_VERSION_BUFFER`).
+    checked (see :data:`IM7_VERSION_BUFFER`).
 
     Raises:
         Whatever :func:`_read_attributes` and :func:`_check_masks_per_frame`

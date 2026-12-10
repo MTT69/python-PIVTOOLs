@@ -10,7 +10,7 @@ instantaneous PIV job over both PIV cameras in one process:
 2. An NTNU-shaped rig: two double-frame PIV cameras and two single-frame PLIF
    cameras, identified by the camera labels in the recording's ``.attr`` files.
    PIV runs on cameras 1 and 2; a PLIF camera is refused for A/B pairing by
-   name and allowed time-resolved (D7, decisions of 17 Nov 2026).
+   name and allowed time-resolved.
 
 The truth is built in the stored (sensor) frame: the particle centres of
 frame B are those of frame A moved by a stored shift (rows, columns), and the
@@ -84,7 +84,7 @@ def _expected_vector(output_shift):
 NUM_PAIRS = 2
 
 # Particle images: ~0.03 particles per pixel, Gaussian of sigma 0.8 px
-# (diameter ~3 px at e^-2, inside the 1.5-5 px range of Morgan's data), peak
+# (diameter ~3 px at e^-2, inside the 1.5-5 px range of real recordings), peak
 # 4000 counts, seeded so a failure reproduces.
 PARTICLE_DENSITY = 0.03
 PARTICLE_SIGMA_PX = 0.8
