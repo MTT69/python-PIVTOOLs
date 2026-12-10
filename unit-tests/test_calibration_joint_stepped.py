@@ -19,11 +19,19 @@ import pytest
 from fixtures import joint_flat_golden as FLAT
 from fixtures import joint_views as J
 from fixtures import joint_views_stepped as S
+from scipy.io import loadmat, savemat
 
 from pivtools_core.config_schema.board_preset import LATTICES
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.global_grid import resolve_joint_grid
 from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, run_joint
+from pivtools_gui.calibration.joint_driver import (
+    STEPPED_POLYNOMIAL_REFUSED,
+    JointInputs,
+    label_joint_images,
+    run_joint_from_inputs,
+)
 
 CAMERAS = (1, 2, 3)
 # The multi-camera tests' tolerances (the rendered-rig tests use the same): camera
@@ -178,6 +186,77 @@ def test_the_released_stepped_board_keeps_the_drawings_step_within_the_noise():
     assert abs(refined_step_mm(result.board) - S.STEP_MM) < 3 * NOISY_STEP_SD_MM
 
 
+def _tied_rig(n_frames: int, tied, partner, dots):
+    """The labelled rig with image ``tied`` needing clicks, tied to ``partner`` by clicks on
+    the same three ``dots`` in both."""
+    imgs, truth, dets = _labelled_rig(n_frames)
+    dets[tied[0]][tied[1] - 1] = S.needs_clicks()
+    tied_clicks = S.clicked(imgs[tied], *dots)[1]
+    partner_det = dets[partner[0]][partner[1] - 1]
+    partner_clicks = S.labelled_record(partner_det, imgs[partner], *dots)
+    inputs = JointInputs(
+        pairings=[S.pairing(partner, partner_clicks, tied, tied_clicks)]
+    )
+    return imgs, truth, dets, inputs
+
+
+# Three dots on the far level (lattice B) both camera 1 and camera 3 see at position 2.
+FAR_LEVEL_DOTS = (("B", (6, 9)), ("B", (7, 9)), ("B", (6, 8)))
+
+
+def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
+    return run_joint_from_inputs(
+        dets,
+        {c: S.IMAGE_SIZE for c in dets},
+        inputs=inputs,
+        datum_frame=1,
+        load_image=lambda camera, frame: imgs[(camera, frame)],
+        source=tmp_path,
+        board="dotboard",
+        model_type=model_type,
+        spacing_mm=S.PITCH_MM,
+        dt=1.0,
+        cameras=sorted(dets),
+        n_views=len(dets[1]),
+        board_params=S.PARAMS,
+        figure_dir=figure_dir,
+    )
+
+
+def test_a_stepped_rigs_proof_figures_are_drawn_from_every_solved_dot(tmp_path):
+    imgs, _, dets = _labelled_rig(3)
+
+    out = _run(tmp_path, imgs, dets, JointInputs(), figure_dir=tmp_path / "figures")
+
+    assert out.figures_unwritten == {}
+    drawn = {f.name for f in (tmp_path / "figures").rglob("*.png")}
+    assert {f"reprojection_cam{c}.png" for c in CAMERAS} | {"dewarp_dots.png"} <= drawn
+
+
+def test_a_stepped_rig_with_an_image_tied_on_the_far_level_is_solved_and_saved(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr(CR, "detect_clicked", S.detect_clicked)
+    imgs, truth, dets, inputs = _tied_rig(4, (3, 2), (1, 2), FAR_LEVEL_DOTS)
+
+    grid = label_joint_images(
+        dets, S.PARAMS, lambda camera, frame: imgs[(camera, frame)], 1, inputs
+    )
+    out = _run(tmp_path, imgs, dets, inputs)
+
+    assert grid.errors == []
+    # The tied image carries the board's own labels, level by level.
+    np.testing.assert_array_equal(grid.index[(3, 1)], _drawing_key(imgs[(3, 2)]))
+    assert out.rms_px < EXACT_RMS_PX
+    record = rec.load_joint(out.paths[0])
+    assert {len(k) for k in record.board} == {4}
+    for c in CAMERAS:
+        m = record.models[c]
+        centre = -m.R.T @ np.asarray(m.t).reshape(3)
+        np.testing.assert_allclose(centre, truth.centre(c), atol=RIG_TOL_MM)
+    assert abs(refined_step_mm(record.board) - S.STEP_MM) < STEP_TOL_MM
+
+
 def test_z_only_release_is_refused_on_a_stepped_board():
     _, _, dets = _labelled_rig(3)
     grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [])
@@ -197,3 +276,23 @@ def test_two_images_placing_one_dot_at_two_positions_are_refused():
 
     with pytest.raises(ValueError, match="placed 0.5 mm apart by two images"):
         _solve(grid)
+
+
+def test_the_polynomial_model_is_refused_on_a_stepped_board(tmp_path):
+    imgs, _, dets = _labelled_rig(3)
+
+    with pytest.raises(ValueError) as refusal:
+        _run(tmp_path, imgs, dets, JointInputs(), model_type="polynomial")
+
+    assert str(refusal.value) == STEPPED_POLYNOMIAL_REFUSED
+
+
+def test_a_joint_record_whose_dot_keys_are_neither_width_is_refused(tmp_path):
+    imgs, _, dets = _labelled_rig(3)
+    path = _run(tmp_path, imgs, dets, JointInputs()).paths[0]
+    mat = loadmat(str(path))
+    mat["board_index"] = mat["board_index"][:, :3]
+    savemat(str(path), {k: v for k, v in mat.items() if not k.startswith("__")})
+
+    with pytest.raises(ValueError, match="board_index is 841 x 3 for 841 board points"):
+        rec.load_joint(path)

@@ -22,6 +22,7 @@ import numpy as np
 from . import record as rec
 from .camera_model import DistortionModel
 from .detection.base import DetectionResult
+from .detection.dot_board import DotBoardParams
 from .global_grid import (
     ImageLabel,
     JointGrid,
@@ -87,6 +88,11 @@ DATUM_CLICKS_ON_ANOTHER_IMAGE = (
 # A solve from saved inputs any one of which is refused: nothing is solved, so no saved
 # click or pairing is silently left out of a calibration.
 LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
+# The multi-camera polynomial maps one plane per camera; a stepped board's dots lie on two.
+STEPPED_POLYNOMIAL_REFUSED = (
+    "the multi-camera polynomial maps one plane per camera, and a stepped board's dots lie "
+    "on two levels; use the pinhole model for a stepped board"
+)
 
 
 @dataclass(frozen=True)
@@ -313,6 +319,10 @@ def run_joint_from_inputs(
             f"joint: board_release must be full3d|z_only|none, got {board_release!r}"
         )
 
+    stepped = isinstance(board_params, DotBoardParams) and board_params.stepped
+    if stepped and model_type == "polynomial":
+        raise ValueError(STEPPED_POLYNOMIAL_REFUSED)
+
     _check_some_detected(detections_by_cam)
 
     cams = sorted(int(c) for c in cameras)
@@ -447,6 +457,7 @@ def run_joint_from_inputs(
         expected_cameras=cams,
         distortion_model=distortion_model,
         fix_aspect_ratio=fix_aspect_ratio,
+        board_points=grid.points if stepped else None,
     )
     rows = image_rows(grid.images, result.pose_diversity.view_rms_px, "px")
 

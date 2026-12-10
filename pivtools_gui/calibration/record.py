@@ -216,7 +216,10 @@ class JointRecord:
     cameras: List[int]
     board_type: str  # 'dotboard' | 'charuco'
     models: Dict[int, CameraModel]  # per-camera pinhole (datum-view pose)
-    board: Dict[Tuple[int, int], np.ndarray]  # global index -> released (x,y,z) mm
+    # Each dot's key -> its released (x, y, z) mm. A flat board's key is its (X, Y)
+    # world-grid index, a stepped board's its drawing label (i, j, level, lattice
+    # number; world_frame.stepped_board_keys).
+    board: Dict[Tuple[int, ...], np.ndarray]
     world_frame: WorldFrame
     spacing_mm: float = 0.0
     board_release: str = "full3d"
@@ -868,6 +871,9 @@ def resolve_stereo_path(model_dir: Path, model_type: Optional[str] = None) -> Pa
 
 # Joint records currently hold a pinhole rig (the DaVis-matching solve).
 JOINT_MODEL_TYPES = ("pinhole",)
+# A joint board's dot key widths: a flat board's (X, Y) world-grid index, a stepped board's
+# drawing label (i, j, level, lattice number).
+JOINT_BOARD_KEY_WIDTHS = (2, 4)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -1137,7 +1143,7 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "board_type": str(record.board_type),
         "cameras": np.asarray(cams, dtype=np.int64).reshape(1, -1),
         "camera_models": cam_models,  # -> struct array (one per camera)
-        "board_index": np.asarray(keys, dtype=np.int64).reshape(-1, 2),
+        "board_index": np.asarray(keys, dtype=np.int64).reshape(len(keys), -1),
         "board_xyz": np.asarray(
             [record.board[k] for k in keys], dtype=np.float64
         ).reshape(-1, 3),
@@ -1188,9 +1194,14 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         per_cam_rms[c] = float(
             _scalar(_require_attr(obj, "cam_rms", path, "camera_models"))
         )
-    idx = np.asarray(_require(mat, "board_index", path), dtype=np.int64).reshape(-1, 2)
+    idx = np.atleast_2d(np.asarray(_require(mat, "board_index", path), dtype=np.int64))
     xyz = np.asarray(_require(mat, "board_xyz", path), dtype=np.float64).reshape(-1, 3)
-    board = {(int(i[0]), int(i[1])): xyz[n] for n, i in enumerate(idx)}
+    if idx.shape[1] not in JOINT_BOARD_KEY_WIDTHS or len(idx) != len(xyz):
+        raise ValueError(
+            f"{path}: board_index is {idx.shape[0]} x {idx.shape[1]} for "
+            f"{len(xyz)} board points; the file is damaged, please recalibrate"
+        )
+    board = {tuple(int(v) for v in i): xyz[n] for n, i in enumerate(idx)}
     return JointRecord(
         cameras=cams,
         board_type=str(_scalar(_require(mat, "board_type", path))),
