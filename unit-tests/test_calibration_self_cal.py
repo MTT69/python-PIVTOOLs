@@ -10,6 +10,7 @@ needs the ``libbulkxcorr2d`` C extension) lives in
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -538,16 +539,20 @@ class _LoaderConfig:
     num_frame_pairs = LOADER_FRAME_PAIRS
 
 
-def _patch_reader(monkeypatch, unreadable: dict):
-    """``read_pair`` gives a (2, H, W) pair per frame, and raises ``unreadable[idx]``
-    for a frame listed there; the camera path is the camera's folder name."""
+def _patch_reader(monkeypatch, unreadable: dict, shapes: Optional[dict] = None):
+    """``read_pair`` gives a (2, H, W) pair per frame, raises ``unreadable[idx]`` for a
+    frame listed there, and returns an array of ``shapes[(camera, idx)]`` for a
+    (camera, frame) listed there; the camera path is the camera's folder name."""
     import pivtools_core.image_handling.load_images as LI
     import pivtools_core.image_handling.path_utils as PU
+
+    shapes = shapes or {}
 
     def read_pair(idx, camera_path, camera, config):
         if idx in unreadable:
             raise unreadable[idx]
-        return np.full((2, *LOADER_SHAPE), float(10 * camera + idx))
+        shape = shapes.get((camera, idx), (2, *LOADER_SHAPE))
+        return np.full(shape, float(10 * camera + idx))
 
     monkeypatch.setattr(LI, "read_pair", read_pair)
     monkeypatch.setattr(
@@ -597,3 +602,128 @@ def test_a_source_without_frame_pairs_is_refused_before_any_read(monkeypatch):
 
     with pytest.raises(ValueError, match="no frame pairs"):
         SC.load_particle_pairs(config, 0, 1, 2, 1, apply_filters=False)
+
+
+# (what the reader returned, its shape) for a sampled frame of camera 2
+NOT_A_PAIR = {
+    "a single frame": LOADER_SHAPE,
+    "three frames": (3, *LOADER_SHAPE),
+    "one frame in a stack": (1, *LOADER_SHAPE),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_A_PAIR))
+def test_a_reader_result_that_is_not_a_frame_pair_is_refused_by_name(monkeypatch, case):
+    """A single frame was duplicated into a pair, so self-calibration correlated a frame
+    with itself as if it were frames A and B; any other shape passed through as a pair."""
+    shape = NOT_A_PAIR[case]
+    _patch_reader(monkeypatch, {}, shapes={(2, 3): shape})
+
+    with pytest.raises(ValueError) as caught:
+        SC.load_particle_pairs(
+            _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+        )
+
+    message = str(caught.value)
+    assert str(shape) in message
+    assert "camera 2" in message
+    assert "frame pair 3" in message
+
+
+def test_a_colour_pair_is_read_as_grey(monkeypatch):
+    """A colour source arrives as (2, H, W, 3) 8-bit frames; each is turned grey."""
+    import pivtools_core.image_handling.load_images as LI
+
+    _patch_reader(monkeypatch, {})
+    monkeypatch.setattr(
+        LI,
+        "read_pair",
+        lambda idx, path, camera, config: np.full(
+            (2, *LOADER_SHAPE, 3), 10 * camera + idx, np.uint8
+        ),
+    )
+
+    imgs1, imgs2 = SC.load_particle_pairs(
+        _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+    )
+
+    assert imgs1[1].shape == LOADER_SHAPE
+    assert float(imgs2[1][0, 0]) == 22.0
+
+
+# ---------------------------------------------------------------------------
+# Self-calibration figures: a fault is never swallowed
+# ---------------------------------------------------------------------------
+
+WORLD_BOUNDS = (-10.0, 10.0, -8.0, 8.0)
+
+
+def _patch_self_cal(monkeypatch, write_figures) -> list:
+    """Stand in for the C extension, the correlation loop and the figure writer; the
+    returned list records each call of the correlation loop."""
+    import pivtools_gui.calibration.figures as FIGS
+
+    loops: list = []
+
+    def correlation_loop(*args, **kwargs):
+        loops.append(kwargs)
+        return _FakeResult(z=0.1, tx=0.0, ty=0.0, conv=True, rms=0.2, n=3)
+
+    monkeypatch.setattr(SC, "_load_xcorr_library", lambda: None)
+    monkeypatch.setattr(SC, "run_self_calibration", correlation_loop)
+    monkeypatch.setattr(SC, "estimate_pixel_scale", lambda *a: 0.05)
+    monkeypatch.setattr(FIGS, "write_self_cal_figures", write_figures)
+    return loops
+
+
+def _run(figure_dir):
+    image = np.zeros(LOADER_SHAPE, np.float32)
+    return SC.run(
+        _stereo_record(),
+        [image],
+        [image],
+        world_bounds=WORLD_BOUNDS,
+        figure_dir=figure_dir,
+    )
+
+
+def test_the_figures_are_written_to_the_figure_folder(monkeypatch, tmp_path):
+    written = []
+    _patch_self_cal(monkeypatch, lambda *a, **k: written.append(k["figure_dir"]))
+
+    result = _run(tmp_path / "figures")
+
+    assert written == [tmp_path / "figures"]
+    assert result.z_offset == 0.1
+
+
+def test_a_fault_in_the_figure_writer_reaches_the_caller(monkeypatch, tmp_path):
+    """It was caught and logged as a warning ("figures are diagnostic"), so a broken
+    writer left the run with no figures and nothing in the result to say why."""
+    fault = TypeError("write_self_cal_figures() got an unexpected keyword argument")
+
+    def broken(*args, **kwargs):
+        raise fault
+
+    _patch_self_cal(monkeypatch, broken)
+
+    with pytest.raises(TypeError) as caught:
+        _run(tmp_path / "figures")
+
+    assert caught.value is fault
+
+
+def test_an_unwritable_figure_folder_is_refused_before_the_correlation_loop(
+    monkeypatch, tmp_path
+):
+    """Refused before the fit, so no fit is lost to a folder the figures cannot go in;
+    the operating system's error names the folder."""
+    blocker = tmp_path / "a_file"
+    blocker.write_text("not a folder")
+    loops = _patch_self_cal(monkeypatch, lambda *a, **k: None)
+
+    with pytest.raises(OSError) as caught:
+        _run(blocker / "figures")
+
+    assert "a_file" in str(caught.value)
+    assert loops == []
