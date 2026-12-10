@@ -11,14 +11,21 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     schema_version     int
     path_type          'joint' | 'mono' | 'stereo' | 'stepped'
     board_type         'dotboard' | 'charuco' | 'stepped'
-    coords_json        JSON string of the path-specific inputs (the joint grid spec, the
-                       stepped sequence descriptor; None -> "null")
+    coords_json        JSON string of the path-specific inputs (the stepped sequence
+                       descriptor; None -> "null")
     clicks_json        JSON string {"<camera>": {"<view>": click record}}: the user's
                        world-frame clicks on each view, each with the label of the dot it
                        names (``click_records.check_stored_record``); "{}" when none
     origin_mm_json     JSON string [X, Y]: the world X, Y mm of the origin typed for a
                        datum without clicks (a clicked datum's record carries its own);
                        "null" when none
+    datum_clicks_json  JSON string of a multi-camera (joint) file's datum clicks: camera 1's
+                       click record on the datum image with its 1-based ``frame``; "null"
+                       when none
+    pairings_json      JSON string [{a: {camera, frame, clicks}, b: {...}}]: the joint
+                       images tied by clicks on the same three dots in both, frames 1-based,
+                       clicks each image's click record; "[]" when none
+    skipped_json       JSON string [[camera, frame]]: the joint images left out; "[]"
     board_params_json  JSON string of the board geometry (None -> "null")
     det_key            parameter key of the stored detections ('' if not keyed)
     det_count          number of (camera, view) detections stored
@@ -27,15 +34,14 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     image_size_by_cam  (M, 3) int rows [camera, width, height]
     detection_stamp    uuid4 hex, regenerated on every detections write ('' if none)
 
-The clicked inputs are stored as ONE JSON string rather than a MATLAB struct: they are
-already plain nested dicts (the same shape the config block used), JSON round-trips the
-ragged ``anchors`` / ``same_as`` shapes losslessly, and the existing
-``_global_grid_spec_from_cfg`` consumes that exact dict unchanged. Detections are stored as
-native ``.mat`` arrays (not pickle) so the file is a real model artefact.
+The clicked inputs are stored as JSON strings rather than MATLAB structs: they are plain
+nested dicts and lists, which JSON round-trips losslessly. Detections are stored as native
+``.mat`` arrays (not pickle) so the file is a real model artefact.
 
 ``schema_version`` is checked first: a file without it or of an older version raises
 ``OutdatedRecordError`` (made by an older PIVTOOLs, please recalibrate by detecting the
-views again), a newer one asks for a PIVTOOLs update. A fresh detection
+views again; for a joint file, please click the views again), a newer one asks for a
+PIVTOOLs update. A fresh detection
 (``load_inputs_for_detection``, then a write with ``replace_unreadable``) replaces an
 outdated or damaged file with a new one; nothing in it is migrated. Every other field above except ``detections`` is always written, so
 ``load_inputs`` requires it and raises naming the file and field when it is absent (a
@@ -60,7 +66,6 @@ from scipy.io import loadmat, savemat
 from pivtools_core.atomic_write import write_atomically
 
 from .click_records import (
-    ClicksRefused,
     check_origin_mm,
     check_stored_record,
     stored_origin_mm,
@@ -76,11 +81,12 @@ from .record import (
     _scalar,
 )
 
-SCHEMA_VERSION = 4
-"""The ``inputs.mat`` format this build reads and writes (4: each stored detection's
-labels carry the label of each clicked dot, ``click_labels``; 3: they name what labelled
-its dots, ``anchored_by``; 2: each click stored with the label of the dot it snapped to).
-A file of another version is refused on read."""
+SCHEMA_VERSION = 5
+"""The ``inputs.mat`` format this build reads and writes (5: a joint file holds the datum
+clicks, pairings and skips of the multi-camera walk, and no link-wizard coordinates; 4:
+each stored detection's labels carry the label of each clicked dot, ``click_labels``; 3:
+they name what labelled its dots, ``anchored_by``; 2: each click stored with the label of
+the dot it snapped to). A file of another version is refused on read."""
 INPUTS_FILENAME = "inputs.mat"
 
 # The refusal of an inputs.mat made by an older PIVTOOLs. Its remedy is a fresh detection,
@@ -88,6 +94,13 @@ INPUTS_FILENAME = "inputs.mat"
 OUTDATED_INPUTS = (
     "{path} was made by an older PIVTOOLs, please recalibrate by detecting the views "
     "again, which replaces it"
+)
+# The refusal of a joint inputs.mat made by an older PIVTOOLs: it holds the link wizard's
+# coordinates, which no longer exist, so the images are clicked again. A Detect replaces it,
+# and so does a Clear of the datum clicks (``update_inputs`` with ``replace_outdated``).
+OUTDATED_JOINT_INPUTS = (
+    "{path} was made by an older PIVTOOLs, please click the views again; a Detect, or a "
+    "Clear of the datum clicks, replaces it"
 )
 # What a detection reports when it read past such a file (``load_inputs_for_detection``'s
 # ``why``): it detected without the stored clicks.
@@ -154,6 +167,13 @@ class InputsRecord:
     # The world X, Y mm of the origin typed for a datum the user did not click (None: the
     # origin at world (0, 0)); a clicked datum's record carries its own.
     origin_mm: Optional[List[float]] = None
+    # A joint file's datum clicks: camera 1's click record on the datum image, with the
+    # 1-based ``frame`` it was clicked on (None when not clicked).
+    datum_clicks: Optional[Dict[str, Any]] = None
+    # A joint file's pairings, ``{a: {camera, frame, clicks}, b: {...}}``, frames 1-based.
+    pairings: List[Dict[str, Any]] = field(default_factory=list)
+    # A joint file's images left out, ``[camera, frame]``, frames 1-based.
+    skipped: List[List[int]] = field(default_factory=list)
     detections: Optional[Dict[int, List[DetectionResult]]] = None
     image_size_by_cam: Dict[int, Tuple[int, int]] = field(default_factory=dict)
     # Board geometry (the ``record.geometry_meta`` dict) that produced the detections, so a model
@@ -511,13 +531,18 @@ def _parsing_field(path: Path, name: str) -> Iterator[None]:
 
 
 def _check_version(mat: Dict[str, Any], path: Path) -> None:
-    """Refuse a sidecar of another ``schema_version``: older recalibrates, newer updates."""
+    """Refuse a sidecar of another ``schema_version``: older recalibrates (a joint file's
+    images are clicked again, :data:`OUTDATED_JOINT_INPUTS`), newer updates."""
+    joint = "path_type" in mat and _scalar(mat["path_type"]) == "joint"
+    outdated = OutdatedRecordError(
+        (OUTDATED_JOINT_INPUTS if joint else OUTDATED_INPUTS).format(path=path)
+    )
     if "schema_version" not in mat:
-        raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
+        raise outdated
     with _parsing_field(path, "schema_version"):
         version = int(_scalar(mat["schema_version"]))
     if version < SCHEMA_VERSION:
-        raise OutdatedRecordError(OUTDATED_INPUTS.format(path=path))
+        raise outdated
     if version > SCHEMA_VERSION:
         raise NewerInputsError(
             f"{path} was made by a newer PIVTOOLs (inputs schema {version}; this build "
@@ -567,6 +592,17 @@ def load_inputs(model_dir) -> InputsRecord:
             "origin_mm_json",
         )
     )
+    datum_clicks, pairings, skipped = (
+        check(
+            _loads_field(_str_field(_require(mat, name, path), name), name),
+            board_type,
+        )
+        for name, check in (
+            ("datum_clicks_json", check_joint_datum_clicks),
+            ("pairings_json", check_pairings),
+            ("skipped_json", lambda value, _board_type: check_skipped(value)),
+        )
+    )
 
     # ``detections`` is written exactly when det_count > 0; det_count == 0 -> None.
     detections: Optional[Dict[int, List[DetectionResult]]] = None
@@ -599,6 +635,9 @@ def load_inputs(model_dir) -> InputsRecord:
         coords=coords,
         clicks=clicks,
         origin_mm=origin_mm,
+        datum_clicks=datum_clicks,
+        pairings=pairings,
+        skipped=skipped,
         detections=detections,
         image_size_by_cam=image_size,
         # Both always written; '' (not keyed / never detected) is legitimate.
@@ -659,13 +698,21 @@ def load_inputs_for_detection(
         return None, f"{exc.path} could not be read ({exc.error})"
 
 
-def _previous(model_dir: Path, replace_unreadable: bool) -> Optional[InputsRecord]:
-    """The sidecar a write merges over: None when absent, and with
-    ``replace_unreadable`` when outdated or damaged (the write then replaces it)."""
-    if not replace_unreadable:
+def _previous(
+    model_dir: Path, replace_unreadable: bool, replace_outdated: bool = False
+) -> Optional[InputsRecord]:
+    """The sidecar a write merges over: None when absent, with ``replace_unreadable``
+    when outdated or damaged, and with ``replace_outdated`` when outdated (the write then
+    replaces it)."""
+    if replace_unreadable:
+        record, _why = load_inputs_for_detection(model_dir)
+        return record
+    try:
         return try_load_inputs(model_dir)
-    record, _why = load_inputs_for_detection(model_dir)
-    return record
+    except OutdatedRecordError:
+        if replace_outdated:
+            return None
+        raise
 
 
 def save_inputs(
@@ -676,6 +723,9 @@ def save_inputs(
     coords: Any = _UNSET,
     clicks: Any = _UNSET,
     origin_mm: Any = _UNSET,
+    datum_clicks: Any = _UNSET,
+    pairings: Any = _UNSET,
+    skipped: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -707,6 +757,9 @@ def save_inputs(
             coords=coords,
             clicks=clicks,
             origin_mm=origin_mm,
+            datum_clicks=datum_clicks,
+            pairings=pairings,
+            skipped=skipped,
             detections=detections,
             image_size_by_cam=image_size_by_cam,
             det_key=det_key,
@@ -716,14 +769,19 @@ def save_inputs(
 
 
 def update_inputs(
-    model_dir, mutate: InputsMutator, *, replace_unreadable: bool = False
+    model_dir,
+    mutate: InputsMutator,
+    *,
+    replace_unreadable: bool = False,
+    replace_outdated: bool = False,
 ) -> Optional[InputsRecord]:
     """Load the sidecar, apply ``mutate``, and write the result — all under one lock.
 
     ``mutate(prev)`` receives the current ``InputsRecord`` (None when absent; a file made
     by an older PIVTOOLs or unreadable raises before ``mutate`` runs, or, with
     ``replace_unreadable`` for a fresh detection only, is handed over as None and
-    replaced)
+    replaced; ``replace_outdated``, for a joint Clear, replaces a file made by an older
+    PIVTOOLs that way and still refuses a damaged one)
     and returns the ``save_inputs`` keyword fields to write (``path_type`` and
     ``board_type`` required; omitted fields are preserved, exactly as in ``save_inputs``),
     or None to leave the file untouched. Because the read, the decision and the write sit
@@ -734,7 +792,7 @@ def update_inputs(
     """
     model_dir = Path(model_dir)
     with _write_lock:
-        prev = _previous(model_dir, replace_unreadable)
+        prev = _previous(model_dir, replace_unreadable, replace_outdated)
         fields = mutate(prev)
         if fields is None:
             return None
@@ -774,187 +832,81 @@ def save_typed_origin_mm(
     return cast(InputsRecord, update_inputs(model_dir, _mutate))
 
 
-def _joint_datum_clicks(coords: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
-    """The joint coords' datum world-frame clicks, or None when the datum has none."""
-    return (coords or {}).get("datum_clicks") or None
+def _image_number(value: Any, field: str) -> int:
+    """A stored camera or frame number: a whole number from 1; ``ValueError`` naming
+    ``field``."""
+    if isinstance(value, bool) or not isinstance(value, (int, np.integer)) or value < 1:
+        raise ValueError(f"{field} must be a whole number from 1, got {value!r}")
+    return int(value)
 
 
-# The joint path labels its datum view from the board's fiducials only: its detection
-# applies no click record, so clicks on a view it left unlabelled would never be used.
-JOINT_DATUM_NOT_LABELLED = (
-    "the joint datum view, camera {camera} frame {frame}, was not labelled by its "
-    "detection ({status}); the joint calibration labels its datum from the board's "
-    "fiducials and applies no clicks to label it, so these clicks would never be used: "
-    "pick another datum view, one whose fiducials were found"
-)
-
-
-def joint_datum_view(coords: Dict[str, Any]) -> Tuple[int, int]:
-    """The joint coords' datum ``(camera, view)``: camera 1 and the first view (0-based)
-    when the coords do not name them."""
-    return int(coords.get("datum_camera", 1)), int(coords.get("datum_view", 0))
-
-
-def _check_joint_datum_labelled(
-    coords: Dict[str, Any], detections: Optional[Dict[int, List[DetectionResult]]]
-) -> None:
-    """``ClicksRefused`` (:data:`JOINT_DATUM_NOT_LABELLED`) when ``coords`` holds datum
-    clicks and the stored detection of its datum view did not label it. With no stored
-    detection of that view there is nothing to check against, and the solve refuses an
-    undetected datum by name."""
-    if _joint_datum_clicks(coords) is None:
-        return
-    camera, view = joint_datum_view(coords)
-    views = (detections or {}).get(camera, [])
-    if not 0 <= view < len(views) or views[view].success:
-        return
-    raise ClicksRefused(
-        JOINT_DATUM_NOT_LABELLED.format(
-            camera=camera, frame=view + 1, status=views[view].status
-        )
-    )
-
-
-def joint_datum_origin_mm(datum: Dict[str, Any]) -> Optional[List[float]]:
-    """The world X, Y mm of the origin dot the joint datum clicks name (``check_origin_mm``):
-    two numbers, or None for the world origin on the origin dot.
-
-    The key is required: absent, the origin is unknown, never taken as (0, 0).
-    ``ValueError`` names an absent or malformed one.
-    """
-    if "origin_mm" not in datum:
-        raise ValueError(
-            "the joint datum_clicks.origin_mm is missing (null for the world origin on "
-            "the origin dot)"
-        )
+def check_joint_datum_clicks(value: Any, board_type: str) -> Optional[Dict[str, Any]]:
+    """A joint file's datum clicks as plain lists: camera 1's click record on the datum
+    image (``click_records.check_stored_record``) with the 1-based ``frame`` it was
+    clicked on, or None. ``ValueError`` names the first malformed field."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError(f"datum_clicks must be a click record or null, got {value!r}")
     try:
-        return check_origin_mm(datum["origin_mm"])
+        record = check_stored_record(value, board_type)
     except ValueError as exc:
-        raise ValueError(f"the joint datum_clicks.{exc}") from exc
+        raise ValueError(f"datum_clicks: {exc}") from exc
+    return {**record, "frame": _image_number(value.get("frame"), "datum_clicks.frame")}
 
 
-# Every key the joint wizard saves into the coords block: its datum (camera, view, clicks),
-# its cross-camera links (anchors), the confirmed extend hints and the rig's cameras. Read
-# by the GUI routes' ``_joint_setup`` and joint generate and by the CLI's
-# ``detect-joint``. The block's ``board_release`` is not among them: the ChArUco generate
-# stores the release it solved with, and a save naming it is refused.
-JOINT_COORDS_KEYS = frozenset(
-    {
-        "datum_camera",
-        "datum_view",
-        "datum_clicks",
-        "anchors",
-        "cameras",
-        "camera_extends",
+def _pairing_side(value: Any, where: str, board_type: str) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise ValueError(f"{where} must be {{camera, frame, clicks}}, got {value!r}")
+    try:
+        clicks = check_stored_record(value.get("clicks"), board_type)
+    except ValueError as exc:
+        raise ValueError(f"{where}.clicks: {exc}") from exc
+    return {
+        "camera": _image_number(value.get("camera"), f"{where}.camera"),
+        "frame": _image_number(value.get("frame"), f"{where}.frame"),
+        "clicks": clicks,
     }
-)
-
-JOINT_COORDS_KEY_UNKNOWN = (
-    "global_grid names {keys}, which the joint global coordinates do not save; "
-    "they save {known}"
-)
 
 
-def _merge_joint_coords(
-    stored: Optional[Dict[str, Any]], partial: Dict[str, Any]
-) -> Dict[str, Any]:
-    """The joint coords block after a save of ``partial`` over ``stored``.
-
-    Each key ``partial`` names replaces the stored value; a key it names as None is
-    removed, so its readers take their default (no datum clicks, the first view); a key
-    it does not name keeps its stored value. ``ValueError``
-    (:data:`JOINT_COORDS_KEY_UNKNOWN`) names a key the wizard does not save
-    (``board_release`` among them), which would otherwise be stored unread or overwrite
-    the release the ChArUco generate stored.
-    """
-    unknown = sorted(set(partial) - JOINT_COORDS_KEYS)
-    if unknown:
-        raise ValueError(
-            JOINT_COORDS_KEY_UNKNOWN.format(
-                keys=", ".join(repr(k) for k in unknown),
-                known=", ".join(sorted(JOINT_COORDS_KEYS)),
+def check_pairings(value: Any, board_type: str) -> List[Dict[str, Any]]:
+    """A joint file's pairings as plain lists: each ``{a, b}``, a side ``{camera, frame,
+    clicks}`` with its click record, the two sides different images. ``ValueError`` names
+    the first malformed pairing and field."""
+    if not isinstance(value, list):
+        raise ValueError(f"pairings must be a list, got {value!r}")
+    out = []
+    for i, pairing in enumerate(value):
+        where = f"pairings[{i}]"
+        if not isinstance(pairing, dict):
+            raise ValueError(f"{where} must be {{a, b}}, got {pairing!r}")
+        a, b = (_pairing_side(pairing.get(s), f"{where}.{s}", board_type) for s in "ab")
+        if (a["camera"], a["frame"]) == (b["camera"], b["frame"]):
+            raise ValueError(
+                f"{where} pairs camera {a['camera']} image {a['frame']} with itself"
             )
-        )
-    merged = dict(stored or {})
-    for key, value in partial.items():
-        if value is None:
-            merged.pop(key, None)
-        else:
-            merged[key] = value
-    return merged
+        out.append({"a": a, "b": b})
+    return out
 
 
-def save_joint_inputs(
-    model_dir,
-    *,
-    board_type: str,
-    coords: Any = _UNSET,
-    origin_mm: Any = _UNSET,
-) -> InputsRecord:
-    """Store a change to the joint wizard's clicked coords, its typed origin_mm, or both,
-    and return the record as written; a field not given keeps its stored value.
-
-    ``coords`` is a partial block, merged over the stored one inside the sidecar's
-    read-merge-write (:func:`_merge_joint_coords`): each key it names replaces the stored
-    key, None removes it, and a key it does not name is kept. The merge reads the stored
-    record, never a copy the caller holds, so a save of one part (the datum, the links,
-    the extend hints) cannot wipe another.
-    ``origin_mm`` is the world X, Y mm of the origin for a datum without clicks (None
-    clears it). ``ValueError`` names a malformed value, a key the coords block does not
-    hold, or a request giving neither; ``click_records.ClicksRefused`` is raised, and
-    nothing written, when the merged result would hold a typed origin beside the datum's
-    clicks, which name the origin themselves (``TYPED_ORIGIN_BESIDE_CLICKS``), or datum
-    clicks on a view whose stored detection did not label it
-    (:data:`JOINT_DATUM_NOT_LABELLED`).
-    """
-    if coords is _UNSET and origin_mm is _UNSET:
-        raise ValueError("the request names neither global_grid nor origin_mm to save")
-    if coords is not _UNSET and not isinstance(coords, dict):
-        raise ValueError(f"global_grid must be an object, got {coords!r}")
-    typed = origin_mm if origin_mm is _UNSET else check_origin_mm(origin_mm)
-
-    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
-        kept_coords = prev.coords if prev else None
-        kept_origin = prev.origin_mm if prev else None
-        fin_coords = (
-            kept_coords
-            if coords is _UNSET
-            else _merge_joint_coords(kept_coords, coords)
-        )
-        datum = _joint_datum_clicks(fin_coords)
-        if coords is not _UNSET:
-            if datum is not None:
-                joint_datum_origin_mm(datum)
-            _check_joint_datum_labelled(fin_coords, prev.detections if prev else None)
-        stored_origin_mm(True, kept_origin if typed is _UNSET else typed, None, datum)
-        fields: Dict[str, Any] = {"path_type": "joint", "board_type": board_type}
-        if coords is not _UNSET:
-            fields["coords"] = fin_coords
-        if typed is not _UNSET:
-            fields["origin_mm"] = typed
-        return fields
-
-    # _mutate always returns fields, so update_inputs always writes and returns the record.
-    return cast(InputsRecord, update_inputs(model_dir, _mutate))
-
-
-def joint_origin_mm(record: Optional[InputsRecord]) -> Tuple[float, float]:
-    """The world X, Y mm of a joint record's origin: its datum clicks' ``origin_mm``
-    (:func:`joint_datum_origin_mm`), else its typed ``origin_mm``; (0, 0) when the one
-    that applies is null or none is saved.
-
-    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) when the record holds
-    both, and ``ValueError`` when the datum clicks lack their ``origin_mm``, which only a
-    hand-edited file can.
-    """
-    if record is None:
-        return (0.0, 0.0)
-    datum = _joint_datum_clicks(record.coords)
-    typed = stored_origin_mm(False, None, record.origin_mm, datum)
-    om = typed if datum is None else joint_datum_origin_mm(datum)
-    if om is None:
-        return (0.0, 0.0)
-    return (float(om[0]), float(om[1]))
+def check_skipped(value: Any) -> List[List[int]]:
+    """A joint file's skipped images as ``[camera, frame]`` lists, each named once.
+    ``ValueError`` names the first malformed or repeated one."""
+    if not isinstance(value, list):
+        raise ValueError(f"skipped must be a list of [camera, frame], got {value!r}")
+    out: List[List[int]] = []
+    for i, image in enumerate(value):
+        where = f"skipped[{i}]"
+        if not isinstance(image, (list, tuple)) or len(image) != 2:
+            raise ValueError(f"{where} must be [camera, frame], got {image!r}")
+        key = [
+            _image_number(image[0], f"{where} camera"),
+            _image_number(image[1], f"{where} frame"),
+        ]
+        if key in out:
+            raise ValueError(f"{where} names camera {key[0]} image {key[1]} again")
+        out.append(key)
+    return out
 
 
 def _write_merged(
@@ -966,6 +918,9 @@ def _write_merged(
     coords: Any = _UNSET,
     clicks: Any = _UNSET,
     origin_mm: Any = _UNSET,
+    datum_clicks: Any = _UNSET,
+    pairings: Any = _UNSET,
+    skipped: Any = _UNSET,
     detections: Any = _UNSET,
     image_size_by_cam: Any = _UNSET,
     det_key: Any = _UNSET,
@@ -982,6 +937,21 @@ def _write_merged(
         check_origin_mm(origin_mm)
         if origin_mm is not _UNSET
         else (prev.origin_mm if prev else None)
+    )
+    fin_datum_clicks = (
+        check_joint_datum_clicks(datum_clicks, board_type)
+        if datum_clicks is not _UNSET
+        else (prev.datum_clicks if prev else None)
+    )
+    fin_pairings = (
+        check_pairings(pairings, board_type)
+        if pairings is not _UNSET
+        else (prev.pairings if prev else [])
+    )
+    fin_skipped = (
+        check_skipped(skipped)
+        if skipped is not _UNSET
+        else (prev.skipped if prev else [])
     )
     fin_dets = (
         detections if detections is not _UNSET else (prev.detections if prev else None)
@@ -1015,6 +985,9 @@ def _write_merged(
             }
         ),
         "origin_mm_json": _dumps(fin_origin_mm),  # None -> "null"
+        "datum_clicks_json": _dumps(fin_datum_clicks),  # None -> "null"
+        "pairings_json": _dumps(fin_pairings),
+        "skipped_json": _dumps(fin_skipped),
         "board_params_json": _dumps(fin_params),  # None -> "null"
         "det_key": str(fin_key or ""),
         "detection_stamp": str(fin_stamp),
@@ -1048,6 +1021,9 @@ def _write_merged(
         coords=fin_coords,
         clicks=fin_clicks,
         origin_mm=fin_origin_mm,
+        datum_clicks=fin_datum_clicks,
+        pairings=fin_pairings,
+        skipped=fin_skipped,
         detections=fin_dets,
         image_size_by_cam=dict(fin_sizes or {}),
         board_params=fin_params,
