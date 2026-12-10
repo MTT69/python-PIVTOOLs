@@ -34,6 +34,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import logging
 import threading
@@ -139,6 +140,7 @@ from pivtools_gui.calibration.joint import (
 )
 from pivtools_gui.calibration.joint_driver import (
     JointInputs,
+    clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
     view_outcome_text,
@@ -286,6 +288,11 @@ _datum_lock = threading.Lock()
 # _joint_detect), keyed by _joint_det_key so a param change forces a re-detect.
 _joint_detect_cache: dict = {}
 _joint_detect_lock = threading.Lock()
+# Each multi-camera image that needs clicks, as detected from its clicks, so a resolve does
+# not detect an unchanged image again: (source path, det_key, camera, frame) -> (click
+# request, detection). Served only for the same request; a Detect (refresh) drops the
+# source's entries, as its images may have changed on disk. Guarded by _joint_detect_lock.
+_joint_clicked_cache: dict = {}
 
 # Apply jobs: cooperative cancel events keyed by job id (the video_maker pattern), and the
 # lock that makes "no running apply overlaps my output dirs" + create_job + registering
@@ -4532,6 +4539,62 @@ def _joint_image_loader(
     )
 
 
+def _joint_setup_detector(
+    s: "JointSetup",
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """:func:`_joint_clicked_detector` for a route's joint setup."""
+    return _joint_clicked_detector(
+        s.source_idx,
+        _joint_det_key(
+            s.board, s.params, s.cameras, s.n_views, s.source_idx, s.image_format
+        ),
+        s.image_format,
+        s.image_type,
+        s.params,
+    )
+
+
+def _joint_det_key(board, params, cameras, n_views, source_idx, image_format) -> str:
+    """The ``det_key`` the joint detections of these settings are stored under."""
+    return joint_det_key(
+        board,
+        n_views,
+        image_format,
+        infer_image_type(image_format),
+        cameras,
+        params,
+        zero_based=_zero_based(source_idx),
+    )
+
+
+def _joint_clicked_detector(
+    source_idx: int,
+    det_key: str,
+    image_format: Optional[str],
+    image_type: Optional[str],
+    params,
+) -> Callable[[int, int, Mapping[str, Any]], DetectionResult]:
+    """``joint_driver.clicked_detector`` on the source's images, each detection served
+    from :data:`_joint_clicked_cache` while its click request is unchanged."""
+    path = str(_source_path(source_idx))
+    detect = clicked_detector(
+        _joint_image_loader(source_idx, image_format, image_type), params
+    )
+
+    def cached(camera: int, frame: int, request: Mapping[str, Any]) -> DetectionResult:
+        key = (path, det_key, int(camera), int(frame))
+        with _joint_detect_lock:
+            hit = _joint_clicked_cache.get(key)
+        if hit is not None and hit[0] == request:
+            return hit[1]
+        det = detect(camera, frame, request)
+        with _joint_detect_lock:
+            _joint_clicked_cache[key] = (copy.deepcopy(dict(request)), det)
+        return det
+
+    return cached
+
+
 def _joint_detect(
     board,
     params,
@@ -4569,8 +4632,9 @@ def _joint_detect(
     # The source enters as its resolved PATH, not its index: an in-place edit of the path at
     # the same index is a different rig and must not be served the old directory's detections.
     zero_based = _zero_based(source_idx)
+    path = str(_source_path(source_idx))
     key = (
-        str(_source_path(source_idx)),
+        path,
         str(board),
         int(n_views),
         str(image_format),
@@ -4579,16 +4643,13 @@ def _joint_detect(
         repr(params),
         zero_based,
     )
-    det_key = joint_det_key(
-        board,
-        n_views,
-        image_format,
-        infer_image_type(image_format),
-        cameras,
-        params,
-        zero_based=zero_based,
-    )
-    if not refresh:
+    det_key = _joint_det_key(board, params, cameras, n_views, source_idx, image_format)
+    if refresh:
+        # The images are read again, so no detection from clicks of the old ones is kept.
+        with _joint_detect_lock:
+            for k in [k for k in _joint_clicked_cache if k[0] == path]:
+                del _joint_clicked_cache[k]
+    else:
         with _joint_detect_lock:
             hit = _joint_detect_cache.get(key)
         if hit is not None:
@@ -4739,7 +4800,7 @@ def joint_resolve_grid():
         grid = label_joint_images(
             detections,
             s.params,
-            _joint_image_loader(s.source_idx, s.image_format, s.image_type),
+            _joint_setup_detector(s),
             s.datum_frame,
             inputs,
         )
@@ -5107,14 +5168,21 @@ def joint_pairing_save():
         with_it = dataclasses.replace(
             inputs, pairings=_with_pairing(inputs.pairings, pairing)
         )
+        detect = _joint_clicked_detector(
+            source_idx,
+            side.det_key,
+            image.get("image_format"),
+            image.get("image_type"),
+            params,
+        )
         added = label_joint_images(
-            side.detections, params, load, datum_frame, with_it
+            side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
             # Only the refusals the pairing adds are its own: one the saved inputs
             # already had (labelled again only when there is one) is not.
             before = label_joint_images(
-                side.detections, params, load, datum_frame, inputs
+                side.detections, params, detect, datum_frame, inputs
             ).errors
             added = [e for e in added if e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
@@ -5376,9 +5444,7 @@ def joint_generate():
                 image_size_by_cam,
                 inputs=inputs,
                 datum_frame=s.datum_frame,
-                load_image=_joint_image_loader(
-                    s.source_idx, s.image_format, s.image_type
-                ),
+                detect_clicked=_joint_setup_detector(s),
                 source=s.source,
                 board=s.board,
                 model_type=model_type,

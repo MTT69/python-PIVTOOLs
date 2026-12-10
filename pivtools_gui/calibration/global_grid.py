@@ -336,13 +336,16 @@ def _labelling_record(
 ) -> dict:
     """The click record an image was detected from, with the labels its detection gave
     the clicks; ``ClicksRefused`` (``ClickOffDot`` for a click off every dot) when the
-    detection was not made from these clicks.
+    detection was not made from these clicks, or when the detector's quality check
+    dropped a clicked dot (``click_records.CLICKED_DOT_DROPPED``).
 
     Labels alone cannot tell: every detection from clicks counts from its clicked origin,
     so three clicks of the same shape on other dots carry the same labels. Each click's
     pixel must also snap to the dot the detection's own click labelled."""
     fresh = CR.clicked_record(CR.request_from_record(record, board), det)
     refusal = CR.relabel_refusal(record, fresh, det.board_type)
+    if refusal is None:
+        refusal = CR.dropped_click_refusal(det, fresh)
     if refusal is None:
         refusal = CR.relabel_refusal(
             fresh, _snapped_record(det, record), det.board_type
@@ -598,27 +601,33 @@ def resolve_joint_grid(
 def detect_paired_images(
     detections_by_cam: Dict[int, Sequence[DetectionResult]],
     board_params: BoardParams,
-    load_image: Callable[[int, int], np.ndarray],
+    detect_clicked: Callable[[int, int, Mapping[str, Any]], DetectionResult],
     datum_frame: int,
     datum_clicks: Optional[Mapping[str, Any]],
     pairings: Sequence[Mapping[str, Any]],
+    skipped: Sequence[Sequence[int]],
 ) -> Dict[int, List[DetectionResult]]:
     """``detections_by_cam`` with each image that needs clicks detected from the clicks
     that label it, for :func:`resolve_joint_grid`.
 
     The rig's lowest camera's image at ``datum_frame`` is detected from ``datum_clicks``,
-    and every other image that needs clicks from its first pairing's clicks on it
-    (``click_records.apply_clicks``, ``load_image(camera, frame)`` giving its image, frames
-    1-based); a click that now lands on another dot refuses the image, naming the click.
-    A datum the board labels keeps its labels, and its clicks must still snap to the dots
-    they were saved on (``click_records.check_labelled_record``). Every other image is
-    returned as it is, and only the images detected are loaded.
+    and every other image that needs clicks from its first pairing's clicks on it, a
+    pairing with a skipped image (``[camera, frame]``) not counted, as it ties nothing
+    (``click_records.labelled_from_record``, ``detect_clicked(camera, frame, request)``
+    detecting image ``(camera, frame)``, frame 1-based, from a click request); a click that
+    now lands on another dot refuses the image, naming the click. A datum the board labels
+    keeps its labels, and its clicks must still snap to the dots they were saved on
+    (``click_records.check_labelled_record``). Every other image is returned as it is,
+    and only the images that need clicks are detected.
     """
     cams = sorted(int(c) for c in detections_by_cam)
     records: Dict[int, Dict[int, Mapping[str, Any]]] = {}
     if datum_clicks is not None:
         records[cams[0]] = {int(datum_frame): datum_clicks}
+    skip = {(int(c), int(f)) for c, f in skipped}
     for p in pairings:
+        if any(k in skip for k in pairing_images(p)):
+            continue
         for side in ("a", "b"):
             key = (int(p[side]["camera"]), int(p[side]["frame"]))
             det = _image_detection(detections_by_cam, key)
@@ -637,11 +646,15 @@ def detect_paired_images(
                 for det, f in zip(dets, frames, strict=True)
             ]
             continue
-        out[cam] = CR.apply_clicks(
-            dets,
-            frames,
-            recs,
-            lambda frame, cam=cam: load_image(cam, frame),
-            board_params.board,
-        )
+        out[cam] = [
+            CR.labelled_from_record(
+                det,
+                recs[f],
+                lambda request, cam=cam, f=f: detect_clicked(cam, f, request),
+                board_params.board,
+            )
+            if f in recs
+            else det
+            for det, f in zip(dets, frames, strict=True)
+        ]
     return out

@@ -25,6 +25,7 @@ from pivtools_gui.calibration.joint_driver import (
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
     LABELS_REFUSED,
     JointInputs,
+    clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
 )
@@ -58,13 +59,19 @@ def _rig_with_one_image_needing_clicks():
     return imgs, dets, inputs
 
 
+def _detector(imgs):
+    return clicked_detector(lambda c, f: imgs[(c, f)], J.PARAMS)
+
+
 def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", datum_frame=1, **kw):
     return run_joint_from_inputs(
         dets,
         {c: J.IMAGE_SIZE for c in dets},
         inputs=inputs,
         datum_frame=datum_frame,
-        load_image=lambda camera, frame: imgs[(camera, frame)],
+        detect_clicked=clicked_detector(
+            lambda camera, frame: imgs[(camera, frame)], J.PARAMS
+        ),
         source=tmp_path,
         board="dotboard",
         model_type=model_type,
@@ -158,7 +165,7 @@ def test_datum_clicks_made_on_another_image_are_not_applied_and_lead_the_errors(
     imgs, dets, inputs = _rig_with_one_image_needing_clicks()
     inputs = dataclasses.replace(inputs, datum_clicks=_datum_clicks(imgs, dets, 2))
 
-    grid = label_joint_images(dets, J.PARAMS, lambda c, f: imgs[(c, f)], 1, inputs)
+    grid = label_joint_images(dets, J.PARAMS, _detector(imgs), 1, inputs)
 
     assert grid.errors == [DATUM_CLICKS_ON_ANOTHER_IMAGE.format(clicked=2, now=1)]
     assert grid.frame.mode == "fiducials"
@@ -168,7 +175,7 @@ def test_datum_clicks_made_on_the_datum_view_set_the_frame(truth_clicks):
     imgs, dets, inputs = _rig_with_one_image_needing_clicks()
     inputs = dataclasses.replace(inputs, datum_clicks=_datum_clicks(imgs, dets, 2))
 
-    grid = label_joint_images(dets, J.PARAMS, lambda c, f: imgs[(c, f)], 2, inputs)
+    grid = label_joint_images(dets, J.PARAMS, _detector(imgs), 2, inputs)
 
     assert grid.errors == []
     assert grid.frame.mode == "clicks"
@@ -217,7 +224,9 @@ def test_the_driver_reports_each_solved_views_rms(tmp_path, model_type):
         {c: J.IMAGE_SIZE for c in (1, 2, 3)},
         inputs=JointInputs(),
         datum_frame=1,
-        load_image=lambda camera, frame: imgs[(camera, frame)],
+        detect_clicked=clicked_detector(
+            lambda camera, frame: imgs[(camera, frame)], J.PARAMS
+        ),
         source=tmp_path,
         board="charuco",
         model_type=model_type,

@@ -287,6 +287,49 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     assert model["datum_clicks"]["frame"] == DATUM_FRAME
 
 
+def test_an_image_detected_from_its_clicks_is_not_detected_again_until_they_or_the_images_change(
+    client, rig, monkeypatch
+):
+    """Camera 2 at position 2 needs clicks. Saving its pairing detects it from them; every resolve after that serves
+    that detection, until its clicks change or a Detect reads the images again."""
+    detected = []
+    stand_in = CR.detect_clicked
+
+    def counting(shot, board, request):
+        detected.append((shot.truth.camera, shot.truth.frame))
+        return stand_in(shot, board, request)
+
+    monkeypatch.setattr(CR, "detect_clicked", counting)
+    _detect(client)
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+    saved = len(detected)
+    assert saved > 0 and set(detected) == {(2, 2)}
+
+    _resolve(client)
+    _resolve(client)
+    assert len(detected) == saved
+
+    other = ((10, 10), (12, 10), (10, 7))
+    _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2), other),
+        b=_pairing_side(rig, (2, 2), other),
+    )
+    resaved = len(detected)
+    assert resaved > saved
+    assert _by_image(_resolve(client))[(2, 2)]["labelled_by"] == GG.LABELLED_BY_PAIRING
+    assert len(detected) == resaved
+
+    _detect(client)
+    assert len(detected) == resaved + 1 and set(detected) == {(2, 2)}
+
+
 def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tmp_path):
     _detect(client)
     _post(client, "datum/save", clicks=_datum_request(rig), origin_mm=None)
