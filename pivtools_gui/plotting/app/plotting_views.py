@@ -15,7 +15,7 @@ refusal body, and a fault answers 500 with its type and message.
 
 import random
 from pathlib import Path
-from typing import Optional, Tuple
+from typing import Any, List, Optional, Tuple
 
 import numpy as np
 from flask import Blueprint, jsonify, request
@@ -28,6 +28,7 @@ from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_core.run_manifest import require_finished_run, unfinished_run_reason
 from pivtools_core.vector_loading import (
     PEAK_STACK_VAR,
+    ResultFileError,
     find_non_empty_run,
     get_plottable_vars,
     load_result_mat,
@@ -626,6 +627,10 @@ def _viewed_pass_values(
 # in full on every variable switch.
 LIMITS_SAMPLE_FILES = 50
 
+# The variable whose passes an ensemble result offers: every ensemble pass the run
+# saved holds the mean streamwise velocity.
+ENSEMBLE_RUNS_VAR = "ux"
+
 
 @vector_plot_bp.route("/check_limits", methods=["GET"])
 def check_limits():
@@ -742,19 +747,50 @@ def check_limits():
         return jsonify({"success": False, "error": str(e)}), 400
 
 
+def _passes_with_data(
+    result: Any, var: str, mat_path: Path, struct_name: str
+) -> List[int]:
+    """The 1-based passes of a loaded result whose ``var`` holds data: not empty (a
+    pass the run did not save) and not all NaN.
+
+    Raises:
+        ResultFileError: naming the file, when ``struct_name`` is not a struct, has
+            no ``var``, or holds ``var`` as something other than numbers.
+    """
+    elements = list(result.flat) if isinstance(result, np.ndarray) else [result]
+    if not elements or not hasattr(elements[0], "_fieldnames"):
+        raise ResultFileError(f"{mat_path}: '{struct_name}' is not a struct")
+    # Every pass element of a result struct shares one set of fields.
+    if var not in elements[0]._fieldnames:
+        raise ResultFileError(f"{mat_path}: {struct_name} has no variable '{var}'")
+    runs = []
+    for number, element in enumerate(elements, start=1):
+        field = np.asarray(getattr(element, var))
+        if field.size == 0:
+            continue
+        if not _is_numeric(field):
+            raise ResultFileError(
+                f"{mat_path}: '{var}' of pass {number} is not numeric ({field.dtype})"
+            )
+        if not np.all(np.isnan(field)):
+            runs.append(number)
+    return runs
+
+
 @vector_plot_bp.route("/check_runs", methods=["GET"])
 def check_runs():
-    """Inspect a .mat file and return available run numbers."""
+    """The passes of the viewed result that hold data, 1-based.
+
+    A frame's passes are read for ``var``; an ensemble result's for ``ux``. A pass the
+    run did not save, or left all NaN, is not offered; a result that cannot be read,
+    lacks the variable or holds it as other than numbers is an error naming the file.
+    """
     try:
-        frame = request.args.get("frame", default=1, type=int)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
 
-        # Handle ensemble mode separately - uses ensemble_result.mat instead of frame files
-        is_ensemble = params.get("type_name", "instantaneous") == "ensemble"
-
-        if is_ensemble:
+        if params["type_name"] == "ensemble":
             ensemble_file = data_dir / "ensemble_result.mat"
             if not ensemble_file.exists():
                 return (
@@ -766,45 +802,14 @@ def check_runs():
                     ),
                     404,
                 )
-
             ensemble_result = load_result_mat(ensemble_file, "ensemble_result")
-            runs = []
-            # Use default var for run check (ux is typically available)
-            check_var = "ux"
-
-            if (
-                isinstance(ensemble_result, np.ndarray)
-                and ensemble_result.dtype == object
-            ):
-                for i in range(ensemble_result.size):
-                    try:
-                        pr_candidate = ensemble_result.flat[i]
-                        var_arr = np.asarray(getattr(pr_candidate, check_var, None))
-                        if (
-                            var_arr is not None
-                            and var_arr.size > 0
-                            and not np.all(np.isnan(var_arr))
-                        ):
-                            runs.append(i + 1)
-                    except Exception:
-                        continue
-            else:
-                try:
-                    var_arr = np.asarray(getattr(ensemble_result, check_var, None))
-                    if (
-                        var_arr is not None
-                        and var_arr.size > 0
-                        and not np.all(np.isnan(var_arr))
-                    ):
-                        runs = [1]
-                except Exception:
-                    runs = []
-
+            runs = _passes_with_data(
+                ensemble_result, ENSEMBLE_RUNS_VAR, ensemble_file, "ensemble_result"
+            )
             return jsonify({"success": True, "runs": runs})
 
-        # Standard instantaneous mode - check frame files
         vec_fmt = get_config().vector_format
-        mat_path = data_dir / (vec_fmt % frame)
+        mat_path = data_dir / (vec_fmt % params["frame"])
 
         if not mat_path.exists():
             return (
@@ -813,35 +818,7 @@ def check_runs():
             )
 
         piv_result = load_piv_result(mat_path)
-        runs = []
-
-        if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-            for i in range(piv_result.size):
-                try:
-                    pr_candidate = piv_result.flat[i]
-                    var_arr_candidate = np.asarray(
-                        getattr(pr_candidate, params["var"], None)
-                    )
-                    if (
-                        var_arr_candidate is not None
-                        and var_arr_candidate.size > 0
-                        and not np.all(np.isnan(var_arr_candidate))
-                    ):
-                        runs.append(i + 1)
-                except Exception:
-                    continue
-        else:
-            try:
-                var_arr_candidate = np.asarray(getattr(piv_result, params["var"], None))
-                if (
-                    var_arr_candidate is not None
-                    and var_arr_candidate.size > 0
-                    and not np.all(np.isnan(var_arr_candidate))
-                ):
-                    runs = [1]
-            except Exception:
-                runs = []
-
+        runs = _passes_with_data(piv_result, params["var"], mat_path, "piv_result")
         return jsonify({"success": True, "runs": runs})
 
     except ConfigRefused:

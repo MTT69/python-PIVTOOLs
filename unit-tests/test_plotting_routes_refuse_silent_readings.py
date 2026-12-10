@@ -15,7 +15,7 @@ mounted with the app's error handlers (``fixtures.backend_app``).
 from __future__ import annotations
 
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional
 
 import numpy as np
 import pytest
@@ -301,3 +301,70 @@ def test_the_statistics_cursor_names_an_unreadable_coordinates_file(rig):
 
     assert res.status_code == 400, res.get_data(as_text=True)
     assert str(path) in res.get_json()["error"]
+
+
+# --- The passes a result offers (check_runs) -----------------------------------------
+
+
+def _runs(client, base: Path, ensemble: bool, var: str = "ux"):
+    query = {"base_path": str(base), "camera": "1", "is_uncalibrated": "1", "var": var}
+    if ensemble:
+        query["type_name"] = "ensemble"
+    return client.get("/check_runs", query_string=query)
+
+
+def _write_passes(base: Path, ensemble: bool, passes: list) -> Path:
+    if ensemble:
+        return _write_result(
+            _data_dir(base, True, "ensemble"),
+            struct_name="ensemble_result",
+            file_name="ensemble_result.mat",
+            passes=passes,
+        )
+    return _write_result(_data_dir(base, True), passes=passes)
+
+
+def _pass(ux) -> Dict[str, np.ndarray]:
+    return {"ux": ux, "uy": _ux(), "b_mask": np.zeros((ROWS, COLS))}
+
+
+@pytest.mark.parametrize("ensemble", [False, True], ids=["frame", "ensemble"])
+def test_passes_the_run_did_not_save_or_left_all_nan_are_not_offered(rig, ensemble):
+    client, base = rig
+    unsaved = _pass(np.array([]))
+    all_nan = _pass(np.full((ROWS, COLS), np.nan))
+    _write_passes(base, ensemble, [unsaved, all_nan, _pass(_ux())])
+
+    res = _runs(client, base, ensemble)
+
+    assert res.status_code == 200, res.get_data(as_text=True)
+    assert res.get_json()["runs"] == [3]
+
+
+@pytest.mark.parametrize("ensemble", [False, True], ids=["frame", "ensemble"])
+@pytest.mark.parametrize("n_passes", [1, 2])
+def test_a_result_without_the_variable_names_the_file_and_variable(
+    rig, ensemble, n_passes
+):
+    client, base = rig
+    path = _write_passes(base, ensemble, [{"uy": _ux()}] * n_passes)
+
+    res = _runs(client, base, ensemble)
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    error = res.get_json()["error"]
+    assert str(path) in error
+    assert "'ux'" in error
+
+
+@pytest.mark.parametrize("n_passes", [1, 2])
+def test_a_variable_that_is_not_numbers_names_the_file(rig, n_passes):
+    client, base = rig
+    path = _write_passes(base, False, [_pass("not a field")] * n_passes)
+
+    res = _runs(client, base, False)
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    error = res.get_json()["error"]
+    assert str(path) in error
+    assert "not numeric" in error
