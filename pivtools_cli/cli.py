@@ -110,6 +110,12 @@ def transform_command(args):
         sys.exit(1)
 
     use_merged = source_endpoint == "merged"
+    if use_merged and args.camera:
+        print(
+            "Error: --camera does not apply to the Merged tree, which is one tree for "
+            "all cameras; omit it to transform the Merged tree."
+        )
+        sys.exit(1)
 
     # Update config if CLI specified source_endpoint
     if args.source_endpoint or args.merged:
@@ -143,15 +149,15 @@ def transform_command(args):
                 use_merged=use_merged,
                 config=config,
             )
-            result = processor.process_all_cameras()
+            result = processor.process_trees()
             result["path_idx"] = path_idx
             results.append(result)
 
-            if result.get("success"):
-                for cam, res in result.get("camera_results", {}).items():
-                    print(f"  Camera {cam}: {res.get('transformed_files', 0)} files")
-            else:
-                print("  FAILED")
+            for tree, res in result["tree_results"].items():
+                if res.get("success"):
+                    print(f"  {tree}: {res.get('transformed_files', 0)} files")
+                else:
+                    print(f"  {tree}: FAILED - {res.get('error')}")
         except Exception as e:
             print(f"  FAILED - {e}")
             results.append({"success": False, "error": str(e), "path_idx": path_idx})

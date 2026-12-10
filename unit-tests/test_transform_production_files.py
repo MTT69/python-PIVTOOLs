@@ -3,8 +3,9 @@
 Each run is made the way PIVTOOLs makes it: the PIV savers write the uncalibrated
 files, the calibration apply (a scale-factor model) writes the calibrated run and the
 merger writes the merged one. Each transform is applied as a user applies it, through
-the vector viewer (on one frame, then to every frame) and through the CLI (the
-configured list over the whole run).
+the vector viewer (on one frame, then to every frame) and through ``pivtools-cli
+transform`` (the list over the whole run; the Merged tree is one tree for all cameras,
+transformed once with one list).
 
 * Undoing a transform gives back the files exactly, field by field, coordinates and
   grid layout record included: four quarter turns, a quarter turn each way, and each
@@ -20,8 +21,10 @@ configured list over the whole run).
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -29,6 +32,7 @@ import scipy.io
 from fixtures.configs import make_test_config
 from fixtures.vector_sets import grid_px, write_coordinates
 
+from pivtools_cli import cli
 from pivtools_cli.piv.piv_result import (
     PIVEnsemblePassResult,
     PIVEnsembleResult,
@@ -39,6 +43,7 @@ from pivtools_cli.piv.save_results import (
     save_ensemble_result_distributed,
     save_piv_result_distributed,
 )
+from pivtools_core.config import get_config
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
 from pivtools_gui.transforms import VectorTransformProcessor
@@ -50,7 +55,6 @@ from pivtools_gui.transforms.transform_operations import (
     mat_dict_to_saveable,
     save_mat_from_transform,
 )
-from pivtools_gui.transforms.transform_production import TransformProcessor
 from pivtools_gui.vector_merging.vector_merger import VectorMerger
 from pivtools_gui.vector_statistics.instantaneous_statistics import (
     VectorStatisticsProcessor,
@@ -282,27 +286,27 @@ def _apply_in_viewer(base: Path, run: str, name: str) -> None:
     assert res["success"], res
 
 
+def _cli_transform(*options: str) -> int:
+    """Run ``pivtools-cli transform`` with ``options``; its exit code."""
+    with mock.patch.object(sys, "argv", ["pivtools-cli", "transform", *options]):
+        with pytest.raises(SystemExit) as info:
+            cli.main()
+    return info.value.code
+
+
 def _apply_from_cli(base: Path, run: str, name: str) -> None:
-    """The CLI's flow: the camera's configured list over the whole run."""
+    """The CLI's flow: ``pivtools-cli transform`` with the operation over the whole
+    run, camera 1's tree or the Merged tree."""
     kind, merged = RUNS[run]
-    assert not merged, "the CLI's merged folder is not the merger's"
-    res = TransformProcessor(
-        base_dir=base, camera_transforms={1: [name]}, type_name=kind
-    ).process_camera(1)
-    assert res["success"], res
+    target = ["--source-endpoint", "merged"] if merged else ["--camera", "1"]
+    assert _cli_transform("--operations", name, "--type-name", kind, *target) == 0
 
 
 FLOWS: Dict[str, Callable[[Path, str, str], None]] = {
     "viewer": _apply_in_viewer,
     "cli": _apply_from_cli,
 }
-# Every run through the viewer; the per-camera runs through the CLI as well.
-RUN_FLOWS = [
-    (run, flow)
-    for run in RUNS
-    for flow in FLOWS
-    if flow == "viewer" or not RUNS[run][1]
-]
+RUN_FLOWS = [(run, flow) for run in RUNS for flow in FLOWS]
 RUN_FLOW_IDS = [f"{run}-{flow}" for run, flow in RUN_FLOWS]
 
 
@@ -388,6 +392,62 @@ def _workspace_in(base: Path, monkeypatch) -> Path:
     )
     monkeypatch.chdir(base)
     return base
+
+
+# --------------------------------------------------------------------------
+# The Merged tree from the CLI: one tree, one list
+# --------------------------------------------------------------------------
+
+
+def _configure_lists(lists: Dict[int, List[str]]) -> None:
+    """Store each camera's transform list in config.yaml, as the viewer does."""
+    config = get_config()
+    for cam, ops in lists.items():
+        config.set_camera_transforms(cam, ops)
+    config.save()
+
+
+def test_the_merged_tree_takes_the_list_one_camera_holds(tmp_path, monkeypatch):
+    """The viewer stores the Merged tree's list under the camera on screen; the CLI
+    transforms the tree with it as it does with the same list on the command line."""
+    written = {}
+    for label in ("configured", "operations"):
+        base = tmp_path / label
+        base.mkdir()
+        workspace = _workspace_in(base, monkeypatch)
+        data_dir = _build(workspace, "merged_instantaneous")
+        if label == "configured":
+            _configure_lists({1: ["rotate_90_cw"]})
+            code = _cli_transform("--source-endpoint", "merged")
+        else:
+            code = _cli_transform("--source-endpoint", "merged", "-o", "rotate_90_cw")
+        assert code == 0
+        written[label] = _run_contents(data_dir)
+
+    _assert_same_run(written["configured"], written["operations"])
+
+
+def test_the_merged_tree_refuses_different_lists(workspace, capsys):
+    data_dir = _build(workspace, "merged_instantaneous")
+    before = _run_contents(data_dir)
+    _configure_lists({1: ["flip_ud"], 2: ["rotate_180"]})
+
+    assert _cli_transform("--source-endpoint", "merged") == 1
+
+    out = capsys.readouterr().out
+    assert "camera 1: flip_ud; camera 2: rotate_180" in out
+    _assert_same_run(_run_contents(data_dir), before)
+
+
+def test_a_camera_selection_on_the_merged_tree_is_refused(workspace, capsys):
+    data_dir = _build(workspace, "merged_instantaneous")
+    before = _run_contents(data_dir)
+
+    code = _cli_transform("--source-endpoint", "merged", "-o", "flip_ud", "-c", "1")
+
+    assert code == 1
+    assert "--camera does not apply to the Merged tree" in capsys.readouterr().out
+    _assert_same_run(_run_contents(data_dir), before)
 
 
 # --------------------------------------------------------------------------
@@ -539,3 +599,86 @@ def test_the_vorticity_moves_with_the_flow_and_flips_sign_in_a_mirror(
         rtol=1e-4,
         atol=1e-6,
     )
+
+
+# --------------------------------------------------------------------------
+# A pass with no valid vector is laid out with its coordinates
+# --------------------------------------------------------------------------
+
+# A coarse pass then the final one, both not square, so a re-layout that skips a pass
+# leaves its arrays the shape of the old grid.
+TWO_PASSES = ((2, 3), GRID)
+
+
+def _write_two_pass_instantaneous(
+    out: Path, rng: np.random.Generator, all_nan: Tuple[int, int]
+) -> None:
+    """Two-pass frames as the PIV saver writes them; in ``all_nan`` (frame, 0-based
+    pass) every vector failed, so its ux and uy are all NaN and its b_mask holds."""
+    for frame in range(1, N_FRAMES + 1):
+        result = PIVResult()
+        for pass_idx, shape in enumerate(TWO_PASSES):
+            ux = _f32(rng, 3.0, 1.0, shape)
+            uy = _f32(rng, -1.0, 1.0, shape)
+            if (frame, pass_idx) == all_nan:
+                ux[:] = np.nan
+                uy[:] = np.nan
+            result.add_pass(
+                PIVPassResult(
+                    ux_mat=ux,
+                    uy_mat=uy,
+                    b_mask=rng.random(shape) < 0.5,
+                    window_size=(32, 32),
+                )
+            )
+        save_piv_result_distributed(
+            result, out, frame, vector_fmt=VECTOR_FORMAT, save_mode="minimal"
+        )
+    write_coordinates(out, TWO_PASSES)
+
+
+def _passes(path: Path, var: str) -> List:
+    value = load_mat_for_transform(path)[var]
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return list(value.flat)
+    return [value]
+
+
+# Each pass's all-NaN case: frame 1 is the one the viewer applies the transform on.
+ALL_NAN_PASSES = [(frame, p) for frame in (1, 2) for p in range(len(TWO_PASSES))]
+
+
+@pytest.mark.parametrize("name", ["rotate_90_cw", "flip_ud"])
+@pytest.mark.parametrize(
+    "all_nan", ALL_NAN_PASSES, ids=lambda fp: f"frame{fp[0]}-pass{fp[1]}"
+)
+@pytest.mark.parametrize("flow", FLOWS)
+def test_an_all_nan_pass_is_laid_out_with_its_coordinates(
+    workspace, flow, all_nan, name
+):
+    kind = "instantaneous"
+    _write_two_pass_instantaneous(
+        _uncal_dir(workspace, 1, kind), np.random.default_rng(SEED), all_nan
+    )
+    data_dir = _calibrate(workspace, 1, kind)
+    files = _vector_files(data_dir)
+    masks = {
+        p.name: [np.asarray(r.b_mask) for r in _passes(p, "piv_result")] for p in files
+    }
+    # The verifier: the run holds the all-NaN pass the case is about.
+    nan_file = data_dir / (VECTOR_FORMAT % all_nan[0])
+    assert np.all(np.isnan(_passes(nan_file, "piv_result")[all_nan[1]].ux))
+
+    FLOWS[flow](workspace, "calibrated_instantaneous", name)
+
+    coords = _passes(data_dir / "coordinates.mat", "coordinates")
+    layout = GRID_TRANSFORMS[name]
+    for path in files:
+        for i, result in enumerate(_passes(path, "piv_result")):
+            where = f"{path.name} pass {i}"
+            assert np.shape(result.ux) == np.shape(coords[i].x), where
+            np.testing.assert_array_equal(
+                np.asarray(result.b_mask),
+                layout.apply(masks[path.name][i]),
+                err_msg=where,
+            )

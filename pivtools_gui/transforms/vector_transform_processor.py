@@ -25,7 +25,6 @@ from loguru import logger
 from pivtools_core.config import Config, get_config
 from pivtools_core.config_schema import ConfigRefused
 from pivtools_core.paths import get_data_paths
-from pivtools_core.vector_loading import is_run_valid
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
@@ -45,6 +44,7 @@ from .transform_operations import (
     read_pending_transformations,
     require_current_transform_rules,
     restore_original_data,
+    run_has_vectors,
     save_mat_from_transform,
     simplify_transformations,
     stamp_transform_rules,
@@ -98,7 +98,7 @@ class VectorTransformProcessor:
             base_path: Base directory containing PIV data
             transformations: List of transformations to apply (in order)
             camera: Camera number (None for all cameras from config)
-            type_name: Data type ('instantaneous', 'ensemble', 'statistics')
+            type_name: Data type ('instantaneous' or 'ensemble')
             use_merged: Whether to use the Merged tree. It is one tree for all
                 cameras, so the batch transform rewrites it once.
             config: Optional config object (loads default if None)
@@ -243,22 +243,20 @@ class VectorTransformProcessor:
             # Simplify the transformation list (e.g., rotate_90_cw + rotate_90_ccw = [])
             mat["pending_transformations"] = simplify_transformations([*pending, trans])
 
-            # The runs whose coordinates were transformed, whose grid record follows.
-            coord_runs: List[int] = []
-            # Apply transformation to all non-empty runs in piv_result
+            # Every run holding a vector grid is laid out again, and every run's
+            # coordinates, as the batch over the other frames does: the
+            # coordinates are shared by every frame, whose runs may hold vectors
+            # where this frame's do not.
             if isinstance(piv_result, np.ndarray) and piv_result.dtype == object:
-                for run_idx, pr in enumerate(piv_result):
-                    if is_run_valid(
-                        pr, fields=("ux",), require_2d=False, reject_all_nan=True
-                    ):
+                for pr in piv_result:
+                    if run_has_vectors(pr):
                         apply_transformation_to_piv_result(pr, trans)
-                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
-                        coord_runs.append(run_idx)
             else:
                 # Single run
                 apply_transformation_to_piv_result(piv_result, trans)
-                apply_transformation_to_coordinates(coords, 1, trans)
-                coord_runs.append(0)
+            coord_runs = coordinate_runs_with_data(coords)
+            for run_idx in coord_runs:
+                apply_transformation_to_coordinates(coords, run_idx + 1, trans)
             compose_into_grid_record(coords_mat, coords_file, coord_runs, [trans])
 
             # config.yaml first (the CLI reads the list from there): save()
@@ -708,7 +706,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--type",
         default="instantaneous",
-        choices=["instantaneous", "ensemble", "statistics"],
+        choices=["instantaneous", "ensemble"],
         help="Data type to transform",
     )
     parser.add_argument(

@@ -41,8 +41,8 @@ def _run(monkeypatch, cfg, source_endpoint=None):
         def __init__(self, **kwargs):
             calls.append(kwargs)
 
-        def process_all_cameras(self):
-            return {"success": True, "camera_results": {1: {"transformed_files": 1}}}
+        def process_trees(self):
+            return {"success": True, "tree_results": {"Camera 1": {"success": True}}}
 
     monkeypatch.setattr(tp, "TransformProcessor", _Recorder)
     monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
