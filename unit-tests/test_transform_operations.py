@@ -154,10 +154,10 @@ class TestSimplifyTransformations:
     # --- Non-adjacent cancellation ---
 
     def test_non_adjacent_rotation_cancels(self):
-        """rotate_90_cw, flip_ud, rotate_90_ccw → flip_ud only."""
+        """rotate_90_cw, flip_ud, rotate_90_ccw → flip_lr: the turns cancel, and the
+        row flip made between them flips the columns of the unturned grid."""
         result = simplify_transformations(["rotate_90_cw", "flip_ud", "rotate_90_ccw"])
-        assert "flip_ud" in result
-        assert not any("rotate" in r for r in result)
+        assert result == ["flip_lr"]
 
     # --- Edge cases ---
 
