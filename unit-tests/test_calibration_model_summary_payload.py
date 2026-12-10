@@ -323,6 +323,113 @@ def test_a_joint_polynomial_camera_without_its_board_geometry_is_refused(joint_e
 
 
 # ---------------------------------------------------------------------------
+# The joint model: the types it serves, and the cameras the request names
+# ---------------------------------------------------------------------------
+
+_JOINT_GEOMETRY = {"board_type": "charuco", "squares_h": 10, "datum_frame": 1}
+
+
+def _joint_query(client, **query) -> tuple:
+    r = client.get(
+        "/calibration/joint/model", query_string={"source_path_idx": 0, **query}
+    )
+    return r.status_code, r.get_json()
+
+
+@pytest.mark.parametrize("model_type", ["polynomial3d", "scale_factor"])
+def test_a_joint_model_request_for_a_type_it_does_not_serve_is_refused(
+    joint_env, model_type
+):
+    """A joint model is a pinhole or a per-camera polynomial: another type is refused by
+    name, never loaded as the pinhole record."""
+    client, base = joint_env
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+
+    status, body = _joint_query(client, model_type=model_type)
+
+    assert status == 400, body
+    assert body["error"] == V.JOINT_MODEL_TYPE_REFUSED.format(
+        known="pinhole, polynomial", value=model_type
+    )
+
+
+def test_a_settings_model_type_the_joint_model_does_not_serve_is_named(
+    joint_env, monkeypatch
+):
+    """The settings' planar type on a stepped board is the 3D polynomial, which no joint
+    model is: the answer says so, never the pinhole record."""
+    client, base = joint_env
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+    monkeypatch.setattr(V, "_stored_model_type", lambda *a, **k: "polynomial3d")
+
+    status, body = _joint_query(client)
+
+    assert status == 200, body
+    assert body == {
+        "exists": False,
+        "error": V.JOINT_STORED_MODEL_TYPE_REFUSED.format(
+            known="pinhole, polynomial", value="polynomial3d"
+        ),
+    }
+
+
+@pytest.mark.parametrize("cameras", ["1,2", "2,1"])
+def test_a_joint_pinhole_model_of_the_requested_cameras_is_answered(joint_env, cameras):
+    client, base = joint_env
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+
+    status, body = _joint_query(client, model_type="pinhole", cameras=cameras)
+
+    assert status == 200, body
+    assert body["exists"] is True and body["cameras"] == [1, 2], body
+
+
+@pytest.mark.parametrize("cameras", ["1", "1,2,3"])
+def test_a_joint_pinhole_model_of_other_cameras_is_not_answered_as_these(
+    joint_env, cameras
+):
+    """The request's cameras are the ones the panel shows: a pinhole record solved over
+    another set is named as such, never shown as a model of these."""
+    client, base = joint_env
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+
+    status, body = _joint_query(client, model_type="pinhole", cameras=cameras)
+
+    assert status == 200, body
+    requested = [int(c) for c in cameras.split(",")]
+    assert body == {
+        "exists": False,
+        "error": V.JOINT_CAMERAS_DIFFER.format(
+            path=path, solved=[1, 2], requested=requested
+        ),
+    }
+
+
+@pytest.mark.parametrize("cameras", ["x", "1,0"])
+def test_a_joint_pinhole_request_refuses_cameras_that_are_not_cameras(
+    joint_env, cameras
+):
+    client, _base = joint_env
+
+    status, body = _joint_query(client, model_type="pinhole", cameras=cameras)
+
+    assert status == 400, body
+    assert body["error"] == V.CAMERAS_REFUSED.format(value=cameras)
+
+
+# ---------------------------------------------------------------------------
 # The stereo camera pair: one reader, refusing a pair that is not two cameras
 # ---------------------------------------------------------------------------
 
