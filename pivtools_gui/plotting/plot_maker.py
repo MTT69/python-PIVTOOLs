@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import matplotlib as mpl
@@ -23,14 +23,6 @@ mpl.rcParams["ytick.minor.visible"] = True
 mpl.rcParams["xtick.major.pad"] = 6
 mpl.rcParams["ytick.major.pad"] = 6
 
-# The axis labels of a field drawn on array indices (no coordinates): x is the column
-# number, and y counts rows up from the last, so row 0 is drawn on top (field_grid).
-# Neither has a length unit.
-INDEX_X_LABEL = "column"
-INDEX_Y_LABEL = "row from the bottom"
-# The Settings fields that name a coordinate axis's label or units.
-AXIS_LABEL_FIELDS = ("xlabel", "x_units", "ylabel", "y_units")
-
 
 # Settings object to drive plot_scalar_field conveniently from Config
 @dataclass
@@ -50,17 +42,17 @@ class Settings:
     save_name: str | None = None
     save_extension: str = ".png"
     save_pickle: bool = False
-    # New: optional coordinates and symmetric scaling control
-    coords_x: np.ndarray | None = None
-    coords_y: np.ndarray | None = None
+    # The coordinates the field is drawn on (field_grid), required: every result folder
+    # holds its coordinates.mat, and nothing stands in for them.
+    coords_x: np.ndarray = field(kw_only=True)
+    coords_y: np.ndarray = field(kw_only=True)
     symmetric_around_zero: bool = True
     # New: axis limits and custom title
     xlim: tuple[float, float] | None = None
     ylim: tuple[float, float] | None = None
     custom_title: str | None = None
     # Per-axis label/unit overrides (wall-units view). None -> fall back to
-    # _xlabel/_ylabel and length_units; empty-string units -> no parentheses. A field
-    # without coordinates is drawn on indices and takes none (axis_labels).
+    # _xlabel/_ylabel and length_units; empty-string units -> no parentheses.
     xlabel: str | None = None
     ylabel: str | None = None
     x_units: str | None = None
@@ -83,8 +75,8 @@ def make_scalar_settings(
     levels: int | list = 100,
     lower_limit: float | None = None,
     upper_limit: float | None = None,
-    coords_x: np.ndarray | None = None,
-    coords_y: np.ndarray | None = None,
+    coords_x: np.ndarray,
+    coords_y: np.ndarray,
     symmetric_around_zero: bool = True,
     xlim: tuple[float, float] | None = None,
     ylim: tuple[float, float] | None = None,
@@ -217,29 +209,19 @@ def _in_data_order(lim, descending: bool) -> tuple[float, float]:
 
 
 def field_grid(
-    coords_x: np.ndarray | None, coords_y: np.ndarray | None, shape: tuple
+    coords_x: np.ndarray, coords_y: np.ndarray, shape: tuple
 ) -> tuple[np.ndarray, np.ndarray]:
     """The 2-D ``(X, Y)`` grids a field of ``shape`` is drawn on.
 
     From its coordinates: 2-D grids of the field's shape, or 1-D axes of its column and
-    row counts. With neither, the array indices: x is the column number and y counts
-    rows up from the last, so row 0 is drawn on top. The plot and its cursor both take
-    the grid from here, so the cursor reports the coordinates the axes show.
+    row counts. The plot and its cursor both take the grid from here, so the cursor
+    reports the coordinates the axes show.
 
     Raises:
-        ValueError: Only one of the two is given, or they fit neither layout; the
-            message gives their shapes and the field's. Never drawn on array indices
-            in their place: the plot would place the field on a grid it does not have.
+        ValueError: They fit neither layout; the message gives their shapes and the
+            field's. Never drawn on array indices in their place: the plot would place
+            the field on a grid it does not have.
     """
-    if coords_x is None and coords_y is None:
-        ny, nx = shape
-        return tuple(np.meshgrid(np.arange(nx), np.arange(ny - 1, -1, -1)))
-    if coords_x is None or coords_y is None:
-        given, missing = ("x", "y") if coords_y is None else ("y", "x")
-        raise ValueError(
-            f"the field {tuple(shape)} was given {given} coordinates but no {missing} "
-            "coordinates"
-        )
     cx, cy = np.asarray(coords_x), np.asarray(coords_y)
     if cx.ndim == 2 and cx.shape == tuple(shape) and cy.shape == tuple(shape):
         return cx, cy
@@ -311,27 +293,11 @@ def colour_limits(
 def axis_labels(settings: Settings) -> tuple[tuple[str, str], tuple[str, str]]:
     """``((x label, x units), (y label, y units))`` of the axes a field is drawn on.
 
-    With coordinates: ``xlabel``/``ylabel`` else ``x``/``y``, and ``x_units``/
-    ``y_units`` else ``length_units`` (an empty string draws no units). Without, the
-    field is drawn on array indices (:func:`field_grid`), labelled
-    :data:`INDEX_X_LABEL` and :data:`INDEX_Y_LABEL` with no units. The plot and its
-    response both take the labels from here, so the viewer's cursor readout names the
-    axes the plot draws.
-
-    Raises:
-        ValueError: A field without coordinates is given an axis label or units
-            (:data:`AXIS_LABEL_FIELDS`); the message names them. Never replaced in
-            silence: they name a coordinate axis the field is not drawn on.
+    ``xlabel``/``ylabel`` else ``x``/``y``, and ``x_units``/``y_units`` else
+    ``length_units`` (an empty string draws no units). The plot and its response both
+    take the labels from here, so the viewer's cursor readout names the axes the plot
+    draws.
     """
-    if settings.coords_x is None and settings.coords_y is None:
-        given = [f for f in AXIS_LABEL_FIELDS if getattr(settings, f) is not None]
-        if given:
-            raise ValueError(
-                f"{settings.variableName} has no coordinates, so its axes are array "
-                f"indices ({INDEX_X_LABEL!r}, {INDEX_Y_LABEL!r}); it was given "
-                f"{', '.join(given)}, which name a coordinate axis"
-            )
-        return (INDEX_X_LABEL, ""), (INDEX_Y_LABEL, "")
     return (
         (
             settings.xlabel or settings._xlabel,
@@ -362,7 +328,7 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Mask the variable array where mask is True
     masked_var = np.ma.array(variable, mask=mask)
 
-    # The given coords_x/coords_y, which must fit the field; with none, array indices.
+    # The given coords_x/coords_y, which must fit the field.
     X, Y = field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
     # Refused before any figure is made, so a refusal leaves no figure open.
     drawn = drawn_values(variable, mask, settings.variableName)
