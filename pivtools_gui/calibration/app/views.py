@@ -4651,6 +4651,9 @@ def joint_inputs_save():
     A field the request does not name keeps its stored value, and the detections already
     stored by ``_joint_detect`` are untouched. A typed origin beside the datum's clicks is
     refused by name (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``) and nothing is written.
+    Datum clicks on a datum view whose stored detection did not label it are refused by
+    name (``inputs_store.JOINT_DATUM_NOT_LABELLED``) and nothing is written: the joint
+    detection applies no click records, so they would never be used.
     A ``global_grid`` for a ChArUco board is refused by name
     (:data:`CHARUCO_GLOBAL_GRID_NOT_READ`), as the joint solve refuses it, and nothing is
     written: its coords block is the one the ChArUco generate stores.

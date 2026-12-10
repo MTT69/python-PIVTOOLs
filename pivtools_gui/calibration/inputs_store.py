@@ -59,7 +59,12 @@ from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
 
-from .click_records import check_origin_mm, check_stored_record, stored_origin_mm
+from .click_records import (
+    ClicksRefused,
+    check_origin_mm,
+    check_stored_record,
+    stored_origin_mm,
+)
 from .detection.base import DetectionResult
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
 from .detection.dots import DETECTOR_VERSION
@@ -774,6 +779,42 @@ def _joint_datum_clicks(coords: Optional[Dict[str, Any]]) -> Optional[Dict[str, 
     return (coords or {}).get("datum_clicks") or None
 
 
+# The joint path labels its datum view from the board's fiducials only: its detection
+# applies no click record, so clicks on a view it left unlabelled would never be used.
+JOINT_DATUM_NOT_LABELLED = (
+    "the joint datum view, camera {camera} frame {frame}, was not labelled by its "
+    "detection ({status}); the joint calibration labels its datum from the board's "
+    "fiducials and applies no clicks to label it, so these clicks would never be used: "
+    "pick another datum view, one whose fiducials were found"
+)
+
+
+def joint_datum_view(coords: Dict[str, Any]) -> Tuple[int, int]:
+    """The joint coords' datum ``(camera, view)``: camera 1 and the first view (0-based)
+    when the coords do not name them."""
+    return int(coords.get("datum_camera", 1)), int(coords.get("datum_view", 0))
+
+
+def _check_joint_datum_labelled(
+    coords: Dict[str, Any], detections: Optional[Dict[int, List[DetectionResult]]]
+) -> None:
+    """``ClicksRefused`` (:data:`JOINT_DATUM_NOT_LABELLED`) when ``coords`` holds datum
+    clicks and the stored detection of its datum view did not label it. With no stored
+    detection of that view there is nothing to check against, and the solve refuses an
+    undetected datum by name."""
+    if _joint_datum_clicks(coords) is None:
+        return
+    camera, view = joint_datum_view(coords)
+    views = (detections or {}).get(camera, [])
+    if not 0 <= view < len(views) or views[view].success:
+        return
+    raise ClicksRefused(
+        JOINT_DATUM_NOT_LABELLED.format(
+            camera=camera, frame=view + 1, status=views[view].status
+        )
+    )
+
+
 def joint_datum_origin_mm(datum: Dict[str, Any]) -> Optional[List[float]]:
     """The world X, Y mm of the origin dot the joint datum clicks name (``check_origin_mm``):
     two numbers, or None for the world origin on the origin dot.
@@ -804,9 +845,10 @@ def save_joint_inputs(
 
     ``origin_mm`` is the world X, Y mm of the origin for a datum without clicks (None
     clears it). ``ValueError`` names a malformed value, or a request giving neither;
-    ``click_records.ClicksRefused`` (``TYPED_ORIGIN_BESIDE_CLICKS``) is raised, and
-    nothing written, when the result would hold a typed origin beside the datum's
-    clicks, which name the origin themselves.
+    ``click_records.ClicksRefused`` is raised, and nothing written, when the result
+    would hold a typed origin beside the datum's clicks, which name the origin
+    themselves (``TYPED_ORIGIN_BESIDE_CLICKS``), or when the coords hold datum clicks
+    on a view whose stored detection did not label it (:data:`JOINT_DATUM_NOT_LABELLED`).
     """
     if coords is _UNSET and origin_mm is _UNSET:
         raise ValueError("the request names neither global_grid nor origin_mm to save")
@@ -821,6 +863,8 @@ def save_joint_inputs(
     def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
         kept_coords = prev.coords if prev else None
         kept_origin = prev.origin_mm if prev else None
+        if coords is not _UNSET:
+            _check_joint_datum_labelled(coords, prev.detections if prev else None)
         stored_origin_mm(
             True,
             kept_origin if typed is _UNSET else typed,
