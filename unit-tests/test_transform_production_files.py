@@ -599,3 +599,86 @@ def test_the_vorticity_moves_with_the_flow_and_flips_sign_in_a_mirror(
         rtol=1e-4,
         atol=1e-6,
     )
+
+
+# --------------------------------------------------------------------------
+# A pass with no valid vector is laid out with its coordinates
+# --------------------------------------------------------------------------
+
+# A coarse pass then the final one, both not square, so a re-layout that skips a pass
+# leaves its arrays the shape of the old grid.
+TWO_PASSES = ((2, 3), GRID)
+
+
+def _write_two_pass_instantaneous(
+    out: Path, rng: np.random.Generator, all_nan: Tuple[int, int]
+) -> None:
+    """Two-pass frames as the PIV saver writes them; in ``all_nan`` (frame, 0-based
+    pass) every vector failed, so its ux and uy are all NaN and its b_mask holds."""
+    for frame in range(1, N_FRAMES + 1):
+        result = PIVResult()
+        for pass_idx, shape in enumerate(TWO_PASSES):
+            ux = _f32(rng, 3.0, 1.0, shape)
+            uy = _f32(rng, -1.0, 1.0, shape)
+            if (frame, pass_idx) == all_nan:
+                ux[:] = np.nan
+                uy[:] = np.nan
+            result.add_pass(
+                PIVPassResult(
+                    ux_mat=ux,
+                    uy_mat=uy,
+                    b_mask=rng.random(shape) < 0.5,
+                    window_size=(32, 32),
+                )
+            )
+        save_piv_result_distributed(
+            result, out, frame, vector_fmt=VECTOR_FORMAT, save_mode="minimal"
+        )
+    write_coordinates(out, TWO_PASSES)
+
+
+def _passes(path: Path, var: str) -> List:
+    value = load_mat_for_transform(path)[var]
+    if isinstance(value, np.ndarray) and value.dtype == object:
+        return list(value.flat)
+    return [value]
+
+
+# Each pass's all-NaN case: frame 1 is the one the viewer applies the transform on.
+ALL_NAN_PASSES = [(frame, p) for frame in (1, 2) for p in range(len(TWO_PASSES))]
+
+
+@pytest.mark.parametrize("name", ["rotate_90_cw", "flip_ud"])
+@pytest.mark.parametrize(
+    "all_nan", ALL_NAN_PASSES, ids=lambda fp: f"frame{fp[0]}-pass{fp[1]}"
+)
+@pytest.mark.parametrize("flow", FLOWS)
+def test_an_all_nan_pass_is_laid_out_with_its_coordinates(
+    workspace, flow, all_nan, name
+):
+    kind = "instantaneous"
+    _write_two_pass_instantaneous(
+        _uncal_dir(workspace, 1, kind), np.random.default_rng(SEED), all_nan
+    )
+    data_dir = _calibrate(workspace, 1, kind)
+    files = _vector_files(data_dir)
+    masks = {
+        p.name: [np.asarray(r.b_mask) for r in _passes(p, "piv_result")] for p in files
+    }
+    # The verifier: the run holds the all-NaN pass the case is about.
+    nan_file = data_dir / (VECTOR_FORMAT % all_nan[0])
+    assert np.all(np.isnan(_passes(nan_file, "piv_result")[all_nan[1]].ux))
+
+    FLOWS[flow](workspace, "calibrated_instantaneous", name)
+
+    coords = _passes(data_dir / "coordinates.mat", "coordinates")
+    layout = GRID_TRANSFORMS[name]
+    for path in files:
+        for i, result in enumerate(_passes(path, "piv_result")):
+            where = f"{path.name} pass {i}"
+            assert np.shape(result.ux) == np.shape(coords[i].x), where
+            np.testing.assert_array_equal(
+                np.asarray(result.b_mask),
+                layout.apply(masks[path.name][i]),
+                err_msg=where,
+            )

@@ -33,6 +33,7 @@ from .transform_operations import (
     load_required_coords_for_transform,
     mat_dict_to_saveable,
     require_current_transform_rules,
+    run_has_vectors,
     save_mat_from_transform,
     simplify_transformations,
     stamp_transform_rules,
@@ -441,9 +442,6 @@ def _transform_vector_file_worker(
         for a field no rule covers, or not readable or writable). A refused file is
         left as it was.
     """
-    # Import inside worker for multiprocessing compatibility
-    from pivtools_core.vector_loading import is_run_valid
-
     mat_file = Path(mat_file_path)
     try:
         mat = load_mat_for_transform(mat_file)
@@ -461,7 +459,7 @@ def _transform_vector_file_worker(
             else [piv_result]
         )
         for pr in runs:
-            if is_run_valid(pr, fields=("ux",), require_2d=False, reject_all_nan=True):
+            if run_has_vectors(pr):
                 for trans in transforms:
                     apply_transformation_to_piv_result(pr, trans)
 
