@@ -9,7 +9,7 @@ against a fixed expectation; anything else raises :class:`AttrFormatError`
 naming the file, the byte offset and what was found.
 
 File layout (decoded 2026-11-16 from DaVis 10.2.1 and 11.4.0.91 recordings and
-checked against lvpyio 1.3.1, attr-decode REPORT §2 A)::
+checked against lvpyio 1.3.1)::
 
     offset 0      header, HEADER_SIZE bytes: u32 version (== 1), then zeros
     offset 1024   entry 0: records ..., END_ENTRY record
@@ -47,7 +47,7 @@ binds each AttributeReader to one frame or to the whole image buffer
 (:class:`AttrBinding`, built by ``set_reader``). Several files may bind to one
 frame (DaVis 11 splits camera, timing and trigger keys into separate files); a
 frame's attributes are their union, and for a key in two of them the file
-declared later in StreamSet.xml wins (lvpyio's rule, attr-decode REPORT A5).
+declared later in StreamSet.xml wins (lvpyio's rule).
 """
 
 from __future__ import annotations
@@ -637,7 +637,7 @@ def group_cameras(rec: RecordingAttributes) -> Optional[Tuple[LabelledCamera, ..
       "B" on adjacent streams;
     - CameraName's number and model agree within a camera;
     - numbered by first frame stream, the cameras' CameraName numbers are
-      1..n in that order (true on every real recording, attr-decode REPORT C1).
+      1..n in that order (true on every real recording).
 
     Returns:
         Cameras in order of their first frame stream. None when no image of the

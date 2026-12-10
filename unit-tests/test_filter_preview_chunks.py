@@ -1,4 +1,4 @@
-"""POST /backend/filter builds its dask chunks from the batch's own shape (B7).
+"""POST /backend/filter builds its dask chunks from the batch's own shape.
 
 The preview reads one batch and needs no detected shape: chunking from the
 batch itself cannot disagree with the frames, whatever camera they come from.

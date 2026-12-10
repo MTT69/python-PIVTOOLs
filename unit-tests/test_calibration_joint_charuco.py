@@ -183,7 +183,7 @@ def test_charuco_joint_recovers_camera_positions(
     along its optical axis. The rigid rig cannot beat that floor: measured 20-view, 0.3 px
     baseline error is 0.6-1.2 mm (free per-view poses: 8.9-9.1 mm). On the real 3-camera
     pattern (204 corners per view, 20 views) the same change took the 8-seed cam2-cam3 scatter
-    from sd 6.7 mm to sd 0.018 mm -- see ``Downloads/gtcalib-joint/validation/pre_change``.
+    from sd 6.7 mm to sd 0.018 mm.
     """
     detections = _dataset(seed=1, flat=False, noise_px=noise_px, n_views=n_views)
     grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index

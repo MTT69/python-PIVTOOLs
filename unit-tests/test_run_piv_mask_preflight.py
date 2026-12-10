@@ -1,4 +1,4 @@
-"""Run PIV refuses a mask that cannot be used before any job starts (R2d).
+"""Run PIV refuses a mask that cannot be used before any job starts.
 
 The GUI's Run PIV checks every camera's mask
 on every dataset the job will process, before launching it. A refused mask is

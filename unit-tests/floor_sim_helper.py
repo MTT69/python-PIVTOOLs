@@ -1,6 +1,6 @@
 """Seeded mini Monte-Carlo white-noise floor simulation — the test referee.
 
-Compact port of ``TurbulentChannel/scripts/white_noise_floor_probe.simulate_floor``
+Compact port of the offline ``simulate_floor`` referee
 (the validation oracle the analytic P was gated against offline at 1024 pairs,
 worst per-cell median deviation 0.15-0.18%). Pushes pure white noise through
 the exact production chain — fractional warp by the fused-warp kernel taps,
@@ -81,7 +81,7 @@ def simulate_floor(
     if weights is not None:
         # weights[0] (w_A, the singlepix weight) is unused: both frames are
         # weighted by w_B. Whether that matches the C accumulator is an open
-        # question, deferred to the k-space session (ACTIVE.md ensemble backlog).
+        # question.
         w_B = np.asarray(weights[1], dtype=np.float64)
         sh, sw = w_B.shape
         sy, sx = sh // 2, sw // 2

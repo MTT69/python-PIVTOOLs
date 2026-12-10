@@ -20,7 +20,7 @@ frame), and the datum pose is solved on the datum's points in it. ``fit_pinhole`
 pixels). Output is the unified ``CameraModel`` + ``WorldFrame`` + ``MonoRecord``.
 
 Stereo reuses the same mono machinery per camera and composes the two board-frame
-poses into ``R_stereo`` / ``T_stereo`` (CLAUDE.md gotcha #7). Whether the two cameras
+poses into ``R_stereo`` / ``T_stereo``. Whether the two cameras
 see the same face or opposite faces (same-side vs transmission) is read from the
 detections: the board frame's +Z points out of the front face, so a camera whose near
 level sits higher in Z than its far level sees the front.

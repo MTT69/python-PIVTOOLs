@@ -1,7 +1,7 @@
 """Synthetic DaVis .im7 version-1 pack-20 files, and the committed lvpyio fixture.
 
 Layout, measured byte for byte on ``G:\\MyProjects4\\gF_Ramp_experiment\\60deg_3000\\
-SubOverTimeMin_sl=all\\B00003.im7`` (D3, 2026-11-17), with the frame-offset table
+SubOverTimeMin_sl=all\\B00003.im7`` (2026-11-17), with the frame-offset table
 checked on all 10 real version-1 files:
 
   header        256 B Image_Header_7, version 1, pack 20. Bytes 30..43 are the
@@ -41,7 +41,7 @@ FOOTER_SIZE = 256
 VERSION_PER_FRAME_LZ4 = 1
 PACK_LZ4 = 20
 BUFFER_FORMAT_WORD = -4
-# extra_flags of every real version-1 file (drive-survey distinct_values.md).
+# extra_flags of every real version-1 file.
 EXTRA_FLAGS_REAL = 5
 # Header bytes 30..43 of every real pack-20 file checked (version 0 and 1).
 HEADER_PACK20_BYTES_30_44 = bytes.fromhex("14000000000000000a0002000000")

@@ -3,7 +3,7 @@
 Generated at fit-time inside ``run_mono`` / ``run_stereo`` while the per-view poses,
 the per-view detections, and the world frame are still in scope (the record stays
 lean — per-view arrays are drawn here and never persisted). Every figure is wrapped
-so a drawing failure is logged (visible, per CLAUDE.md "no silent fallbacks") but
+so a drawing failure is logged (visible, never a silent fallback) but
 never aborts the calibration.
 
 All figures are static matplotlib PNGs (Agg) — no interactive HTML, no extra deps.

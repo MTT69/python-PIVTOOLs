@@ -4977,7 +4977,7 @@ def joint_generate():
                             cam, n_views, source_idx, image_format, image_type
                         )
                     except Exception:
-                        # Visible, not silent (CLAUDE.md): the calibration is unaffected, but the
+                        # Visible, not silent: the calibration is unaffected, but the
                         # image-based figures (detection overlays, dewarp) are skipped for this
                         # camera — say so once rather than returning blank frames quietly.
                         logger.warning(

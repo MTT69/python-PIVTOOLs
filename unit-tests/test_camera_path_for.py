@@ -1,4 +1,4 @@
-"""One camera-path rule for every reader of PIV images (14 Nov review, fault 1).
+"""One camera-path rule for every reader of PIV images.
 
 An ``.im7`` recording laid out one folder per camera (``src/Cam1/B00001.im7``,
 ``src/Cam2/B00001.im7``, ``images.use_camera_subfolders: true``) was read
@@ -173,7 +173,8 @@ def test_cli_preflight_validates_camera_subfolder_im7(tmp_path):
 def test_raw_cache_key_changes_with_the_camera_subfolder_setting(tmp_path):
     """Turning ``use_camera_subfolders`` off reads another file, so another key.
 
-    CLAUDE.md gotcha 6. With the old im7 special case both settings keyed on
+    A cache key must carry every setting that changes the image served. With
+    the old im7 special case both settings keyed on
     the source root, and the cache would serve the subfolder frame after the
     switch.
     """

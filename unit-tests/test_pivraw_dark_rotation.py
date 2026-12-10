@@ -393,7 +393,7 @@ def test_cameras_of_one_run_keep_their_own_rotation(tmp_path):
 
 
 def test_rotated_shape_comes_without_decoding(tmp_path, monkeypatch):
-    """``Config.image_shape_for`` (C1) gives (W, H) for a 90-degree camera."""
+    """``Config.image_shape_for`` gives (W, H) for a 90-degree camera."""
     run = copy_case(tmp_path, "df_2cam_dark")
     _record_slots(run, {1: "ccw90", 2: "none"})
     cfg = Config(path=str(write_piv_config(tmp_path, run, 2, 4)))
@@ -452,7 +452,7 @@ def test_duplicate_slot_is_refused(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# One run.yaml loader for the alignment (P2) and the decode path (P3)
+# One run.yaml loader for the alignment and the decode path
 # ---------------------------------------------------------------------------
 
 

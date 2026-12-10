@@ -4,8 +4,7 @@
 A codelet is a straight-line (no loops, no runtime trig) Cooley-Tukey FFT for one
 fixed power-of-two N, with all twiddle factors baked in as constants and trivial
 (+/-1, +/-i) twiddles folded to adds/negations. This triviality at small N is exactly
-where FFTW's hand-tuned codelets beat generic libraries (pocketfft/PFFFT) -- see
-`../../../Downloads/fftw research/HANDOFF.md`.
+where FFTW's hand-tuned codelets beat generic libraries (pocketfft/PFFFT).
 
 Design:
   - Build an IR (list of real-valued scalar ops) for each transform by recursing the

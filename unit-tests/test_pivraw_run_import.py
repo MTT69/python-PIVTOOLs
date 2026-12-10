@@ -50,7 +50,7 @@ def _rig_dt(source):
 
 
 def test_double_frame_run_imports_to_a_config_that_validates(tmp_path):
-    """PC T8: two pairs, the source is the run folder, rig.dt is 2e-4 s exactly."""
+    """Two pairs, the source is the run folder, rig.dt is 2e-4 s exactly."""
     project, run = _project_run(tmp_path, "df_2cam_clean")
     config_path = tmp_path / "work" / "config.yaml"
     config_path.parent.mkdir()
