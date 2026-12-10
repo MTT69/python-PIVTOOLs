@@ -691,7 +691,7 @@ def read_vectors(
     uxf, uyf = pr["ux"], pr["uy"]
     # b_mask is required — every PIV writer emits it (save_results.py). A missing field
     # means a stale pre-b_mask file: fail loudly so it gets re-run, never fake a default
-    # (forward-looking, no silent fallback — see CLAUDE.md).
+    # (forward-looking, no silent fallback).
     if "b_mask" not in pr.dtype.names:
         raise ValueError(
             f"{bmat_path.name}: piv_result has no b_mask field — stale pre-b_mask PIV "

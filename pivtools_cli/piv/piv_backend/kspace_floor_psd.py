@@ -10,8 +10,7 @@ it as the per-window attenuation ``1 - N0 * P(k;fx,fy) / F_ref``.
 
 Derivation (validated against the offline ``simulate_floor`` referee at 1024
 pairs across {single, std} x {Lanczos-3, cubic} x {fx, fy, no-window-mean,
-(fx, fy) grid}, worst per-cell median deviation 0.15-0.18%; scripts
-``TurbulentChannel/scripts/analytic_floor_P_single.py`` + ``white_noise_floor_probe.py``.
+(fx, fy) grid}, worst per-cell median deviation 0.15-0.18%.
 Lanczos-4 has the unit-test referees only: the analytic floor against white noise
 warped by the Python taps and by the production C warp, both within 3 % median
 at 48 pairs, ``unit-tests/test_kspace_floor_psd.py``):

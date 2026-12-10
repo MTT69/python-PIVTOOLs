@@ -1,7 +1,7 @@
 """The DaVis ``.attr`` byte format: parse, encode, refuse.
 
-Evidence: attr-decode follow-up REPORT (2026-11-17), §2 A and §6 items 1-3. The
-committed fixtures under ``fixtures/davis_attr/`` are real DaVis 10.2.1 and
+Evidence: the layout decoded from real DaVis files and checked against lvpyio
+1.3.1 (2026-11-17). The committed fixtures under ``fixtures/davis_attr/`` are real DaVis 10.2.1 and
 11.4.0.91 files cut to one or two images at the byte level
 (``make_davis_attr_fixture.py``), so the round trip below runs on DaVis's own
 bytes, not on bytes this module's encoder wrote.
@@ -60,7 +60,7 @@ def test_real_fixture_files_are_present():
     "path", REAL_ATTR_FILES, ids=lambda p: f"{p.parent.name[:12]}/{p.name}"
 )
 def test_real_bytes_round_trip(path):
-    """§6 item 1: every byte of DaVis's own file is accounted for."""
+    """Every byte of DaVis's own file is accounted for."""
     data = path.read_bytes()
     assert encode_attr_stream(parse_attr_bytes(data, path.name)) == data
 
@@ -77,7 +77,7 @@ def test_real_fixtures_hold_every_real_record_type_and_a_trailing_block():
 
 
 def test_hand_assembled_bytes_parse_to_the_expected_values():
-    """§6 item 2: bytes written here, not by the encoder, including the uint16
+    """Bytes written here, not by the encoder, including the uint16
     type seen only through lvpyio (accepted on that evidence)."""
     records = (
         _record(1, b"CCDExposureTime", "13761 µs".encode("utf-8"))
@@ -150,7 +150,7 @@ MALFORMED = {
 
 @pytest.mark.parametrize("case", list(MALFORMED))
 def test_malformed_input_is_refused_naming_the_byte(case):
-    """§6 item 3: the 11 malformed inputs of attr_proto.self_test."""
+    """The 11 malformed inputs of attr_proto.self_test."""
     build, offset = MALFORMED[case]
     with pytest.raises(AttrFormatError, match=r"<bad>: byte \d+: ") as exc:
         parse_attr_bytes(build(), "<bad>")

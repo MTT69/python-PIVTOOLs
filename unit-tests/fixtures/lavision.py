@@ -15,8 +15,7 @@ from pivtools_core.image_handling.readers.set_reader import clear_set_info_cache
 
 from .configs import OUTPUT_FOLDER, make_test_config
 
-# Index layout as DaVis writes it (container-unknowns REPORT §1, measured on 20
-# real stream files): a 1024-byte header, then 20-byte entries.
+# Index layout as DaVis writes it (measured on 20 real stream files): a 1024-byte header, then 20-byte entries.
 TABLE_OFFSET = 1024
 ENTRY_STRUCT = "<Iqq"  # file number uint32, offset int64, size int64
 

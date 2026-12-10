@@ -1,6 +1,6 @@
 """calibration.stereo_model — stereo calibration + 3C reconstruction.
 
-This module serves TWO distinct stereo paths; do not conflate them (CLAUDE.md gotcha #7):
+This module serves TWO distinct stereo paths; do not conflate them:
 
 1. Flat same-side pairs — ``StereoCalibrator.run_stereo``. Each camera's intrinsics are
    fit independently, then the cross-camera relative pose comes from

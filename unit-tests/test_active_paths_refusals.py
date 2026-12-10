@@ -1,4 +1,4 @@
-"""A dataset selection that names no real dataset is refused by name (R2d Q2).
+"""A dataset selection that names no real dataset is refused by name.
 
 ``Config.resolve_active_paths`` used to drop
 out-of-range indices and ignore a malformed ``PIV_ACTIVE_PATHS`` (falling back

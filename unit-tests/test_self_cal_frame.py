@@ -1,4 +1,4 @@
-"""Self-cal world-frame rebake adapter (plan item 16).
+"""Self-cal world-frame rebake adapter.
 
 ``plane_to_world_correction`` redefines the world frame so the recovered laser sheet
 ``Z = z_offset + X*tan(tilt_y) + Y*tan(tilt_x)`` becomes the new Z=0 plane (the DaVis

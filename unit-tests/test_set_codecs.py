@@ -1,8 +1,7 @@
-"""Compressed ``.set`` entries: the Zlib, LZ4 and IMX codecs (ticket D4).
+"""Compressed ``.set`` entries: the Zlib, LZ4 and IMX codecs.
 
 The codec name sits at index header bytes 24..55. lvpyio 1.3.1, the oracle,
-decompresses each entry before the pixel decoder (container-unknowns REPORT §2
-C1, C2, C5):
+decompresses each entry before the pixel decoder:
 
   Zlib  one bare RFC 1950 stream per entry
   LZ4   one bare LZ4 block, no size prefix
@@ -86,7 +85,7 @@ def test_zlib_entry_decodes_exactly(tmp_path, clean_set_cache, decoder):
 
 @pytest.mark.parametrize("decoder", list(PAYLOADS))
 def test_lz4_entry_decodes_exactly(tmp_path, clean_set_cache, decoder):
-    """A bare LZ4 block, no size prefix, as lvpyio opens it (CU §2 C1)."""
+    """A bare LZ4 block, no size prefix, as lvpyio opens it."""
     payload, pixels = PAYLOADS[decoder]
     zeros = bytes(len(payload))
     set_file = _codec_set(
@@ -108,7 +107,7 @@ def test_lz4_entry_decodes_exactly(tmp_path, clean_set_cache, decoder):
     )
 
 
-# Every IMX token kind, 9 words (CU §2 C5, the grammar of davis_tokens.py):
+# Every IMX token kind, 9 words (the grammar of davis_tokens.py):
 #   0x80 34 12             absolute 0x1234                      4660
 #   0x81 12 88             nibbles +1 +2, high 8 = -8, low 8 ends  4661 4663 4655
 #   0x7f 02 1027 1127      two absolutes                        10000 10001
@@ -130,7 +129,7 @@ def test_imx_all_token_entry_decodes_mono12p_as_its_uncompressed_twin(
     tmp_path, clean_set_cache
 ):
     """mono-12p: the words are the packed payload, decoded by mono-12p after.
-    The twin stores those 18 bytes uncompressed (CU §2 C2 control)."""
+    The twin stores those 18 bytes uncompressed (the control)."""
     packed = np.array(_IMX_WORDS, "<u2").tobytes()
     imx = build_set(
         tmp_path, "mono-12p", [[_IMX_TOKENS]], 4, 3, name="imx", codec=b"IMX"
@@ -168,8 +167,8 @@ def _assert_names_the_entry(message, codec):
 
 
 def test_imx_odd_packed_byte_count_is_refused(tmp_path, clean_set_cache):
-    """mono-10p 2x2 packs into 5 bytes. lvpyio failed on all 3 layouts tried
-    (CU §2 C5), so the layout is unknown."""
+    """mono-10p 2x2 packs into 5 bytes. lvpyio failed on all 3 layouts tried,
+    so the layout is unknown."""
     set_file = build_set(tmp_path, "mono-10p", [[b"\x00" * 4]], 2, 2, codec=b"IMX")
     with pytest.raises(ValueError) as exc:
         read_set_frame(set_file, entry_no=1, frame_idx=0)
