@@ -225,3 +225,18 @@ def truth_index(image: Image, origin_ij: Optional[Sequence[int]] = None) -> np.n
     o = np.zeros(2) if origin_ij is None else np.asarray(origin_ij)
     d = image.ij - o
     return np.column_stack([d[:, 0], -d[:, 1]]).astype(np.int64)
+
+
+def detect_clicked(image: Image, board: dict, request: dict) -> DetectionResult:
+    """A stand-in for ``click_records.detect_clicked`` on a truth image: the dots each click lands on (a click off
+    every dot raises), then the image labelled from them as :func:`clicked` labels it. ``image`` is what the image
+    loader handed over; patch it in where a route or driver loads truth images."""
+
+    def dot(px) -> Tuple[int, int]:
+        d = np.hypot(*(image.px - np.asarray(px, dtype=np.float64)).T)
+        k = int(np.argmin(d))
+        assert d[k] < 1e-6, f"camera {image.camera} image {image.frame}: no dot at {px}"
+        return int(image.ij[k, 0]), int(image.ij[k, 1])
+
+    picks = [dot(request[role]["px"]) for role in CR.CLICK_ROLES]
+    return clicked(image, *picks)[0]

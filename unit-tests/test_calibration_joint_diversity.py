@@ -15,14 +15,12 @@ import numpy as np
 import pytest
 from test_calibration_joint_charuco import (
     _IMG_SIZES,
-    CHARUCO,
-    CHARUCO_SPEC,
     SPACING,
     _dataset,
+    charuco_grid,
 )
 
 from pivtools_gui.calibration.camera_model import ImpossibleIntrinsicsError
-from pivtools_gui.calibration.global_grid import resolve_global_grid
 from pivtools_gui.calibration.joint import (
     PoseDiversity,
     _board_plane_normal,
@@ -263,7 +261,7 @@ def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
     ``test_degenerate_is_rig_level``.
     """
     detections = _dataset(seed=3, fronto=True, noise_px=0.3)
-    grid = resolve_global_grid(detections, CHARUCO_SPEC, CHARUCO).index
+    grid = charuco_grid(detections)
     try:
         res = run_joint(
             detections,

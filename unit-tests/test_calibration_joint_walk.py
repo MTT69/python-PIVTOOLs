@@ -21,7 +21,12 @@ from fixtures import joint_views as J
 from fixtures.frames import custom_dot_params
 
 from pivtools_gui.calibration.detection.charuco import CharucoParams
-from pivtools_gui.calibration.global_grid import WalkStep, joint_walk
+from pivtools_gui.calibration.global_grid import (
+    WalkStep,
+    images_a_skip_skips,
+    joint_walk,
+    pairings_tied_through,
+)
 
 
 def _detections(n_frames, labelled, cameras=(1, 2)):
@@ -73,6 +78,13 @@ def test_a_custom_board_walks_every_image_from_the_datum():
     walk = joint_walk(
         dets, custom_dot_params(J.PITCH_MM), datum_frame=1, pairings=[], skipped=[]
     )
+    assert _steps(walk) == _one_labelled_chain()
+
+
+def test_a_preset_no_image_of_which_its_fiducials_label_walks_like_a_custom_board():
+    """The datum's clicks label it, so the walk starts from the datum as on a custom board."""
+    dets = _detections(6, set())
+    walk = joint_walk(dets, J.PARAMS, datum_frame=1, pairings=[], skipped=[])
     assert _steps(walk) == _one_labelled_chain()
 
 
@@ -169,3 +181,55 @@ def test_a_charuco_rig_has_only_the_datum_step():
     dets = {c: [J.labelled(imgs[(c, f)]) for f in (1, 2)] for c in (1, 2)}
     walk = joint_walk(dets, CharucoParams(), datum_frame=1, pairings=[], skipped=[])
     assert walk == [WalkStep(1, (1, 1), "datum", None, [])]
+
+
+# ---------------------------------------------------------------------------
+# What a skip skips, and which pairings a removed one takes with it
+# ---------------------------------------------------------------------------
+
+
+def _pair(a, b):
+    """A stored pairing of two images; the walk and these helpers read only its images."""
+    return {"a": {"camera": a[0], "frame": a[1]}, "b": {"camera": b[0], "frame": b[1]}}
+
+
+def test_skipping_a_positions_moved_board_anchor_skips_the_whole_position():
+    """Position 3 has no labelled image: camera 1 there is its anchor, tied by a moved-board link, and camera 2 pairs
+    with it. Without the anchor camera 2 has nothing at its position to pair with."""
+    dets = _detections(3, {(1, 1), (2, 1), (1, 2), (2, 2)})
+    assert images_a_skip_skips(dets, J.PARAMS, 1, [], [], (1, 3)) == [(1, 3), (2, 3)]
+
+
+def test_skipping_any_other_image_skips_that_image():
+    dets = _detections(3, {(1, 1), (2, 1), (1, 2), (2, 2)})
+    for image in [(2, 3), (1, 2), (2, 1)]:
+        assert images_a_skip_skips(dets, J.PARAMS, 1, [], [], image) == [image]
+
+
+def test_a_removed_pairing_takes_the_pairings_that_tied_through_it():
+    """Camera 1 at position 1 is the only labelled image. Camera 2 there is tied to it, camera 2 at position 2 to
+    camera 2 at position 1, and camera 1 at position 2 to camera 2 at position 2: each depends on the first."""
+    dets = _detections(2, {(1, 1)})
+    pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2)), _pair((2, 2), (1, 2))]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0) == [1, 2]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 1) == [2]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 2) == []
+
+
+def test_a_pairing_still_tied_another_way_stays():
+    dets = _detections(2, {(1, 1), (1, 2)})
+    pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2)), _pair((1, 2), (2, 2))]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [], 0) == []
+
+
+def test_on_a_custom_board_pairings_tie_through_the_datum():
+    dets = _detections(2, set())
+    pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2))]
+    params = custom_dot_params(J.PITCH_MM)
+    assert pairings_tied_through(dets, params, 1, pairings, [], 0) == [1]
+
+
+def test_a_pairing_with_a_skipped_image_ties_nothing_through():
+    dets = _detections(2, {(1, 1)})
+    pairings = [_pair((1, 1), (2, 1)), _pair((2, 1), (2, 2))]
+    assert pairings_tied_through(dets, J.PARAMS, 1, pairings, [[2, 2]], 0) == []
