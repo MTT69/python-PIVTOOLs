@@ -21,7 +21,7 @@ from typing import Callable, Dict, List, Optional
 import numpy as np
 
 from pivtools_core.config import Config, get_config
-from pivtools_core.paths import list_vector_files
+from pivtools_core.paths import get_data_paths, list_vector_files
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
@@ -63,38 +63,6 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 logger = logging.getLogger(__name__)
-
-
-# ===================== HELPER FUNCTIONS =====================
-
-
-def get_data_dir(
-    base_dir: Path,
-    num_frame_pairs: int,
-    camera: int,
-    type_name: str,
-    use_merged: bool,
-    use_stereo: bool = False,
-    stereo_camera_pair: Optional[tuple] = None,
-) -> Path:
-    """Build path to calibrated PIV data directory."""
-    num_str = str(num_frame_pairs)
-    if use_stereo:
-        if stereo_camera_pair is None:
-            raise ValueError("stereo_camera_pair required when use_stereo=True")
-        cam_pair_str = f"Cam{stereo_camera_pair[0]}_Cam{stereo_camera_pair[1]}"
-        return base_dir / "stereo_calibrated" / num_str / cam_pair_str / type_name
-    elif use_merged:
-        return (
-            base_dir
-            / "calibrated_piv"
-            / num_str
-            / "merged"
-            / f"Cam{camera}"
-            / type_name
-        )
-    else:
-        return base_dir / "calibrated_piv" / num_str / f"Cam{camera}" / type_name
 
 
 # ===================== PROCESSOR CLASS =====================
@@ -159,6 +127,40 @@ class TransformProcessor:
 
         logger.info(f"Simplified transforms: {self.camera_transforms}")
 
+    def _data_dir(self, camera: int) -> Path:
+        """The result tree to transform, where the writers put it
+        (:func:`get_data_paths`; the Merged tree is the vector merger's)."""
+        return get_data_paths(
+            base_dir=self.base_dir,
+            num_frame_pairs=self._config.num_frame_pairs,
+            cam=camera,
+            type_name=self.type_name,
+            use_merged=self.use_merged,
+            use_stereo=self.use_stereo,
+            stereo_camera_pair=self.stereo_camera_pair,
+        )["data_dir"]
+
+    def merged_transforms(self) -> List[str]:
+        """The one list the Merged tree is transformed with.
+
+        The Merged tree is one tree for all cameras, so the cameras holding a list
+        must hold the same one; cameras with none are passed over.
+
+        Raises:
+            ValueError: the cameras hold different lists, naming each.
+        """
+        lists = {tuple(ops) for ops in self.camera_transforms.values()}
+        if len(lists) > 1:
+            held = "; ".join(
+                f"camera {cam}: {', '.join(ops)}"
+                for cam, ops in sorted(self.camera_transforms.items())
+            )
+            raise ValueError(
+                "the Merged tree is one tree for all cameras, so it takes one list "
+                f"of transforms, but the cameras hold different lists ({held})"
+            )
+        return list(lists.pop()) if lists else []
+
     def process_camera(
         self,
         camera: int,
@@ -184,9 +186,18 @@ class TransformProcessor:
         -------
         dict
             Result with success, transformed_files, elapsed_time, error
-        """
-        start_time = time.time()
 
+        Raises
+        ------
+        ValueError
+            The processor is for the Merged tree, which :meth:`process_merged`
+            transforms once for all cameras.
+        """
+        if self.use_merged:
+            raise ValueError(
+                "the Merged tree is one tree for all cameras: transform it with "
+                "process_merged, not per camera"
+            )
         transforms = self.camera_transforms.get(camera, [])
         if not transforms:
             return {
@@ -196,18 +207,71 @@ class TransformProcessor:
             }
 
         logger.info(f"Processing camera {camera} with transforms: {transforms}")
+        result = self._transform_tree(
+            self._data_dir(camera), transforms, f"camera {camera}", progress_callback
+        )
+        if result["success"]:
+            result["camera"] = camera
+        return result
 
-        try:
-            data_dir = get_data_dir(
-                self.base_dir,
-                self._config.num_frame_pairs,
-                camera,
-                self.type_name,
-                self.use_merged,
-                self.use_stereo,
-                self.stereo_camera_pair,
+    def process_merged(
+        self,
+        progress_callback: Optional[Callable[[Dict], None]] = None,
+    ) -> Dict:
+        """Apply the transformations to the Merged tree, once for all cameras.
+
+        Transforms the vector files and coordinates.mat in the tree the vector
+        merger writes, calibrated_piv/{N}/Merged/{type}/, with
+        :meth:`merged_transforms`. Does NOT transform statistics files.
+
+        Returns
+        -------
+        dict
+            Result with success, transformed_files, elapsed_time, error
+
+        Raises
+        ------
+        ValueError
+            The processor is not for the Merged tree.
+        """
+        if not self.use_merged:
+            raise ValueError(
+                "process_merged transforms the Merged tree; this processor was made "
+                "for the per-camera trees (use_merged=False)"
             )
+        try:
+            transforms = self.merged_transforms()
+        except ValueError as e:
+            return {"success": False, "error": str(e)}
+        if not transforms:
+            return {
+                "success": True,
+                "message": "No transforms configured for the Merged tree",
+                "transformed_files": 0,
+            }
+        logger.info(f"Processing the Merged tree with transforms: {transforms}")
+        camera = next(iter(self.camera_transforms))
+        return self._transform_tree(
+            self._data_dir(camera), transforms, "the Merged tree", progress_callback
+        )
 
+    def _transform_tree(
+        self,
+        data_dir: Path,
+        transforms: List[str],
+        label: str,
+        progress_callback: Optional[Callable[[Dict], None]],
+    ) -> Dict:
+        """Transform the coordinates and every vector file of one result tree.
+
+        Returns
+        -------
+        dict
+            Result with success, transforms, transformed_files, total_files,
+            elapsed_time; error (naming the files not written) when it fails.
+        """
+        start_time = time.time()
+        try:
             if not data_dir.exists():
                 return {
                     "success": False,
@@ -247,7 +311,7 @@ class TransformProcessor:
             logger.info("Coordinates transformed.")
 
             # Transform vector files in parallel. Files a worker reports as not
-            # written, with why; the camera fails naming them.
+            # written, with why; the tree fails naming them.
             not_written: List[str] = []
             num_workers = get_max_workers(len(vector_files))
 
@@ -294,7 +358,6 @@ class TransformProcessor:
 
             return {
                 "success": True,
-                "camera": camera,
                 "transforms": transforms,
                 "transformed_files": processed_files,
                 "total_files": total_files,
@@ -302,7 +365,7 @@ class TransformProcessor:
             }
 
         except Exception as e:
-            logger.exception(f"Error processing camera {camera}: {e}")
+            logger.exception(f"Error transforming {label}: {e}")
             return {
                 "success": False,
                 "error": str(e),
@@ -313,7 +376,8 @@ class TransformProcessor:
         self,
         progress_callback: Optional[Callable[[Dict], None]] = None,
     ) -> Dict:
-        """Process all cameras with configured transforms."""
+        """Process each camera's tree with its configured transforms. Not for the
+        Merged tree (:meth:`process_camera` refuses it)."""
         results = {}
         total_cameras = len(self.camera_transforms)
 
@@ -336,6 +400,29 @@ class TransformProcessor:
         return {
             "success": all(r.get("success", False) for r in results.values()),
             "camera_results": results,
+        }
+
+    def process_trees(self) -> Dict:
+        """Transform every tree this processor is for: the Merged tree once
+        (:meth:`process_merged`), or each configured camera's tree
+        (:meth:`process_all_cameras`).
+
+        Returns
+        -------
+        dict
+            ``success`` and ``tree_results``, each tree's result by its name
+            ("Merged" or "Camera k").
+        """
+        if self.use_merged:
+            tree_results = {"Merged": self.process_merged()}
+        else:
+            tree_results = {
+                f"Camera {cam}": res
+                for cam, res in self.process_all_cameras()["camera_results"].items()
+            }
+        return {
+            "success": all(r.get("success", False) for r in tree_results.values()),
+            "tree_results": tree_results,
         }
 
 
@@ -429,21 +516,19 @@ if __name__ == "__main__":
                 config=config,
             )
 
-            result = processor.process_all_cameras()
+            result = processor.process_trees()
             result["path_idx"] = path_idx
             result["base_dir"] = str(base_dir)
             results.append(result)
 
             if result["success"]:
-                for cam, res in result["camera_results"].items():
-                    logger.info(
-                        f"  Camera {cam}: {res.get('transformed_files', 0)} files"
-                    )
+                for tree, res in result["tree_results"].items():
+                    logger.info(f"  {tree}: {res.get('transformed_files', 0)} files")
             else:
                 logger.error(f"Path {path_idx + 1}: FAILED")
-                for cam, res in result["camera_results"].items():
+                for tree, res in result["tree_results"].items():
                     if not res.get("success"):
-                        logger.error(f"    Camera {cam}: {res.get('error')}")
+                        logger.error(f"    {tree}: {res.get('error')}")
 
         # Summary
         logger.info("")
@@ -485,22 +570,22 @@ if __name__ == "__main__":
             config=config,
         )
 
-        result = processor.process_all_cameras()
+        result = processor.process_trees()
 
         logger.info("=" * 60)
         if result["success"]:
             logger.info("Transformation completed successfully")
-            for cam, res in result["camera_results"].items():
+            for tree, res in result["tree_results"].items():
                 logger.info(
-                    f"  Camera {cam}: {res.get('transformed_files', 0)} files in {res.get('elapsed_time', 0):.2f}s"
+                    f"  {tree}: {res.get('transformed_files', 0)} files in {res.get('elapsed_time', 0):.2f}s"
                 )
             logger.info("")
             logger.info("NOTE: Statistics files were NOT transformed.")
             logger.info("Please recalculate statistics if needed.")
         else:
-            logger.error("Transformation failed for some cameras")
-            for cam, res in result["camera_results"].items():
+            logger.error("Transformation failed for some trees")
+            for tree, res in result["tree_results"].items():
                 if not res.get("success"):
-                    logger.error(f"  Camera {cam}: {res.get('error')}")
+                    logger.error(f"  {tree}: {res.get('error')}")
 
         exit(0 if result["success"] else 1)
