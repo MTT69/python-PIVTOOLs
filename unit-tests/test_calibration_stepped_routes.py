@@ -664,11 +664,12 @@ def back_views():
     return S.views("back", S.BACK_TILTS, 30)
 
 
-def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
+def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
     client, scene, back_views, monkeypatch
 ):
-    """The drawing's own frame would put +Z away from a camera on the back face, so the
-    datum needs clicks; once saved, the fit is framed by them."""
+    """The board sets the frame on either face: unclicked, a back-face datum takes the
+    drawing's frame (DaVis's, +Z away from camera 1); saved datum clicks then frame the
+    fit."""
     from pivtools_gui.calibration import record as REC
 
     monkeypatch.setitem(scene["views"], 1, back_views)
@@ -684,14 +685,20 @@ def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
     sid, detected = _detect(client, [1])
     assert detected["poses"]["1"][0]["status"] == OK, detected["poses"]["1"][0]
     unclicked = _generated(client, sid, False, no_figures=True)
-    assert "back face" in str(unclicked.get("error")), unclicked
+    assert "model_path" in unclicked, unclicked
+    assert REC.load_mono(unclicked["model_path"]).world_frame.mode == "fiducials"
 
-    # On the back face a right-handed set runs +Y along the drawing's +j (along -j the
-    # clicks make a mirrored frame, refused).
-    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
-    saved = _inputs_save(
-        client, detected["detection_stamp"], {1: {1: clicks}}
-    ).get_json()
+    # Clicks keep +Z out of the front face: +Y runs up the board's front face, along the
+    # drawing's -j. Along +j (+Z toward this camera, into the front face) is a mirrored
+    # frame, refused.
+    stamp = detected["detection_stamp"]
+    mirrored = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
+    refused = _inputs_save(client, stamp, {1: {1: mirrored}}).get_json()
+    view = refused["views"]["1"]["1"]
+    assert view["status"] == REFUSED and "mirrored" in view["reason"], refused
+
+    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=-1), up=-1)
+    saved = _inputs_save(client, stamp, {1: {1: clicks}}).get_json()
     assert saved["saved"] and saved["views"]["1"]["1"]["status"] == OK, saved
     done = _generated(client, sid, False, no_figures=True)
     assert REC.load_mono(done["model_path"]).world_frame.mode == "clicks"

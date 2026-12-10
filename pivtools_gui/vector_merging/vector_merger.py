@@ -22,7 +22,7 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
 from pivtools_core.config import get_config, reload_config
-from pivtools_core.coordinate_utils import image_axis_directions, image_order_meshgrid
+from pivtools_core.coordinate_utils import grid_layout, layout_meshgrid
 from pivtools_core.paths import get_data_paths
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
@@ -358,11 +358,11 @@ class VectorMerger:
             }
 
         Returns:
-            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged), laid out
-            like camera 1's image: row 0 at its top and column 0 at its left, in any
-            world frame. Camera 1 is the lowest camera index, and its own ``x``/``y``
-            must be in that layout (a calibrated mono or stereo output is); the axis
-            directions are read from it (``image_axis_directions``).
+            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged) in camera
+            1's saved layout (``coordinate_utils.grid_layout``): like camera 1's image,
+            or by the world axes when the frame is turned past 45 degrees in it.
+            Camera 1 is the lowest camera index, and its own ``x``/``y`` must be a
+            calibrated output (mono or stereo), which is already in that layout.
 
         Raises:
             ValueError: If fewer than 2 cameras provided, or camera 1's grid gives
@@ -395,20 +395,19 @@ class VectorMerger:
         y_min = min(cam_data["y"].min() for cam_data in camera_data_dict.values())
         y_max = max(cam_data["y"].max() for cam_data in camera_data_dict.values())
 
-        # Create unified grid, laid out like camera 1's image: camera 1's own grid is
-        # in that layout, so it says which way world x and y run across the image.
+        # Create unified grid in camera 1's saved layout: camera 1's own grid is in
+        # that layout, so reading it gives the layout back.
         if x_first.ndim == 1:
             x_first_2d, y_first_2d = np.meshgrid(x_first_vec, y_first_vec)
         else:
             x_first_2d, y_first_2d = x_first, y_first
-        x_right, y_down = image_axis_directions(x_first_2d, y_first_2d)
+        layout = grid_layout(x_first_2d, y_first_2d)
         nx = int(np.round((x_max - x_min) / dx)) + 1
         ny = int(np.round((y_max - y_min) / dy)) + 1
-        xg, yg = image_order_meshgrid(
+        xg, yg = layout_meshgrid(
             np.linspace(x_min, x_max, nx),
             np.linspace(y_min, y_max, ny),
-            x_increases_right=x_right,
-            y_increases_down=y_down,
+            layout,
         )
 
         logger.debug(
@@ -1362,7 +1361,7 @@ class VectorMerger:
             }
 
         # Camera 1 (the lowest-numbered camera) decides the merged grid's layout
-        # (merge_n_camera_fields). A frame its grid cannot lay out is refused here,
+        # (merge_n_camera_fields). A grid that gives no direction is refused here,
         # before any output is written: inside a worker it would only count as failed
         # frames.
         first = camera_paths[min(camera_paths)]
@@ -1370,7 +1369,7 @@ class VectorMerger:
             for cx, cy in zip(first["coords_x"], first["coords_y"], strict=True):
                 if np.ndim(cx) == 1:
                     cx, cy = np.meshgrid(cx, cy)
-                image_axis_directions(cx, cy)
+                grid_layout(cx, cy)
         except ValueError as exc:
             return {"success": False, "error": str(exc)}
 

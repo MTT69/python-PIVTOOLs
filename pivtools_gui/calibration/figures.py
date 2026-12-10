@@ -394,7 +394,7 @@ def write_world_frame_figure(
         om = np.asarray(wf.origin_mm, np.float64).reshape(2)
         sub = (
             f"{wf.mode} frame, origin at ({om[0]:g}, {om[1]:g}) mm, "
-            f"spacing={float(spacing):g} mm, +Z toward camera 1"
+            f"spacing={float(spacing):g} mm, +Z = +X x +Y"
         )
         if arrows_px is None:
             sub += f"\nframe arrows not drawn: {wf.arrows_note}"

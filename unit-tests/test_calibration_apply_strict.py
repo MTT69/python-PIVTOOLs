@@ -35,6 +35,7 @@ from fixtures.vector_sets import (
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.coordinate_utils import IDENTITY_PERMUTATION
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.camera_model import CameraModel
@@ -122,6 +123,7 @@ def test_ensemble_pass_without_coordinates_raises(tmp_path):
             _sf_record().camera_model,
             coords,
             dt=1.0,
+            layouts={i: IDENTITY_PERMUTATION for i in coords},
         )
 
 
@@ -133,7 +135,12 @@ def test_ensemble_empty_pass_is_skipped(tmp_path):
     assert 0 not in coords
     out = tmp_path / ENSEMBLE_FILE
     runio.calibrate_ensemble_file(
-        uncal / ENSEMBLE_FILE, out, _sf_record().camera_model, coords, dt=1.0
+        uncal / ENSEMBLE_FILE,
+        out,
+        _sf_record().camera_model,
+        coords,
+        dt=1.0,
+        layouts={i: IDENTITY_PERMUTATION for i in coords},
     )
     er = scipy.io.loadmat(str(out), squeeze_me=True)["ensemble_result"]
     assert np.asarray(er["ux"][0]).size == 0
@@ -147,6 +154,7 @@ def test_mono_frame_pass_without_coordinates_raises(tmp_path):
     ctx = {
         "model": _sf_record().camera_model,
         "coords_px": coords,
+        "layouts": {i: IDENTITY_PERMUTATION for i in coords},
         "n_passes": len(PASSES),
         "dt": 1.0,
         "z_world": 0.0,
