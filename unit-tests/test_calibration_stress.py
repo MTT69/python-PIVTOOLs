@@ -15,6 +15,7 @@ from typing import Tuple
 import numpy as np
 import scipy.io
 
+from pivtools_core.coordinate_utils import IDENTITY_PERMUTATION
 from pivtools_gui.calibration import apply as APPLY
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -156,7 +157,12 @@ def test_runio_ensemble_roundtrip(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
 
     runio.calibrate_ensemble_file(
-        tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+        tmp_path / "ensemble_result.mat",
+        tmp_path / "out.mat",
+        m,
+        {0: (xg, yg)},
+        dt,
+        layouts={0: IDENTITY_PERMUTATION},
     )
     out = scipy.io.loadmat(str(tmp_path / "out.mat"))["ensemble_result"].reshape(-1)
     mmpp = 1.0 / p
@@ -196,7 +202,12 @@ def test_calibrated_ensemble_file_saves_every_float_field_as_float32(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
 
     runio.calibrate_ensemble_file(
-        tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+        tmp_path / "ensemble_result.mat",
+        tmp_path / "out.mat",
+        m,
+        {0: (xg, yg)},
+        dt,
+        layouts={0: IDENTITY_PERMUTATION},
     )
     out = scipy.io.loadmat(str(tmp_path / "out.mat"))["ensemble_result"].reshape(-1)
     for k in fields + ("win_ctrs_x", "peakheight"):
@@ -236,7 +247,12 @@ def test_ensemble_shape_mismatch_raises(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
     with pytest.raises(ValueError, match="does not match coordinates"):
         runio.calibrate_ensemble_file(
-            tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+            tmp_path / "ensemble_result.mat",
+            tmp_path / "out.mat",
+            m,
+            {0: (xg, yg)},
+            dt,
+            layouts={0: IDENTITY_PERMUTATION},
         )
 
 

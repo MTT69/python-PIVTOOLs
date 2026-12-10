@@ -192,8 +192,7 @@ class Polynomial3DModel:
     ``tilt_x`` / ``tilt_y`` define the sheet ``z = z_world + tan(tx)*X + tan(ty)*Y``.
 
     A polynomial has no camera centre, so it carries no sign for the out-of-plane axis:
-    the world frame it is fitted in has +Z toward camera 1 by construction
-    (``stereo_model.camera_z_sign``).
+    its +Z is the world frame's, the one it is fitted in.
     """
 
     coeffs_u: np.ndarray  # (20,) normalised-world basis -> image u (px)

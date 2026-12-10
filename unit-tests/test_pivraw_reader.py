@@ -20,8 +20,8 @@ Locks in:
   * Pairs honour ``frame_b_idx`` and ``out=``; a double-frame run refuses any
     pair but its recorded ``(2k-1, 2k)``.
   * read_pair / _read_batch through a Config, count validation and source
-    diagnosis know the type. Calibration refuses it
-    (``test_calibration_frame_match.py``).
+    diagnosis know the type. Calibration refuses it as a calibration image type
+    (``test_calibration_acquisition_sources.py``).
 
 The cases with drops, offsets or a lost first frame are read frame by frame
 only here: pairing them by trigger is ``test_pivraw_alignment.py``.

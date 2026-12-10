@@ -4,14 +4,16 @@ Every case is a synthetic detection: board points labelled from a preset or ChAr
 pinhole camera whose image is rotated by a known angle. The resolver's rules:
 
 - clicks win, read in the world sense (origin, +X, +Y; +Y up the board's front face), and a clicked frame whose
-  +X x +Y points away from the camera, or disagrees with the face the detection saw, is refused;
-- a LaVision preset without clicks takes the drawing's own frame (DaVis's), with its origin at the preset's
-  ``origin_index`` or the first lattice's index (0, 0);
+  +X x +Y points into the board's front face (mirrored), or whose turn on the image disagrees with the face the
+  detection saw, is refused;
+- a LaVision preset without clicks takes the drawing's own frame (DaVis's) from either face, with its origin at the
+  preset's ``origin_index`` or the first lattice's index (0, 0);
 - ChArUco without clicks takes the image-anchored frame: +X the board axis nearest image-right, +Y the perpendicular
   one nearest image-up, origin at the board's own bottom-left corner;
 - anything else needs clicks.
 
-In every frame +Z = +X x +Y points toward the camera that defines it.
+On a dot board +Z = +X x +Y leaves the board's front face, as DaVis has it, so it points away from a camera on the
+back face; the ChArUco default's +Z points toward the camera that defines it.
 """
 
 from __future__ import annotations
@@ -301,13 +303,20 @@ def test_typed_origin_mm_shifts_the_drawing_frame():
     np.testing.assert_allclose(world[at], [[0.0, 0.0, 0.0]], atol=WORLD_TOL_MM)
 
 
-def test_camera_on_the_back_face_needs_clicks_for_a_preset():
+@pytest.mark.parametrize("angle", IMAGE_ANGLES_DEG)
+def test_camera_on_the_back_face_takes_the_drawing_frame_as_davis_has_it(angle):
+    """The board sets the frame on either face: DaVis's world positions, +Z out of the
+    front face, so away from a camera that sees the back."""
     params = _params(P309)
-    det = _dot_view(params.board, side="back", angle_deg=10.0)
-    with pytest.raises(FrameError) as err:
-        resolve_frame(det, params)
-    assert err.value.status == NEEDS_CLICKS
-    assert "back face" in err.value.reason
+    det = _dot_view(params.board, side="back", angle_deg=angle)
+    frame = resolve_frame(det, params)
+    assert frame.mode == FRAME_FIDUCIALS
+    world = apply_frame(frame, board_points(det, params))
+    np.testing.assert_allclose(world, det.board_local_points, atol=WORLD_TOL_MM)
+    assert np.isclose(np.linalg.det(frame.rotation), 1.0)
+    assert not _z_toward_camera(det, world)
+    # the far level (behind the plate as this camera sees it) sits at higher Z
+    assert world[det.level == 1, 2].min() > world[det.level == 0, 2].max()
 
 
 def test_custom_dot_board_needs_clicks():
@@ -362,19 +371,47 @@ def test_clicks_override_the_fiducial_frame_on_a_stepped_board(angle):
     np.testing.assert_allclose(frame.origin_px, _label_px(det, 12, 8))
 
 
-def test_clicks_on_the_back_face_give_z_toward_that_camera():
+@pytest.mark.parametrize("angle", IMAGE_ANGLES_DEG)
+def test_clicks_on_the_back_face_override_the_drawing_frame(angle):
+    params = _params(P309)
+    det = _dot_view(params.board, side="back", angle_deg=angle)
+    # +X up the drawing (decreasing j), +Y along the drawing's -x: DaVis's frame turned a quarter turn about Z, so
+    # +Z still leaves the front face, away from this camera (+Y turns clockwise from +X on its screen).
+    clicks = {
+        "origin": _click(det, 10, 10),
+        "x_axis": _click(det, 10, 8),
+        "y_axis": _click(det, 8, 10),
+        "origin_mm": [5.0, -3.0],
+    }
+    frame = resolve_frame(det, params, clicks)
+    assert frame.mode == FRAME_CLICKS
+    world = apply_frame(frame, board_points(det, params))
+    np.testing.assert_allclose(
+        world,
+        _expected_world(
+            det, [10, 10], [10, 8], [8, 10], params.dot_spacing_mm, (5.0, -3.0)
+        ),
+        atol=WORLD_TOL_MM,
+    )
+    assert np.isclose(np.linalg.det(frame.rotation), 1.0)
+    np.testing.assert_allclose(frame.rotation[2], [0.0, 0.0, 1.0])
+    assert not _z_toward_camera(det, world)
+
+
+def test_clicks_that_put_z_into_the_front_face_are_refused_on_the_back_face():
     params = _params(P309)
     det = _dot_view(params.board, side="back", angle_deg=0.0)
-    # Seen from the back the drawing's +x points left; +X right and +Y up the image is a frame with +Z toward camera.
+    # Seen from the back the drawing's +x points left: +X right and +Y up the image points +Z toward this camera,
+    # into the board's front face, against DaVis's frame.
     clicks = {
         "origin": _click(det, 10, 10),
         "x_axis": _click(det, 9, 10),
         "y_axis": _click(det, 10, 9),
     }
-    frame = resolve_frame(det, params, clicks)
-    world = apply_frame(frame, board_points(det, params))
-    assert _z_toward_camera(det, world)
-    assert world[det.level == 1, 2].max() < world[det.level == 0, 2].min()
+    with pytest.raises(FrameError) as err:
+        resolve_frame(det, params, clicks)
+    assert err.value.status == REFUSED
+    assert "mirror" in err.value.reason
 
 
 def test_a_mirrored_click_is_refused():

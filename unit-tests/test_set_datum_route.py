@@ -102,7 +102,6 @@ def test_offset_adds_to_all_runs_and_is_additive(env):
 
     body = {
         "base_path_idx": 0,
-        "run": 1,
         "x_offset": 5.0,
         "y_offset": -2.0,
         **_location(),

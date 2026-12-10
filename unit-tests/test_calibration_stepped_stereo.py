@@ -93,6 +93,8 @@ def test_the_rig_is_recovered_and_its_config_read_from_the_detections(
     assert rec.board_meta["stereo_config"] == config
     assert rec.board_meta["stereo_method"] == "compose"
     assert "world_z_toward_camera" not in rec.board_meta
+    # W is the world frame's own +Z component: no record carries a sign toward the cameras
+    assert "z_sign_toward_cameras" not in rec.board_meta
     assert rec.model1.rms < FIT_RMS_PX and rec.model2.rms < FIT_RMS_PX
     R_gt, T_gt = _truth_rig(cam2_side)
     ang = S.rotation_angle_deg(rec.R_stereo, R_gt)

@@ -664,11 +664,12 @@ def back_views():
     return S.views("back", S.BACK_TILTS, 30)
 
 
-def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
+def test_a_camera_1_on_the_back_face_takes_the_drawing_frame_until_clicked(
     client, scene, back_views, monkeypatch
 ):
-    """The drawing's own frame would put +Z away from a camera on the back face, so the
-    datum needs clicks; once saved, the fit is framed by them."""
+    """The board sets the frame on either face: unclicked, a back-face datum takes the
+    drawing's frame (DaVis's, +Z away from camera 1); saved datum clicks then frame the
+    fit."""
     from pivtools_gui.calibration import record as REC
 
     monkeypatch.setitem(scene["views"], 1, back_views)
@@ -684,14 +685,20 @@ def test_a_camera_1_on_the_back_face_is_framed_by_its_saved_datum_clicks(
     sid, detected = _detect(client, [1])
     assert detected["poses"]["1"][0]["status"] == OK, detected["poses"]["1"][0]
     unclicked = _generated(client, sid, False, no_figures=True)
-    assert "back face" in str(unclicked.get("error")), unclicked
+    assert "model_path" in unclicked, unclicked
+    assert REC.load_mono(unclicked["model_path"]).world_frame.mode == "fiducials"
 
-    # On the back face a right-handed set runs +Y along the drawing's +j (along -j the
-    # clicks make a mirrored frame, refused).
-    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
-    saved = _inputs_save(
-        client, detected["detection_stamp"], {1: {1: clicks}}
-    ).get_json()
+    # Clicks keep +Z out of the front face: +Y runs up the board's front face, along the
+    # drawing's -j. Along +j (+Z toward this camera, into the front face) is a mirrored
+    # frame, refused.
+    stamp = detected["detection_stamp"]
+    mirrored = _clicks(scene, 1, at=_clickable(back_views[0], up=1), up=1)
+    refused = _inputs_save(client, stamp, {1: {1: mirrored}}).get_json()
+    view = refused["views"]["1"]["1"]
+    assert view["status"] == REFUSED and "mirrored" in view["reason"], refused
+
+    clicks = _clicks(scene, 1, at=_clickable(back_views[0], up=-1), up=-1)
+    saved = _inputs_save(client, stamp, {1: {1: clicks}}).get_json()
     assert saved["saved"] and saved["views"]["1"]["1"]["status"] == OK, saved
     done = _generated(client, sid, False, no_figures=True)
     assert REC.load_mono(done["model_path"]).world_frame.mode == "clicks"
@@ -774,6 +781,35 @@ def test_a_datum_that_needs_clicks_without_them_is_refused(client):
     assert r.status_code == 400
     error = r.get_json()["error"]
     assert error.startswith("camera 1: the datum view needs clicks (")
+
+
+@pytest.mark.parametrize(
+    "clicks, field, key",
+    [
+        ({"x": {"1": None}}, V.CLICKS_CAMERA_KEY, "x"),
+        ({"1": {"x": None}}, V.CLICKS_FRAME_KEY.format(camera=1), "x"),
+    ],
+)
+def test_a_stepped_click_key_that_is_not_a_number_is_refused_naming_the_clicks(
+    client, clicks, field, key
+):
+    """As on the flat route: a key of ``clicks`` that is not a whole number is refused
+    in a sentence naming the clicks and the key."""
+    _sid, done = _detect(client, [1])
+    r = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "method": "planar",
+            "camera": 1,
+            "detection_stamp": done["detection_stamp"],
+            "clicks": clicks,
+        },
+    )
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json()["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field=field, minimum=1, value=key
+    )
 
 
 def test_near_collinear_clicks_are_answered_refused_and_not_stored(
@@ -2153,21 +2189,24 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
     client, tmp_path, monkeypatch
 ):
     """``source_idx`` is not a request field: the stepped routes read the source as the
-    flat routes do, from ``source_path_idx`` alone."""
+    flat routes do, from ``source_path_idx`` alone, and refuse a ``source_idx`` by name
+    rather than restore source 0 while the caller meant source 3."""
     _detect(client, [1])
     sv._sequence_cache.clear()
     cfg = _OneSourceConfig(tmp_path)
     monkeypatch.setattr(sv, "get_config", lambda: cfg)
     monkeypatch.setattr(V, "get_config", lambda: cfg)
+    query = {"source_path_idx": 0, "method": "planar", "camera": 1}
 
-    body = client.get(
+    restored = client.get("/calibration/stepped/restore_sequence", query_string=query)
+    refused = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={
-            "source_idx": 3,
-            "source_path_idx": 0,
-            "method": "planar",
-            "camera": 1,
-        },
-    ).get_json()
+        query_string={**query, "source_idx": 3},
+    )
 
+    body = restored.get_json()
     assert body["exists"] and body["cameras"] == [1], body
+    assert refused.status_code == 400, refused.get_json()
+    assert refused.get_json()["error"] == V.FIELD_NOT_READ.format(
+        field="source_idx", why=sv.STEPPED_SOURCE_IDX_NOT_READ, value="3"
+    )

@@ -589,7 +589,8 @@ def test_3c_reconstruction(stereo_render):
 
 
 def test_stereo_w_is_positive_toward_camera_1(stereo_render):
-    """+Z points toward camera 1, so motion toward camera 1 reconstructs to W > 0.
+    """The ChArUco default's +Z points toward camera 1, so motion toward camera 1
+    reconstructs to W > 0.
 
     Each datum corner moves 0.3 mm straight at camera 1's centre; the reconstructed W is
     positive and equals that motion's world z component.

@@ -518,8 +518,9 @@ def _datum_frame(
     """The datum view, the world frame it defines, and its global indices.
 
     The datum view must be on the rig's first camera (its lowest-numbered one, camera 1
-    when the rig has it), because the world frame's +Z points toward camera 1; and it must
-    have been detected, because the frame is read from it. Either refusal, a click that
+    when the rig has it), because that camera sets the world frame and the layout every
+    output grid is saved in; and it must have been detected, because the frame is read
+    from it. Either refusal, a click that
     snaps to no dot, a frame the view cannot give, a malformed click record or
     ``origin_mm``, and features that are not whole pitches from the origin are
     ``global_grid:`` ValueErrors naming the datum view, which the partial resolver reports
@@ -530,7 +531,7 @@ def _datum_frame(
     if spec.datum_camera != first_camera:
         raise ValueError(
             f"global_grid: the datum view is on camera {spec.datum_camera}, but the world "
-            f"frame's +Z points toward camera {first_camera}, the rig's first camera; pick "
+            f"frame is set on camera {first_camera}, the rig's first camera; pick "
             f"the datum view on camera {first_camera}"
         )
     datum = _detection(
