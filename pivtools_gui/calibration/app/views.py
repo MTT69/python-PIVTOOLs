@@ -25,7 +25,7 @@ Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/global/save     -> planar N-camera datum-chain shifts, saved
 - POST /calibration/set_datum       -> shift a type's coordinates.mat (viewer datum/offset)
 - POST /calibration/apply (+ /apply/status/<id>) -> apply the model to PIV output (job)
-- POST /calibration/joint/resolve_grid -> the multi-camera labelling and walk (live overlay)
+- POST /calibration/joint/resolve_grid -> the multi-camera labelling and ties (live overlay)
 - POST /calibration/joint/datum/save | skip | pairing/save | pairing/remove -> the saved
   multi-camera inputs
 - POST /calibration/joint/generate (+ /generate/status/<id>) -> the multi-camera solve (job)
@@ -115,10 +115,9 @@ from pivtools_gui.calibration.detection.dots.fiducials import is_number
 from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
-    images_a_skip_skips,
-    joint_walk,
     pairing_images,
     pairings_tied_through,
+    tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
@@ -139,7 +138,6 @@ from pivtools_gui.calibration.joint import (
     pose_diversity_from_meta,
 )
 from pivtools_gui.calibration.joint_driver import (
-    DATUM_CLICKS_ON_ANOTHER_IMAGE,
     JointInputs,
     label_joint_images,
     run_joint_from_inputs,
@@ -4337,10 +4335,11 @@ def apply_cancel(job_id):
 # The DaVis-matching solve: one shared board every camera observes, tied by a global dot
 # index. Every image the board labels by itself (a preset's fiducials, a ChArUco board's
 # corner ids) is placed with no clicks; every other image is tied by clicks on the same
-# three dots in it and in a labelled image (a pairing), in the order the walk gives. The
+# three dots in it and in a labelled image (a pairing), in the order and with the partner
+# the user picks. The
 # saved inputs (camera 1's datum clicks, the typed origin, the pairings, the skipped
 # images) live in the joint inputs.mat beside the detections. resolve_grid drives the live
-# overlay and the walk; datum/save, skip, pairing/save and pairing/remove save the inputs;
+# overlay and each image's tie candidates; datum/save, skip, pairing/save and pairing/remove save the inputs;
 # generate runs the solve as a job; model loads the saved record and the inputs. The
 # labelling and the solve are joint_driver's, shared with the CLI
 # (calibration_cli.detect_joint_command), so the GUI and headless paths cannot drift.
@@ -4686,8 +4685,8 @@ def _joint_detect(
 
 @calibration_bp.route("/calibration/joint/resolve_grid", methods=["POST"])
 def joint_resolve_grid():
-    """Detect every image of every camera, label them from the saved inputs, and give the
-    walk: the live overlay of a multi-camera rig.
+    """Detect every image of every camera, label them from the saved inputs, and list
+    the ties each unlabelled image can take: the live overlay of a multi-camera rig.
 
     Body: ``method``, ``source_path_idx``, and optionally ``cameras``, ``n_views`` (or
     ``frame_total``), ``image_format``, ``image_type`` (each else the config's or the
@@ -4701,9 +4700,11 @@ def joint_resolve_grid():
     (1-based), ``status``, ``labelled_by`` (``fiducials``, ``datum_clicks``, ``pairing``,
     ``skipped``, ``unlabelled``), ``partner`` (``[camera, frame]`` or null), ``moved_board``,
     ``n``, ``points`` (pixels), ``global_index`` (one per point, null when the image is not
-    placed) and ``reason`` (why it is left out, else null); ``walk``, its steps
-    (``step``, ``image``, ``kind``: ``datum``, ``same_position`` or ``moved_board``,
-    ``partner``, ``candidates``); ``errors``, every refusal of the saved inputs, each one
+    placed), ``reason`` (why it is left out, else null), ``needs_tie`` (it is not labelled
+    by the board, the datum's clicks or a pairing, nor skipped) and ``candidates``
+    (``[[camera, frame]]``, every image labelled now that it can be paired with, any
+    camera, any board position; empty unless ``needs_tie``,
+    ``global_grid.tie_candidates``); ``errors``, every refusal of the saved inputs, each one
     sentence (datum clicks made on another image than the Datum view are not applied and
     lead them, ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``); ``clicks_ignored``; and
     ``persist_skipped`` (why the detections were not saved, else null).
@@ -4752,8 +4753,9 @@ def joint_resolve_grid():
         # the images or the reader refused. InputsCorrupt: the joint inputs.mat damaged.
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    walk = joint_walk(
-        detections, s.params, s.datum_frame, inputs.pairings, inputs.skipped
+    clicks, _ = inputs.datum_clicks_at(s.datum_frame)
+    ties = tie_candidates(
+        detections, s.params, s.datum_frame, clicks, inputs.pairings, inputs.skipped
     )
     images = []
     for row in grid.images:
@@ -4773,22 +4775,14 @@ def joint_resolve_grid():
                     None if placed is None else np.asarray(placed, dtype=int).tolist()
                 ),
                 "reason": row.reason or None,
+                "needs_tie": (row.camera, row.frame) in ties,
+                "candidates": [list(k) for k in ties.get((row.camera, row.frame), [])],
             }
         )
     return jsonify(
         {
             "success": True,
             "images": images,
-            "walk": [
-                {
-                    "step": step.step,
-                    "image": list(step.image),
-                    "kind": step.kind,
-                    "partner": None if step.partner is None else list(step.partner),
-                    "candidates": [list(c) for c in step.candidates],
-                }
-                for step in walk
-            ],
             "errors": grid.errors,
             "clicks_ignored": s.clicks_ignored,
             "persist_skipped": persist_skipped,
@@ -4953,11 +4947,8 @@ def joint_skip():
     """Leave an image out of the multi-camera calibration, or put it back.
 
     Body: ``method``, ``source_path_idx``, ``camera``, ``frame`` (1-based) and ``skipped``
-    (true to skip, false to put back). Skipping a board position's anchor tied by a
-    moved-board link (the walk's first step there: no image there is labelled by itself)
-    skips every camera's image at that position (``global_grid.images_a_skip_skips``);
-    any other image is skipped alone. Putting an image back puts back that image. The
-    datum image cannot be skipped (``global_grid.DATUM_SKIPPED``), and an image the rig's
+    (true to skip, false to put back). A skip leaves out that image alone, and putting
+    it back puts back that image alone. The datum image cannot be skipped (``global_grid.DATUM_SKIPPED``), and an image the rig's
     stored detections do not have is refused by name. Answers ``{success: true}``, or
     ``{success: false, error}`` with nothing saved. A malformed body is a 400 naming the
     field.
@@ -4966,7 +4957,7 @@ def joint_skip():
     get = data.get
     try:
         _refuse_joint_unread(get, generate=False)
-        _, board, params, _ = _resolve_board(get)
+        _, board, _, _ = _resolve_board(get)
         key = (
             _required_whole_number(get, "camera", 1),
             _required_whole_number(get, "frame", 1),
@@ -4993,10 +4984,7 @@ def joint_skip():
         datum = (min(prev.detections), datum_frame)
         if key == datum:
             raise ValueError(DATUM_SKIPPED.format(camera=datum[0], frame=datum[1]))
-        leaves = images_a_skip_skips(
-            prev.detections, params, datum_frame, prev.pairings, prev.skipped, key
-        )
-        return {"skipped": stored + [list(k) for k in leaves if list(k) not in stored]}
+        return {"skipped": stored if list(key) in stored else stored + [list(key)]}
 
     return _joint_write(model_dir, board, mutate)
 
@@ -5308,13 +5296,9 @@ def joint_generate():
             )
         gen_dt = _generate_dt(get, s.source)
         inputs = JointInputs.of(s.side)
-        clicks = inputs.datum_clicks
-        if clicks is not None and int(clicks["frame"]) != s.datum_frame:
-            raise ValueError(
-                DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
-                    clicked=clicks["frame"], now=s.datum_frame
-                )
-            )
+        _, moved = inputs.datum_clicks_at(s.datum_frame)
+        if moved is not None:
+            raise ValueError(moved)
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
     except (
