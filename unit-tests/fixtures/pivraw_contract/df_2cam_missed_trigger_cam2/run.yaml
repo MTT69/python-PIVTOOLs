@@ -23,7 +23,7 @@ config:
   live:
     resolution: full
     colormap: gray
-    auto_contrast: true
+    show_saturation: true
     contrast_method: particle
     crosshair: false
     view: cameras
