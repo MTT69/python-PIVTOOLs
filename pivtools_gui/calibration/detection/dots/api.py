@@ -68,6 +68,12 @@ CLICK_REQUEST = "click the origin, a dot along +x and a dot along +y"
 ANCHORED_BY_CLICKS = "clicks"
 EDGE_SIGMAS = 3.0  # a blurred edge is complete within 3 sigma (Phi(3) = 0.9987); sizes the ring-test window
 OUTLIER_Z = 3.5  # modified z-score cut (Iglewicz and Hoaglin 1993)
+# The consistency check never drops a mark its neighbours predict to within this distance (px). It is the noise
+# level of the normalised median test for PIV vectors, about 0.1 px (Westerweel and Scarano 2005). On a clean view
+# every miss is tiny and the relative test alone drops good marks. Measured: the marks this floor restores on the 70
+# sealed synthetic views are at most 0.048 px from truth; the smallest miss among real marks the check rightly drops
+# (more than 0.5 px from DaVis) is 0.318 px; a 0.2 px floor would restore 6 wrong sealed marks.
+MIN_MISS_PX = 0.1
 # A lattice is the board when its outline fits succeed on a majority of its sites (and at least one 3 x 3 patch).
 FIT_MAJORITY = 0.5
 LATTICES_REPORTED = 6  # the strongest lattices listed in info
@@ -138,6 +144,26 @@ def detect_dots(
     check_board(board)
     ck = None if clicks is None else check_clicks(clicks, board)
     return _detect(np.asarray(image), board, ck)
+
+
+def consistent_marks(loo: dict) -> list:
+    """The marks the self-consistency check keeps, from each mark's leave-one-out miss (px).
+
+    A mark is dropped when its miss is not finite, or when it is an outlier among the view's
+    finite misses (modified z-score above ``OUTLIER_Z``) and is also missed by more than
+    ``MIN_MISS_PX``. With fewer than ``MIN_LATTICE_SITES`` finite misses nothing is kept.
+    """
+    vals = np.array([v for v in loo.values() if np.isfinite(v)])
+    keep = []
+    if len(vals) >= MIN_LATTICE_SITES:
+        med = np.median(vals)
+        s = robust_sigma(vals)
+        for k, v in loo.items():
+            if np.isfinite(v) and (
+                s == 0 or (v - med) / s <= OUTLIER_Z or v <= MIN_MISS_PX
+            ):
+                keep.append(k)
+    return keep
 
 
 def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
@@ -578,13 +604,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     # ---- self-consistency: drop marks a local projective map of their neighbours does not predict
     loo = {k: loo_residual(k, corrected, plate, same_plane) for k in corrected}
     vals = np.array([v for v in loo.values() if np.isfinite(v)])
-    keep = []
-    if len(vals) >= MIN_LATTICE_SITES:
-        med = np.median(vals)
-        s = robust_sigma(vals)
-        for k, v in loo.items():
-            if np.isfinite(v) and (s == 0 or (v - med) / s <= OUTLIER_Z):
-                keep.append(k)
+    keep = consistent_marks(loo)
     info["dropped_by_consistency"] = len(corrected) - len(keep)
     if len(keep) < MIN_LATTICE_SITES:
         return _refuse("fewer than nine marks survived the consistency check", info)

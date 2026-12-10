@@ -8,11 +8,10 @@ views. The detector is checked against production's dot detection by these test 
    ``test_dot_detector_sealed_synthetic.py``.
 2. Labels identical to DaVis on every acceptance view, and every view that needs clicks
    labelled from its stored click record: here.
-3. At most 5 s per 25 MP view on one thread: ``test_dot_detector.py`` (``timing`` marker).
-
-The hold-out error check against the production baseline frozen in
-``fixtures/calibration_acceptance_baseline.json`` is added here with the decision on the
-detector's consistency check.
+3. Hold-out error no worse than production's, with the planar model and with the cubic
+   term, against the baseline frozen in ``fixtures/calibration_acceptance_baseline.json``
+   and scored by ``holdout_scorer.py``: here.
+4. At most 5 s per 25 MP view on one thread: ``test_dot_detector.py`` (``timing`` marker).
 
 Every view here goes through the production route path, with only the app config, the
 image reader and the frame count stubbed. The source folder is a temporary one whose
@@ -39,11 +38,13 @@ and on view 1 of cameras 1 and 2. The production baseline still records it.
 
 from __future__ import annotations
 
+import json
 import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Dict, List, Tuple
 
+import holdout_scorer as HS
 import numpy as np
 import pytest
 from davis_compare import (
@@ -79,6 +80,22 @@ WORLD_TOL_MM = 1e-9
 # A stepped detection job on one 25 MP view takes 3-10 s; this bounds a hung job.
 JOB_TIMEOUT_S = 300.0
 JOB_POLL_S = 0.05
+BASELINE = json.loads(
+    (
+        Path(__file__).resolve().parent
+        / "fixtures"
+        / "calibration_acceptance_baseline.json"
+    ).read_text(encoding="utf-8")
+)
+# The baseline's sets that are not acceptance sets: Merle's run, frozen before it was
+# taken out for its overexposed views, so the hold-out check skips them.
+BASELINE_SETS_NOT_ACCEPTED = {"merle_c1", "merle_c2", "merle_c3"}
+# The hold-out folds compared: the random K-fold, whose RMS the baseline's set medians are.
+HOLDOUT_FOLDS = "random"
+# A set's median hold-out RMS may exceed production's by at most this (px): a tenth of the
+# 0.1 px noise level of a PIV vector, below anything a calibration could resolve. The
+# closest set measured is bailey_c1 with the planar model, 0.3094 px against 0.3082 px.
+HOLDOUT_TOL_PX = 0.01
 
 
 @dataclass(frozen=True)
@@ -416,3 +433,48 @@ def test_every_view_that_needs_clicks_was_labelled_from_its_stored_record(route_
         *[("bailey_c1", f) for f in (3, 4, 5, 6)],
         *[("bailey_c2", f) for f in (1, 2, 4)],
     }
+
+
+def test_the_frozen_baseline_holds_every_acceptance_set_and_merles_sets_beside_them():
+    """The frozen production baseline scores every acceptance set; its Merle entries
+    are the only others, and the hold-out check skips them by name."""
+    accepted = {s.name for s in ACCEPTANCE_SETS}
+    assert set(BASELINE["sets"]) == accepted | BASELINE_SETS_NOT_ACCEPTED
+    assert {v["set"] for v in BASELINE["views"].values()} == (
+        accepted | BASELINE_SETS_NOT_ACCEPTED
+    )
+
+
+@pytest.mark.parametrize("model", HS.MODELS)
+@pytest.mark.parametrize("s", ACCEPTANCE_SETS, ids=[s.name for s in ACCEPTANCE_SETS])
+def test_holdout_error_through_the_routes_is_no_worse_than_production(
+    route_views, s, model
+):
+    """Per set, the median over its views of the random-fold hold-out RMS is at most
+    production's plus HOLDOUT_TOL_PX, with the planar model and with the cubic term.
+    Both medians are over the views both detectors scored: a view production refused
+    has no hold-out to compare, and one whose lattices production returned too few dots
+    on has no cubic score. Every view production scored is scored here too."""
+    ours, base, views = [], [], []
+    for view in route_views(s):
+        frozen = BASELINE["views"][f"{s.name}_v{view.frame}"]
+        if frozen["holdout"] is None:
+            assert frozen["status"] == "refused", (s.name, view.frame, frozen)
+            continue
+        frozen_rms = frozen["holdout"][HOLDOUT_FOLDS][model]
+        if frozen_rms is None:
+            continue
+        scored = HS.holdout_errors(
+            view.image_points, view.grid_indices, view.lattice, view.image_shape
+        )[HOLDOUT_FOLDS][model]
+        assert scored is not None, (s.name, view.frame, model)
+        ours.append(scored["rms_px"])
+        base.append(frozen_rms["rms_px"])
+        views.append(view.frame)
+    assert views, f"{s.name}: no view scored by both detectors"
+    ours_med, base_med = float(np.median(ours)), float(np.median(base))
+    print(
+        f"\n[{s.name} {model}] views {views}: median {HOLDOUT_FOLDS}-fold RMS "
+        f"{ours_med:.4f} px, production {base_med:.4f} px"
+    )
+    assert ours_med <= base_med + HOLDOUT_TOL_PX, (s.name, model, ours, base)

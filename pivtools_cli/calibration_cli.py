@@ -96,6 +96,7 @@ from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
     InputsRecord,
     joint_datum_origin_mm,
+    joint_datum_view,
     joint_det_key,
     joint_origin_mm,
     load_inputs_for_detection,
@@ -880,9 +881,10 @@ def _global_grid_spec_from_cfg(gg: dict) -> GlobalGridSpec:
                 f"detect-joint: calibration.global_grid.camera_extends[{k!r}] must be "
                 f"[dx, dy] numbers ({exc})"
             ) from exc
+    datum_camera, datum_view = joint_datum_view(gg)
     return GlobalGridSpec(
-        datum_camera=int(gg.get("datum_camera", 1)),
-        datum_view=int(gg.get("datum_view", 0)),
+        datum_camera=datum_camera,
+        datum_view=datum_view,
         datum_clicks=datum_clicks,
         anchors=anchors,
         camera_extends=camera_extends,
@@ -1794,7 +1796,7 @@ def register_calibration_subparsers(subparsers):
         "--z-world",
         type=float,
         default=None,
-        help="light-sheet plane Z in mm (default 0.0 = the calibration-board plane)",
+        help="light-sheet plane Z in mm (default 0.0, the world Z = 0 plane)",
     )
     p.add_argument("--tilt-x", type=float, default=None, help="sheet tilt (rad)")
     p.add_argument("--tilt-y", type=float, default=None, help="sheet tilt (rad)")
