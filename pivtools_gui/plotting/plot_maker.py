@@ -270,6 +270,35 @@ def drawn_values(
     return values
 
 
+def colour_limits(
+    drawn: np.ndarray, lower: float | None, upper: float | None, name: str
+) -> tuple[float, float]:
+    """The ``(vmin, vmax)`` colour range of a field: each limit as given, the one not
+    given from the values drawn (:func:`drawn_values`).
+
+    Raises:
+        ValueError: The lower end is above the upper end; the message names the field,
+            gives both ends and says which was given and which came from the data.
+            Never swapped or replaced: the colour bar would not say what was asked.
+    """
+    vmin, vmin_from = (
+        (float(drawn.min()), "the smallest value drawn")
+        if lower is None
+        else (float(lower), "given")
+    )
+    vmax, vmax_from = (
+        (float(drawn.max()), "the largest value drawn")
+        if upper is None
+        else (float(upper), "given")
+    )
+    if vmin > vmax:
+        raise ValueError(
+            f"the colour range of {name} is upside down: its lower limit {vmin} "
+            f"({vmin_from}) is above its upper limit {vmax} ({vmax_from})"
+        )
+    return vmin, vmax
+
+
 # Function to plot a scalar field with masking and customizable settings
 def plot_scalar_field(variable, mask, settings):  # efe
     # Extract plot settings
@@ -287,17 +316,15 @@ def plot_scalar_field(variable, mask, settings):  # efe
     X, Y = field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
     # Refused before any figure is made, so a refusal leaves no figure open.
     drawn = drawn_values(variable, mask, settings.variableName)
+    # Colour limits: each as given, the one not given from the values drawn.
+    vmin, vmax = colour_limits(
+        drawn, settings.lower_limit, settings.upper_limit, settings.variableName
+    )
 
     # Create the plot (object-oriented API)
     fig, ax = plt.subplots(figsize=(13, 8))
     ax.set_facecolor("gray")  # <-- gray shows through masked holes
     ax.set_aspect(settings.aspect)
-
-    # Colour limits: the given pair, else the range of the values drawn.
-    if settings.lower_limit is not None and settings.upper_limit is not None:
-        vmin, vmax = settings.lower_limit, settings.upper_limit
-    else:
-        vmin, vmax = float(drawn.min()), float(drawn.max())
 
     # Enforce symmetric scale around zero if data spans negative and positive
     use_two_slope = False
