@@ -17,8 +17,10 @@ grid layout record included.
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Dict, List
+from unittest import mock
 
 import numpy as np
 import pytest
@@ -26,15 +28,21 @@ import scipy.io
 from fixtures.configs import make_test_config
 from fixtures.vector_sets import write_coordinates
 
+from pivtools_cli import cli
 from pivtools_cli.piv.piv_result import PIVPassResult, PIVResult
 from pivtools_cli.piv.save_results import save_piv_result_distributed
-from pivtools_core.config import Config
+from pivtools_core.config import Config, get_config
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
 from pivtools_gui.transforms import VectorTransformProcessor
 from pivtools_gui.transforms.transform_operations import (
+    APPLIED_KEY,
+    COORDINATES_FILENAME,
+    GRID_PERMUTATION_BACKUP,
     TRANSFORM_RULES_KEY,
     TRANSFORM_RULES_VERSION,
+    coords_mat_to_saveable,
+    load_coords_for_transform,
     load_mat_for_transform,
     mat_dict_to_saveable,
     save_mat_from_transform,
@@ -271,4 +279,133 @@ def test_a_frame_refused_in_the_check_writes_nothing(tmp_path, monkeypatch):
     after = _files(base)
     assert after.keys() == before.keys()
     changed = [p for p in before if after[p] != before[p]]
+    assert not changed, f"written despite the refusal: {changed}"
+
+
+# ---------------------------------------------------------------------------
+# pivtools-cli transform after the viewer: config.yaml holds the list the viewer
+# applied, so the command line must find the files already transformed with it.
+# ---------------------------------------------------------------------------
+
+
+def _cli_transform(capsys) -> tuple:
+    """Run ``pivtools-cli transform`` with the lists in config.yaml; its exit code
+    and what it printed."""
+    with mock.patch.object(sys, "argv", ["pivtools-cli", "transform"]):
+        with pytest.raises(SystemExit) as info:
+            cli.main()
+    return info.value.code, capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    "clicks",
+    [
+        [(1, 1, "rotate_90_cw"), (1, 2, "flip_ud")],
+        [(1, 1, "rotate_90_cw"), (1, 2, "rotate_90_cw")],
+    ],
+    ids=["different_transforms_on_two_frames", "the_same_transform_on_two_frames"],
+)
+def test_the_cli_after_apply_to_all_leaves_one_application(
+    tmp_path, monkeypatch, capsys, clicks
+):
+    want = _applied_once(tmp_path, monkeypatch, ["rotate_90_cw"])
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    for cam, frame, name in clicks:
+        _click(base, cam, frame, name)
+    assert _apply_to_all(base, source_frame=1, source_camera=1)["success"]
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 0, out
+    assert "already transformed" in out
+    _assert_same_tree(_tree(base), want)
+
+
+def test_the_cli_after_two_rounds_in_the_viewer_leaves_one_application(
+    tmp_path, monkeypatch, capsys
+):
+    """A transform applied to every frame, then another clicked on a frame and
+    applied to every frame: config.yaml holds the two together, as the command line
+    applies a list to the original data."""
+    both = ["rotate_90_cw", "flip_ud"]
+    want = _applied_once(tmp_path, monkeypatch, both)
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    assert _apply_to_all(base, source_frame=1, source_camera=1)["success"]
+    _click(base, 1, 2, "flip_ud")
+    assert _apply_to_all(base, source_frame=2, source_camera=1)["success"]
+    _assert_same_tree(_tree(base), want)
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 0, out
+    _assert_same_tree(_tree(base), want)
+
+
+def test_the_cli_refuses_files_transformed_with_another_list(
+    tmp_path, monkeypatch, capsys
+):
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    assert _apply_to_all(base, source_frame=1, source_camera=1)["success"]
+    config = get_config()
+    config.set_camera_transforms(1, ["flip_ud"])
+    config.save()
+    before = _files(base)
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 1, out
+    # coordinates.mat is checked first, before the frames.
+    assert str(_cal_dir(base, 1) / COORDINATES_FILENAME) in out
+    assert "transformed with rotate_90_cw" in out
+    assert "asks for flip_ud" in out
+    changed = [p for p in before if _files(base)[p] != before[p]]
+    assert not changed, f"written despite the refusal: {changed}"
+
+
+def test_the_cli_refuses_coordinates_it_cannot_restore_before_writing_a_frame(
+    tmp_path, monkeypatch, capsys
+):
+    """coordinates.mat is restored and transformed in memory before any frame is
+    written: one whose grid layout record lost its copy from before the click stops
+    the command with every file as it was."""
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    coords_file = _cal_dir(base, 1) / COORDINATES_FILENAME
+    coords_mat = load_coords_for_transform(coords_file)
+    del coords_mat[GRID_PERMUTATION_BACKUP]
+    save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+    before = _files(base)
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 1, out
+    changed = [p for p in before if _files(base)[p] != before[p]]
+    assert not changed, f"written despite the refusal: {changed}"
+    assert "grid layout record" in out
+
+
+def test_a_file_stamped_without_its_applied_list_is_refused(
+    tmp_path, monkeypatch, capsys
+):
+    """Every file a transform writes records the list applied to it beside the
+    rules; one with the rules and no list was written before the list was
+    recorded, so whether it is transformed cannot be told."""
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    stamped = _cal_dir(base, 1) / (VECTOR_FORMAT % 2)
+    mat = load_mat_for_transform(stamped)
+    mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION)
+    save_mat_from_transform(stamped, mat_dict_to_saveable(mat))
+    config = get_config()
+    config.set_camera_transforms(1, ["rotate_90_cw"])
+    config.save()
+    before = _files(base)
+
+    code, out = _cli_transform(capsys)
+
+    assert code == 1, out
+    assert str(stamped) in out
+    assert APPLIED_KEY in out
+    changed = [p for p in before if _files(base)[p] != before[p]]
     assert not changed, f"written despite the refusal: {changed}"

@@ -7,10 +7,13 @@ the vector viewer (on one frame, then to every frame) and through ``pivtools-cli
 transform`` (the list over the whole run; the Merged tree is one tree for all cameras,
 transformed once with one list).
 
-* Undoing a transform gives back the files exactly, field by field, coordinates and
-  grid layout record included: four quarter turns, a quarter turn each way, and each
-  flip or half turn twice.
-* A half turn writes exactly what a vertical then a horizontal flip writes.
+* Undoing a transform in the viewer gives back the files exactly, field by field,
+  coordinates and grid layout record included: four quarter turns, a quarter turn
+  each way, and each flip or half turn twice. (The command line applies one list to
+  the data the run was made with, so a list and its undoing cancel before anything
+  is written.)
+* A half turn writes exactly what a vertical then a horizontal flip writes: clicked
+  one after the other in the viewer, or given as one list to the command line.
 * A known flow (``u = U - Omega*y + C*x*y``, ``v = Omega*x``, stresses varying in space
   with non-zero ``UV``) reads, after a transform, as the same flow seen in the turned
   or mirrored frame.
@@ -48,8 +51,8 @@ from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
 from pivtools_gui.transforms import VectorTransformProcessor
 from pivtools_gui.transforms.transform_operations import (
+    APPLIED_KEY,
     GRID_TRANSFORMS,
-    PENDING_KEY,
     TRANSFORM_RULES_KEY,
     load_mat_for_transform,
     mat_dict_to_saveable,
@@ -308,6 +311,8 @@ FLOWS: Dict[str, Callable[[Path, str, str], None]] = {
 }
 RUN_FLOWS = [(run, flow) for run in RUNS for flow in FLOWS]
 RUN_FLOW_IDS = [f"{run}-{flow}" for run, flow in RUN_FLOWS]
+VIEWER_RUN_FLOWS = [(run, flow) for run, flow in RUN_FLOWS if flow == "viewer"]
+VIEWER_RUN_FLOW_IDS = [f"{run}-{flow}" for run, flow in VIEWER_RUN_FLOWS]
 
 
 # --------------------------------------------------------------------------
@@ -317,14 +322,14 @@ RUN_FLOW_IDS = [f"{run}-{flow}" for run, flow in RUN_FLOWS]
 
 def _contents(path: Path) -> Dict[str, np.ndarray]:
     """Every array a .mat file holds, keyed ``variable[index].field``. A transform's
-    bookkeeping is left out: the record of its rules, and the empty pending list the
-    viewer leaves on the frame it applied from."""
+    bookkeeping is left out: the record of its rules, and an empty record of the
+    transformations applied (what a transform and its undoing leave)."""
     out: Dict[str, np.ndarray] = {}
     for var, value in scipy.io.loadmat(str(path)).items():
         value = np.asarray(value)
         if var.startswith("__") or var == TRANSFORM_RULES_KEY:
             continue
-        if var == PENDING_KEY and value.size == 0:
+        if var == APPLIED_KEY and value.size == 0:
             continue
         if value.dtype.names is None:
             out[var] = value
@@ -349,7 +354,7 @@ def _assert_same_run(got, want) -> None:
 
 
 @pytest.mark.parametrize("trip", ROUND_TRIPS.values(), ids=ROUND_TRIPS.keys())
-@pytest.mark.parametrize(("run", "flow"), RUN_FLOWS, ids=RUN_FLOW_IDS)
+@pytest.mark.parametrize(("run", "flow"), VIEWER_RUN_FLOWS, ids=VIEWER_RUN_FLOW_IDS)
 def test_undoing_a_transform_gives_back_the_files(workspace, run, flow, trip):
     data_dir = _build(workspace, run)
     before = _run_contents(data_dir)
@@ -371,8 +376,12 @@ def test_a_half_turn_writes_what_the_two_flips_write(tmp_path, monkeypatch, run,
         base.mkdir()
         workspace = _workspace_in(base, monkeypatch)
         data_dir = _build(workspace, run)
-        for name in steps:
-            FLOWS[flow](workspace, run, name)
+        if flow == "cli":
+            # One list for the data the run was made with.
+            FLOWS[flow](workspace, run, ",".join(steps))
+        else:
+            for name in steps:
+                FLOWS[flow](workspace, run, name)
         written[label] = _run_contents(data_dir)
 
     _assert_same_run(written["two_flips"], written["half_turn"])
