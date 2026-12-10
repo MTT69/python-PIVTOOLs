@@ -3765,6 +3765,10 @@ BASE_PATH_IDX_OUT_OF_RANGE = (
 SET_DATUM_RUN_NOT_READ = (
     "the datum and offsets are applied to every run in the type's coordinates.mat"
 )
+DATUM_HALF_GIVEN = (
+    "a datum is a point: the request gives {given} without {missing}; send both, or "
+    "neither to apply only the offsets"
+)
 
 
 @calibration_bp.route("/calibration/set_datum", methods=["POST"])
@@ -3779,7 +3783,8 @@ def calibration_set_datum():
     viewer hides coordinate editing for mean-stats variables.
 
     JSON body: ``base_path`` (optional, wins over idx) or ``base_path_idx``;
-    ``x``/``y`` (optional datum, both required together);
+    ``x``/``y`` (optional datum, both or neither: one alone is refused by name,
+    :data:`DATUM_HALF_GIVEN`);
     ``x_offset``/``y_offset`` (default 0); and the viewer's location (``camera``,
     ``merged``, ``is_uncalibrated``, ``type_name``, ``is_stereo``, ``camera_pair``),
     required, see ``utils.location_from_body``. A field of the wrong type (an index or
@@ -3799,6 +3804,9 @@ def calibration_set_datum():
     base_path = _request_text(data.get, "base_path")
     x0 = _request_number(data.get, "x", None)
     y0 = _request_number(data.get, "y", None)
+    if (x0 is None) != (y0 is None):
+        given, missing = ("x", "y") if y0 is None else ("y", "x")
+        raise RequestFieldRefused(DATUM_HALF_GIVEN.format(given=given, missing=missing))
     x_offset = _request_number(data.get, "x_offset", 0.0)
     y_offset = _request_number(data.get, "y_offset", 0.0)
     if not base_path:
