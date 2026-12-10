@@ -4906,9 +4906,10 @@ def joint_generate():
     each camera whose views the proof figures could not read again
     (:data:`FIGURE_IMAGES_UNREAD`), so its detection overlay and dewarp figures were not
     written; empty when every camera's were. It also carries ``figures_unwritten``,
-    ``"<Type>: <message>"`` when the figure folder could not be written
-    (``joint_driver.FIGURES_UNWRITABLE``; the calibration is saved), else null. Any other
-    error from the figure writers fails the job by name.
+    ``{"<figure>": "<Type>: <message>"}``: each proof figure that could not be written
+    (``figures.FIGURES_UNWRITABLE``; the calibration is saved), by file name, or the figure
+    folder by its path; empty when every figure was written. Any other error from the
+    figure writers fails the job by name.
     """
     data = request.get_json() or {}
     get = data.get
