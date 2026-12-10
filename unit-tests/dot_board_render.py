@@ -19,6 +19,7 @@ back far level at -(thickness - step).
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 
 import cv2
@@ -100,20 +101,10 @@ def render_board(
     """
     W, H = size
     pitch = float(board["pitch_mm"])
-    r_dot = 0.5 * float(board["mark"]["diameter_mm"])
-    step = float(board.get("step_mm") or 0.0)
     levels = board["sides"][side]["levels"]
     # a camera behind the board sees the drawing's x axis reversed
     mirror = -1.0 if side == "back" else 1.0
-    if bright is None:
-        bright = (board["mark"].get("polarity") or "bright_on_dark") == "bright_on_dark"
-    dims = []
-    for lv in levels:
-        nx, ny = lv.get("nx"), lv.get("ny")
-        if nx is None:
-            nx, ny = extent[lv["lattice"]]
-        dims.append((nx, ny))
-    nx0, ny0 = dims[0]
+    nx0, ny0 = _level_dims(levels, extent)[0]
     off0 = np.array(levels[0].get("offset_mm") or [0.0, 0.0], float)
     centre = np.array(
         [
@@ -125,9 +116,124 @@ def render_board(
     f = FOCAL_PER_WIDTH * W
     span = max(nx0 - 1, ny0 - 1) * pitch
     dist = f * span / (fill * min(W, H))
-    R = _rotation(tilt_deg)
-    t = np.array([0.0, 0.0, dist])
     K = np.array([[f, 0.0, (W - 1) / 2.0], [0.0, f, (H - 1) / 2.0], [0.0, 0.0, 1.0]])
+    return _render(
+        board,
+        size,
+        K,
+        _rotation(tilt_deg),
+        np.array([0.0, 0.0, dist]),
+        centre,
+        extent=extent,
+        rings_as_dots=rings_as_dots,
+        bright=bright,
+        dtype=dtype,
+        blur_px=blur_px,
+        seed=seed,
+        side=side,
+    )
+
+
+def render_board_at(
+    board: dict,
+    *,
+    size: tuple[int, int],
+    K: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+    extent: dict | None = None,
+    rings_as_dots: bool = False,
+    bright: bool | None = None,
+    dtype=np.uint16,
+    blur_px: float = 1.0,
+    seed: int = 0,
+    side: str = "front",
+    relief_mm: Callable[[int, int], float] | None = None,
+) -> Render:
+    """Render one side of `board` seen by a camera at a given pose: the same image model as
+    :func:`render_board`, with the camera placed by the caller.
+
+    K is the (3, 3) camera matrix (no distortion); R, t map the drawing's DaVis board frame (the module docstring's
+    world frame) to the camera, x_cam = R x + t. The other arguments are :func:`render_board`'s. Marks outside the
+    frame are not drawn and have no truth row, so a pose that misses the board gives a blank image.
+
+    ``relief_mm(i, j)``, when given, lifts mark (i, j) of every level off the drawn plane by that many mm toward the
+    camera, for a board that is not flat: each mark is drawn as a flat disc at its lifted depth and its truth pixel is
+    its lifted centre's projection. The returned R, t stay those of the flat drawing.
+    """
+    D, c = _davis_frame(board, side)
+    R_render = np.asarray(R, float) @ D
+    return _render(
+        board,
+        size,
+        np.asarray(K, float),
+        R_render,
+        np.asarray(t, float).reshape(3) - R_render @ c,
+        np.zeros(3),
+        extent=extent,
+        rings_as_dots=rings_as_dots,
+        bright=bright,
+        dtype=dtype,
+        blur_px=blur_px,
+        seed=seed,
+        side=side,
+        relief_mm=relief_mm,
+    )
+
+
+def _level_dims(levels: list, extent: dict | None) -> list:
+    """(nx, ny) of each level: the drawing's, else `extent`'s for its lattice."""
+    dims = []
+    for lv in levels:
+        nx, ny = lv.get("nx"), lv.get("ny")
+        if nx is None:
+            nx, ny = extent[lv["lattice"]]
+        dims.append((nx, ny))
+    return dims
+
+
+def _davis_frame(board: dict, side: str) -> tuple[np.ndarray, np.ndarray]:
+    """``(D, c)`` relating the render frame P (drawing x mirrored for the back, drawing y, depth from the camera) to
+    the DaVis frame Q of the module docstring: P = D (Q - c'), with c = -D c'."""
+    pitch = float(board["pitch_mm"])
+    ox, oy = (float(v) * pitch for v in board.get("origin_index") or (0, 0))
+    if side == "back":
+        return np.diag([-1.0, -1.0, 1.0]), np.array(
+            [-ox, oy, float(board["plate"]["thickness_mm"])]
+        )
+    return np.diag([1.0, -1.0, -1.0]), np.array([ox, oy, 0.0])
+
+
+def _render(
+    board: dict,
+    size: tuple[int, int],
+    K: np.ndarray,
+    R: np.ndarray,
+    t: np.ndarray,
+    centre: np.ndarray,
+    *,
+    extent: dict | None,
+    rings_as_dots: bool,
+    bright: bool | None,
+    dtype,
+    blur_px: float,
+    seed: int,
+    side: str,
+    relief_mm: Callable[[int, int], float] | None = None,
+) -> Render:
+    """Render one side of `board` with a render-frame point P going to the camera as R (P - centre) + t.
+
+    ``relief_mm(i, j)`` lifts each mark toward the camera (render-frame depth decreases); see :func:`render_board_at`.
+    """
+    W, H = size
+    pitch = float(board["pitch_mm"])
+    r_dot = 0.5 * float(board["mark"]["diameter_mm"])
+    step = float(board.get("step_mm") or 0.0)
+    levels = board["sides"][side]["levels"]
+    mirror = -1.0 if side == "back" else 1.0
+    if bright is None:
+        bright = (board["mark"].get("polarity") or "bright_on_dark") == "bright_on_dark"
+    dims = _level_dims(levels, extent)
 
     def plane_h(z: float) -> np.ndarray:
         """Board plane (X, Y) at depth z -> image."""
@@ -174,7 +280,10 @@ def render_board(
     shapes = [(kind, li, XY, (lat, idx)) for kind, li, lat, idx, XY in marks]
     shapes += [(form, li, XY, None) for form, li, XY in fid_between]
     for kind, li, XY, label in shapes:
-        Hm = plane_h(li * step)
+        lift = (
+            relief_mm(*label[1]) if relief_mm is not None and label is not None else 0.0
+        )
+        Hm = plane_h(li * step - lift)
         Hinv = np.linalg.inv(Hm)
         reach = (
             r_dot
@@ -239,18 +348,11 @@ def render_board(
     img = np.clip(np.rint(img + rng.normal(0.0, noise_sd, img.shape)), 0, full).astype(
         dtype
     )
-    # render frame (mirror x, y, depth from the camera) from the DaVis frame: Q = D P + c
-    ox, oy = (float(v) * pitch for v in board.get("origin_index") or (0, 0))
-    if side == "back":
-        D = np.diag([-1.0, -1.0, 1.0])
-        c = np.array([-ox, oy, float(board["plate"]["thickness_mm"])])
-    else:
-        D = np.diag([1.0, -1.0, -1.0])
-        c = np.array([ox, oy, 0.0])
+    D, c = _davis_frame(board, side)
     return Render(
         img,
-        np.array(truth_px),
-        np.array(truth_idx, int),
+        np.array(truth_px).reshape(-1, 2),
+        np.array(truth_idx, int).reshape(-1, 2),
         np.array(truth_lat),
         np.array(truth_lev, int),
         K=K,

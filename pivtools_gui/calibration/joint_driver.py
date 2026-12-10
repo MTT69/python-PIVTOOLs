@@ -88,6 +88,12 @@ DATUM_CLICKS_ON_ANOTHER_IMAGE = (
 # A solve from saved inputs any one of which is refused: nothing is solved, so no saved
 # click or pairing is silently left out of a calibration.
 LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
+# A camera none of whose images is placed by the labelling has nothing to calibrate it, so
+# the solve is refused rather than calibrating the rest of the rig without it.
+CAMERA_NOT_PLACED = (
+    "joint: camera {camera} has no image placed, so nothing is solved: it needs an image "
+    "the board labels, a tie to a labelled image, or a placement ({outcomes})"
+)
 
 
 @dataclass(frozen=True)
@@ -226,27 +232,28 @@ def image_rows(
     return rows
 
 
-def _check_some_detected(detections_by_cam: Dict[int, List[DetectionResult]]) -> None:
-    """Raise only if a camera detected the target in NO image — that camera cannot be calibrated.
+def _check_every_camera_placed(
+    grid: JointGrid,
+    detections_by_cam: Dict[int, Sequence[DetectionResult]],
+    cameras: Sequence[int],
+) -> None:
+    """Refuse the solve when a camera has no image placed by the labelling: none labelled by
+    the board, the datum's clicks or a tie (:data:`CAMERA_NOT_PLACED`, naming the camera and
+    each of its images' detection outcome).
 
-    Individual failed views are tolerated: they are never anchored (dotboard) / are skipped
-    (ChArUco), so they contribute no observations and the solve uses the views that detected. A
-    camera with zero successful views, on the other hand, is almost always a wrong path/format and
-    must fail loudly rather than silently calibrate a subset of the rig.
+    Images that are not placed are tolerated while their camera has one that is: they add no
+    observations and are listed in ``excluded_views``. A camera with none cannot be
+    calibrated, and solving the rest of the rig without it would hide that.
     """
-    blank = [
-        cam
-        for cam, dets in detections_by_cam.items()
-        if not any(d.success for d in dets)
-    ]
-    if blank:
-        raise ValueError(
-            "joint: no usable view of the calibration target — "
-            + "; ".join(
-                f"camera {cam}: {view_outcome_text(detections_by_cam[cam])}"
-                for cam in blank
+    placed = {int(c) for c, _ in grid.index}
+    for cam in cameras:
+        if int(cam) not in placed:
+            raise ValueError(
+                CAMERA_NOT_PLACED.format(
+                    camera=int(cam),
+                    outcomes=view_outcome_text(detections_by_cam.get(cam, [])),
+                )
             )
-        )
 
 
 def view_outcome_text(dets: Sequence[DetectionResult]) -> str:
@@ -304,9 +311,10 @@ def run_joint_from_inputs(
     made on another image, a datum that cannot set the frame) refuses the solve whole
     (:data:`LABELS_REFUSED`) and nothing is saved. ``cameras`` is the expected camera set,
     asserted against the cameras the solve resolves so a silently-dropped camera fails
-    loudly rather than calibrating a subset. Individual failed views are skipped (see
-    :func:`_check_some_detected`); raises ``ValueError`` when a camera detected nothing, on
-    a refused labelling, or on a camera/board mismatch. The datum-view requirement differs
+    loudly rather than calibrating a subset. Images not placed by the labelling are left out
+    while their camera has one placed (see :func:`_check_every_camera_placed`); raises
+    ``ValueError`` when a camera has no image placed, on a refused labelling, or on a
+    camera/board mismatch. The datum-view requirement differs
     by model: the pinhole solve is a rigid rig and needs only a connected chain of shared
     views across the cameras (a camera may miss the datum view -- traverse rigs), whereas the
     polynomial solve fits each camera on its own datum image and raises for a camera that
@@ -336,8 +344,6 @@ def run_joint_from_inputs(
             f"joint: board_release must be full3d|z_only|none, got {board_release!r}"
         )
 
-    _check_some_detected(detections_by_cam)
-
     cams = sorted(int(c) for c in cameras)
     if not cams:
         raise ValueError("joint: no cameras to calibrate")
@@ -348,6 +354,7 @@ def run_joint_from_inputs(
     )
     if grid.errors:
         raise ValueError(LABELS_REFUSED.format(errors="; ".join(grid.errors)))
+    _check_every_camera_placed(grid, detections_by_cam, cams)
     # With no refusal the datum set the frame (resolve_joint_grid names every reason it
     # cannot). Its typed or clicked origin is baked into the global index and the poses.
     origin_mm = (float(grid.frame.origin_mm[0]), float(grid.frame.origin_mm[1]))

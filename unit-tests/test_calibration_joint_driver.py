@@ -22,12 +22,14 @@ from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.charuco import CharucoParams
 from pivtools_gui.calibration.joint_driver import (
+    CAMERA_NOT_PLACED,
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
     LABELS_REFUSED,
     JointInputs,
     clicked_detector,
     label_joint_images,
     run_joint_from_inputs,
+    view_outcome_text,
 )
 
 # The dots each pairing clicks in both images.
@@ -104,6 +106,69 @@ def test_an_image_tied_by_its_pairing_is_solved_and_every_image_has_a_row(
         r["rms_px"] for r in result.images
     ]
     assert result.excluded_views == []
+
+
+def _rig_with_cameras_labelled_only_through_camera_2(tie_camera_3: bool = True):
+    """Three cameras at three board positions. Only camera 2 sees the fiducials; every image
+    of cameras 1 and 3 needs clicks and is tied to camera 2 at its position (camera 3's only
+    when ``tie_camera_3``). Camera 1 at position 1 is the datum."""
+    cameras = (1, 2, 3)
+    imgs = J.rig(N_FRAMES, cameras)
+    dets = {
+        c: [
+            J.labelled(imgs[(c, f)]) if c == 2 else J.needs_clicks()
+            for f in range(1, N_FRAMES + 1)
+        ]
+        for c in cameras
+    }
+    tied = (1, 3) if tie_camera_3 else (1,)
+    pairings = []
+    for c in tied:
+        for f in range(1, N_FRAMES + 1):
+            clicks = CR.clicked_record(
+                J.request(imgs[(c, f)], *PAIR_DOTS),
+                J.clicked(imgs[(c, f)], *PAIR_DOTS)[0],
+            )
+            partner = J.labelled_record(dets[2][f - 1], imgs[(2, f)], *PAIR_DOTS)
+            pairings.append(J.pairing((2, f), partner, (c, f), clicks))
+    return imgs, dets, JointInputs(pairings=pairings)
+
+
+def test_a_camera_whose_every_image_is_tied_to_another_camera_is_solved(
+    tmp_path, truth_clicks
+):
+    """No image of cameras 1 and 3 is labelled by the detector: each is labelled by its tie
+    to camera 2, and the rig solves."""
+    imgs, dets, inputs = _rig_with_cameras_labelled_only_through_camera_2()
+
+    result = _run(tmp_path, imgs, dets, inputs)
+
+    rows = {(r["camera"], r["frame"]): r for r in result.images}
+    assert {
+        k for k, r in rows.items() if r["labelled_by"] == GG.LABELLED_BY_PAIRING
+    } == {(c, f) for c in (1, 3) for f in range(1, N_FRAMES + 1)}
+    assert result.excluded_views == []
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in result.images), [
+        r["rms_px"] for r in result.images
+    ]
+
+
+def test_a_camera_with_no_image_placed_is_refused_by_name_and_nothing_is_saved(
+    tmp_path, truth_clicks
+):
+    """Camera 3's images all need clicks and none is tied: the solve is refused, naming
+    camera 3 and what it needs."""
+    imgs, dets, inputs = _rig_with_cameras_labelled_only_through_camera_2(
+        tie_camera_3=False
+    )
+
+    with pytest.raises(ValueError) as refusal:
+        _run(tmp_path, imgs, dets, inputs)
+
+    assert str(refusal.value) == CAMERA_NOT_PLACED.format(
+        camera=3, outcomes=view_outcome_text(dets[3])
+    )
+    assert not rec.joint_model_dir_for_source(tmp_path, "dotboard").exists()
 
 
 def test_the_saved_joint_record_carries_the_rows(tmp_path, truth_clicks):
