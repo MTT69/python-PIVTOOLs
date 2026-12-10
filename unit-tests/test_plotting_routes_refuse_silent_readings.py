@@ -21,6 +21,7 @@ import numpy as np
 import pytest
 import scipy.io
 from fixtures.backend_app import backend_client
+from flask import Flask, request
 
 import pivtools_gui.plotting.app.plotting_views as PV
 import pivtools_gui.plotting.app.shared_utils as SU
@@ -451,3 +452,164 @@ def test_the_offer_lists_each_readable_source_variables(rig):
         "frame_count": 0,
         "variables": [],
     }
+
+
+# --- Request fields (parse_plot_params and the routes' own) --------------------------
+
+
+def test_every_plot_field_is_read_as_sent(rig):
+    _, base = rig
+    query = {
+        "base_path": str(base),
+        "camera": "Cam2",
+        "frame": "3",
+        "run": "2",
+        "merged": "false",
+        "is_uncalibrated": "0",
+        "is_stereo": "TRUE",
+        "camera_pair": "1,2",
+        "raw": "1",
+        "lower_limit": "-1.5",
+        "upper_limit": "2e-1",
+        "xlim_min": "-3",
+        "xlim_max": "4",
+        "ylim_min": "5",
+        "ylim_max": "6",
+        "u_tau": "0.25",
+        "nu": "1e-6",
+    }
+    app = Flask(__name__)
+    with app.test_request_context("/plot_vector", query_string=query):
+        params = SU.parse_plot_params(request)
+
+    assert params["camera"] == 2
+    assert (params["frame"], params["run"]) == (3, 2)
+    assert (params["use_merged"], params["use_uncalibrated"]) == (False, False)
+    assert (params["use_stereo"], params["stereo_camera_pair"]) == (True, (1, 2))
+    assert params["raw"] is True
+    assert (params["lower_limit"], params["upper_limit"]) == (-1.5, 0.2)
+    assert (params["xlim"], params["ylim"]) == ((-3.0, 4.0), (5.0, 6.0))
+    assert (params["u_tau"], params["nu"]) == (0.25, 1e-6)
+
+
+def test_absent_fields_keep_their_documented_defaults(rig):
+    _, base = rig
+    app = Flask(__name__)
+    with app.test_request_context(
+        "/plot_vector", query_string={"base_path": str(base)}
+    ):
+        params = SU.parse_plot_params(request)
+
+    assert (params["camera"], params["frame"], params["run"]) == (1, 1, 1)
+    assert not (params["use_merged"] or params["use_uncalibrated"] or params["raw"])
+    assert (params["use_stereo"], params["stereo_camera_pair"]) == (False, None)
+    assert (params["lower_limit"], params["upper_limit"]) == (None, None)
+    assert (params["xlim"], params["ylim"], params["u_tau"]) == (None, None, None)
+    assert params["nu"] == SU.DEFAULT_KINEMATIC_VISCOSITY
+
+
+# (field, the garbled value; overrides the field needs to be read at all)
+GARBLED_PLOT_FIELDS = [
+    ("frame", "two", {}),
+    ("frame", "2.5", {}),
+    ("frame", "", {}),
+    ("frame", "0", {}),
+    ("run", "last", {}),
+    ("run", "0", {}),
+    ("run", "-1", {}),
+    ("lower_limit", "low", {}),
+    ("lower_limit", "nan", {}),
+    ("upper_limit", "inf", {}),
+    ("xlim_min", "left", {"xlim_max": "1"}),
+    ("ylim_max", "top", {"ylim_min": "1"}),
+    ("u_tau", "fast", {}),
+    ("u_tau", "-0.1", {}),
+    ("nu", "thin", {"u_tau": "0.1"}),
+    ("nu", "0", {"u_tau": "0.1"}),
+    ("base_path_idx", "first", {"base_path": ""}),
+    ("camera", "left", {}),
+    ("merged", "yes", {}),
+    ("is_uncalibrated", "2", {}),
+    ("is_stereo", "on", {}),
+    ("raw", "maybe", {}),
+    ("camera_pair", "1", {"is_stereo": "1"}),
+    ("camera_pair", "1,x", {"is_stereo": "1"}),
+    ("camera_pair", "1,2,3", {"is_stereo": "1"}),
+    ("var_source", "instant", {}),
+]
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "needs"),
+    GARBLED_PLOT_FIELDS,
+    ids=[f"{f}={v!r}" for f, v, _ in GARBLED_PLOT_FIELDS],
+)
+def test_a_plot_field_that_does_not_parse_is_refused_by_name(rig, field, value, needs):
+    """Never read as its default: a garbled frame drew frame 1, a garbled camera pair
+    the config's first stereo pair, an unknown var_source the instantaneous frame."""
+    client, base = rig
+    _write_result(_data_dir(base, uncalibrated=False))
+    query = {"base_path": str(base), "camera": "1", "var": "ux", **needs}
+    query[field] = value
+
+    res = client.get("/plot_vector", query_string=query)
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    error = res.get_json()["error"]
+    assert f"'{field}'" in error
+    assert repr(value) in error
+
+
+# (route, field, garbled value, the rest of the query the route needs)
+GARBLED_ROUTE_FIELDS = [
+    ("/get_vector_at_position", "var_source", "means", {"x_percent": "0.5"}),
+    ("/check_vars", "frame", "first", {}),
+    ("/check_all_vars", "frame", "first", {}),
+    ("/check_limits", "run", "last", {"var": "inst:ux"}),
+    ("/check_runs", "frame", "first", {}),
+    ("/get_uncalibrated_image", "index", "first", {"is_uncalibrated": "1"}),
+    ("/get_uncalibrated_image", "index", "0", {"is_uncalibrated": "1"}),
+    ("/check_available_data", "base_path_idx", "first", {"base_path": ""}),
+    ("/check_available_data", "camera", "left", {}),
+]
+
+
+@pytest.mark.parametrize(
+    ("route", "field", "value", "needs"),
+    GARBLED_ROUTE_FIELDS,
+    ids=[f"{r[1:]}-{f}={v!r}" for r, f, v, _ in GARBLED_ROUTE_FIELDS],
+)
+def test_a_route_field_that_does_not_parse_is_refused_by_name(
+    rig, route, field, value, needs
+):
+    client, base = rig
+    _write_result(_data_dir(base, uncalibrated=False))
+    _write_result(_data_dir(base, uncalibrated=True))
+    query = {
+        "base_path": str(base),
+        "camera": "1",
+        "var": "ux",
+        "y_percent": "0.5",
+        **needs,
+    }
+    query[field] = value
+
+    res = client.get(route, query_string=query)
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    error = res.get_json()["error"]
+    assert f"'{field}'" in error
+    assert repr(value) in error
+
+
+def test_check_limits_still_requires_the_pass(rig):
+    client, base = rig
+    _write_result(_data_dir(base, uncalibrated=True))
+
+    res = client.get(
+        "/check_limits",
+        query_string={"base_path": str(base), "is_uncalibrated": "1", "var": "inst:ux"},
+    )
+
+    assert res.status_code == 400, res.get_data(as_text=True)
+    assert "'run'" in res.get_json()["error"]

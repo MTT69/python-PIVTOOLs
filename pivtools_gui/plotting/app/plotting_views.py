@@ -40,7 +40,6 @@ from pivtools_gui.vector_statistics.correlation_quality import (
     plot_timeseries,
 )
 
-from ...utils import camera_number
 from ..plot_maker import field_axis_limits, field_axis_order, make_scalar_settings
 from .shared_utils import (
     apply_wall_units,
@@ -53,6 +52,10 @@ from .shared_utils import (
     load_piv_result,
     parse_plot_params,
     peak_mag_as_drawn,
+    query_camera,
+    query_camera_pair,
+    query_choice,
+    query_whole_number,
     run_coordinates,
     split_var_source,
     units_for_var,
@@ -60,6 +63,12 @@ from .shared_utils import (
 )
 
 vector_plot_bp = Blueprint("vector_plot", __name__)
+
+# The sources plot_vector draws (``var_source``), the default first: a frame, its
+# per-frame statistics, the mean statistics.
+PLOT_VECTOR_SOURCES = ("inst", "inst_stat", "mean")
+# The sources the cursor reads, the plot's and the ensemble result.
+CURSOR_SOURCES = PLOT_VECTOR_SOURCES + ("ens",)
 
 
 gate_blueprint(vector_plot_bp, lambda: get_config())
@@ -126,8 +135,7 @@ def plot_vector():
         # The source comes from var_source; a dropdown prefix on var is dropped.
         _, raw_var = split_var_source(params["var"])
 
-        # Determine data source
-        var_source = request.args.get("var_source", default="inst", type=str)
+        var_source = query_choice(request, "var_source", PLOT_VECTOR_SOURCES)
 
         if var_source == "mean":
             # Mean statistics - no frame needed
@@ -421,7 +429,7 @@ def plot_ensemble():
 def check_vars():
     """Inspect a .mat and return available variable names."""
     try:
-        frame = request.args.get("frame", default=None, type=int)
+        frame = query_whole_number(request, "frame", None, minimum=1)
         params = parse_plot_params(request)
         paths = validate_and_get_paths(params)
         data_dir = Path(paths["data_dir"])
@@ -449,18 +457,6 @@ def check_vars():
         return jsonify({"success": False, "error": str(e)}), 400
 
 
-def _camera_pair_arg(name: str) -> Tuple[int, int]:
-    """A required "cam1,cam2" request argument as a pair of ints; else ``ValueError``."""
-    raw = request.args.get(name, default=None, type=str)
-    try:
-        first, second = (int(p) for p in (raw or "").split(","))
-    except ValueError as err:
-        raise ValueError(
-            f"'{name}' must be two camera numbers 'cam1,cam2' (got {raw!r})"
-        ) from err
-    return first, second
-
-
 @vector_plot_bp.route("/check_all_vars", methods=["GET"])
 def check_all_vars():
     """
@@ -479,8 +475,8 @@ def check_all_vars():
     required): the two results can come from different camera pairs.
     """
     try:
-        frame = request.args.get("frame", default=1, type=int)
         params = parse_plot_params(request)
+        frame = params["frame"]
         paths = validate_and_get_paths(params)
 
         data_dir = Path(paths["data_dir"])
@@ -545,7 +541,7 @@ def check_all_vars():
         # parameters above, and a file that exists but cannot be read is an error.
         ensemble_pair = None
         if params.get("use_stereo", False):
-            ensemble_pair = _camera_pair_arg("ensemble_camera_pair")
+            ensemble_pair = query_camera_pair(request, "ensemble_camera_pair")
         ens_paths = get_data_paths(
             base_dir=params["base_path"],
             num_frame_pairs=get_config().num_frame_pairs,
@@ -646,13 +642,12 @@ def check_limits():
     so passes at other resolutions never enter the range.
     """
     try:
-        run = request.args.get("run", type=int)
-        if run is None or run < 1:
-            raise ValueError(
-                "check_limits needs 'run', the 1-based pass the view draws, as a "
-                f"positive integer (got {request.args.get('run')!r})"
+        if request.args.get("run") is None:
+            raise RequestFieldRefused(
+                "check_limits needs 'run', the 1-based pass the view draws"
             )
         params = parse_plot_params(request)
+        run = params["run"]
         source, var = split_var_source(params["var"])
         if source == "corrq":
             raise ValueError(
@@ -863,13 +858,13 @@ def check_available_data():
     """
     try:
         base_path = request.args.get("base_path", default=None, type=str)
-        base_idx = request.args.get("base_path_idx", default=0, type=int)
+        base_idx = query_whole_number(request, "base_path_idx", 0)
         cfg = get_config()
 
         if not base_path:
             base_path = base_path_at(cfg, base_idx)
 
-        camera = camera_number(request.args.get("camera", default=1))
+        camera = query_camera(request)
         base_path = Path(base_path)
         num_frame_pairs = cfg.num_frame_pairs
         vector_fmt = cfg.vector_format
@@ -1133,10 +1128,9 @@ def get_uncalibrated_image():
     try:
         params = parse_plot_params(request)
         cfg = get_config()
-        idx = request.args.get("index", type=int)
-
+        idx = query_whole_number(request, "index", None, minimum=1)
         if idx is None:
-            raise ValueError("Index parameter required")
+            raise RequestFieldRefused("'index' is required: the frame to show, from 1")
 
         # The Run PIV tab's live preview of the run in progress: it reads the
         # folder while its manifest says running, by design.
@@ -1212,7 +1206,7 @@ def get_vector_at_position():
         y_percent = _cursor_fraction_arg("y_percent")
 
         # Determine data source - must be done BEFORE path resolution
-        var_source = request.args.get("var_source", default="inst", type=str)
+        var_source = query_choice(request, "var_source", CURSOR_SOURCES)
 
         # Override type_name for ensemble data so path resolution uses ensemble directory
         if var_source == "ens":
