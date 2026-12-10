@@ -55,7 +55,13 @@ from pivtools_core.config_schema.spec import (
     SCALE_FACTOR_CALIBRATION_METHOD,
     STEREO_CALIBRATION_METHOD,
 )
-from pivtools_core.coordinate_utils import extract_coordinates, get_num_coordinate_runs
+from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
+    extract_coordinates,
+    get_num_coordinate_runs,
+    grid_permutation_record,
+    read_grid_permutation,
+)
 from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
     read_calibration_image,
@@ -3796,7 +3802,8 @@ def calibration_set_datum():
     Serves the vector viewer's Coordinate System panel. The datum ``x``/``y`` (a clicked
     physical position) is subtracted from every coordinate, then ``x_offset``/``y_offset``
     is added — offsets are additive per request, not absolute. Every run in the type's
-    ``coordinates.mat`` is rewritten; stereo ``z`` is preserved untouched. Statistics
+    ``coordinates.mat`` is rewritten; stereo ``z`` and a calibrated mono run's layout
+    record (``coordinate_utils.GRID_PERMUTATION_VARIABLE``) are preserved untouched. Statistics
     coordinates (``statistics/.../mean_stats/coordinates.mat``) are NOT modified — the
     viewer hides coordinate editing for mean-stats variables.
 
@@ -3895,9 +3902,14 @@ def calibration_set_datum():
             el = coordinates[i] if is_multi else coordinates
             coords_struct["z"][i] = np.asarray(el.z)
 
-    scipy.io.savemat(
-        str(coords_path), {"coordinates": coords_struct}, do_compression=True
-    )
+    # A calibrated mono run's layout record is kept: the datum moves positions, not the
+    # order of the grid, and statistics needs it to place the correlation-quality maps.
+    out = {"coordinates": coords_struct}
+    if GRID_PERMUTATION_VARIABLE in mat:
+        out[GRID_PERMUTATION_VARIABLE] = grid_permutation_record(
+            read_grid_permutation(coords_path), num_runs
+        )
+    scipy.io.savemat(str(coords_path), out, do_compression=True)
     logger.info(
         f"[set_datum] {type_name} Cam{camera}: datum=({x0}, {y0}) "
         f"offset=({x_offset}, {y_offset}) -> {num_runs} runs in {coords_path}"
