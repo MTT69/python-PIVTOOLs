@@ -1309,7 +1309,7 @@ def get_vector_at_position():
             mat_path = data_dir / (vec_fmt % params["frame"])
 
         if not mat_path.exists():
-            raise ValueError(f"Vector mat not found: {mat_path}")
+            raise FileNotFoundError(f"Vector mat not found: {mat_path}")
 
         # Handle ensemble-specific loading
         if var_source == "ens":
