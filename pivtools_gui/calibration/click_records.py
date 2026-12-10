@@ -135,22 +135,49 @@ CLICK_RECORD_MISSING = (
     "at {where}, camera {camera} is labelled by clicks that are no longer saved; detect "
     "the view again and click it"
 )
-NOT_SAME_DOTS = (
-    "at {where}, the clicks in camera {first} and camera {second} cannot be on the same "
-    "origin, +X and +Y dots: {why}; click the same three dots in both cameras"
+# Two images tied by clicks on the same three dots (:func:`tie_pair`) are named in full
+# ("camera 2 image 4"); a stereo pair's two cameras are named by number at a named view,
+# so each stereo sentence is the pair sentence with "camera" before each number.
+_NOT_SAME_DOTS_IN = (
+    "the clicks in {first} and {second} cannot be on the same origin, +X and +Y dots: "
+    "{why}; click the same three dots in both {what}"
 )
-FACES_DIFFER = (
-    "at {where}, camera {first} sees the {side1} face of the board and camera {second} "
-    "the {side2} face, so no dot is seen by both and clicks cannot tie their labels"
+PAIR_NOT_SAME_DOTS = _NOT_SAME_DOTS_IN.format(
+    first="{first}", second="{second}", why="{why}", what="images"
+)
+NOT_SAME_DOTS = "at {where}, " + _NOT_SAME_DOTS_IN.format(
+    first="camera {first}", second="camera {second}", why="{why}", what="cameras"
+)
+PAIR_FACES_DIFFER = (
+    "{first} sees the {side1} face of the board and {second} the {side2} face, so no "
+    "dot is seen by both and clicks cannot tie their labels"
+)
+FACES_DIFFER = "at {where}, " + PAIR_FACES_DIFFER.format(
+    first="camera {first}", second="camera {second}", side1="{side1}", side2="{side2}"
 )
 # Why two click records cannot be on the same three dots (NOT_SAME_DOTS).
 OPPOSITE_TURNS = "they turn opposite ways on the board"
 OTHER_BOARD_LABELS = "they land on dots with different board labels"
-NOT_ALONG_AXES = "the +X and +Y dots of camera {camera} are not along a row and a column of the board"
-OFF_LATTICE = (
-    "camera {clicked}'s dots do not fall on the board's lattices when its labels are laid "
-    "on camera {other}'s"
+PAIR_NOT_ALONG_AXES = (
+    "the +X and +Y dots of {image} are not along a row and a column of the board"
 )
+NOT_ALONG_AXES = PAIR_NOT_ALONG_AXES.format(image="camera {camera}")
+PAIR_OFF_LATTICE = (
+    "{clicked}'s dots do not fall on the board's lattices when its labels are laid on "
+    "{other}'s"
+)
+OFF_LATTICE = PAIR_OFF_LATTICE.format(
+    clicked="camera {clicked}", other="camera {other}"
+)
+# A ChArUco board's corner ids label every image, so there is nothing for clicks to tie.
+CHARUCO_NOT_PAIRED = (
+    "a ChArUco board's corners are labelled by their ids on every image, so its images "
+    "are not tied by clicks"
+)
+# What labelled the dots of an image tied to another by clicks on the same three dots
+# (``DetectionResult.anchored_by``): its labels are the other image's, so it counts as
+# labelled and can be the labelled side of a later tie.
+ANCHORED_BY_TIE = "tied"
 
 # The status a click-save route answers for a view whose record it cleared.
 VIEW_CLEARED = "cleared"
@@ -718,8 +745,9 @@ def _relabel_view(
 ) -> Optional[DetectionResult]:
     """``view`` with every dot's label carried through ``lmap``; None when a dot does not
     land on its level's lattice. Its pixels and levels are kept, its board-frame points
-    are those of the new labels, and its ``click_labels`` (the clicked dots, which the map
-    carries onto the dots of the other camera's clicks) are those of ``labels``."""
+    are those of the new labels, its ``click_labels`` (the clicked dots, which the map
+    carries onto the dots of the other image's clicks) are those of ``labels``, and it is
+    anchored by the tie (:data:`ANCHORED_BY_TIE`), so it counts as labelled."""
     moved = lmap.labels(view.grid_indices, view.lattice, view.level)
     if moved is None:
         return None
@@ -731,6 +759,7 @@ def _relabel_view(
         board_local_points=board_frame_points(
             lmap.board, lmap.side, index, lattice, view.level
         ),
+        anchored_by=ANCHORED_BY_TIE,
         click_labels=(
             None
             if view.click_labels is None
@@ -762,19 +791,71 @@ def _tie_view(
                 )
         return view, problems
 
+    # Both cameras labelled by their clicks on the same dots, or both by the board: their
+    # labels must already agree. One labelled by its clicks: it takes the other's labels.
+    src = None if clicked[0] == clicked[1] else (0 if clicked[0] else 1)
+    tied, refusal = _tie_records(
+        (view.view1, view.view2),
+        records,
+        (f"camera {camera1}", f"camera {camera2}"),
+        src,
+        params,
+        "cameras",
+    )
+    if refusal is not None:
+        return view, [_problem(_AT_VIEW, sentence=refusal)]
+    if src is None:
+        return view, []
+    views, recs, _ = tied
+    return StereoView(view.where, views[0], recs[0], views[1], recs[1]), []
+
+
+# A stereo refusal is the tie's sentence at the view the solve pairs.
+_AT_VIEW = "at {where}, {sentence}"
+# Two click records tied: their images' detections, their records, and the label map from
+# the relabelled image's labels to the other's (None when neither was relabelled).
+_Tied = Tuple[List[DetectionResult], List[Mapping[str, Any]], Optional[_LabelMap]]
+
+
+def _tie_records(
+    views: Sequence[DetectionResult],
+    records: Sequence[Mapping[str, Any]],
+    names: Tuple[str, str],
+    src: Optional[int],
+    params: DotBoardParams,
+    what: str,
+) -> Tuple[Optional[_Tied], Optional[str]]:
+    """Two images tied by their clicks on the same three dots, from the click records alone.
+
+    ``views[k]`` is image ``k``'s detection, ``records[k]`` its click record, ``names[k]``
+    how a refusal names it ("camera 2", "camera 2 image 4"), and ``what`` names the two
+    together ("cameras", "images"). ``src`` is the image relabelled onto the other's
+    labels; None checks that their labels already agree (the map from image 1's labels to
+    image 0's must be the identity). Returns ``(tied, None)`` or ``(None, refusal)``:
+    the images see different faces of the board, or the two records cannot be on the
+    same three dots (another level, +X and +Y not along a row and a column, another
+    number of pitches, opposite turns, other board labels, or dots off the board's
+    lattices once relabelled).
+    """
     board = params.board
     pitch = params.dot_spacing_mm
-    pair = dict(first=camera1, second=camera2)
-    sides = (WF.side_seen(view.view1, params), WF.side_seen(view.view2, params))
+
+    def not_same(why: str) -> Tuple[None, str]:
+        return None, _NOT_SAME_DOTS_IN.format(
+            first=names[0], second=names[1], why=why, what=what
+        )
+
+    sides = (WF.side_seen(views[0], params), WF.side_seen(views[1], params))
     if sides[0] != sides[1]:
-        return view, [_problem(FACES_DIFFER, **pair, side1=sides[0], side2=sides[1])]
+        return None, PAIR_FACES_DIFFER.format(
+            first=names[0], second=names[1], side1=sides[0], side2=sides[1]
+        )
     levels = tuple(int(r["origin"]["level"]) for r in records)
     if levels[0] != levels[1]:
-        why = (
-            f"the origin is on level {levels[0]} in camera {camera1} and on level "
-            f"{levels[1]} in camera {camera2}"
+        return not_same(
+            f"the origin is on level {levels[0]} in {names[0]} and on level "
+            f"{levels[1]} in {names[1]}"
         )
-        return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
     xy = [_record_xy(r, board, sides[0]) for r in records]
     units = []
     for k, p in enumerate(xy):
@@ -782,45 +863,153 @@ def _tie_view(
             _axis_unit(p[role] - p["origin"], pitch) for role in ("x_axis", "y_axis")
         ]
         if any(u is None for u in found) or float(found[0] @ found[1]) != 0.0:
-            why = NOT_ALONG_AXES.format(camera=cameras[k])
-            return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
+            return not_same(PAIR_NOT_ALONG_AXES.format(image=names[k]))
         units.append(np.column_stack(found))
     for role in ("x_axis", "y_axis"):
         n = [int(np.rint(np.linalg.norm(p[role] - p["origin"]) / pitch)) for p in xy]
         if n[0] != n[1]:
-            why = (
+            return not_same(
                 f"the {ROLE_NAMES[role]} dot is {_pitches(n[0])} from the origin in "
-                f"camera {camera1} and {_pitches(n[1])} in camera {camera2}"
+                f"{names[0]} and {_pitches(n[1])} in {names[1]}"
             )
-            return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
 
-    # The map from the clicked camera's labels to the other's (camera 2's onto camera 1's
-    # when neither or both are clicked, where it must be the identity).
-    src = 0 if clicked[0] and not clicked[1] else 1
-    dst = 1 - src
-    rotation = np.rint(units[dst] @ units[src].T)
+    # The map from image src's labels to the other's (image 1's onto image 0's when
+    # their labels must already agree, where it must be the identity).
+    s = 1 if src is None else src
+    d = 1 - s
+    rotation = np.rint(units[d] @ units[s].T)
     if np.linalg.det(rotation) < 0.0:
-        return view, [_problem(NOT_SAME_DOTS, **pair, why=OPPOSITE_TURNS)]
-    shift = xy[dst]["origin"] - rotation @ xy[src]["origin"]
-    if clicked[0] == clicked[1]:
+        return not_same(OPPOSITE_TURNS)
+    shift = xy[d]["origin"] - rotation @ xy[s]["origin"]
+    if src is None:
         same = np.array_equal(rotation, np.eye(2)) and bool(
             np.all(np.abs(shift) <= WF.AXIS_TOL_PITCH * pitch)
         )
         if not same:
-            return view, [_problem(NOT_SAME_DOTS, **pair, why=OTHER_BOARD_LABELS)]
-        return view, []
+            return not_same(OTHER_BOARD_LABELS)
+        return (list(views), list(records), None), None
     lmap = _LabelMap(rotation, shift, board, sides[0])
-    views = [view.view1, view.view2]
-    relabelled = _relabel_view(views[src], lmap, records[dst])
+    out_views = list(views)
+    relabelled = _relabel_view(out_views[s], lmap, records[d])
     if relabelled is None:
-        why = OFF_LATTICE.format(clicked=cameras[src], other=cameras[dst])
-        return view, [_problem(NOT_SAME_DOTS, **pair, why=why)]
-    views[src] = relabelled
-    tied = list(records)
-    # The map carries the clicked camera's three dots exactly onto the other camera's:
-    # their origins by its shift, and +X and +Y by its turn, the same pitches out.
-    tied[src] = _with_labels(records[src], records[dst])
-    return StereoView(view.where, views[0], tied[0], views[1], tied[1]), []
+        return not_same(PAIR_OFF_LATTICE.format(clicked=names[s], other=names[d]))
+    out_views[s] = relabelled
+    out_records = list(records)
+    # The map carries image src's three dots exactly onto the other image's: their
+    # origins by its shift, and +X and +Y by its turn, the same pitches out.
+    out_records[s] = _with_labels(records[s], records[d])
+    return (out_views, out_records, lmap), None
+
+
+class TieRefused(ValueError):
+    """Two images cannot be tied by their clicks; the message says which and why."""
+
+
+# An image with no labelled dots cannot be tied to another.
+IMAGE_NOT_DETECTED = (
+    "{image} has no labelled dots ({status}: {reason}), so it cannot be tied to "
+    "another image"
+)
+
+
+@dataclasses.dataclass(frozen=True)
+class PairImage:
+    """One image of a tie: its ``name`` in messages ("camera 2 image 4"), its detection,
+    and its click record of the three dots (labelled with the detection's labels)."""
+
+    name: str
+    detection: DetectionResult
+    clicks: Mapping[str, Any]
+
+
+@dataclasses.dataclass(frozen=True)
+class Tie:
+    """The clicked image of :func:`tie_pair`, on the labelled image's labels.
+
+    ``image`` is the clicked image with its detection and click record relabelled (its
+    detection anchored by :data:`ANCHORED_BY_TIE`), or as it was when it was labelled
+    already. ``label_map`` is the map from its old labels to its new ones, None when it
+    was labelled already.
+    """
+
+    image: PairImage
+    label_map: Optional[_LabelMap]
+
+    def carry(self, record: Mapping[str, Any]) -> dict:
+        """Another click record on the clicked image, from its old labels to its new ones.
+
+        A record on an image labelled already is returned as it is. ``TieRefused`` when a
+        click's dot leaves the board's lattices once moved.
+        """
+        out = copy.deepcopy(dict(record))
+        if self.label_map is None:
+            return out
+        for role in CLICK_ROLES:
+            entry = out[role]
+            moved = self.label_map.labels(
+                np.asarray([entry["index"]]),
+                np.asarray([str(entry["lattice"])]),
+                np.asarray([int(entry["level"])]),
+            )
+            if moved is None:
+                raise TieRefused(
+                    f"the {ROLE_NAMES[role]} click of {self.image.name} is on a dot "
+                    "that leaves the board's lattices once its labels are tied"
+                )
+            entry["index"] = [int(v) for v in moved[0][0]]
+            entry["lattice"] = str(moved[1][0])
+        return out
+
+
+def tie_pair(labelled: PairImage, clicked: PairImage, params: BoardParams) -> Tie:
+    """Tie ``clicked`` to ``labelled`` by their clicks on the same origin, +X and +Y dots.
+
+    The two images can be any two: two cameras at one board position, or one camera at
+    two positions. The tie reads only the two detections and click records.
+
+    - ``clicked`` labelled by its own clicks (it counts from its clicked origin): its
+      detection and click record are relabelled onto ``labelled``'s labels (pixels and
+      levels kept). Afterwards it is anchored by the tie (:data:`ANCHORED_BY_TIE`), so it
+      counts as labelled and can be the labelled side of a later tie.
+    - ``clicked`` labelled already (by the board's fiducials, or by an earlier tie): its
+      labels must already agree with ``labelled``'s at the three dots, and it is returned
+      as it is.
+
+    ``labelled`` is taken as labelled whatever labelled it: the image whose labels are the
+    ones the clicked image takes.
+
+    Raises ``TieRefused`` naming why: a ChArUco board (:data:`CHARUCO_NOT_PAIRED`), an
+    image with no labelled dots (:data:`IMAGE_NOT_DETECTED`), images that see different
+    faces (:data:`PAIR_FACES_DIFFER`), or click records that cannot be on the same three
+    dots (:data:`PAIR_NOT_SAME_DOTS`: another level, +X and +Y not along a row and a
+    column (:data:`PAIR_NOT_ALONG_AXES`), another number of pitches, opposite turns
+    (:data:`OPPOSITE_TURNS`), other board labels (:data:`OTHER_BOARD_LABELS`), or dots off
+    the board's lattices once relabelled (:data:`PAIR_OFF_LATTICE`)). A wrong-dot click
+    whose three dots still agree in level, pitches and turn is not seen here.
+    """
+    if not isinstance(params, DotBoardParams):
+        raise TieRefused(CHARUCO_NOT_PAIRED)
+    for image in (labelled, clicked):
+        det = image.detection
+        if det.status != OK:
+            raise TieRefused(
+                IMAGE_NOT_DETECTED.format(
+                    image=image.name, status=det.status, reason=det.reason
+                )
+            )
+    src = 1 if labelled_by_clicks(clicked.detection) else None
+    tied, refusal = _tie_records(
+        (labelled.detection, clicked.detection),
+        (labelled.clicks, clicked.clicks),
+        (labelled.name, clicked.name),
+        src,
+        params,
+        "images",
+    )
+    if refusal is not None:
+        raise TieRefused(refusal)
+    views, records, lmap = tied
+    return Tie(PairImage(clicked.name, views[1], records[1]), lmap)
 
 
 def tie_stereo_labels(
