@@ -28,7 +28,6 @@ from pivtools_core.paths import get_data_paths
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 from .transform_operations import (
-    GRID_PERMUTATION_BACKUP,
     VALID_TRANSFORMATIONS,
     apply_transformation_to_coordinates,
     apply_transformation_to_piv_result,
@@ -44,6 +43,7 @@ from .transform_operations import (
     read_pending_transformations,
     refused_frames,
     require_current_transform_rules,
+    restore_original_coordinates,
     restore_original_data,
     run_has_vectors,
     save_mat_from_transform,
@@ -382,32 +382,6 @@ class VectorTransformProcessor:
             logger.exception(f"Error getting transform status: {e}")
             return {"success": False, "error": str(e)}
 
-    @staticmethod
-    def _commit_source_frame(
-        source_mat_file: Path, source_mat: Dict, source_data_dir: Path
-    ) -> None:
-        """Drop the source frame's backups and pending list once the batch is done.
-
-        Called only after every other frame was written: until then the source
-        frame's ``*_original`` backups are what clear_transform restores from.
-        """
-        if "piv_result_original" in source_mat:
-            del source_mat["piv_result_original"]
-        if "ensemble_result_original" in source_mat:
-            del source_mat["ensemble_result_original"]
-        source_mat["pending_transformations"] = []
-        save_mat_from_transform(source_mat_file, mat_dict_to_saveable(source_mat))
-
-        source_coords_file, coords_mat = load_required_coords_for_transform(
-            source_data_dir
-        )
-        if "coordinates_original" in coords_mat:
-            del coords_mat["coordinates_original"]
-            coords_mat.pop(GRID_PERMUTATION_BACKUP, None)
-            save_mat_from_transform(
-                source_coords_file, coords_mat_to_saveable(coords_mat)
-            )
-
     def transform_all_frames(
         self,
         source_frame: int,
@@ -416,10 +390,22 @@ class VectorTransformProcessor:
         cameras: Optional[List[int]] = None,
     ) -> Dict:
         """
-        Apply transformations to all frames across cameras.
+        Apply the source frame's transformations to every frame of every camera.
 
-        Gets pending transformations from the source frame, then applies them
-        to all other frames. Removes backups from source frame after success.
+        The list applied is the source frame's pending list, the transforms clicked
+        on it in the viewer. config.yaml's list for the source camera is set to it,
+        so the CLI applies the same one. Other frames may hold transforms clicked on
+        them, and each click also turned its run's coordinates, so every frame and
+        each tree's coordinates are put back from their backups and the list is
+        applied once to the original data (:func:`process_frame_worker`,
+        :func:`restore_original_coordinates`); the backups and pending lists are
+        dropped.
+
+        Every frame and each tree's coordinates are restored and transformed in
+        memory first, so a refusal writes nothing. Then config.yaml is saved, then
+        the frames, then each tree's coordinates.mat once all its frames are
+        written. A camera left out of ``cameras`` is left as it is, its clicked
+        frames included, even when it is the source camera.
 
         Args:
             source_frame: Frame that has pending transformations
@@ -431,6 +417,7 @@ class VectorTransformProcessor:
                 - processed_cameras: int
                 - total_cameras: int
                 - current_camera: int
+            cameras: The cameras to transform (all configured cameras if None).
 
         Returns:
             Dict with keys:
@@ -439,6 +426,10 @@ class VectorTransformProcessor:
             - total_cameras: int
             - elapsed_time: float
             - error: str (if failed)
+
+        Raises:
+            ConfigRefused: config.yaml refuses the source camera's list, or is
+                refused on read; no file is written.
         """
         start_time = time.time()
         if self.use_merged and cameras:
@@ -450,11 +441,8 @@ class VectorTransformProcessor:
             }
 
         try:
-            # Load source frame to get pending transformations
-            source_paths = self._get_data_paths(source_camera)
-            source_data_dir = Path(source_paths["data_dir"])
+            source_data_dir = Path(self._get_data_paths(source_camera)["data_dir"])
             source_mat_file = self._get_mat_file_path(source_data_dir, source_frame)
-
             if not source_mat_file.exists():
                 return {
                     "success": False,
@@ -463,19 +451,16 @@ class VectorTransformProcessor:
 
             source_mat = load_mat_for_transform(source_mat_file)
             require_current_transform_rules(source_mat, source_mat_file)
-
             transformations = read_pending_transformations(source_mat, source_mat_file)
             if not transformations:
                 return {"success": False, "error": "No transformations to apply"}
 
-            # Validate transformations
             is_valid, error = validate_transformations(transformations)
             if not is_valid:
                 return {"success": False, "error": error}
 
             logger.info(f"Applying transformations: {transformations}")
 
-            # Get cameras to process
             if self.use_merged:
                 # The Merged tree is one tree for all cameras: rewrite it once.
                 all_cameras = [source_camera]
@@ -486,71 +471,54 @@ class VectorTransformProcessor:
             else:
                 all_cameras = self.config.camera_numbers
 
-            # Calculate total work
-            total_frames_to_process = 0
-            camera_frame_map = {}
-
+            # Each tree's vector files, and its coordinates restored and
+            # transformed in memory: a damaged or refused coordinates.mat stops the
+            # batch here, before any file is written.
+            trees = []
             for cam in all_cameras:
-                paths = self._get_data_paths(cam)
-                data_dir = Path(paths["data_dir"])
+                data_dir = Path(self._get_data_paths(cam)["data_dir"])
+                frames = (
+                    [1]  # one ensemble_result.mat per tree
+                    if self.type_name == "ensemble"
+                    else range(1, self.config.num_frame_pairs + 1)
+                )
+                vector_files = [
+                    f
+                    for f in (self._get_mat_file_path(data_dir, n) for n in frames)
+                    if f.exists()
+                ]
+                if not vector_files:
+                    continue
+                coords_file, coords_mat = load_required_coords_for_transform(data_dir)
+                require_current_transform_rules(coords_mat, coords_file)
+                restore_original_coordinates(coords_mat)
+                coords = coords_mat["coordinates"]
+                coord_runs = coordinate_runs_with_data(coords)
+                for trans in transformations:
+                    for run_idx in coord_runs:
+                        apply_transformation_to_coordinates(coords, run_idx + 1, trans)
+                compose_into_grid_record(
+                    coords_mat, coords_file, coord_runs, transformations
+                )
+                trees.append((cam, vector_files, coords_file, coords_mat))
 
-                vector_files = []
-
-                if self.type_name == "ensemble":
-                    # Ensemble has a single file - only process other cameras
-                    if cam != source_camera:
-                        mat_file = self._get_mat_file_path(
-                            data_dir, 1
-                        )  # frame ignored for ensemble
-                        if mat_file.exists():
-                            vector_files.append((1, mat_file))
-                else:
-                    # Instantaneous - process all frames
-                    for frame in range(1, self.config.num_frame_pairs + 1):
-                        # Skip source frame for source camera (already transformed)
-                        if cam == source_camera and frame == source_frame:
-                            continue
-
-                        mat_file = self._get_mat_file_path(data_dir, frame)
-                        if mat_file.exists():
-                            vector_files.append((frame, mat_file))
-
-                # Every camera's coordinates are read before any file is
-                # written, so a damaged camera refuses the whole batch. The
-                # source tree's were transformed with the source frame
-                # (transform_single_frame).
-                coords = None
-                if vector_files and data_dir != source_data_dir:
-                    coords = load_required_coords_for_transform(data_dir)
-                    require_current_transform_rules(coords[1], coords[0])
-                camera_frame_map[cam] = {
-                    "data_dir": data_dir,
-                    "vector_files": vector_files,
-                    "coords": coords,
-                }
-                total_frames_to_process += len(vector_files)
-
-            # Include the source frame (already transformed above) in the total
-            total_frames_to_process += 1
-
-            if total_frames_to_process <= 1:
-                self._commit_source_frame(source_mat_file, source_mat, source_data_dir)
+            total_frames = sum(len(files) for _, files, _, _ in trees)
+            if total_frames == 0:
                 return {
-                    "success": True,
-                    "total_frames": 1,
-                    "total_cameras": len(all_cameras),
+                    "success": False,
+                    "error": f"No vector files found for cameras {all_cameras}",
                     "elapsed_time": time.time() - start_time,
                 }
 
-            # Every frame of every camera is checked in memory before any file is
+            # Every frame is restored and transformed in memory before any file is
             # written, so a frame refused on its own stops the batch with nothing
-            # changed beyond the source frame (which keeps its backup).
+            # changed.
             refused = refused_frames(
                 process_frame_worker,
                 [
-                    (mat_file, (frame, mat_file, transformations))
-                    for cam in all_cameras
-                    for frame, mat_file in camera_frame_map[cam]["vector_files"]
+                    (mat_file, (mat_file, transformations))
+                    for _, files, _, _ in trees
+                    for mat_file in files
                 ],
             )
             if refused:
@@ -561,96 +529,61 @@ class VectorTransformProcessor:
                     "elapsed_time": time.time() - start_time,
                 }
 
+            # config.yaml next (the CLI reads the list from there): save() refuses
+            # before writing, so a refused list writes no vector file.
+            if any(cam == source_camera for cam, _, _, _ in trees):
+                config = get_config()
+                config.set_camera_transforms(source_camera, transformations)
+                config.save()
+
             # Frames a worker reports as not written, with why; the job fails
             # naming them.
             not_written: List[str] = []
-            # The coordinates left as they were, their camera's frames not all written.
+            # The coordinates left as they were, their tree's frames not all written.
             coords_left: List[str] = []
-
-            # Start at 1 to account for the already-processed source frame
-            processed_frames = 1
+            processed_frames = 0
             processed_cameras = 0
 
-            if progress_callback:
-                progress_callback(
-                    {
-                        "progress": int(
-                            (processed_frames / total_frames_to_process) * 100
-                        ),
-                        "processed_frames": processed_frames,
-                        "total_frames": total_frames_to_process,
-                        "processed_cameras": 0,
-                        "total_cameras": len(all_cameras),
-                        "current_camera": all_cameras[0],
-                    }
-                )
-
-            # Process each camera: its frames, then its coordinates once every
-            # frame is written, so a failed write never leaves the coordinates
-            # transformed over frames that are not.
-            for cam in all_cameras:
-                cam_data = camera_frame_map[cam]
-                vector_files = cam_data["vector_files"]
-
-                if not vector_files:
-                    processed_cameras += 1
-                    continue
-
-                cam_not_written: List[str] = []
-                num_workers = get_max_workers(len(vector_files))
-
+            # Each tree: its frames, then its coordinates once every frame is
+            # written, so a failed write never leaves the coordinates transformed
+            # over frames that are not.
+            for cam, vector_files, coords_file, coords_mat in trees:
+                tree_not_written: List[str] = []
                 with ProcessPoolExecutor(
-                    max_workers=num_workers, initializer=worker_initializer
+                    max_workers=get_max_workers(len(vector_files)),
+                    initializer=worker_initializer,
                 ) as executor:
                     futures = {
                         executor.submit(
-                            process_frame_worker,
-                            frame,
-                            mat_file,
-                            transformations,
+                            process_frame_worker, mat_file, transformations
                         ): mat_file
-                        for frame, mat_file in vector_files
+                        for mat_file in vector_files
                     }
-
                     for future in as_completed(futures):
                         # The worker returns why it could not write the frame.
                         reason = future.result()
                         if reason is not None:
-                            cam_not_written.append(f"{futures[future]} ({reason})")
+                            tree_not_written.append(f"{futures[future]} ({reason})")
                         processed_frames += 1
-
                         if progress_callback:
-                            progress = int(
-                                (processed_frames / total_frames_to_process) * 100
-                            )
                             progress_callback(
                                 {
-                                    "progress": progress,
+                                    "progress": int(
+                                        processed_frames / total_frames * 100
+                                    ),
                                     "processed_frames": processed_frames,
-                                    "total_frames": total_frames_to_process,
+                                    "total_frames": total_frames,
                                     "processed_cameras": processed_cameras,
                                     "total_cameras": len(all_cameras),
                                     "current_camera": cam,
                                 }
                             )
 
-                if cam_not_written:
-                    not_written.extend(cam_not_written)
-                    if cam_data["coords"] is not None:
-                        coords_left.append(str(cam_data["coords"][0]))
-                elif cam_data["coords"] is not None:
+                if tree_not_written:
+                    not_written.extend(tree_not_written)
+                    coords_left.append(str(coords_file))
+                else:
                     logger.info(f"Transforming coordinates for camera {cam}")
-                    coords_file, coords_mat = cam_data["coords"]
-                    coords = coords_mat["coordinates"]
-                    coord_runs = coordinate_runs_with_data(coords)
-                    for trans in transformations:
-                        for run_idx in coord_runs:
-                            apply_transformation_to_coordinates(
-                                coords, run_idx + 1, trans
-                            )
-                    compose_into_grid_record(
-                        coords_mat, coords_file, coord_runs, transformations
-                    )
                     save_mat_from_transform(
                         coords_file, transformed_coords_to_saveable(coords_mat)
                     )
@@ -662,33 +595,28 @@ class VectorTransformProcessor:
 
             elapsed_time = time.time() - start_time
             if not_written:
-                # The source frame keeps its backup and pending list, so the
-                # transformation can still be cleared there.
                 names = ", ".join(sorted(not_written))
                 return {
                     "success": False,
-                    "error": f"{len(not_written)} of {total_frames_to_process} frames "
-                    f"were not transformed: {names}"
-                    + (
-                        f". Left as they were: {', '.join(coords_left)}"
-                        if coords_left
-                        else ""
-                    ),
+                    "error": f"{len(not_written)} of {total_frames} frames "
+                    f"were not transformed: {names}. Left as they were: "
+                    f"{', '.join(coords_left)}",
                     "elapsed_time": elapsed_time,
                 }
-            self._commit_source_frame(source_mat_file, source_mat, source_data_dir)
             logger.info(
-                f"Transformations complete: {total_frames_to_process} frames "
+                f"Transformations complete: {total_frames} frames "
                 f"across {len(all_cameras)} cameras in {elapsed_time:.1f}s"
             )
 
             return {
                 "success": True,
-                "total_frames": total_frames_to_process,
+                "total_frames": total_frames,
                 "total_cameras": len(all_cameras),
                 "elapsed_time": elapsed_time,
             }
 
+        except ConfigRefused:
+            raise
         except Exception as e:
             logger.exception(f"Error in transform_all_frames: {e}")
             return {

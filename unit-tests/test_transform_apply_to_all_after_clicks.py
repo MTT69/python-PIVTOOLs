@@ -1,0 +1,274 @@
+"""Applying a transform to every frame after transforms were clicked on several.
+
+The vector viewer previews a transform on the frame on screen: the frame keeps a
+backup of its result and its own pending list, and the run's coordinates.mat (shared
+by every frame) is turned with it. A user may click transforms on several frames, of
+one camera or of several, before pressing "apply to all". The source frame's list is
+then the one that counts: every frame of every camera transformed, and each camera's
+coordinates, must end as one application of that list to the original data, whatever
+was clicked before, and config.yaml must hold that list for the camera on screen.
+
+The reference is the same run made again from the same seed and transformed once, from
+its originals, by ``pivtools-cli transform``'s processor with the source frame's list.
+Runs are made the way PIVTOOLs makes them (the PIV saver, then the calibration apply,
+which writes the grid layout record), and compared field by field, coordinates and
+grid layout record included.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Dict, List
+
+import numpy as np
+import pytest
+import scipy.io
+from fixtures.configs import make_test_config
+from fixtures.vector_sets import write_coordinates
+
+from pivtools_cli.piv.piv_result import PIVPassResult, PIVResult
+from pivtools_cli.piv.save_results import save_piv_result_distributed
+from pivtools_core.config import Config
+from pivtools_gui.calibration import runio
+from pivtools_gui.calibration.pipeline import build_scale_factor_record
+from pivtools_gui.transforms import VectorTransformProcessor
+from pivtools_gui.transforms.transform_operations import (
+    TRANSFORM_RULES_KEY,
+    TRANSFORM_RULES_VERSION,
+    load_mat_for_transform,
+    mat_dict_to_saveable,
+    save_mat_from_transform,
+)
+from pivtools_gui.transforms.transform_production import TransformProcessor
+
+N_FRAMES = 3
+VECTOR_FORMAT = "B%05d.mat"
+CAMERAS = (1, 2)
+# rows, cols: not square, so a transform applied twice or not at all changes the
+# shape as well as the values.
+GRID = (4, 6)
+PX_PER_MM = 10.0
+DT_S = 1e-3
+# Camera 1 has +X up the image, so the calibration apply turns its grid a quarter
+# turn and records it; camera 2 is laid out like the image.
+CAMERA_AXES = {1: ("up", "left"), 2: ("right", "up")}
+CAMERA_ORIGIN_PX = {1: (0.0, 0.0), 2: (64.0, 0.0)}
+SEED = 11
+
+
+def _uncal_dir(base: Path, cam: int) -> Path:
+    return base / "uncalibrated_piv" / str(N_FRAMES) / f"Cam{cam}" / "instantaneous"
+
+
+def _cal_dir(base: Path, cam: int) -> Path:
+    return base / "calibrated_piv" / str(N_FRAMES) / f"Cam{cam}" / "instantaneous"
+
+
+def _make_run(base: Path) -> None:
+    """Two calibrated cameras of N_FRAMES frames, as the PIV saver and the
+    calibration apply write them; the same seed gives the same run."""
+    for cam in CAMERAS:
+        rng = np.random.default_rng(SEED + cam)
+        uncal = _uncal_dir(base, cam)
+        for frame in range(1, N_FRAMES + 1):
+            ux = rng.normal(3.0, 1.0, GRID).astype(np.float32)
+            ux[0, 1] = np.nan
+            result = PIVResult()
+            result.add_pass(
+                PIVPassResult(
+                    ux_mat=ux,
+                    uy_mat=rng.normal(-1.0, 1.0, GRID).astype(np.float32),
+                    b_mask=rng.random(GRID) < 0.2,
+                    window_size=(32, 32),
+                )
+            )
+            save_piv_result_distributed(
+                result, uncal, frame, vector_fmt=VECTOR_FORMAT, save_mode="minimal"
+            )
+        write_coordinates(uncal, (GRID,))
+        record = build_scale_factor_record(
+            camera=cam,
+            origin_px=CAMERA_ORIGIN_PX[cam],
+            px_per_mm=PX_PER_MM,
+            dt=DT_S,
+            x_dir=CAMERA_AXES[cam][0],
+            y_dir=CAMERA_AXES[cam][1],
+        )
+        runio.calibrate_mono_run(
+            record, uncal, _cal_dir(base, cam), dt=DT_S, vector_glob="B*.mat"
+        )
+
+
+def _workspace(base: Path, monkeypatch) -> Path:
+    """A run in ``base``, with config.yaml in the working folder, which every
+    transform reads and writes."""
+    base.mkdir(parents=True, exist_ok=True)
+    make_test_config(
+        base,
+        {
+            "paths": {
+                "base_paths": [str(base)],
+                "camera_count": len(CAMERAS),
+                "camera_numbers": list(CAMERAS),
+            },
+            "images": {"num_images": N_FRAMES, "vector_format": [VECTOR_FORMAT]},
+        },
+    )
+    monkeypatch.chdir(base)
+    _make_run(base)
+    return base
+
+
+def _click(base: Path, cam: int, frame: int, name: str) -> None:
+    """A transform clicked in the viewer on one frame."""
+    res = VectorTransformProcessor(
+        base_path=base, transformations=[name], camera=cam
+    ).transform_single_frame(frame=frame, camera=cam, transformation=name)
+    assert res["success"], res
+
+
+def _apply_to_all(base: Path, source_frame: int, source_camera: int) -> Dict:
+    return VectorTransformProcessor(
+        base_path=base, transformations=[]
+    ).transform_all_frames(
+        source_frame=source_frame, source_camera=source_camera, cameras=list(CAMERAS)
+    )
+
+
+def _contents(path: Path) -> Dict[str, np.ndarray]:
+    """Every array a .mat file holds, keyed ``variable[index].field``, the record of
+    the transform rules left out."""
+    out: Dict[str, np.ndarray] = {}
+    for var, value in scipy.io.loadmat(str(path)).items():
+        value = np.asarray(value)
+        if var.startswith("__") or var == TRANSFORM_RULES_KEY:
+            continue
+        if value.dtype.names is None:
+            out[var] = value
+            continue
+        for i, element in enumerate(value.flat):
+            for field in value.dtype.names:
+                out[f"{var}[{i}].{field}"] = np.asarray(element[field])
+    return out
+
+
+def _tree(base: Path) -> Dict[str, Dict[str, np.ndarray]]:
+    """Every file of every camera's calibrated run, by camera and file name."""
+    return {
+        f"Cam{cam}/{p.name}": _contents(p)
+        for cam in CAMERAS
+        for p in sorted(_cal_dir(base, cam).glob("*.mat"))
+    }
+
+
+def _assert_same_tree(got, want) -> None:
+    """Every field of ``want`` equal in ``got``, then no field beside them (a backup
+    or a pending list left behind)."""
+    assert got.keys() == want.keys()
+    for name, fields in want.items():
+        for key, arr in fields.items():
+            assert key in got[name], (name, key)
+            assert got[name][key].dtype == arr.dtype, (name, key)
+            np.testing.assert_array_equal(got[name][key], arr, err_msg=f"{name} {key}")
+    for name, fields in want.items():
+        extra = sorted(set(got[name]) - set(fields))
+        assert not extra, f"{name} keeps {extra}"
+
+
+def _applied_once(tmp_path: Path, monkeypatch, ops: List[str]) -> Dict:
+    """The run made again and transformed once from its originals with ``ops``."""
+    base = _workspace(tmp_path / "reference", monkeypatch)
+    original = _tree(base)
+    res = TransformProcessor(
+        base_dir=base, camera_transforms={cam: list(ops) for cam in CAMERAS}
+    ).process_all_cameras()
+    assert res["success"], res
+    transformed = _tree(base)
+    # The verifier: the list changes every file, so a frame left untransformed or
+    # transformed twice cannot match the reference by accident.
+    for name in original:
+        assert original[name].keys() != transformed[name].keys() or any(
+            original[name][k].shape != transformed[name][k].shape
+            or not np.array_equal(
+                original[name][k], transformed[name][k], equal_nan=True
+            )
+            for k in original[name]
+        ), f"{name} is unchanged by {ops}"
+    return transformed
+
+
+@pytest.mark.parametrize(
+    "clicks",
+    [
+        [(1, 1, "rotate_90_cw"), (1, 2, "flip_ud")],
+        [(1, 1, "rotate_90_cw"), (1, 2, "rotate_90_cw")],
+        [(1, 1, "rotate_90_cw"), (2, 3, "flip_lr")],
+    ],
+    ids=[
+        "different_transforms_on_two_frames",
+        "the_same_transform_on_two_frames",
+        "a_transform_on_another_camera",
+    ],
+)
+def test_apply_to_all_after_clicks_on_several_frames_applies_the_list_once(
+    tmp_path, monkeypatch, clicks
+):
+    want = _applied_once(tmp_path, monkeypatch, ["rotate_90_cw"])
+
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    for cam, frame, name in clicks:
+        _click(base, cam, frame, name)
+    res = _apply_to_all(base, source_frame=1, source_camera=1)
+    assert res["success"], res
+
+    _assert_same_tree(_tree(base), want)
+
+
+def test_apply_to_all_stores_the_source_frames_list_for_its_camera(
+    tmp_path, monkeypatch
+):
+    """The viewer saves each click's list to config.yaml, so after clicks on two
+    frames it holds the last one; the list applied is the source frame's, and the
+    CLI must find that one."""
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    _click(base, 1, 2, "flip_ud")
+    assert Config(str(base / "config.yaml")).get_camera_transforms(1) == ["flip_ud"]
+
+    res = _apply_to_all(base, source_frame=1, source_camera=1)
+    assert res["success"], res
+
+    assert Config(str(base / "config.yaml")).get_camera_transforms(1) == [
+        "rotate_90_cw"
+    ]
+
+
+def _files(base: Path) -> Dict[str, bytes]:
+    """Every file a transform could write, as bytes."""
+    paths = [base / "config.yaml"] + [
+        p for cam in CAMERAS for p in sorted(_cal_dir(base, cam).glob("*.mat"))
+    ]
+    return {str(p): p.read_bytes() for p in paths}
+
+
+def test_a_frame_refused_in_the_check_writes_nothing(tmp_path, monkeypatch):
+    """Frames and coordinates are restored and transformed in memory first; a frame
+    refused there leaves every file, and config.yaml, as it was."""
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    _click(base, 1, 2, "flip_ud")
+    refused = _cal_dir(base, 2) / (VECTOR_FORMAT % N_FRAMES)
+    mat = load_mat_for_transform(refused)
+    mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION + 1)
+    save_mat_from_transform(refused, mat_dict_to_saveable(mat))
+    before = _files(base)
+
+    res = _apply_to_all(base, source_frame=1, source_camera=1)
+
+    assert not res["success"]
+    assert str(refused) in res["error"]
+    assert "newer PIVTOOLs" in res["error"]
+    after = _files(base)
+    assert after.keys() == before.keys()
+    changed = [p for p in before if after[p] != before[p]]
+    assert not changed, f"written despite the refusal: {changed}"
