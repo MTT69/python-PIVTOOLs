@@ -233,9 +233,10 @@ class JointRecord:
     # Pose-diversity diagnostic as the flat parallel-array dict from
     # ``joint.pose_diversity_to_meta`` (inflate with ``joint.pose_diversity_from_meta``).
     # A solve output, so a typed field rather than ``board_meta`` (which leaks into every
-    # per-camera MonoRecord). Always written and never empty (``save_joint`` refuses an
-    # empty one); a record without the variable, or with it empty, is stale and
-    # ``load_joint`` raises. Never default a missing field inside a present block.
+    # per-camera MonoRecord). Always written with every field of
+    # :data:`POSE_DIVERSITY_KEYS` (``save_joint`` refuses one without); a record without
+    # the variable, or missing a field of it, is stale and ``load_joint`` raises naming
+    # it. Never default a missing field inside a present block.
     pose_diversity: Dict[str, Any] = field(default_factory=dict)
     # Cameras whose k2 the solve held at 0 (few labelled images and fit.fix_k2 set).
     # Always written; a record without the variable is stale and ``load_joint`` raises.
@@ -927,6 +928,42 @@ JOINT_RMS_NOT_FINITE = (
 JOINT_POSE_DIVERSITY_MISSING = (
     "the joint model holds no pose-diversity diagnostic, so it is not saved"
 )
+JOINT_POSE_DIVERSITY_INCOMPLETE = (
+    "the joint model's pose-diversity diagnostic has no {field}, so it is not saved"
+)
+# The pose-diversity block's per-camera fields (``joint.pose_diversity_to_meta`` writes
+# each as a (1, C) array ordered by the block's ``cameras``).
+POSE_DIVERSITY_CAMERA_FIELDS = (
+    "n_views",
+    "n_views_tilt_above_floor",
+    "tilt_deg_min",
+    "tilt_deg_median",
+    "tilt_deg_max",
+    "tilt_azimuth_spread_deg",
+    "tilt_anisotropy",
+    "standoff_mm_min",
+    "standoff_mm_median",
+    "standoff_mm_max",
+    "standoff_range_fraction",
+    "depth_ratio_max",
+    "flag_low_tilt",
+    "flag_single_azimuth",
+    "flag_constant_standoff",
+    "view_rms_median_px",
+)
+# Every field of the pose-diversity block: the rig's, each camera's, and the per-view
+# rows (``view_cam``/``view_index`` key the view each row is).
+POSE_DIVERSITY_KEYS = (
+    "cameras",
+    "tilt_floor_deg",
+    "board_planarity_rms_mm",
+    "degenerate",
+    *POSE_DIVERSITY_CAMERA_FIELDS,
+    "view_cam",
+    "view_index",
+    "view_rms_px",
+    "view_flagged",
+)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -1184,7 +1221,8 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
     (:data:`JOINT_CAMERA_RMS_MISSING`), or one that is not finite
     (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite
     (:data:`JOINT_RMS_NOT_FINITE`), and a record with no pose-diversity diagnostic
-    (:data:`JOINT_POSE_DIVERSITY_MISSING`).
+    (:data:`JOINT_POSE_DIVERSITY_MISSING`) or one missing a field of
+    :data:`POSE_DIVERSITY_KEYS` (:data:`JOINT_POSE_DIVERSITY_INCOMPLETE`).
     """
     cams = [int(c) for c in record.cameras]
     for c in cams:
@@ -1197,6 +1235,9 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         raise ValueError(JOINT_RMS_NOT_FINITE.format(value=float(record.rms_px)))
     if not record.pose_diversity:
         raise ValueError(JOINT_POSE_DIVERSITY_MISSING)
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in record.pose_diversity:
+            raise ValueError(JOINT_POSE_DIVERSITY_INCOMPLETE.format(field=key))
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     path = model_dir / f"joint_model_{record.model_type}.mat"
@@ -1275,6 +1316,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
     pose_diversity = _meta_from(_require(mat, "pose_diversity", path))
     if not pose_diversity:
         raise _missing_field(path, "pose_diversity")
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in pose_diversity:
+            raise _missing_field(path, f"pose_diversity.{key}")
     return JointRecord(
         cameras=cams,
         board_type=str(_scalar(_require(mat, "board_type", path))),

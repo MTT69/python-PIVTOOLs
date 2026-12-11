@@ -73,6 +73,7 @@ from .camera_model import (
     require_physical_intrinsics,
 )
 from .detection.base import DetectionResult
+from .record import POSE_DIVERSITY_CAMERA_FIELDS
 from .stepped_calibrate import (
     MULTI_VIEW_MIN_VIEWS,
     fit_pinhole,
@@ -1170,24 +1171,6 @@ def pose_diversity(
     )
 
 
-_POSE_DIVERSITY_CAMERA_FIELDS = (
-    "n_views",
-    "n_views_tilt_above_floor",
-    "tilt_deg_min",
-    "tilt_deg_median",
-    "tilt_deg_max",
-    "tilt_azimuth_spread_deg",
-    "tilt_anisotropy",
-    "standoff_mm_min",
-    "standoff_mm_median",
-    "standoff_mm_max",
-    "standoff_range_fraction",
-    "depth_ratio_max",
-    "flag_low_tilt",
-    "flag_single_azimuth",
-    "flag_constant_standoff",
-    "view_rms_median_px",
-)
 _POSE_DIVERSITY_INT_FIELDS = (
     "n_views",
     "n_views_tilt_above_floor",
@@ -1212,7 +1195,7 @@ def pose_diversity_to_meta(pd: PoseDiversity) -> Dict[str, object]:
         "board_planarity_rms_mm": float(pd.board_planarity_rms_mm),
         "degenerate": int(pd.degenerate),
     }
-    for name in _POSE_DIVERSITY_CAMERA_FIELDS:
+    for name in POSE_DIVERSITY_CAMERA_FIELDS:
         d = getattr(pd, name)
         dtype = np.int64 if name in _POSE_DIVERSITY_INT_FIELDS else np.float64
         meta[name] = np.asarray([d[c] for c in pd.cameras], dtype=dtype).reshape(1, -1)
@@ -1241,7 +1224,7 @@ def pose_diversity_from_meta(meta: Dict[str, object]) -> PoseDiversity:
 
     cams = [int(c) for c in arr("cameras", np.int64)]
     per_cam = {}
-    for name in _POSE_DIVERSITY_CAMERA_FIELDS:
+    for name in POSE_DIVERSITY_CAMERA_FIELDS:
         if name in _POSE_DIVERSITY_INT_FIELDS:
             v = arr(name, np.int64)
             cast = bool if name.startswith("flag_") else int

@@ -17,6 +17,7 @@ import cv2
 import numpy as np
 import pytest
 import scipy.io
+from fixtures.pose_diversity import pose_diversity_meta
 from fixtures.stale import rewrite_mat
 
 from pivtools_gui.calibration import record as REC
@@ -77,7 +78,7 @@ def _save_joint(model_dir: Path, board_type: str) -> Path:
         spacing_mm=15.0,
         per_camera_rms={1: 0.2, 2: 0.2},
         rms_px=0.2,
-        pose_diversity={"n_views": np.array([3, 3])},
+        pose_diversity=pose_diversity_meta((1, 2)),
     )
     return REC.save_joint(rec, model_dir)
 
