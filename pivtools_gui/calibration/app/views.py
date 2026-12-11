@@ -4779,8 +4779,10 @@ def joint_resolve_grid():
     (``[[camera, frame]]``, every image labelled now that it can be paired with, any
     camera, any board position; empty unless ``needs_tie``,
     ``global_grid.tie_candidates``); ``errors``, every refusal of the saved inputs, each one
-    sentence (datum clicks made on another image than the Datum view are not applied and
-    lead them, ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``); ``clicks_ignored``; and
+    sentence (datum clicks made on another camera than the lowest one asked for, or on
+    another image than the Datum view, are not applied and lead them,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_CAMERA``,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``); ``clicks_ignored``; and
     ``persist_skipped`` (why the detections were not saved, else null).
 
     A request field of the wrong type, or one the route does not read
@@ -4827,7 +4829,7 @@ def joint_resolve_grid():
         # the images or the reader refused. InputsCorrupt: the joint inputs.mat damaged.
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    clicks, _ = inputs.datum_clicks_at(s.datum_frame)
+    clicks, _ = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
     ties = tie_candidates(
         detections,
         s.params,
@@ -4938,7 +4940,7 @@ def joint_datum_save():
     the settings' Datum view (``rig.datum_frame``): an image that needs clicks is detected
     from them, a labelled one keeps its labels and the clicks must make a world frame on
     it (``click_records.view_record``). They are stored with the image they were made on
-    (``frame``). Clicks beside a typed origin are refused
+    (``camera``, ``frame``), and are read only on that image. Clicks beside a typed origin are refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``).
 
     With ``clicks`` null nothing is read on an image, so a removal is accepted whatever the
@@ -5003,7 +5005,10 @@ def joint_datum_save():
 
     def mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
         _detected(prev, stamp)
-        return {"datum_clicks": {**record, "frame": datum_frame}, "origin_mm": None}
+        return {
+            "datum_clicks": {**record, "camera": camera, "frame": datum_frame},
+            "origin_mm": None,
+        }
 
     return _joint_write(model_dir, board, mutate)
 
@@ -5543,9 +5548,10 @@ def joint_generate():
     settings' image format, type, view count (else the images counted), planar model
     type, ``rig.dt`` and Datum view (``rig.datum_frame``), and the joint inputs.mat's
     datum clicks, typed origin, pairings and skips. The board release is
-    :data:`JOINT_BOARD_RELEASE`. Datum clicks made on another image than the Datum view
-    are refused by name (``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``) before any job
-    starts, and a labelling any saved input of which is refused fails the job by name
+    :data:`JOINT_BOARD_RELEASE`. Datum clicks made on another camera than the lowest
+    calibrated, or on another image than the Datum view, are refused by name
+    (``joint_driver.DATUM_CLICKS_ON_ANOTHER_CAMERA``,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``) before any job starts, and a labelling any saved input of which is refused fails the job by name
     (``joint_driver.LABELS_REFUSED``), solving nothing. A request field the route does not
     read (:data:`JOINT_GENERATE_FIELDS_NOT_READ`, ``datum_camera``, ``datum_view``,
     ``datum_frame``, ``global_grid``) is refused by name (400) before any job starts.
@@ -5572,7 +5578,7 @@ def joint_generate():
             )
         gen_dt = _generate_dt(get, s.source)
         inputs = JointInputs.of(s.side)
-        _, moved = inputs.datum_clicks_at(s.datum_frame)
+        _, moved = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
         if moved is not None:
             raise ValueError(moved)
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):

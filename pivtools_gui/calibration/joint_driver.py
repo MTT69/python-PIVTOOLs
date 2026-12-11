@@ -82,10 +82,16 @@ class JointDriverResult:
 
 
 # Datum clicks belong to the image they were clicked on: clicks made on another image than
-# camera 1's at the Datum view are never applied to it.
+# the lowest camera's at the Datum view are never applied to it.
 DATUM_CLICKS_ON_ANOTHER_IMAGE = (
     "the datum clicks were made on image {clicked}, the Datum view is now {now}: clear "
     "them or click again"
+)
+# The datum image is the lowest camera's of the cameras a run calibrates: clicks made on
+# another camera's image are never read on it.
+DATUM_CLICKS_ON_ANOTHER_CAMERA = (
+    "the datum clicks were made on camera {clicked}, and the datum image is now camera "
+    "{now}'s (the lowest camera calibrated): clear them or click again"
 )
 # A solve from saved inputs any one of which is refused: nothing is solved, so no saved
 # click or pairing is silently left out of a calibration.
@@ -109,8 +115,9 @@ CAMERA_NOT_PLACED = (
 class JointInputs:
     """A multi-camera calibration's saved inputs (the joint ``inputs.mat``).
 
-    ``datum_clicks`` is camera 1's click record on the datum image with the 1-based
-    ``frame`` it was clicked on (None when not clicked), ``origin_mm`` the typed world X, Y
+    ``datum_clicks`` is the rig's lowest camera's click record on the datum image with the
+    ``camera`` and 1-based ``frame`` it was clicked on (None when not clicked),
+    ``origin_mm`` the typed world X, Y
     of the origin, ``pairings`` ``[{a: {camera, frame, clicks}, b: {...}}]``, ``skipped``
     ``[[camera, frame]]`` and ``placements`` ``[{camera, frame, clicks, index}]`` (an image
     placed by its clicked origin dot's column and row from the world origin dot), frames
@@ -137,19 +144,29 @@ class JointInputs:
         )
 
     def datum_clicks_at(
-        self, datum_frame: int
+        self, datum_camera: int, datum_frame: int
     ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
-        """``(clicks, refusal)``: the datum click record without its ``frame`` when it was
-        clicked on the 1-based ``datum_frame``; else no clicks, and when they were made on
-        another image the refusal :data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`."""
+        """``(clicks, refusal)``: the datum click record without its ``camera`` and
+        ``frame`` when it was clicked on ``datum_camera``'s image at the 1-based
+        ``datum_frame``; else no clicks, and the refusal
+        :data:`DATUM_CLICKS_ON_ANOTHER_CAMERA` when they were made on another camera,
+        :data:`DATUM_CLICKS_ON_ANOTHER_IMAGE` when on another image of it.
+        ``datum_camera`` is the lowest camera of the cameras calibrated."""
         if self.datum_clicks is None:
             return None, None
+        camera = int(self.datum_clicks["camera"])
+        if camera != int(datum_camera):
+            return None, DATUM_CLICKS_ON_ANOTHER_CAMERA.format(
+                clicked=camera, now=int(datum_camera)
+            )
         clicked = int(self.datum_clicks["frame"])
         if clicked != int(datum_frame):
             return None, DATUM_CLICKS_ON_ANOTHER_IMAGE.format(
                 clicked=clicked, now=int(datum_frame)
             )
-        return {k: v for k, v in self.datum_clicks.items() if k != "frame"}, None
+        return {
+            k: v for k, v in self.datum_clicks.items() if k not in ("camera", "frame")
+        }, None
 
 
 def clicked_detector(
@@ -175,12 +192,14 @@ def label_joint_images(
 
     The images that need clicks are detected from the clicks that label them
     (``global_grid.detect_paired_images``, ``detect_clicked(camera, frame, request)``
-    detecting an image, frames 1-based, :func:`clicked_detector`), then labelled and placed under camera 1's world frame at the 1-based
+    detecting an image, frames 1-based, :func:`clicked_detector`), then labelled and
+    placed under the world frame of the lowest camera's image at the 1-based
     ``datum_frame`` (``global_grid.resolve_joint_grid``). Datum clicks made on another
-    image than ``datum_frame`` are not applied, and their refusal
-    (:data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads ``errors``.
+    camera or another image are not applied, and their refusal
+    (:data:`DATUM_CLICKS_ON_ANOTHER_CAMERA`, :data:`DATUM_CLICKS_ON_ANOTHER_IMAGE`) leads
+    ``errors``.
     """
-    datum_clicks, moved = inputs.datum_clicks_at(datum_frame)
+    datum_clicks, moved = inputs.datum_clicks_at(min(detections_by_cam), datum_frame)
     paired = detect_paired_images(
         detections_by_cam,
         board_params,

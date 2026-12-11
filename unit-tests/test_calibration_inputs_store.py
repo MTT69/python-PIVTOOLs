@@ -122,7 +122,12 @@ def _click_record(x0: float) -> dict:
 def _joint_inputs() -> dict:
     """Camera 1's datum clicks on image 2, one pairing, one skip and one placement."""
     return {
-        "datum_clicks": {**_click_record(10.0), "origin_mm": [5.0, -3.0], "frame": 2},
+        "datum_clicks": {
+            **_click_record(10.0),
+            "origin_mm": [5.0, -3.0],
+            "camera": 1,
+            "frame": 2,
+        },
         "pairings": [
             {
                 "a": {"camera": 1, "frame": 2, "clicks": _click_record(30.0)},
@@ -187,8 +192,18 @@ def _placement(index, frame=1, origin_mm=None) -> dict:
 @pytest.mark.parametrize(
     "field, value, says",
     [
-        ("datum_clicks", {**_click_record(1.0), "frame": 0}, "datum_clicks.frame"),
+        (
+            "datum_clicks",
+            {**_click_record(1.0), "camera": 1, "frame": 0},
+            "datum_clicks.frame",
+        ),
         ("datum_clicks", _click_record(1.0), "datum_clicks.frame"),
+        ("datum_clicks", {**_click_record(1.0), "frame": 2}, "datum_clicks.camera"),
+        (
+            "datum_clicks",
+            {**_click_record(1.0), "frame": 2, "camera": 0},
+            "datum_clicks.camera",
+        ),
         ("pairings", [{"a": {"camera": 1, "frame": 1}}], "pairings[0]"),
         (
             "pairings",

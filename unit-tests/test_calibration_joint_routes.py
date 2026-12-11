@@ -31,7 +31,10 @@ from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.board_setup import board_params
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
-from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
+from pivtools_gui.calibration.joint_driver import (
+    DATUM_CLICKS_ON_ANOTHER_CAMERA,
+    DATUM_CLICKS_ON_ANOTHER_IMAGE,
+)
 
 PRESET = "lavision-qr7-560-21.2"
 FMT = "cal_%03d.tif"
@@ -383,6 +386,23 @@ def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tm
     assert (status, cleared) == (200, {"success": True})
     assert _resolve(client)["errors"] == []
     assert _model(client)["datum_clicks"] is None
+
+
+def test_datum_clicks_are_stored_with_their_camera_and_never_read_on_another(
+    client, rig
+):
+    """The clicks are read on the rig's lowest camera; a run whose lowest camera is
+    another names them and does not apply them."""
+    _detect(client)
+    _post(client, "datum/save", clicks=_datum_request(rig), origin_mm=None)
+    stored = _model(client)["datum_clicks"]
+    assert (stored["camera"], stored["frame"]) == (1, DATUM_FRAME)
+
+    status, body = _post(client, "resolve_grid", cameras=[2], refresh=True)
+
+    assert status == 200 and body["success"], body
+    assert body["errors"][0] == DATUM_CLICKS_ON_ANOTHER_CAMERA.format(clicked=1, now=2)
+    assert _by_image(body)[(2, DATUM_FRAME)]["labelled_by"] == GG.LABELLED_BY_NONE
 
 
 def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monkeypatch):
