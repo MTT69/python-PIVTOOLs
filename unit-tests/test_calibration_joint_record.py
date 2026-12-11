@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+import scipy.io
 from fixtures.stale import rewrite_mat
 from test_calibration_joint_diversity import _BOARD, _rig, pose_diversity
 
@@ -73,6 +74,14 @@ def test_joint_record_roundtrip(tmp_path):
         np.testing.assert_allclose(r2.board[k], v)
     np.testing.assert_allclose(r2.world_frame.origin_mm, [5.0, -3.0])
     assert pose_diversity_from_meta(r2.pose_diversity).cameras == [1, 2]
+
+
+def test_a_joint_record_holds_each_cameras_rms_once_in_its_camera_block(tmp_path):
+    path = REC.save_joint(_joint_record(), tmp_path)
+    mat = scipy.io.loadmat(str(path))
+    assert "per_camera_rms" not in mat
+    rms = [float(m["cam_rms"][0, 0]) for m in mat["camera_models"][0]]
+    assert rms == [0.18, 0.21]
 
 
 def test_a_joint_record_without_its_pose_diversity_is_not_written(tmp_path):

@@ -1220,9 +1220,6 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "world_frame": _world_frame_to_dict(record.world_frame),
         "spacing_mm": float(record.spacing_mm),
         "board_release": str(record.board_release),
-        "per_camera_rms": np.asarray(
-            [record.per_camera_rms[c] for c in cams], dtype=np.float64
-        ).reshape(1, -1),
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),
         "pose_diversity": _meta_to_dict(record.pose_diversity),
