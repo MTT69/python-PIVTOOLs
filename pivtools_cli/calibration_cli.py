@@ -1063,6 +1063,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
             cameras=cameras,
             distortion_model=dm,
             fix_aspect_ratio=fix_aspect,
+            few_view_fix_k2=cs.fit_knobs(settings)["few_view_fix_k2"],
             n_views=n_views,
             board_params=params,
         )

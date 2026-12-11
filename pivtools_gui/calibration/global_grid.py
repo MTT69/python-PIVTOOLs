@@ -48,6 +48,7 @@ import numpy as np
 from . import click_records as CR
 from .detection.base import DetectionResult
 from .detection.charuco import CharucoParams
+from .detection.dot_board import DotBoardParams
 from .detection.dots import NEEDS_CLICKS, OK
 from .record import WorldFrame
 from .world_frame import (
@@ -59,6 +60,8 @@ from .world_frame import (
     frame_grid_index,
     label_clicks,
     resolve_frame,
+    stepped_board_keys,
+    world_points,
 )
 
 # A view is addressed by (camera, view_index); view_index is 0-based within a camera.
@@ -403,12 +406,17 @@ class ImageLabel:
 class JointGrid:
     """A multi-camera calibration's global labels (:func:`resolve_joint_grid`).
 
-    ``index[(camera, view)]`` (``view`` 0-based, as the joint solve keys it) is (N, 2),
-    row-aligned with that image's detection in ``detections_by_cam``: each dot's world
-    (X, Y) less ``frame.origin_mm``, in pitches. ``detections_by_cam`` holds every image
-    as it is labelled (a tied image relabelled onto its partner's labels, pixels kept).
-    ``frame`` is None when camera 1's datum image cannot set one, and ``index`` is then
-    empty. ``images`` is one row per image; ``errors`` every refusal, each one sentence.
+    ``index[(camera, view)]`` (``view`` 0-based, as the joint solve keys it) is row-aligned
+    with that image's detection in ``detections_by_cam``, one key per dot. On a flat board
+    it is (N, 2): each dot's world (X, Y) less ``frame.origin_mm``, in pitches. On a
+    stepped board it is (N, 4), the dot's drawing label
+    (``world_frame.stepped_board_keys``), and ``points[(camera, view)]`` (N, 3) is each
+    dot's drawing position under the frame, world mm, each level at its own height;
+    ``points`` is empty on a flat board, whose dots sit at ``index * pitch + origin_mm``,
+    z = 0. ``detections_by_cam`` holds every image as it is labelled (a tied image
+    relabelled onto its partner's labels, pixels kept). ``frame`` is None when camera 1's
+    datum image cannot set one, and ``index`` is then empty. ``images`` is one row per
+    image; ``errors`` every refusal, each one sentence.
     """
 
     index: Dict[ViewKey, np.ndarray]
@@ -416,6 +424,7 @@ class JointGrid:
     detections_by_cam: Dict[int, List[DetectionResult]]
     images: List[ImageLabel]
     errors: List[str]
+    points: Dict[ViewKey, np.ndarray]
 
 
 def _image_name(key: ImageKey) -> str:
@@ -753,15 +762,21 @@ def resolve_joint_grid(
                     DATUM_FRAME_REFUSED.format(camera=datum[0], frame=datum[1], why=exc)
                 )
 
-    # Every labelled image, placed under the frame.
+    # Every labelled image, placed under the frame: a flat board on its world grid, a
+    # stepped board by its drawing labels at its drawing positions.
     index: Dict[ViewKey, np.ndarray] = {}
+    points: Dict[ViewKey, np.ndarray] = {}
     unplaced: Dict[ImageKey, str] = {}
+    stepped = isinstance(board_params, DotBoardParams) and board_params.stepped
     if frame is not None:
         for k in sorted(labelled):
+            view = (k[0], k[1] - 1)
+            if stepped:
+                index[view] = stepped_board_keys(current[k])
+                points[view] = world_points(frame, current[k], board_params)
+                continue
             try:
-                index[(k[0], k[1] - 1)] = frame_grid_index(
-                    frame, current[k], board_params
-                )
+                index[view] = frame_grid_index(frame, current[k], board_params)
             except GridIndexError as exc:
                 errors.append(f"{_image_name(k)}: {exc}")
                 unplaced[k] = str(exc)
@@ -804,6 +819,7 @@ def resolve_joint_grid(
         },
         images=rows,
         errors=errors,
+        points=points,
     )
 
 

@@ -11,13 +11,15 @@ position 2 needs clicks. The settings' Datum view is position 2, so camera 1's d
 
 from __future__ import annotations
 
+import dataclasses
 from typing import Dict, Tuple
 
 import numpy as np
 import pytest
 from fixtures import joint_views as J
+from fixtures import joint_views_stepped as S
 from fixtures.backend_app import backend_client
-from fixtures.calibration_boards import charuco_board
+from fixtures.calibration_boards import charuco_board, stepped_board
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -27,6 +29,8 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.board_setup import board_params
+from pivtools_gui.calibration.detection.dot_board import board_frame_points
 from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
 
 PRESET = "lavision-qr7-560-21.2"
@@ -111,9 +115,22 @@ def rig():
     return Rig()
 
 
+class SteppedRig(Rig):
+    """The rig on a stepped board (``fixtures.joint_views_stepped``), every image labelled
+    by its fiducials."""
+
+    def __init__(self):
+        self.images = S.rig(N_FRAMES, CAMERAS)[0]
+        self.detections = {k: S.labelled(img) for k, img in self.images.items()}
+
+
 @pytest.fixture
 def client(tmp_path, monkeypatch, rig):
-    _settings(tmp_path)
+    return _serve(tmp_path, monkeypatch, rig, J.detect_clicked)
+
+
+def _serve(tmp_path, monkeypatch, rig, detect_clicked, board=None):
+    _settings(tmp_path, board=board)
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(
         V,
@@ -131,7 +148,7 @@ def client(tmp_path, monkeypatch, rig):
     monkeypatch.setattr(
         CR,
         "detect_clicked",
-        lambda shot, board, request: J.detect_clicked(shot.truth, board, request),
+        lambda shot, board, request: detect_clicked(shot.truth, board, request),
     )
     monkeypatch.setattr(V.threading, "Thread", _Inline)
     return backend_client(V.calibration_bp)
@@ -366,6 +383,142 @@ def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tm
     assert (status, cleared) == (200, {"success": True})
     assert _resolve(client)["errors"] == []
     assert _model(client)["datum_clicks"] is None
+
+
+def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monkeypatch):
+    """The viewer meshes each image by (i, j) pairs; a stepped dot's lattice and level stay
+    with the solve, which the job runs on the stepped board's own record."""
+    rig = SteppedRig()
+    stepped = _serve(
+        tmp_path, monkeypatch, rig, S.detect_clicked, boards.preset_board(S.PRESET)
+    )
+
+    body = _detect(stepped)
+
+    assert body["errors"] == []
+    for (camera, frame), row in _by_image(body).items():
+        assert row["global_index"] == rig.images[(camera, frame)].ij.tolist()
+
+    status, started = _post(stepped, "generate")
+    assert status == 200 and started["success"], started
+    job = _job(started["job_id"])
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in job["images"]), job["images"]
+    record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
+    assert record.board_type == "stepped"
+    assert {len(k) for k in record.board} == {4}
+
+
+@pytest.mark.parametrize(("fix_k2", "held"), [(True, [2]), (False, [])])
+def test_the_routes_solve_holds_k2_as_the_stored_fit_setting_says(
+    tmp_path, monkeypatch, fix_k2, held
+):
+    """Camera 2 is labelled on one image only (the others need clicks and are not tied):
+    the job holds its k2 at 0 when the source's fit.fix_k2 is set, and fits it when not."""
+    rig = SteppedRig()
+    for frame in range(2, N_FRAMES + 1):
+        rig.detections[(2, frame)] = S.needs_clicks()
+    stepped = _serve(
+        tmp_path, monkeypatch, rig, S.detect_clicked, boards.preset_board(S.PRESET)
+    )
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": fix_k2}})
+    _detect(stepped)
+
+    status, started = _post(stepped, "generate")
+    assert status == 200 and started["success"], started
+    _job(started["job_id"])
+    record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
+    assert record.k2_fixed_cameras == held
+    assert (float(record.models[2].dist.reshape(-1)[1]) == 0.0) is fix_k2
+
+
+# Custom stepped board clicks: the datum's on the near level (lattice A), camera 2's ties
+# on the far level (lattice B); dots every image of the stepped rig shows.
+NEAR_DOTS = (("A", (10, 10)), ("A", (11, 10)), ("A", (10, 9)))
+FAR_DOTS = (("B", (9, 9)), ("B", (10, 9)), ("B", (9, 8)))
+# Camera-to-camera distance of a rig solved on exact projections, against the truth (mm).
+BASELINE_TOL_MM = 0.1
+# Its released board's step against the drawing on exact projections (mm).
+STEP_TOL_MM = 1e-3
+
+
+def _custom_stepped_clicked(drawing):
+    """Clicked detection on a custom stepped board: the stepped rig's clicked labels, each
+    dot placed on the custom drawing (its origin index is (0, 0), so its positions are
+    the preset's moved by a whole number of pitches)."""
+
+    def detect(image, board, request):
+        det = S.detect_clicked(image, board, request)
+        return dataclasses.replace(
+            det,
+            board_local_points=board_frame_points(
+                drawing, S.SIDE, det.grid_indices, det.lattice, det.level
+            ),
+        )
+
+    return detect
+
+
+def test_a_custom_stepped_board_is_labelled_by_clicks_and_ties_and_solved(
+    tmp_path, monkeypatch
+):
+    rig = SteppedRig()
+    rig.detections = {k: S.needs_clicks() for k in rig.images}
+    board = stepped_board()
+    drawing = board_params({"board": board}, "stepped").board
+    stepped = _serve(
+        tmp_path, monkeypatch, rig, _custom_stepped_clicked(drawing), board
+    )
+    _detect(stepped)
+    datum = (1, DATUM_FRAME)
+
+    status, saved = _post(
+        stepped,
+        "datum/save",
+        clicks=S.request(rig.images[datum], *NEAR_DOTS),
+        origin_mm=None,
+    )
+    assert (status, saved) == (200, {"success": True})
+    ties = [
+        ((1, f), datum, NEAR_DOTS) for f in range(1, N_FRAMES + 1) if f != DATUM_FRAME
+    ]
+    ties += [((2, f), (1, f), FAR_DOTS) for f in range(1, N_FRAMES + 1)]
+    for image, partner, dots in ties:
+        status, saved = _post(
+            stepped,
+            "pairing/save",
+            a={
+                "camera": partner[0],
+                "frame": partner[1],
+                "clicks": S.request(rig.images[partner], *dots),
+            },
+            b={
+                "camera": image[0],
+                "frame": image[1],
+                "clicks": S.request(rig.images[image], *dots),
+            },
+        )
+        assert (status, saved) == (200, {"success": True})
+
+    body = _resolve(stepped)
+    assert body["errors"] == []
+    assert all(r["global_index"] is not None for r in body["images"])
+    status, started = _post(stepped, "generate")
+    assert status == 200 and started["success"], started
+    job = _job(started["job_id"])
+
+    assert all(r["rms_px"] < EXACT_RMS_PX for r in job["images"]), job["images"]
+    record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
+    centre = {c: -m.R.T @ np.asarray(m.t).reshape(3) for c, m in record.models.items()}
+    truth = S.rig(N_FRAMES, CAMERAS)[1]
+    assert (
+        abs(
+            np.linalg.norm(centre[1] - centre[2])
+            - np.linalg.norm(truth.centre(1) - truth.centre(2))
+        )
+        < BASELINE_TOL_MM
+    )
+    assert {len(k) for k in record.board} == {4}
+    assert abs(S.refined_step_mm(record.board) - S.STEP_MM) < STEP_TOL_MM
 
 
 # ---------------------------------------------------------------------------

@@ -40,6 +40,8 @@ import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
+from pivtools_core.config_schema.board_preset import LATTICES
+
 from .camera_model import scale_factor_axes
 from .detection.base import DetectionResult
 from .detection.charuco import CharucoBoardDetector, CharucoParams, corner_grid_index
@@ -246,6 +248,27 @@ def frame_grid_index(
             "solve needs a flat board with one lattice"
         )
     return rounded.astype(np.int64)
+
+
+def stepped_board_keys(detection: DetectionResult) -> np.ndarray:
+    """Each dot's drawing label as an integer key (N, 4): its index ``i``, ``j``, its
+    ``level`` and its lattice's number in ``LATTICES`` order.
+
+    A stepped board's dots lie on two lattices at two heights, so no grid of whole pitches
+    holds them; the joint multi-camera solve names each dot by its drawing label instead.
+    The label is the same dot in every image the board's fiducials, or a tie onto them,
+    label.
+    """
+    lattice_no = np.array(
+        [LATTICES.index(str(name)) for name in detection.lattice], dtype=np.int64
+    )
+    return np.column_stack(
+        [
+            np.asarray(detection.grid_indices, dtype=np.int64).reshape(-1, 2),
+            np.asarray(detection.level, dtype=np.int64).reshape(-1),
+            lattice_no,
+        ]
+    )
 
 
 # ---------------------------------------------------------------------------

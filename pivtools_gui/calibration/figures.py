@@ -26,7 +26,7 @@ import math
 import traceback
 from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Dict, Iterator, Optional, Sequence
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import matplotlib
@@ -1865,6 +1865,20 @@ def write_stereo_figures(
     return unwritten
 
 
+def _solved_dots(global_index, n_points: int, board) -> Tuple[List[int], List[tuple]]:
+    """The detection rows whose dot is in the solved ``board``, and those dots' keys.
+
+    ``global_index`` holds one key per image point, of any width (a flat board's (X, Y)
+    world-grid index, a stepped board's drawing label).
+    """
+    keys = [
+        tuple(int(v) for v in g)
+        for g in np.asarray(global_index, np.int64).reshape(n_points, -1)
+    ]
+    keep = [i for i, k in enumerate(keys) if k in board]
+    return keep, [keys[i] for i in keep]
+
+
 def write_joint_figures(
     figure_dir,
     *,
@@ -1886,7 +1900,7 @@ def write_joint_figures(
     back-projected-dot scatter for >2.
 
     ``global_index[(cam,view)]`` rows correspond one-for-one with that detection's image points;
-    ``result.board[(gx,gy)]`` gives the released world point. ``image_loader(cam, view) -> ndarray``
+    ``result.board[key]`` gives the released world point. ``image_loader(cam, view) -> ndarray``
     supplies raw images for the image-based figures (detection overlays + dewarp); when it is None
     those are skipped and only the geometry figures (reprojection, 3D scene) are written.
 
@@ -1910,16 +1924,11 @@ def write_joint_figures(
             gi = global_index.get(key)
             if gi is None or not det.success:
                 continue
-            gi = np.asarray(gi, np.int64).reshape(-1, 2)
             ipts = np.asarray(det.image_points, np.float64).reshape(-1, 2)
-            keep = [
-                i for i, g in enumerate(gi) if (int(g[0]), int(g[1])) in result.board
-            ]
+            keep, dot_keys = _solved_dots(gi, len(ipts), result.board)
             if not keep:
                 continue
-            world = np.array(
-                [result.board[(int(gi[i, 0]), int(gi[i, 1]))] for i in keep], np.float64
-            )
+            world = np.array([result.board[k] for k in dot_keys], np.float64)
             ipts = ipts[keep]
             R, t = result.view_poses[key]
             rv, _ = cv2.Rodrigues(np.asarray(R, np.float64))
@@ -2023,11 +2032,8 @@ def write_joint_figures(
             gi = global_index.get((c, datum_view))
             if gi is None or datum_view >= len(dets) or not dets[datum_view].success:
                 continue
-            gi = np.asarray(gi, np.int64).reshape(-1, 2)
             ipts = np.asarray(dets[datum_view].image_points, np.float64).reshape(-1, 2)
-            keep = [
-                i for i, g in enumerate(gi) if (int(g[0]), int(g[1])) in result.board
-            ]
+            keep, _ = _solved_dots(gi, len(ipts), result.board)
             if keep:
                 detect_px[c] = ipts[keep]
         if len(detect_px) >= 2:
