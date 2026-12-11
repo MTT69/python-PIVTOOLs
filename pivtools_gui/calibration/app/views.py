@@ -160,6 +160,7 @@ from pivtools_gui.calibration.pipeline import (
     build_scale_factor_record,
     fit_views,
 )
+from pivtools_gui.calibration.record import SELF_CAL_BLOCK_STALE
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
     gate_settings,
@@ -6205,13 +6206,7 @@ SELF_CAL_REPORTED_FIELDS = (
     "source",
     "n_bakes",
 )
-# A stored block without one of them was not written by this PIVTOOLs: its extrinsics may
-# hold a bake it does not describe, so the remedy is a new model, as prev_cumulative says.
-SELF_CAL_BLOCK_STALE = (
-    "the stored self-calibration lacks {fields}, which this PIVTOOLs writes with every "
-    "self-calibration: it is stale; regenerate the stereo model and re-run "
-    "self-calibration"
-)
+# A stored block without one of them is refused with record.SELF_CAL_BLOCK_STALE.
 
 
 def _self_cal_payload(record) -> dict:
