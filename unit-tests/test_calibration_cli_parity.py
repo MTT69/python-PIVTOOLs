@@ -379,6 +379,70 @@ def test_apply_stereo_zero_units_exits(source, monkeypatch):
         cli.apply_stereo_command(args)
 
 
+def _units_the_second_without_dt(monkeypatch, **paths) -> list:
+    """Two planned units: the first's model records dt, the second's (made by an older
+    PIVTOOLs) does not."""
+    units = [
+        {
+            "record": SimpleNamespace(
+                sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta=meta
+            ),
+            "out": Path(f"out{i}"),
+            "label": f"run{i}",
+            **paths,
+        }
+        for i, meta in enumerate(({"dt": 1e-3}, {}))
+    ]
+    monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: units)
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+    return units
+
+
+def test_apply_calibration_refuses_a_model_without_dt_before_applying_any(
+    source, monkeypatch
+):
+    """Every unit's dt is resolved before the first is applied, as the GUI's apply does,
+    so a model without one never leaves the other cameras applied and this one not."""
+    _units_the_second_without_dt(monkeypatch, uncal=Path("u"))
+    applied = []
+    monkeypatch.setattr(
+        cli.runio,
+        "calibrate_mono_run",
+        lambda record, *a, **k: applied.append(record) or [],
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        cli.apply_calibration_command(_apply_args(type_name="instantaneous"))
+
+    assert str(refused.value) == f"apply-calibration: {cli.runio.DT_NOT_RESOLVED}"
+    assert applied == []
+
+
+def test_apply_stereo_refuses_a_model_without_dt_before_applying_any(
+    source, monkeypatch
+):
+    _units_the_second_without_dt(monkeypatch, uncal1=Path("u1"), uncal2=Path("u2"))
+    applied = []
+    monkeypatch.setattr(
+        cli.runio,
+        "reconstruct_stereo_run",
+        lambda record, *a, **k: applied.append(record) or ([], 0),
+    )
+    args = _apply_args(
+        camera_pair=None,
+        interpolator=None,
+        uncalibrated_dir_cam1=None,
+        uncalibrated_dir_cam2=None,
+        type_name="instantaneous",
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        cli.apply_stereo_command(args)
+
+    assert str(refused.value) == f"apply-stereo: {cli.runio.DT_NOT_RESOLVED}"
+    assert applied == []
+
+
 def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
     """What apply-stereo plans and reconstructs with, for one unit: the planner's
     ``camera_pair`` and ``model_type`` and the reconstruction's ``interpolator``."""
