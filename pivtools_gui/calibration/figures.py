@@ -12,17 +12,23 @@ import v1.
 The public entry points are the figure-set writers a calibration calls
 (``write_mono_figures``, ``write_stepped_figures``, ``write_stepped_poly3d_figures``,
 ``write_polynomial_figures``, ``write_stereo_figures``, ``write_joint_figures``,
-``write_joint_polynomial_figures``, ``write_scale_factor_figure``). Each returns ``{"<figure>": "<Type>: <message>"}`` for
-every figure it could not write (:data:`FIGURES_UNWRITABLE`, keyed by file name, or by
-the folder's path when the folder itself cannot be made) and writes the others, so the
-calibration's job can name them. Any other error from a figure is a fault of the code
-and propagates. The per-figure functions raise whatever their drawing or saving raises.
+``write_joint_polynomial_figures``, ``write_scale_factor_figure``,
+``write_self_cal_figures``). Each first removes from its folder every figure of its own
+families that an earlier run left there (``_figure_folder``), so the folder holds this
+run's figures and those of any other writer sharing it. Each returns
+``{"<figure>": "<Type>: <message>"}`` for every figure it could not write
+(:data:`FIGURES_UNWRITABLE`, keyed by file name, or by the folder's path when the folder
+itself cannot be made) and for every earlier figure it could not remove
+(:data:`STALE_NOT_REMOVED`), and writes the others, so the calibration's job can name
+them. Any other error from a figure is a fault of the code and propagates. The
+per-figure functions raise whatever their drawing or saving raises.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
+import re
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -74,6 +80,54 @@ FIGURES_UNWRITABLE = (OSError,)
 STALE_NOT_REMOVED = "left by an earlier run and not removed"
 
 
+# The figure families each figure-set writer owns in its folder: regular expressions over
+# a file name, after the writer's prefix. The folder outlives a run and the GUI lists every
+# PNG in it, so a writer first removes every file of its families (a figure of an image or
+# a camera this run does not use would otherwise read as this run's). Several writers share
+# a folder (the pinhole and polynomial fits of one board, the two cameras and the rig of a
+# stereo run, the joint pinhole and joint polynomial fits), so a family matches only the
+# names its own writer writes and the other writers' figures stay.
+_DETECTION_FIGURES = r"detection_\d+\.png"
+_MONO_FAMILIES = (_DETECTION_FIGURES, r"world_frame\.png", r"reprojection\.png")
+# Drawn only by a single-camera run (no prefix); a stereo run draws its rig figures instead.
+_MONO_UNPREFIXED_FAMILIES = (r"boards_3d\.png", r"dewarp\.png")
+_STEPPED_UNPREFIXED_FAMILIES = (r"boards_3d\.png",)
+_POLY3D_FAMILIES = (r"poly3d_reprojection\.png",)
+_POLYNOMIAL_FAMILIES = (
+    r"detection_datum\.png",
+    r"world_frame\.png",
+    r"polynomial_fit\.png",
+    r"dewarp\.png",
+)
+_SCALE_FACTOR_FAMILIES = (r"scale_factor\.png",)
+_STEREO_FAMILIES = (r"cameras_3d\.png", r"dewarp_pair\.png")
+_JOINT_DETECTION_FIGURES = r"detection_cam\d+_\d+\.png"
+_JOINT_FAMILIES = (
+    _JOINT_DETECTION_FIGURES,
+    r"reprojection_cam\d+\.png",
+    r"boards_3d\.png",
+    r"dewarp\.png",
+    r"dewarp_overlay\.png",
+    r"dewarp_cam\d+\.png",
+    r"dewarp_dots\.png",
+)
+_JOINT_POLYNOMIAL_FAMILIES = (
+    _JOINT_DETECTION_FIGURES,
+    r"polynomial_fit_cam\d+\.png",
+    r"dewarp_cam\d+\.png",
+    r"dewarp_dots\.png",
+)
+_SELF_CAL_FAMILIES = (
+    r"fig1_convergence\.png",
+    r"fig2_disparity_before_after\.png",
+    r"fig3_disparity_histograms\.png",
+    r"fig4_overlay_before_after\.png",
+    r"fig5_correlation_probes\.png",
+    r"fig6_forward_model\.png",
+    r"fig7_zoom_before_after\.png",
+)
+
+
 def _unwritable_reason(exc: OSError) -> str:
     """``"<Type>: <message>"`` of an output that could not be written."""
     return f"{type(exc).__name__}: {exc}"
@@ -110,15 +164,32 @@ def require_figures_unwritten(
         )
 
 
-def _figure_folder(figure_dir, unwritten: Dict[str, str]) -> Optional[Path]:
-    """Make the figure folder; None, recorded under its path, when it cannot be made.
+def _figure_folder(
+    figure_dir, unwritten: Dict[str, str], families: Sequence[str], prefix: str = ""
+) -> Optional[Path]:
+    """Make the figure folder and remove the figures an earlier run left of ``families``.
 
-    Every figure would fail the same way in a folder that cannot be made, so the folder
-    is named once instead of each figure in it.
+    ``families`` are the writer's own figure families (regular expressions over a file
+    name), each taken after ``prefix``; every file in the folder whose whole name matches
+    one is removed, and nothing else is touched. A file that cannot be removed is recorded
+    in ``unwritten`` (:data:`STALE_NOT_REMOVED`), since it would read as this run's.
+
+    Returns None, recorded under the folder's path, when the folder cannot be made or
+    read: every figure would fail the same way, so the folder is named once instead of
+    each figure in it.
     """
     figd = Path(figure_dir)
+    owned = re.compile("|".join(f"{re.escape(prefix)}(?:{f})" for f in families))
     with _named_if_unwritable(unwritten, str(figd)):
         figd.mkdir(parents=True, exist_ok=True)
+        earlier = sorted(p for p in figd.iterdir() if owned.fullmatch(p.name))
+        for path in earlier:
+            try:
+                path.unlink()
+            except FIGURES_UNWRITABLE as exc:
+                reason = f"{STALE_NOT_REMOVED}: {_unwritable_reason(exc)}"
+                logger.warning("calibration figure {} {}", path.name, reason)
+                unwritten[path.name] = reason
         return figd
     return None
 
@@ -1415,7 +1486,8 @@ def write_mono_figures(
     Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    families = _MONO_FAMILIES + (() if prefix else _MONO_UNPREFIXED_FAMILIES)
+    figd = _figure_folder(figure_dir, unwritten, families, prefix)
     if figd is None:
         return unwritten
     pose_indices = [i for i, _ in used]
@@ -1532,7 +1604,7 @@ def write_stepped_poly3d_figures(
     Returns the figure if it could not be written (module docstring); empty when it was.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _POLY3D_FAMILIES, prefix)
     if figd is None:
         return unwritten
     image = (
@@ -1589,7 +1661,8 @@ def write_stepped_figures(
     Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    families = _MONO_FAMILIES + (() if prefix else _STEPPED_UNPREFIXED_FAMILIES)
+    figd = _figure_folder(figure_dir, unwritten, families, prefix)
     if figd is None:
         return unwritten
     datum_pos = (
@@ -1659,7 +1732,7 @@ def write_polynomial_figures(
     Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _POLYNOMIAL_FAMILIES, prefix)
     if figd is None:
         return unwritten
     out = figd / f"{prefix}detection_datum.png"
@@ -1783,7 +1856,7 @@ def write_scale_factor_figure(
     Returns the figure if it could not be written (module docstring); empty when it was.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _SCALE_FACTOR_FAMILIES, prefix)
     if figd is None:
         return unwritten
     out = figd / f"{prefix}scale_factor.png"
@@ -1862,7 +1935,7 @@ def write_stereo_figures(
     Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _STEREO_FAMILIES)
     if figd is None:
         return unwritten
     out = figd / "cameras_3d.png"
@@ -1926,7 +1999,7 @@ def write_joint_figures(
     Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _JOINT_FAMILIES)
     if figd is None:
         return unwritten
     cams = list(result.cameras)
@@ -2089,11 +2162,10 @@ def write_joint_polynomial_figures(
     board, since there is no second camera to scatter against. ``image_loader(cam, view) -> ndarray``
     supplies raw images for the image-based figures (detection + dewarp); None skips those.
 
-    Returns the figures that could not be written (module docstring), and any per-camera
-    dewarp panel left by an earlier run that could not be removed; empty when all were.
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
     unwritten: Dict[str, str] = {}
-    figd = _figure_folder(figure_dir, unwritten)
+    figd = _figure_folder(figure_dir, unwritten, _JOINT_POLYNOMIAL_FAMILIES)
     if figd is None:
         return unwritten
     ox, oy = float(origin_mm[0]), float(origin_mm[1])
@@ -2143,16 +2215,6 @@ def write_joint_polynomial_figures(
                             title=f"Cam{cam} dewarped board",
                         )
     if len(detect_px) >= 2 and world_all:
-        # The figure dir is not cleared between runs, so drop any per-camera dewarp panels left by
-        # an earlier run — for >=2 cameras the shared scatter below is the only dewarp proof. One
-        # that cannot be removed would sit in the folder looking current, so it is named.
-        for stale in figd.glob("dewarp_cam*.png"):
-            try:
-                stale.unlink()
-            except FIGURES_UNWRITABLE as exc:
-                reason = f"{STALE_NOT_REMOVED}: {_unwritable_reason(exc)}"
-                logger.warning("calibration figure {} {}", stale.name, reason)
-                unwritten[stale.name] = reason
         board_world = np.unique(np.round(np.vstack(world_all), 3), axis=0)
         out = figd / "dewarp_dots.png"
         with _named_if_unwritable(unwritten, out.name):
@@ -2212,7 +2274,7 @@ def write_self_cal_figures(
     )
 
     unwritten: Dict[str, str] = {}
-    out_dir = _figure_folder(figure_dir, unwritten)
+    out_dir = _figure_folder(figure_dir, unwritten, _SELF_CAL_FAMILIES)
     if out_dir is None:
         return unwritten
 
