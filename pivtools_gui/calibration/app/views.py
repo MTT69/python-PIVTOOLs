@@ -6189,46 +6189,75 @@ def _require_positive_int(value: Any, field: str) -> int:
     return n
 
 
+# The fields of a stored self-calibration block the GUI is answered with: every block this
+# code writes (``self_cal.baked_block``) carries each of them.
+SELF_CAL_REPORTED_FIELDS = (
+    "fitted_z_offset",
+    "fitted_tilt_x",
+    "fitted_tilt_y",
+    "baked",
+    "converged",
+    "final_rms_disparity",
+    "n_iterations",
+    "n_images",
+    "window_size",
+    "overlap",
+    "source",
+    "n_bakes",
+)
+# A stored block without one of them was not written by this PIVTOOLs: its extrinsics may
+# hold a bake it does not describe, so the remedy is a new model, as prev_cumulative says.
+SELF_CAL_BLOCK_STALE = (
+    "the stored self-calibration lacks {fields}, which this PIVTOOLs writes with every "
+    "self-calibration: it is stale; regenerate the stereo model and re-run "
+    "self-calibration"
+)
+
+
 def _self_cal_payload(record) -> dict:
     """The saved self_cal block, shaped for the GUI (radians + degrees).
 
-    For a baked record the applied z_offset/tilt are zero (the correction lives in the
-    extrinsics); the recovered sheet is surfaced from the fitted_* provenance fields
-    (the TOTAL over all bakes, in the original clicked frame) so the GUI still shows
-    what self-cal found. Legacy (pre-bake) records fall back to the
-    applied fields.
+    The applied z_offset/tilt of a baked block are zero (the correction lives in the
+    extrinsics); the recovered sheet is answered from the fitted_* fields (the TOTAL over
+    all bakes, in the original clicked frame) so the GUI shows what self-cal found. A
+    stored value that is not finite (a diverged self-cal) is answered null.
+
+    Raises:
+        ValueError: The block lacks a field of :data:`SELF_CAL_REPORTED_FIELDS`
+            (:data:`SELF_CAL_BLOCK_STALE`, naming each), or a stored count is not a
+            positive integer.
     """
     import math as _m
 
     sc = record.self_cal or {}
     if not sc:
         return {"has_self_calibration": False}
-    z = float(sc.get("fitted_z_offset", sc.get("z_offset", 0.0)))
-    tx = float(sc.get("fitted_tilt_x", sc.get("tilt_x", 0.0)))
-    ty = float(sc.get("fitted_tilt_y", sc.get("tilt_y", 0.0)))
-    # Non-finite floats (a diverged self-cal) would make jsonify emit bare NaN/Infinity —
-    # invalid JSON that the frontend poll silently rejects (a hang). Send null instead.
+    missing = [k for k in SELF_CAL_REPORTED_FIELDS if k not in sc]
+    if missing:
+        raise ValueError(SELF_CAL_BLOCK_STALE.format(fields=", ".join(missing)))
+    z = float(sc["fitted_z_offset"])
+    tx = float(sc["fitted_tilt_x"])
+    ty = float(sc["fitted_tilt_y"])
+    # Non-finite floats would make jsonify emit bare NaN/Infinity, invalid JSON the
+    # frontend poll rejects (a hang): they are answered null.
     return {
         "has_self_calibration": True,
-        "baked": bool(int(sc.get("baked", 0))),
+        "baked": bool(int(sc["baked"])),
         "z_offset": _finite_or_none(z),
         "tilt_x": _finite_or_none(tx),
         "tilt_y": _finite_or_none(ty),
         "tilt_x_deg": _finite_or_none(_m.degrees(tx)),
         "tilt_y_deg": _finite_or_none(_m.degrees(ty)),
-        "converged": bool(int(sc.get("converged", 0))),
-        "final_rms_disparity": _finite_or_none(sc.get("final_rms_disparity", 0.0)),
+        "converged": bool(int(sc["converged"])),
+        "final_rms_disparity": _finite_or_none(sc["final_rms_disparity"]),
         "n_iterations": _require_positive_int(
-            sc.get("n_iterations"), "self_cal.n_iterations"
+            sc["n_iterations"], "self_cal.n_iterations"
         ),
-        "n_images": _require_positive_int(sc.get("n_images"), "self_cal.n_images"),
-        "window_size": _require_positive_int(
-            sc.get("window_size"), "self_cal.window_size"
-        ),
-        "overlap": _finite_or_none(sc.get("overlap", 0.0)),
-        "source": str(sc.get("source", "auto")),
-        # How many bakes the total spans; null when the block predates the counter.
-        "n_bakes": int(sc["n_bakes"]) if "n_bakes" in sc else None,
+        "n_images": _require_positive_int(sc["n_images"], "self_cal.n_images"),
+        "window_size": _require_positive_int(sc["window_size"], "self_cal.window_size"),
+        "overlap": _finite_or_none(sc["overlap"]),
+        "source": str(sc["source"]),
+        "n_bakes": int(sc["n_bakes"]),
     }
 
 
@@ -6267,7 +6296,8 @@ def self_cal_result():
     try:
         payload = _self_cal_payload(record)
     except ValueError as exc:
-        # A stored block with a missing/zero count is stale: say so, never fake a 0.
+        # A stored block missing a field this code writes, or with a count that is not
+        # positive, is stale: say so, never answer a stand-in.
         return (
             jsonify(
                 {
