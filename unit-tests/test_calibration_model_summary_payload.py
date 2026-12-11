@@ -242,7 +242,7 @@ _NO_INPUTS = {
 }
 
 
-def _save_joint(model_dir: Path, meta: dict) -> Path:
+def _save_joint(model_dir: Path, meta: dict, per_camera_rms=None) -> Path:
     record = rec.JointRecord(
         world_frame=rec.WorldFrame(mode="image"),
         cameras=[1, 2],
@@ -250,7 +250,7 @@ def _save_joint(model_dir: Path, meta: dict) -> Path:
         models={1: _pinhole(0.2), 2: _pinhole(-0.2)},
         board={(0, 0): np.zeros(3), (1, 0): np.array([15.0, 0.0, 0.0])},
         spacing_mm=15.0,
-        per_camera_rms={1: 0.2, 2: 0.2},
+        per_camera_rms=per_camera_rms or {1: 0.2, 2: 0.2},
         rms_px=0.2,
         board_meta=dict(meta),
         pose_diversity={"n_views": np.array([3, 3])},
@@ -469,6 +469,45 @@ def test_a_joint_pinhole_model_of_the_requested_cameras_is_answered(joint_env, c
 
     assert status == 200, body
     assert body["exists"] is True and body["cameras"] == [1, 2], body
+
+
+def test_a_joint_pinhole_model_answers_each_cameras_rms_and_size_in_per_camera_only(
+    joint_env,
+):
+    client, base = joint_env
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+        per_camera_rms={1: 0.2, 2: 0.3},
+    )
+
+    body = _joint_model(client, "pinhole")
+
+    assert body["exists"] is True, body
+    assert {
+        c: (v["rms_px"], v["image_size"]) for c, v in body["per_camera"].items()
+    } == {"1": (0.2, [1280, 1024]), "2": (0.3, [1280, 1024])}
+    assert "per_camera_rms" not in body and "image_sizes" not in body
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
+    joint_env, value
+):
+    """Never answered as a camera with no residual: the record and camera are named."""
+    client, base = joint_env
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+        per_camera_rms={1: 0.2, 2: value},
+    )
+
+    body = _joint_model(client, "pinhole")
+
+    assert (body["exists"], body["error"]) == (
+        False,
+        V.JOINT_CAMERA_RMS_NOT_FINITE.format(path=path, camera=2, value=value),
+    )
 
 
 @pytest.mark.parametrize("cameras", ["1", "1,2,3"])
