@@ -804,3 +804,77 @@ def test_the_self_cal_job_names_each_figure_it_could_not_write(monkeypatch, tmp_
 
     assert status["status"] == "completed", status
     assert status["figures_unwritten"] == refused
+
+
+# ---------------------------------------------------------------------------
+# A stored block missing a field this code writes is stale, never read as zero
+# ---------------------------------------------------------------------------
+
+_APPLIED = ("z_offset", "tilt_x", "tilt_y")
+
+
+def _written_block() -> dict:
+    """A block as this code writes it (one bake)."""
+    return SC.baked_block(
+        _FakeResult(z=0.4, tx=0.01, ty=-0.02, conv=True, rms=0.1, n=3),
+        {},
+        n_images=20,
+        window_size=64,
+        overlap=50.0,
+    )
+
+
+def test_an_empty_block_applies_no_correction():
+    record = _stereo_record(self_cal={})
+    assert (record.sc_z_offset, record.sc_tilt_x, record.sc_tilt_y) == (0.0, 0.0, 0.0)
+    R, t, n = SC.prev_cumulative({})
+    assert np.array_equal(R, np.eye(3)) and np.array_equal(t, np.zeros(3)) and n == 0
+
+
+@pytest.mark.parametrize("field", _APPLIED)
+def test_a_block_missing_an_applied_field_is_refused_as_stale_on_every_read(field):
+    """A non-empty block without the applied sheet is not read as zero: each of the
+    three reads names the missing field."""
+    block = _written_block()
+    del block[field]
+    record = _stereo_record(self_cal=block)
+
+    for read in ("sc_z_offset", "sc_tilt_x", "sc_tilt_y"):
+        with pytest.raises(ValueError) as stale:
+            getattr(record, read)
+        assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(fields=field)
+
+
+def test_the_applied_sheet_of_a_written_block_is_read_unchanged():
+    block = {**_written_block(), "z_offset": 1.5, "tilt_x": 0.01, "tilt_y": -0.02}
+    record = _stereo_record(self_cal=block)
+    assert (record.sc_z_offset, record.sc_tilt_x, record.sc_tilt_y) == (
+        1.5,
+        0.01,
+        -0.02,
+    )
+
+
+def test_a_block_without_baked_is_refused_not_read_as_unbaked():
+    """A non-empty block without ``baked`` is stale: it is never composed as if its
+    extrinsics held no bake."""
+    block = _written_block()
+    del block["baked"]
+
+    with pytest.raises(ValueError) as stale:
+        SC.prev_cumulative(block)
+
+    assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(fields="baked")
+
+
+def test_a_baked_block_without_its_cumulative_map_is_refused_in_the_same_sentence():
+    block = _written_block()
+    del block["cum_t_x"]
+    del block["n_bakes"]
+
+    with pytest.raises(ValueError) as stale:
+        SC.prev_cumulative(block)
+
+    assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(
+        fields="cum_t_x, n_bakes"
+    )

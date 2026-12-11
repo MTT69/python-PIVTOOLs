@@ -41,7 +41,7 @@ from pivtools_gui.stereo_reconstruction.self_calibration import (
 )
 
 from .camera_model import CameraModel
-from .record import StereoRecord
+from .record import SELF_CAL_BLOCK_STALE, StereoRecord
 
 logger = logging.getLogger(__name__)
 
@@ -413,20 +413,24 @@ _CUM_T_KEYS = ("cum_t_x", "cum_t_y", "cum_t_z")
 def prev_cumulative(prev_block: Optional[dict]) -> Tuple[np.ndarray, np.ndarray, int]:
     """``(R_prev, t_prev, n_bakes)`` already baked into a record's extrinsics.
 
-    An absent/empty or unbaked block means the extrinsics are still the clicked frame
-    (identity, zero, 0). A baked block must carry the cumulative map; one without it
-    predates cumulative tracking, so its fitted_* cannot be composed — raise.
+    An absent or empty block means the extrinsics are still the clicked frame
+    (identity, zero, 0), and so does an unbaked one. A non-empty block must say
+    whether it is baked, and a baked block must carry the cumulative map; one without
+    either was not written by this PIVTOOLs and its fitted_* cannot be composed.
+
+    Raises:
+        ValueError: :data:`record.SELF_CAL_BLOCK_STALE`, naming the missing fields.
     """
-    if not prev_block or not int(prev_block.get("baked", 0)):
+    if not prev_block:
+        return np.eye(3), np.zeros(3), 0
+    if "baked" not in prev_block:
+        raise ValueError(SELF_CAL_BLOCK_STALE.format(fields="baked"))
+    if not int(prev_block["baked"]):
         return np.eye(3), np.zeros(3), 0
     required = _CUM_RVEC_KEYS + _CUM_T_KEYS + ("n_bakes",)
     missing = [k for k in required if k not in prev_block]
     if missing:
-        raise ValueError(
-            "stereo record carries a baked self-cal block without the cumulative "
-            f"map ({', '.join(missing)} missing) - it is stale; regenerate the "
-            "stereo model and re-run self-calibration"
-        )
+        raise ValueError(SELF_CAL_BLOCK_STALE.format(fields=", ".join(missing)))
     rvec = np.array([float(prev_block[k]) for k in _CUM_RVEC_KEYS])
     t_prev = np.array([float(prev_block[k]) for k in _CUM_T_KEYS])
     return cv2.Rodrigues(rvec)[0], t_prev, int(prev_block["n_bakes"])

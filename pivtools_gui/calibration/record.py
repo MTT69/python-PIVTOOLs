@@ -244,6 +244,21 @@ class JointRecord:
     contract_version: int = CONTRACT_VERSION
 
 
+# A non-empty self_cal block without a field every self-calibration writes
+# (``self_cal.baked_block``) was not written by this PIVTOOLs: its extrinsics may hold
+# a bake it does not describe, so it is never read with a stand-in and the remedy is a
+# new model. Every reader of the block refuses it with this sentence, naming the fields.
+SELF_CAL_BLOCK_STALE = (
+    "the stored self-calibration lacks {fields}, which this PIVTOOLs writes with every "
+    "self-calibration: it is stale; regenerate the stereo model and re-run "
+    "self-calibration"
+)
+
+# The applied laser-sheet correction of a self_cal block: zero on a baked block, whose
+# correction lives in the extrinsics.
+SELF_CAL_APPLIED_FIELDS = ("z_offset", "tilt_x", "tilt_y")
+
+
 @dataclass
 class StereoRecord:
     cam1: int
@@ -270,17 +285,33 @@ class StereoRecord:
     self_cal: Dict[str, Any] = field(default_factory=dict)
     contract_version: int = CONTRACT_VERSION
 
+    def _applied_sheet(self, field_name: str) -> float:
+        """One field of the applied sheet correction: 0.0 with no self-calibration
+        (an empty block), else the stored value.
+
+        Raises:
+            ValueError: The block is not empty and lacks a field of
+                :data:`SELF_CAL_APPLIED_FIELDS` (:data:`SELF_CAL_BLOCK_STALE`, naming
+                each missing one).
+        """
+        if not self.self_cal:
+            return 0.0
+        missing = [k for k in SELF_CAL_APPLIED_FIELDS if k not in self.self_cal]
+        if missing:
+            raise ValueError(SELF_CAL_BLOCK_STALE.format(fields=", ".join(missing)))
+        return float(self.self_cal[field_name])
+
     @property
     def sc_z_offset(self) -> float:
-        return float(self.self_cal.get("z_offset", 0.0))
+        return self._applied_sheet("z_offset")
 
     @property
     def sc_tilt_x(self) -> float:
-        return float(self.self_cal.get("tilt_x", 0.0))
+        return self._applied_sheet("tilt_x")
 
     @property
     def sc_tilt_y(self) -> float:
-        return float(self.self_cal.get("tilt_y", 0.0))
+        return self._applied_sheet("tilt_y")
 
 
 # ---------------------------------------------------------------------------

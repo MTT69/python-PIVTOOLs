@@ -326,7 +326,9 @@ def test_settings_post_persists_seed_before_partial(tmp_path):
     assert stored["methods"]["scale_factor"]["px_per_mm"] == pytest.approx(13.65)
 
 
-def test_stereo_record_self_cal_defaults_to_zero():
+def test_stereo_record_self_cal_is_zero_only_without_a_block():
+    """No self-calibration (an empty block) applies no correction; a block that lacks
+    part of the applied sheet is stale and refused, never read as zero."""
     # model/R/T payloads are irrelevant to the sc_* properties under test
     rec = StereoRecord(
         world_frame=WorldFrame(mode="image"),
@@ -342,10 +344,14 @@ def test_stereo_record_self_cal_defaults_to_zero():
     assert rec.sc_tilt_x == 0.0
     assert rec.sc_tilt_y == 0.0
 
-    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01}
+    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01, "tilt_y": 0.0}
     assert rec.sc_z_offset == 1.5
     assert rec.sc_tilt_x == 0.01
-    assert rec.sc_tilt_y == 0.0  # absent key still defaults, not KeyError
+    assert rec.sc_tilt_y == 0.0
+
+    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01}
+    with pytest.raises(ValueError, match="lacks tilt_y"):
+        rec.sc_tilt_y
 
 
 @pytest.mark.parametrize("idx", [2, 5, -1])
