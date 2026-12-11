@@ -31,7 +31,10 @@ from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.board_setup import board_params
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
-from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
+from pivtools_gui.calibration.joint_driver import (
+    DATUM_CLICKS_ON_ANOTHER_CAMERA,
+    DATUM_CLICKS_ON_ANOTHER_IMAGE,
+)
 
 PRESET = "lavision-qr7-560-21.2"
 FMT = "cal_%03d.tif"
@@ -390,6 +393,23 @@ def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tm
     assert _model(client)["datum_clicks"] is None
 
 
+def test_datum_clicks_are_stored_with_their_camera_and_never_read_on_another(
+    client, rig
+):
+    """The clicks are read on the rig's lowest camera; a run whose lowest camera is
+    another names them and does not apply them."""
+    _detect(client)
+    _post(client, "datum/save", clicks=_datum_request(rig), origin_mm=None)
+    stored = _model(client)["datum_clicks"]
+    assert (stored["camera"], stored["frame"]) == (1, DATUM_FRAME)
+
+    status, body = _post(client, "resolve_grid", cameras=[2], refresh=True)
+
+    assert status == 200 and body["success"], body
+    assert body["errors"][0] == DATUM_CLICKS_ON_ANOTHER_CAMERA.format(clicked=1, now=2)
+    assert _by_image(body)[(2, DATUM_FRAME)]["labelled_by"] == GG.LABELLED_BY_NONE
+
+
 def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monkeypatch):
     """The viewer meshes each image by (i, j) pairs with each dot's level and lattice beside
     them (the two lattices share (i, j)); the job runs on the stepped board's own record."""
@@ -554,6 +574,69 @@ def test_resolve_grid_refuses_the_datum_and_links_by_name(client, field):
 # ---------------------------------------------------------------------------
 
 
+def test_resolve_grid_cached_only_names_detections_made_with_other_settings(client):
+    _detect(client)
+
+    status, body = _post(client, "resolve_grid", cached_only=True, n_views=3)
+
+    assert (status, body) == (
+        200,
+        {
+            "success": False,
+            "reason": "stale_detections",
+            "stale_reason": V.JOINT_DETECTIONS_STALE.format(
+                what=f"{N_FRAMES} views, now 3"
+            ),
+        },
+    )
+
+
+def _now_three_views(monkeypatch):
+    """The rig's images now count three views, so the saved detections of four are
+    stale."""
+    monkeypatch.setattr(
+        V,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(3, "files"),
+    )
+
+
+@pytest.mark.parametrize(
+    "route", ["datum/save", "skip", "pairing/save", "placement/save"]
+)
+def test_a_save_on_detections_made_with_other_settings_is_refused_by_name(
+    client, rig, monkeypatch, route
+):
+    _detect(client)
+    _now_three_views(monkeypatch)
+    bodies = {
+        "datum/save": {"clicks": _datum_request(rig), "origin_mm": None},
+        "skip": {"camera": 2, "frame": 3, "skipped": True},
+        "pairing/save": {
+            "a": _pairing_side(rig, (1, 2)),
+            "b": _pairing_side(rig, (2, 2)),
+        },
+        "placement/save": _placement_request(rig, (2, 2)),
+    }
+
+    status, reply = _post(client, route, **bodies[route])
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": V.JOINT_DETECTIONS_STALE.format(what=f"{N_FRAMES} views, now 3"),
+        },
+    )
+    model = _model(client)
+    assert (model["datum_clicks"], model["skipped"], model["pairings"]) == (
+        None,
+        [],
+        [],
+    )
+    assert model["placements"] == []
+
+
 @pytest.mark.parametrize("missing", ["clicks", "origin_mm"])
 def test_a_datum_save_must_name_both_clicks_and_origin(client, missing):
     body = {"clicks": None, "origin_mm": None}
@@ -596,12 +679,12 @@ def test_clearing_the_datum_replaces_an_inputs_file_made_by_an_older_pivtools(
     model_dir = rec.joint_model_dir_for_source(tmp_path, "dotboard")
     _rewrite_version(model_dir, INP.SCHEMA_VERSION - 1)
     refused = _model(client)
-    assert "older PIVTOOLs" in refused["error"]
+    assert "older PIVTOOLs" in refused["inputs_error"]
     assert all(refused[k] in (None, []) for k in INPUT_KEYS)
 
     status, reply = _post(client, "datum/save", clicks=None, origin_mm=None)
     assert (status, reply) == (200, {"success": True})
-    assert "error" not in _model(client)
+    assert _model(client)["inputs_error"] is None
 
 
 # ---------------------------------------------------------------------------
@@ -821,6 +904,65 @@ def test_a_placed_image_is_a_tie_candidate_and_its_removal_takes_the_ties_throug
     assert (status, removed) == (200, {"success": True})
     model = _model(client)
     assert (model["placements"], model["pairings"]) == ([], [])
+
+
+def _store(tmp_path, **fields):
+    """Write joint inputs straight into the sidecar, as a save made when they still held
+    would have left them."""
+    INP.update_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
+        lambda prev: {"path_type": "joint", "board_type": "dotboard", **fields},
+    )
+
+
+def test_a_refused_pairing_saved_again_unchanged_is_refused(client, rig, tmp_path):
+    """The saved pairing already holds the refusal: saving the same pairing again must
+    still be judged on its own, not against itself."""
+    rig.detections[(1, 2)] = J.needs_clicks()
+    _settings(tmp_path, datum_frame=1)
+    _detect(client)
+    a = CR.clicked_record(
+        J.request(rig.images[(1, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(1, 2)], *PAIR_DOTS)[0],
+    )
+    b = CR.clicked_record(
+        J.request(rig.images[(2, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(2, 2)], *PAIR_DOTS)[0],
+    )
+    _store(tmp_path, pairings=[J.pairing((1, 2), a, (2, 2), b)])
+
+    status, reply = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.NEITHER_LABELLED.format(
+                first="camera 1 image 2", second="camera 2 image 2"
+            ),
+        },
+    )
+
+
+def test_a_refused_placement_saved_again_unchanged_is_refused(client, rig, tmp_path):
+    _detect(client)
+    clicks = J.labelled_record(rig.detections[(1, 3)], rig.images[(1, 3)], *PAIR_DOTS)
+    _store(tmp_path, placements=[J.placement((1, 3), clicks, _index(PAIR_DOTS[0]))])
+
+    status, reply = _post(client, "placement/save", **_placement_request(rig, (1, 3)))
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.PLACED_LABELLED.format(image="camera 1 image 3"),
+        },
+    )
 
 
 def test_a_placement_saved_again_replaces_the_saved_one(client, rig):

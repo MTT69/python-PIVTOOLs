@@ -855,11 +855,12 @@ def detect_joint_command(args) -> "Path | List[Path]":
     Detects every view of every camera and labels them from the inputs the GUI saved in
     the joint ``inputs.mat`` (``joint_driver.run_joint_from_inputs``): the board labels
     the images it can by itself (a preset's fiducials, a ChArUco board's corner ids),
-    camera 1's datum clicks on the settings' Datum view (``rig.datum_frame``) set the
-    world frame (else the board's frame, offset by the typed origin), the saved placements
-    place images by their clicked origin dot's index, the saved pairings tie the other
-    images, and the skipped images are left out. Datum clicks made on
-    another image than the Datum view, or any refusal of the labelling, refuse the solve.
+    the lowest camera's datum clicks on the settings' Datum view (``rig.datum_frame``) set
+    the world frame (else the board's frame, offset by the typed origin), the saved
+    placements place images by their clicked origin dot's index, the saved pairings tie
+    the other images, and the skipped images are left out. Datum clicks made on another
+    camera than the lowest calibrated or another image than the Datum view, or any refusal
+    of the labelling, refuse the solve.
     Then, by ``model_type``:
 
     - ``pinhole`` (default): the joint solve — per-camera intrinsics + ONE released board + all
@@ -890,9 +891,6 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # the whole rig was detected.
     if clicked is not None and inputs.origin_mm is not None:
         raise SystemExit(f"detect-joint: {CR.TYPED_ORIGIN_BESIDE_CLICKS}")
-    _, moved = inputs.datum_clicks_at(datum_frame)
-    if moved is not None:
-        raise SystemExit(f"detect-joint: {moved}")
 
     cameras = (
         [int(x) for x in str(args.cameras).split(",") if x.strip()]
@@ -904,6 +902,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
             "detect-joint: no cameras: set the rig's cameras in the config (or --cameras "
             "1,2,3)"
         )
+    _, moved = inputs.datum_clicks_at(min(cameras), datum_frame)
+    if moved is not None:
+        raise SystemExit(f"detect-joint: {moved}")
     model_type = args.model_type or cs.planar_model_type(settings)
     if model_type not in ("pinhole", "polynomial"):
         raise SystemExit(

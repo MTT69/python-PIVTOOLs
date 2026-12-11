@@ -88,7 +88,11 @@ def _drive(rig, dets, tmp_path, pairings=(), datum_clicks=None):
     """The production solve from saved inputs (``joint_driver.run_joint_from_inputs``), datum
     at position 1; returns the saved record (its ``models`` and ``rms_px``)."""
     inputs = JointInputs(
-        datum_clicks=None if datum_clicks is None else {**datum_clicks, "frame": 1},
+        datum_clicks=(
+            None
+            if datum_clicks is None
+            else {**datum_clicks, "camera": min(dets), "frame": 1}
+        ),
         pairings=list(pairings),
     )
     driven = run_joint_from_inputs(

@@ -25,7 +25,10 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.joint_driver import DATUM_CLICKS_ON_ANOTHER_IMAGE
+from pivtools_gui.calibration.joint_driver import (
+    DATUM_CLICKS_ON_ANOTHER_CAMERA,
+    DATUM_CLICKS_ON_ANOTHER_IMAGE,
+)
 
 # ---------------------------------------------------------------------------
 # detect_joint_command
@@ -188,11 +191,16 @@ def _preset_settings(tmp_path, datum_frame=1):
     )
 
 
-def _datum_clicks(frame):
-    """Camera 1's datum click record as the GUI saves it, with the frame it was clicked on."""
+def _click_record():
+    """A click record of camera 1's image (origin, +X, +Y)."""
     image = J.rig(1, (1,))[(1, 1)]
-    record = J.labelled_record(J.labelled(image), image, (9, 10), (11, 10), (9, 7))
-    return {**record, "frame": frame}
+    return J.labelled_record(J.labelled(image), image, (9, 10), (11, 10), (9, 7))
+
+
+def _datum_clicks(frame):
+    """Camera 1's datum click record as the GUI saves it, with the camera and frame it was
+    clicked on."""
+    return {**_click_record(), "camera": 1, "frame": frame}
 
 
 def _save_joint(source, board_type, **inputs):
@@ -219,9 +227,7 @@ def test_detect_joint_solves_with_the_stored_typed_origin(tmp_path, monkeypatch)
 def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_config_cameras(
     tmp_path, monkeypatch
 ):
-    pairing = J.pairing((1, 2), _datum_clicks(2), (2, 2), _datum_clicks(2))
-    for side in "ab":
-        del pairing[side]["clicks"]["frame"]
+    pairing = J.pairing((1, 2), _click_record(), (2, 2), _click_record())
     _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
     _preset_settings(tmp_path, datum_frame=2)
     _save_joint(
@@ -251,7 +257,7 @@ def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_conf
 def test_detect_joint_solves_with_the_saved_placements_and_keeps_their_images(
     tmp_path, monkeypatch
 ):
-    clicks = {k: v for k, v in _datum_clicks(3).items() if k != "frame"}
+    clicks = _click_record()
     placement = J.placement((2, 3), clicks, [4, -1])
     _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
     _preset_settings(tmp_path)
@@ -335,9 +341,7 @@ def test_detect_joint_names_untied_images_that_need_clicks_apart_from_unusable_o
 ):
     _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
     _preset_settings(tmp_path)
-    tie = J.pairing((1, 1), _datum_clicks(1), (2, 1), _datum_clicks(1))
-    for side in "ab":
-        del tie[side]["clicks"]["frame"]
+    tie = J.pairing((1, 1), _click_record(), (2, 1), _click_record())
     _save_joint(tmp_path, "dotboard", pairings=[tie], skipped=[[2, 4]])
     _stop_at_the_solve(monkeypatch, "dotboard")
     detected = J.labelled(J.rig(1, (1,))[(1, 1)])
@@ -379,6 +383,25 @@ def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detectin
     assert str(
         refused.value
     ) == "detect-joint: " + DATUM_CLICKS_ON_ANOTHER_IMAGE.format(clicked=2, now=1)
+    assert loaded == []
+
+
+def test_detect_joint_refuses_datum_clicks_made_on_another_camera_before_detecting(
+    tmp_path, monkeypatch
+):
+    """``--cameras 2`` makes camera 2's image the datum: camera 1's clicks are never read
+    on it."""
+    _install(monkeypatch, _FakeConfig())
+    _preset_settings(tmp_path, datum_frame=1)
+    _save_joint(tmp_path, "dotboard", datum_clicks=_datum_clicks(1))
+    loaded = _stop_at_the_solve(monkeypatch, "dotboard")
+
+    with pytest.raises(SystemExit) as refused:
+        cli.detect_joint_command(_args(tmp_path, cameras="2"))
+
+    assert str(
+        refused.value
+    ) == "detect-joint: " + DATUM_CLICKS_ON_ANOTHER_CAMERA.format(clicked=1, now=2)
     assert loaded == []
 
 

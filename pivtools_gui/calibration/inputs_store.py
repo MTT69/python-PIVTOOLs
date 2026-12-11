@@ -19,9 +19,9 @@ Layout (one file per model dir, ``<model_dir>/inputs.mat``):
     origin_mm_json     JSON string [X, Y]: the world X, Y mm of the origin typed for a
                        datum without clicks (a clicked datum's record carries its own);
                        "null" when none
-    datum_clicks_json  JSON string of a multi-camera (joint) file's datum clicks: camera 1's
-                       click record on the datum image with its 1-based ``frame``; "null"
-                       when none
+    datum_clicks_json  JSON string of a multi-camera (joint) file's datum clicks: the
+                       rig's lowest camera's click record on the datum image with the
+                       ``camera`` and 1-based ``frame`` it was clicked on; "null" when none
     pairings_json      JSON string [{a: {camera, frame, clicks}, b: {...}}]: the joint
                        images tied by clicks on the same three dots in both, frames 1-based,
                        clicks each image's click record; "[]" when none
@@ -172,8 +172,9 @@ class InputsRecord:
     # The world X, Y mm of the origin typed for a datum the user did not click (None: the
     # origin at world (0, 0)); a clicked datum's record carries its own.
     origin_mm: Optional[List[float]] = None
-    # A joint file's datum clicks: camera 1's click record on the datum image, with the
-    # 1-based ``frame`` it was clicked on (None when not clicked).
+    # A joint file's datum clicks: the rig's lowest camera's click record on the datum
+    # image, with the ``camera`` and 1-based ``frame`` it was clicked on (None when not
+    # clicked).
     datum_clicks: Optional[Dict[str, Any]] = None
     # A joint file's pairings, ``{a: {camera, frame, clicks}, b: {...}}``, frames 1-based.
     pairings: List[Dict[str, Any]] = field(default_factory=list)
@@ -853,9 +854,10 @@ def _image_number(value: Any, field: str) -> int:
 
 
 def check_joint_datum_clicks(value: Any, board_type: str) -> Optional[Dict[str, Any]]:
-    """A joint file's datum clicks as plain lists: camera 1's click record on the datum
-    image (``click_records.check_stored_record``) with the 1-based ``frame`` it was
-    clicked on, or None. ``ValueError`` names the first malformed field."""
+    """A joint file's datum clicks as plain lists: the rig's lowest camera's click record
+    on the datum image (``click_records.check_stored_record``) with the ``camera`` and
+    1-based ``frame`` it was clicked on, or None. ``ValueError`` names the first malformed
+    field."""
     if value is None:
         return None
     if not isinstance(value, dict):
@@ -864,7 +866,9 @@ def check_joint_datum_clicks(value: Any, board_type: str) -> Optional[Dict[str, 
         record = check_stored_record(value, board_type)
     except ValueError as exc:
         raise ValueError(f"datum_clicks: {exc}") from exc
-    return {**record, "frame": _image_number(value.get("frame"), "datum_clicks.frame")}
+    frame = _image_number(value.get("frame"), "datum_clicks.frame")
+    camera = _image_number(value.get("camera"), "datum_clicks.camera")
+    return {**record, "camera": camera, "frame": frame}
 
 
 def _pairing_side(value: Any, where: str, board_type: str) -> Dict[str, Any]:

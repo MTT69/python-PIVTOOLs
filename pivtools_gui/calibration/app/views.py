@@ -117,9 +117,11 @@ from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
     pairing_images,
+    pairing_refusals,
     pairings_tied_through,
     pairings_tied_through_placement,
     placement_image,
+    placement_refusals,
     tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
@@ -4406,6 +4408,13 @@ JOINT_NOT_DETECTED = (
     "the rig's images are not detected yet (or the detections are not saved): detect "
     "them first"
 )
+# Saved detections whose settings (view count, cameras, image format, board, indexing or
+# detector) are not the current ones: never read under the current board, as the
+# single-camera restore says of its own.
+JOINT_DETECTIONS_STALE = (
+    "Saved detections were made with different settings ({what}). Detect again to "
+    "refresh them."
+)
 JOINT_DETECTIONS_CHANGED = (
     "the rig's images were detected again while this was saved, so nothing was saved: "
     "save it again on the new detections"
@@ -4637,7 +4646,9 @@ def _joint_detect(
 
     ``cached_only=True`` (the GUI's automatic viewer probes) reads the caches and returns
     ``(None, None, None)`` on a miss instead of detecting — only an explicit button push may start
-    a real detection. Never combined with ``refresh``.
+    a real detection. Never combined with ``refresh``. Saved detections made with other
+    settings (another ``det_key``) are not a miss: :class:`_JointDetectionsStale` names
+    what changed (:func:`_stale_detections_text`).
     """
     # The camera set is part of the key: a hit only detected the cameras it was asked for, so
     # reusing it for a different set would hand the solver a stale subset (caught by run_joint's
@@ -4682,6 +4693,10 @@ def _joint_detect(
             with _joint_detect_lock:
                 _joint_detect_cache[key] = payload
             return payload["detections"], payload["image_size_by_cam"], None
+        if cached_only and rec_in is not None and rec_in.detections:
+            raise _JointDetectionsStale(
+                _stale_detections_text(rec_in, cameras, n_views)
+            )
 
     if cached_only:
         return None, None, None
@@ -4768,7 +4783,9 @@ def joint_resolve_grid():
     (the Detect button) every image is detected again and a joint inputs.mat made by an
     older PIVTOOLs or damaged is replaced, its saved inputs unused (``clicks_ignored``
     says why, else None). With ``cached_only`` nothing is detected: no saved detections
-    answer ``{success: false, reason: "no_cached_detections"}``.
+    answer ``{success: false, reason: "no_cached_detections"}``, and detections saved
+    under other settings ``{success: false, reason: "stale_detections", stale_reason}``,
+    ``stale_reason`` the sentence :data:`JOINT_DETECTIONS_STALE` saying what changed.
 
     A success answers ``images``, one per image of every camera: ``camera``, ``frame``
     (1-based), ``status``, ``labelled_by`` (``fiducials``, ``datum_clicks``, ``pairing``,
@@ -4780,8 +4797,10 @@ def joint_resolve_grid():
     (``[[camera, frame]]``, every image labelled now that it can be paired with, any
     camera, any board position; empty unless ``needs_tie``,
     ``global_grid.tie_candidates``); ``errors``, every refusal of the saved inputs, each one
-    sentence (datum clicks made on another image than the Datum view are not applied and
-    lead them, ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``); ``clicks_ignored``; and
+    sentence (datum clicks made on another camera than the lowest one asked for, or on
+    another image than the Datum view, are not applied and lead them,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_CAMERA``,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``); ``clicks_ignored``; and
     ``persist_skipped`` (why the detections were not saved, else null).
 
     A request field of the wrong type, or one the route does not read
@@ -4807,8 +4826,7 @@ def joint_resolve_grid():
             cached_only=cached_only,
         )
         if detections is None:
-            # Nothing detected yet (or under other settings): not an error, the GUI
-            # waits for an explicit Detect.
+            # Nothing detected yet: not an error, the GUI waits for an explicit Detect.
             return jsonify({"success": False, "reason": "no_cached_detections"}), 200
         inputs = JointInputs.of(s.side)
         grid = label_joint_images(
@@ -4820,6 +4838,11 @@ def joint_resolve_grid():
         )
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
+    except _JointDetectionsStale as exc:
+        # Saved under other settings: the GUI says what changed and waits for Detect.
+        return jsonify(
+            {"success": False, "reason": "stale_detections", "stale_reason": str(exc)}
+        ), 200
     except (
         OSError,
         ValueError,
@@ -4828,7 +4851,7 @@ def joint_resolve_grid():
         # the images or the reader refused. InputsCorrupt: the joint inputs.mat damaged.
         return jsonify({"success": False, "error": str(exc)}), 200
 
-    clicks, _ = inputs.datum_clicks_at(s.datum_frame)
+    clicks, _ = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
     ties = tie_candidates(
         detections,
         s.params,
@@ -4914,12 +4937,75 @@ def _detected(prev: Optional[InputsRecord], stamp: Optional[str]) -> InputsRecor
     return prev
 
 
-def _stored_detections(model_dir: Path) -> InputsRecord:
+class _JointDetectionsStale(Exception):
+    """Saved joint detections made with other settings than the current ones; the
+    message is :data:`JOINT_DETECTIONS_STALE` saying what changed."""
+
+
+class _JointKey(NamedTuple):
+    """The settings joint detections are read under: their ``det_key``, and the cameras
+    and view count it was made from."""
+
+    det_key: str
+    cameras: List[int]
+    n_views: int
+
+
+def _stale_detections_text(side: InputsRecord, cameras: List[int], n_views: int) -> str:
+    """:data:`JOINT_DETECTIONS_STALE` for ``side``'s detections against the current
+    ``cameras`` and ``n_views``: the view count and the camera set where they differ,
+    else what else the key holds (it is a hash, so which of those is not known)."""
+    stored_cams = sorted(int(c) for c in side.detections)
+    stored_views = len(side.detections[stored_cams[0]])
+    now_cams = sorted(int(c) for c in cameras)
+    what = []
+    if stored_views != int(n_views):
+        what.append(f"{stored_views} views, now {int(n_views)}")
+    if stored_cams != now_cams:
+        what.append(
+            f"cameras {', '.join(map(str, stored_cams))}, now "
+            f"{', '.join(map(str, now_cams))}"
+        )
+    if not what:
+        what.append("the board, image format, image indexing or detector")
+    return JOINT_DETECTIONS_STALE.format(what="; ".join(what))
+
+
+def _joint_settings_key(
+    get: Callable[[str], Any], board: str, params: BoardParams
+) -> _JointKey:
+    """The settings saved joint detections must have been made with to be read now: the
+    config's cameras, the settings' view count (else the images counted) and image
+    format, as a generate reads them (:func:`_joint_setup`). ``ValueError`` when the
+    config has no cameras or the cameras' counts differ."""
+    source_idx = _source_idx(get)
+    cameras = _joint_int_list(get_config().camera_numbers)
+    if not cameras:
+        raise ValueError("joint: no cameras: set the rig's cameras in the config")
+    n_views = int(_pair_frame_total(get, cameras, source_idx)[0])
+    image_format = (_settings_idx(source_idx).get("image") or {}).get("image_format")
+    return _JointKey(
+        _joint_det_key(board, params, cameras, n_views, source_idx, image_format),
+        cameras,
+        n_views,
+    )
+
+
+def _require_current_detections(side: InputsRecord, current: _JointKey) -> None:
+    """``ValueError`` (:data:`JOINT_DETECTIONS_STALE`, saying what changed) when
+    ``side``'s detections were made with other settings than ``current``."""
+    if side.det_key != current.det_key:
+        raise ValueError(_stale_detections_text(side, current.cameras, current.n_views))
+
+
+def _stored_detections(model_dir: Path, current: _JointKey) -> InputsRecord:
     """The joint inputs.mat with its detections; ``ValueError`` when there are none
-    (:data:`JOINT_NOT_DETECTED`), or the file is outdated."""
+    (:data:`JOINT_NOT_DETECTED`), when they were made with other settings than
+    ``current`` (:data:`JOINT_DETECTIONS_STALE`), or the file is outdated."""
     side = try_load_inputs(model_dir)
     if side is None or not side.detections:
         raise ValueError(JOINT_NOT_DETECTED)
+    _require_current_detections(side, current)
     return side
 
 
@@ -4946,12 +5032,14 @@ def joint_datum_save():
     the settings' Datum view (``rig.datum_frame``): an image that needs clicks is detected
     from them, a labelled one keeps its labels and the clicks must make a world frame on
     it (``click_records.view_record``). They are stored with the image they were made on
-    (``frame``). Clicks beside a typed origin are refused
+    (``camera``, ``frame``), and are read only on that image. Clicks beside a typed origin are refused
     (``click_records.TYPED_ORIGIN_BESIDE_CLICKS``).
 
     With ``clicks`` null nothing is read on an image, so a removal is accepted whatever the
     Datum view now is, and it replaces a joint inputs.mat made by an older PIVTOOLs (its
-    detections and inputs go with it). Answers ``{success: true}``, or
+    detections and inputs go with it). Detections saved under other settings than the current ones (the config's
+    cameras, the settings' view count and image format) are refused by name
+    (:data:`JOINT_DETECTIONS_STALE`). Answers ``{success: true}``, or
     ``{success: false, error}`` with nothing saved. A malformed body is a 400 naming the
     field.
     """
@@ -4989,7 +5077,7 @@ def joint_datum_save():
             replace_outdated=True,
         )
     try:
-        side = _stored_detections(model_dir)
+        side = _stored_detections(model_dir, _joint_settings_key(get, board, params))
         camera = min(side.detections)
         det = _stored_image(side, (camera, datum_frame), "the Datum view")
         _, record = CR.view_record(
@@ -5011,7 +5099,10 @@ def joint_datum_save():
 
     def mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
         _detected(prev, stamp)
-        return {"datum_clicks": {**record, "frame": datum_frame}, "origin_mm": None}
+        return {
+            "datum_clicks": {**record, "camera": camera, "frame": datum_frame},
+            "origin_mm": None,
+        }
 
     return _joint_write(model_dir, board, mutate)
 
@@ -5041,7 +5132,9 @@ def joint_skip():
     Body: ``method``, ``source_path_idx``, ``camera``, ``frame`` (1-based) and ``skipped``
     (true to skip, false to put back). A skip leaves out that image alone, and putting
     it back puts back that image alone. The datum image cannot be skipped (``global_grid.DATUM_SKIPPED``), and an image the rig's
-    stored detections do not have is refused by name. Answers ``{success: true}``, or
+    stored detections do not have is refused by name. Detections saved under other settings than the current ones (the config's
+    cameras, the settings' view count and image format) are refused by name
+    (:data:`JOINT_DETECTIONS_STALE`). Answers ``{success: true}``, or
     ``{success: false, error}`` with nothing saved. A malformed body is a 400 naming the
     field.
     """
@@ -5049,7 +5142,7 @@ def joint_skip():
     get = data.get
     try:
         _refuse_joint_unread(get, generate=False)
-        _, board, _, _ = _resolve_board(get)
+        _, board, params, _ = _resolve_board(get)
         key = (
             _required_whole_number(get, "camera", 1),
             _required_whole_number(get, "frame", 1),
@@ -5065,10 +5158,17 @@ def joint_skip():
         raise  # the request's or the config's to fix, answered by the app
     except ValueError as exc:  # the request names a board, or no method
         return jsonify({"success": False, "error": str(exc)}), 200
+    try:
+        current = _joint_settings_key(get, board, params)
+    except APP_ANSWERED_CONFIG_ERRORS:
+        raise  # the config's to fix, answered by the app
+    except (ValueError, OSError) as exc:  # the images' view count could not be read
+        return jsonify({"success": False, "error": str(exc)}), 200
 
     def mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
         if prev is None or not prev.detections:
             raise ValueError(JOINT_NOT_DETECTED)
+        _require_current_detections(prev, current)
         _stored_image(prev, key, "the skip")
         stored = [list(s) for s in prev.skipped]
         if not skip:
@@ -5149,12 +5249,14 @@ def joint_pairing_save():
     (1-based), clicks: {origin: {px}, x_axis: {px}, y_axis: {px}, origin_mm}}``. Each
     side's clicks are read on its stored detection (:func:`_pairing_record`) and stored
     with the labels they land on. The rig is then labelled with the pairing
-    (``joint_driver.label_joint_images``): a refusal it adds is the save's refusal
-    (different dots, opposite turns, faces that differ, off the lattice, neither image
-    labelled; ``click_records.tie_pair``, ``global_grid.NEITHER_LABELLED``), and nothing is
-    saved. A pairing of the same two images replaces the saved one in its place. A
+    (``joint_driver.label_joint_images``): a refusal of the pairing itself (different
+    dots, opposite turns, faces that differ, off the lattice, neither image labelled;
+    ``global_grid.pairing_refusals``), even one the saved pairing it replaces already had,
+    or any other refusal it adds, is the save's refusal, and nothing is saved. A pairing of the same two images replaces the saved one in its place. A
     ChArUco board is refused (``click_records.CHARUCO_NOT_PAIRED``): its corner ids label
-    every image. Answers ``{success: true}``, or ``{success: false, error}``. A malformed
+    every image. Detections saved under other settings than the current ones (the config's
+    cameras, the settings' view count and image format) are refused by name
+    (:data:`JOINT_DETECTIONS_STALE`). Answers ``{success: true}``, or ``{success: false, error}``. A malformed
     body is a 400 naming the field.
     """
     data = request.get_json() or {}
@@ -5185,7 +5287,7 @@ def joint_pairing_save():
         source_idx, image.get("image_format"), image.get("image_type")
     )
     try:
-        side = _stored_detections(model_dir)
+        side = _stored_detections(model_dir, _joint_settings_key(get, board, params))
         pairing = {
             s: {
                 "camera": k[0],
@@ -5211,12 +5313,14 @@ def joint_pairing_save():
             side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
-            # Only the refusals the pairing adds are its own: one the saved inputs
-            # already had (labelled again only when there is one) is not.
+            # The pairing's own refusals are its own even where the saved pairing it
+            # replaces held them; any other is its own only when the saved inputs did
+            # not have it (labelled again only when there is a refusal).
+            own = pairing_refusals(added, pairing)
             before = label_joint_images(
                 side.detections, params, detect, datum_frame, inputs
             ).errors
-            added = [e for e in added if e not in before]
+            added = [e for e in added if e in own or e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the images
     except (ValueError, OSError, InputsCorrupt) as exc:
@@ -5341,13 +5445,17 @@ def joint_placement_save():
     +Y; on a stepped board, on the clicked origin's level). The clicks are read on the
     image's stored detection (:func:`_pairing_record`) and stored with the labels they
     land on. The rig is then labelled with the placement
-    (``joint_driver.label_joint_images``): a refusal it adds is the save's refusal (an
-    image the fiducials label, ``global_grid.PLACED_LABELLED``; the datum with clicks,
+    (``joint_driver.label_joint_images``): a refusal of the placement itself (an image
+    the fiducials label, ``global_grid.PLACED_LABELLED``; the datum with clicks,
     ``global_grid.PLACED_DATUM_WITH_CLICKS``; an image a pairing ties to a labelled one,
     ``global_grid.PLACED_AND_TIED``; an index off the board,
-    ``click_records.PLACED_OFF_LATTICE``), and nothing is saved. A placement of the same
+    ``click_records.PLACED_OFF_LATTICE``; ``global_grid.placement_refusals``), even one
+    the saved placement it replaces already had, or any other refusal it adds, is the
+    save's refusal, and nothing is saved. A placement of the same
     image replaces the saved one in its place. A ChArUco board is refused
-    (``click_records.CHARUCO_NOT_PLACED``). Answers ``{success: true}``, or
+    (``click_records.CHARUCO_NOT_PLACED``). Detections saved under other settings than the current ones (the config's
+    cameras, the settings' view count and image format) are refused by name
+    (:data:`JOINT_DETECTIONS_STALE`). Answers ``{success: true}``, or
     ``{success: false, error}``. A malformed body is a 400 naming the field; an index
     that is not two whole numbers is ``click_records.PLACEMENT_INDEX_REFUSED``, and clicks
     naming a world origin :data:`PLACEMENT_NAMES_NO_ORIGIN`.
@@ -5381,7 +5489,7 @@ def joint_placement_save():
         source_idx, image.get("image_format"), image.get("image_type")
     )
     try:
-        side = _stored_detections(model_dir)
+        side = _stored_detections(model_dir, _joint_settings_key(get, board, params))
         placement = {
             "camera": key[0],
             "frame": key[1],
@@ -5405,12 +5513,14 @@ def joint_placement_save():
             side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
-            # Only the refusals the placement adds are its own: one the saved inputs
-            # already had (labelled again only when there is one) is not.
+            # The placement's own refusals are its own even where the saved placement it
+            # replaces held them; any other is its own only when the saved inputs did
+            # not have it (labelled again only when there is a refusal).
+            own = placement_refusals(added, placement)
             before = label_joint_images(
                 side.detections, params, detect, datum_frame, inputs
             ).errors
-            added = [e for e in added if e not in before]
+            added = [e for e in added if e in own or e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the image
     except (ValueError, OSError, InputsCorrupt) as exc:
@@ -5551,9 +5661,10 @@ def joint_generate():
     settings' image format, type, view count (else the images counted), planar model
     type, ``rig.dt`` and Datum view (``rig.datum_frame``), and the joint inputs.mat's
     datum clicks, typed origin, pairings and skips. The board release is
-    :data:`JOINT_BOARD_RELEASE`. Datum clicks made on another image than the Datum view
-    are refused by name (``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``) before any job
-    starts, and a labelling any saved input of which is refused fails the job by name
+    :data:`JOINT_BOARD_RELEASE`. Datum clicks made on another camera than the lowest
+    calibrated, or on another image than the Datum view, are refused by name
+    (``joint_driver.DATUM_CLICKS_ON_ANOTHER_CAMERA``,
+    ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``) before any job starts, and a labelling any saved input of which is refused fails the job by name
     (``joint_driver.LABELS_REFUSED``), solving nothing. A request field the route does not
     read (:data:`JOINT_GENERATE_FIELDS_NOT_READ`, ``datum_camera``, ``datum_view``,
     ``datum_frame``, ``global_grid``) is refused by name (400) before any job starts.
@@ -5580,7 +5691,7 @@ def joint_generate():
             )
         gen_dt = _generate_dt(get, s.source)
         inputs = JointInputs.of(s.side)
-        _, moved = inputs.datum_clicks_at(s.datum_frame)
+        _, moved = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
         if moved is not None:
             raise ValueError(moved)
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
@@ -5741,18 +5852,6 @@ def _joint_inputs_payload(side: Optional[InputsRecord]) -> Dict[str, Any]:
     }
 
 
-def _image_rows_payload(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Per-image rows as JSON: a residual that is not finite is null, never a bare NaN."""
-    return [
-        {
-            **r,
-            "rms_px": _finite_or_none(r["rms_px"]),
-            "rms_mm": _finite_or_none(r["rms_mm"]),
-        }
-        for r in rows
-    ]
-
-
 @calibration_bp.route("/calibration/joint/model", methods=["GET"])
 def joint_model():
     """The saved joint inputs and, when one is saved, the joint model for display: the
@@ -5760,9 +5859,10 @@ def joint_model():
     board to unify).
 
     Every reply carries the saved inputs (:func:`_joint_inputs_payload`): ``datum_clicks``,
-    ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model. A joint
-    inputs.mat that cannot be read (made by another PIVTOOLs, damaged, unread) answers its
-    reason as ``error`` with none saved. A model that exists answers ``exists: true``, its
+    ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model,
+    and ``inputs_error``: null when they were read, else the reason a joint inputs.mat
+    could not be (made by another PIVTOOLs, damaged, unread), with none answered. The
+    inputs and the model are separate files, so the model is answered either way. A model that exists answers ``exists: true``, its
     summary, ``geometry`` and ``images``: the per-image rows its records saved
     (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
     record without them was made by an older PIVTOOLs and answers its refusal as
@@ -5786,13 +5886,14 @@ def joint_model():
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
     model_type = _model_type_arg(get, board)
+    inputs_error: Optional[str] = None
     try:
         side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     except (ValueError, OSError, InputsCorrupt) as exc:
         # Made by another PIVTOOLs (ValueError), damaged or unread: its reason, so the
         # user can Detect or Clear, never shown as nothing saved.
-        return jsonify({"error": str(exc), **_joint_inputs_payload(None)}), 200
-    inputs = _joint_inputs_payload(side)
+        side, inputs_error = None, str(exc)
+    inputs = {**_joint_inputs_payload(side), "inputs_error": inputs_error}
 
     def answer(body: Dict[str, Any]):
         return jsonify({**body, **inputs}), 200
@@ -5858,7 +5959,7 @@ def joint_model():
                 "geometry": geom,
                 "excluded_views": [[c, f] for c, f in sorted(excluded)],
                 "missing_cameras": missing,
-                "images": _image_rows_payload(rows),
+                "images": rows,
             }
         )
 
@@ -5963,7 +6064,7 @@ def joint_model():
                 else None
             ),
             "excluded_views": [[c, f] for c, f in excluded],
-            "images": _image_rows_payload(rows),
+            "images": rows,
             # Cameras whose k2 the solve held at 0 (few images, fit.fix_k2 set).
             "k2_fixed_cameras": sorted(int(c) for c in jr.k2_fixed_cameras),
         }

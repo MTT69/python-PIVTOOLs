@@ -223,6 +223,47 @@ def test_a_custom_board_is_placed_from_the_datums_clicks_through_its_ties():
     assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
 
 
+def _custom_loop(closing_datum_dots):
+    """A custom board's loop: the datum (camera 1 image 1, labelled by its own clicks) tied
+    to camera 2 image 1, that tied to camera 1 image 2, and a closing pairing of camera 1
+    image 2 (its clicks on the pairing's dots) with the datum (its clicks on
+    ``closing_datum_dots``). Returns the labelling."""
+    imgs = J.rig(2)
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    pairings = [_tie(imgs, dets, (1, 1), (2, 1)), _tie(imgs, dets, (2, 1), (1, 2))]
+    closing = J.pairing(
+        (1, 2),
+        J.clicked(imgs[(1, 2)], *PAIR_DOTS)[1],
+        (1, 1),
+        J.labelled_record(datum_det, imgs[(1, 1)], *closing_datum_dots),
+    )
+    return _resolve(
+        dets, [*pairings, closing], datum_clicks=datum_rec, params=params
+    ), imgs
+
+
+def test_a_loop_closing_on_the_datum_labelled_by_its_clicks_is_checked_and_agrees():
+    grid, imgs = _custom_loop(PAIR_DOTS)
+    assert grid.errors == []
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0], keys=[(1, 1), (2, 1), (1, 2)])
+
+
+def test_a_loop_closing_on_the_wrong_dots_of_the_datum_labelled_by_its_clicks_is_refused():
+    """Both images are labelled, so the closing pairing can only check that their labels
+    agree; clicks one column off on the datum disagree and are refused by name."""
+    one_column_off = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    grid, _ = _custom_loop(one_column_off)
+    assert len(grid.errors) == 1
+    assert grid.errors[0].startswith(
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 2", second="camera 1 image 1", why=""
+        )
+    )
+
+
 def test_a_preset_datum_its_fiducials_miss_is_tied_to_the_boards_labels_and_keeps_its_frame():
     """Camera 1's datum is labelled by its datum clicks; camera 2 sees the fiducials. The pairing's clicks on the datum
     are read on those labels by their pixels; the pairing ties the datum onto the drawing's labels, and the frame its
@@ -366,6 +407,20 @@ def test_a_clicked_datum_dot_the_quality_check_dropped_refuses_the_frame_naming_
             why=CR.CLICKED_DOT_DROPPED.format(role=CR.ROLE_NAMES["origin"]),
         )
     ]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_a_datum_whose_detection_from_its_clicks_was_refused_names_why(custom):
+    """The datum's clicks could not label it (the detection from them was refused): the
+    refusal names that reason, not a pairing that cannot help."""
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    _, record = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    why = "the origin click now lands on a different dot; re-click"
+    dets[1][0] = dataclasses.replace(J.refused(), reason=why)
+    params = custom_dot_params(J.PITCH_MM) if custom else J.PARAMS
+    grid = _resolve(dets, datum_clicks=record, params=params)
+    assert grid.errors == [GG.DATUM_FRAME_REFUSED.format(camera=1, frame=1, why=why)]
+    assert grid.frame is None and grid.index == {}
 
 
 def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
@@ -529,7 +584,9 @@ def test_a_charuco_datum_that_was_not_detected_is_refused_naming_it():
     dets, params = _charuco_rig()
     dets[1][0] = _failed_charuco_view()
     grid = _resolve(dets, params=params)
-    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    assert grid.errors == [
+        GG.DATUM_NOT_DETECTED.format(camera=1, frame=1, why="too few ChArUco corners")
+    ]
     assert grid.frame is None and grid.index == {}
 
 
@@ -537,7 +594,9 @@ def test_a_rig_without_camera_1_takes_its_frame_from_its_lowest_camera():
     dets, params = _charuco_rig(cameras=(2, 3))
     dets[2][0] = _failed_charuco_view()
     grid = _resolve(dets, params=params)
-    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=2, frame=1)]
+    assert grid.errors == [
+        GG.DATUM_NOT_DETECTED.format(camera=2, frame=1, why="too few ChArUco corners")
+    ]
 
 
 def test_a_datum_frame_the_rig_does_not_have_is_refused_naming_it():

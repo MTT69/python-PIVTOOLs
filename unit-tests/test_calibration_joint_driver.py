@@ -23,10 +23,12 @@ from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.charuco import CharucoParams
 from pivtools_gui.calibration.joint_driver import (
     CAMERA_NOT_PLACED,
+    DATUM_CLICKS_ON_ANOTHER_CAMERA,
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
     LABELS_REFUSED,
     JointInputs,
     clicked_detector,
+    image_rows,
     label_joint_images,
     run_joint_from_inputs,
     view_outcome_text,
@@ -180,6 +182,24 @@ def test_the_saved_joint_record_carries_the_rows(tmp_path, truth_clicks):
     assert rec.parse_image_rows(stored.board_meta, result.paths[0]) == result.images
 
 
+@pytest.mark.parametrize("units", ["px", "mm"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_row_whose_solve_residual_is_not_a_number_is_refused_naming_the_image(
+    units, value
+):
+    images = [
+        GG.ImageLabel(1, 1, "ok", GG.LABELLED_BY_FIDUCIALS, None, False, 40, ""),
+        GG.ImageLabel(2, 3, "ok", GG.LABELLED_BY_FIDUCIALS, None, False, 40, ""),
+    ]
+
+    with pytest.raises(ValueError) as refusal:
+        image_rows(images, {(1, 0): 0.1, (2, 2): value}, units)
+
+    assert str(refusal.value) == rec.IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+        camera=2, frame=3, value=value, units=units
+    )
+
+
 def test_each_polynomial_record_carries_its_cameras_rows(tmp_path, truth_clicks):
     """The polynomial fits each camera on its datum image only: that image has the in-plane fit residual (mm), the
     others no residual."""
@@ -217,11 +237,30 @@ def test_a_refused_labelling_solves_and_saves_nothing(tmp_path, truth_clicks):
     assert not rec.joint_model_dir_for_source(tmp_path, "dotboard").exists()
 
 
-def _datum_clicks(imgs, dets, frame):
+def _datum_clicks(imgs, dets, frame, camera=1):
     record = J.labelled_record(
-        dets[1][frame - 1], imgs[(1, frame)], (9, 10), (11, 10), (9, 7)
+        dets[camera][frame - 1], imgs[(camera, frame)], (9, 10), (11, 10), (9, 7)
     )
-    return {**record, "frame": frame}
+    return {**record, "camera": camera, "frame": frame}
+
+
+def test_datum_clicks_made_on_another_camera_are_not_applied_and_lead_the_errors(
+    truth_clicks,
+):
+    """A run on cameras 2 and 3 has camera 2's image as its datum: camera 1's clicks are
+    never read on it."""
+    cameras = (1, 2, 3)
+    imgs = J.rig(N_FRAMES, cameras)
+    dets = {
+        c: [J.labelled(imgs[(c, f)]) for f in range(1, N_FRAMES + 1)] for c in cameras
+    }
+    inputs = JointInputs(datum_clicks=_datum_clicks(imgs, dets, 1, camera=1))
+    run = {c: dets[c] for c in (2, 3)}
+
+    grid = label_joint_images(run, J.PARAMS, _detector(imgs), 1, inputs)
+
+    assert grid.errors == [DATUM_CLICKS_ON_ANOTHER_CAMERA.format(clicked=1, now=2)]
+    assert grid.frame.mode == "fiducials"
 
 
 def test_datum_clicks_made_on_another_image_are_not_applied_and_lead_the_errors(

@@ -1025,19 +1025,27 @@ class Tie:
         return out
 
 
-def tie_pair(labelled: PairImage, clicked: PairImage, params: BoardParams) -> Tie:
+def tie_pair(
+    labelled: PairImage,
+    clicked: PairImage,
+    params: BoardParams,
+    *,
+    agree: bool = False,
+) -> Tie:
     """Tie ``clicked`` to ``labelled`` by their clicks on the same origin, +X and +Y dots.
 
     The two images can be any two: two cameras at one board position, or one camera at
     two positions. The tie reads only the two detections and click records.
 
-    - ``clicked`` labelled by its own clicks (it counts from its clicked origin): its
-      detection and click record are relabelled onto ``labelled``'s labels (pixels and
-      levels kept). Afterwards it is anchored by the tie (:data:`ANCHORED_BY_TIE`), so it
-      counts as labelled and can be the labelled side of a later tie.
-    - ``clicked`` labelled already (by the board's fiducials, or by an earlier tie): its
-      labels must already agree with ``labelled``'s at the three dots, and it is returned
-      as it is.
+    - ``clicked`` labelled by its own clicks (it counts from its clicked origin) and
+      ``agree`` False: its detection and click record are relabelled onto ``labelled``'s
+      labels (pixels and levels kept). Afterwards it is anchored by the tie
+      (:data:`ANCHORED_BY_TIE`), so it counts as labelled and can be the labelled side of
+      a later tie.
+    - ``clicked`` labelled already (by the board's fiducials, or by an earlier tie), or
+      ``agree`` True (the caller holds both images labelled, such as a datum whose own
+      clicks set the labels): its labels must already agree with ``labelled``'s at the
+      three dots, and it is returned as it is.
 
     ``labelled`` is taken as labelled whatever labelled it: the image whose labels are the
     ones the clicked image takes.
@@ -1061,7 +1069,7 @@ def tie_pair(labelled: PairImage, clicked: PairImage, params: BoardParams) -> Ti
                     image=image.name, status=det.status, reason=det.reason
                 )
             )
-    src = 1 if labelled_by_clicks(clicked.detection) else None
+    src = 1 if labelled_by_clicks(clicked.detection) and not agree else None
     tied, refusal = _tie_records(
         (labelled.detection, clicked.detection),
         (labelled.clicks, clicked.clicks),

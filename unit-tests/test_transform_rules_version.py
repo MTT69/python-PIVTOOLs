@@ -8,6 +8,10 @@ coordinates' backup, with no record of the current rules) would mix the two if m
 transforms were composed on it. So every file a transform writes records the rules
 (``transform_rules``), and the viewer, its batch and the CLI refuse a file holding
 an older transform with one sentence. Clearing the transforms still works on it.
+
+The frame worker refuses by name only what it can name: a file it cannot read or
+write, and the refusals above. Any other fault is raised to the caller, never reported
+as a refused frame.
 """
 
 from __future__ import annotations
@@ -27,6 +31,7 @@ from pivtools_core.config import get_config
 from pivtools_core.config_schema import ConfigRefused, template_document
 from pivtools_core.transform_rules import TRANSFORMS_RULES_VERSION_KEY
 from pivtools_gui.transforms import VectorTransformProcessor
+from pivtools_gui.transforms import transform_operations as TO
 from pivtools_gui.transforms.transform_operations import (
     PENDING_KEY,
     TRANSFORM_RULES_KEY,
@@ -465,3 +470,40 @@ def test_older_coordinates_are_refused_naming_the_frame_holding_the_transform(tr
     assert not res["success"]
     assert OLDER_RULES in res["error"]
     assert "B00002.mat" in res["error"]
+
+
+# ---------------------------------------------------------------------------
+# The frame worker: refusals by name, faults raised
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "content, error",
+    [(None, "FileNotFoundError"), (b"not a mat file", "MatReadError")],
+)
+def test_a_frame_that_cannot_be_read_is_refused_naming_why(tree, content, error):
+    path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
+    if content is None:
+        path.unlink()
+    else:
+        path.write_bytes(content)
+
+    outcome = TO.process_frame_worker(path, ["flip_ud"], True)
+
+    assert outcome.refused.startswith(f"{error}: ")
+    assert outcome.already_transformed is False
+
+
+def test_a_fault_transforming_a_frame_is_raised_not_reported_as_a_refusal(
+    tree, monkeypatch
+):
+    def _fault(runs, transformations):
+        raise TypeError("a fault in the transform")
+
+    monkeypatch.setattr(TO, "transform_result_runs", _fault)
+    path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
+    before = path.read_bytes()
+
+    with pytest.raises(TypeError, match="a fault in the transform"):
+        TO.process_frame_worker(path, ["flip_ud"], True)
+    assert path.read_bytes() == before

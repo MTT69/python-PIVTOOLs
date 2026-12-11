@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 
 import numpy as np
@@ -229,13 +230,15 @@ _JOINT_META = {
     "n_board_dots": 2,
     "image_rows": rec.format_image_rows([]),
 }
-# Every joint model reply carries the saved multi-camera inputs: none are saved here.
+# Every joint model reply carries the saved multi-camera inputs, and whether they were
+# read: none are saved here, which reads.
 _NO_INPUTS = {
     "datum_clicks": None,
     "origin_mm": None,
     "pairings": [],
     "skipped": [],
     "placements": [],
+    "inputs_error": None,
 }
 
 
@@ -308,6 +311,56 @@ def test_a_joint_model_without_its_image_rows_is_refused(joint_env):
 
     assert m["exists"] is False
     assert m["error"] == rec.IMAGE_ROWS_MISSING.format(path=path)
+
+
+def _row(**residual) -> dict:
+    """One per-image row of camera 2 image 3 with ``residual`` (``rms_px``/``rms_mm``)."""
+    return {
+        "camera": 2,
+        "frame": 3,
+        "labelled_by": "fiducials",
+        "partner": None,
+        "moved_board": False,
+        "n": 40,
+        "rms_px": None,
+        "rms_mm": None,
+        "reason": None,
+        **residual,
+    }
+
+
+@pytest.mark.parametrize("units", ["px", "mm"])
+def test_rows_with_a_residual_that_is_not_a_number_are_not_saved(units):
+    with pytest.raises(ValueError) as refusal:
+        rec.format_image_rows([_row(**{f"rms_{units}": float("nan")})])
+
+    assert str(refusal.value) == rec.IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+        camera=2, frame=3, value=float("nan"), units=units
+    )
+
+
+def test_a_joint_model_whose_rows_hold_a_residual_that_is_not_a_number_is_refused(
+    joint_env,
+):
+    """Never answered as a row with no residual: the record is named."""
+    client, base = joint_env
+    stored = json.dumps([_row(rms_px=float("nan"))])
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "image_rows": stored, "geometry": _JOINT_GEOMETRY},
+    )
+
+    m = _joint_model(client, "pinhole")
+
+    assert (m["exists"], m["error"]) == (
+        False,
+        rec.IMAGE_ROWS_MALFORMED.format(
+            path=path,
+            why=rec.IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+                camera=2, frame=3, value=float("nan"), units="px"
+            ),
+        ),
+    )
 
 
 def _save_polynomial(model_dir: Path, camera: int, meta: dict) -> Path:
