@@ -437,6 +437,53 @@ def _image_name(key: ImageKey) -> str:
     return f"camera {key[0]} image {key[1]}"
 
 
+def _lead(template: str, field: str, **known: str) -> str:
+    """``template`` up to its ``{field}``, the rest of its fields filled from ``known``:
+    the start every sentence made from it shares, whatever ``field`` holds."""
+    return template.split("{" + field + "}")[0].format(**known)
+
+
+def pairing_refusals(errors: Sequence[str], pairing: Mapping[str, Any]) -> List[str]:
+    """The sentences of ``errors`` (a labelling's, :func:`resolve_joint_grid`) that refuse
+    ``pairing`` itself: its tie refused (:data:`PAIRING_REFUSED`), neither of its images
+    labelled (:data:`NEITHER_LABELLED`), or one of them placed and labelled by it too
+    (:data:`PLACED_AND_TIED`). The same pairing saved earlier gives the same sentences, so
+    these are its own whatever the saved inputs held."""
+    a, b = (_image_name(k) for k in pairing_images(pairing))
+    tied = _lead(PAIRING_REFUSED, "why", first=a, second=b)
+    own = {
+        NEITHER_LABELLED.format(first=a, second=b),
+        PLACED_AND_TIED.format(image=a, partner=b),
+        PLACED_AND_TIED.format(image=b, partner=a),
+    }
+    return [e for e in errors if e.startswith(tied) or e in own]
+
+
+def placement_refusals(
+    errors: Sequence[str], placement: Mapping[str, Any]
+) -> List[str]:
+    """The sentences of ``errors`` (a labelling's, :func:`resolve_joint_grid`) that refuse
+    ``placement`` itself: refused (:data:`PLACEMENT_REFUSED`), an image the fiducials label
+    (:data:`PLACED_LABELLED`), the datum with clicks (:data:`PLACED_DATUM_WITH_CLICKS`), an
+    image a pairing also labels (:data:`PLACED_AND_TIED`) or no frame to count from
+    (:data:`PLACEMENT_WITHOUT_FRAME`). The same placement saved earlier gives the same
+    sentences, so these are its own whatever the saved inputs held."""
+    image = _image_name(placement_image(placement))
+    leads = (
+        _lead(PLACEMENT_REFUSED, "why", image=image),
+        _lead(PLACED_AND_TIED, "partner", image=image),
+    )
+    own = {
+        template.format(image=image)
+        for template in (
+            PLACED_LABELLED,
+            PLACED_DATUM_WITH_CLICKS,
+            PLACEMENT_WITHOUT_FRAME,
+        )
+    }
+    return [e for e in errors if e.startswith(leads) or e in own]
+
+
 def _snapped_record(det: DetectionResult, record: Mapping[str, Any]) -> dict:
     """``record``'s clicks snapped onto ``det``'s current labels (``ClickOffDot`` when a
     click is off every point): a labelled image's clicks are read by their pixels, so a

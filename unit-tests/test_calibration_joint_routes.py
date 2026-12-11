@@ -834,6 +834,65 @@ def test_a_placed_image_is_a_tie_candidate_and_its_removal_takes_the_ties_throug
     assert (model["placements"], model["pairings"]) == ([], [])
 
 
+def _store(tmp_path, **fields):
+    """Write joint inputs straight into the sidecar, as a save made when they still held
+    would have left them."""
+    INP.update_inputs(
+        rec.joint_model_dir_for_source(tmp_path, "dotboard"),
+        lambda prev: {"path_type": "joint", "board_type": "dotboard", **fields},
+    )
+
+
+def test_a_refused_pairing_saved_again_unchanged_is_refused(client, rig, tmp_path):
+    """The saved pairing already holds the refusal: saving the same pairing again must
+    still be judged on its own, not against itself."""
+    rig.detections[(1, 2)] = J.needs_clicks()
+    _settings(tmp_path, datum_frame=1)
+    _detect(client)
+    a = CR.clicked_record(
+        J.request(rig.images[(1, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(1, 2)], *PAIR_DOTS)[0],
+    )
+    b = CR.clicked_record(
+        J.request(rig.images[(2, 2)], *PAIR_DOTS),
+        J.clicked(rig.images[(2, 2)], *PAIR_DOTS)[0],
+    )
+    _store(tmp_path, pairings=[J.pairing((1, 2), a, (2, 2), b)])
+
+    status, reply = _post(
+        client,
+        "pairing/save",
+        a=_pairing_side(rig, (1, 2)),
+        b=_pairing_side(rig, (2, 2)),
+    )
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.NEITHER_LABELLED.format(
+                first="camera 1 image 2", second="camera 2 image 2"
+            ),
+        },
+    )
+
+
+def test_a_refused_placement_saved_again_unchanged_is_refused(client, rig, tmp_path):
+    _detect(client)
+    clicks = J.labelled_record(rig.detections[(1, 3)], rig.images[(1, 3)], *PAIR_DOTS)
+    _store(tmp_path, placements=[J.placement((1, 3), clicks, _index(PAIR_DOTS[0]))])
+
+    status, reply = _post(client, "placement/save", **_placement_request(rig, (1, 3)))
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": GG.PLACED_LABELLED.format(image="camera 1 image 3"),
+        },
+    )
+
+
 def test_a_placement_saved_again_replaces_the_saved_one(client, rig):
     _detect(client)
     for index in ([1, 1], _index(PAIR_DOTS[0])):

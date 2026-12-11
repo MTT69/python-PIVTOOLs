@@ -117,9 +117,11 @@ from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
     pairing_images,
+    pairing_refusals,
     pairings_tied_through,
     pairings_tied_through_placement,
     placement_image,
+    placement_refusals,
     tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
@@ -5146,10 +5148,10 @@ def joint_pairing_save():
     (1-based), clicks: {origin: {px}, x_axis: {px}, y_axis: {px}, origin_mm}}``. Each
     side's clicks are read on its stored detection (:func:`_pairing_record`) and stored
     with the labels they land on. The rig is then labelled with the pairing
-    (``joint_driver.label_joint_images``): a refusal it adds is the save's refusal
-    (different dots, opposite turns, faces that differ, off the lattice, neither image
-    labelled; ``click_records.tie_pair``, ``global_grid.NEITHER_LABELLED``), and nothing is
-    saved. A pairing of the same two images replaces the saved one in its place. A
+    (``joint_driver.label_joint_images``): a refusal of the pairing itself (different
+    dots, opposite turns, faces that differ, off the lattice, neither image labelled;
+    ``global_grid.pairing_refusals``), even one the saved pairing it replaces already had,
+    or any other refusal it adds, is the save's refusal, and nothing is saved. A pairing of the same two images replaces the saved one in its place. A
     ChArUco board is refused (``click_records.CHARUCO_NOT_PAIRED``): its corner ids label
     every image. Answers ``{success: true}``, or ``{success: false, error}``. A malformed
     body is a 400 naming the field.
@@ -5208,12 +5210,14 @@ def joint_pairing_save():
             side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
-            # Only the refusals the pairing adds are its own: one the saved inputs
-            # already had (labelled again only when there is one) is not.
+            # The pairing's own refusals are its own even where the saved pairing it
+            # replaces held them; any other is its own only when the saved inputs did
+            # not have it (labelled again only when there is a refusal).
+            own = pairing_refusals(added, pairing)
             before = label_joint_images(
                 side.detections, params, detect, datum_frame, inputs
             ).errors
-            added = [e for e in added if e not in before]
+            added = [e for e in added if e in own or e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the images
     except (ValueError, OSError, InputsCorrupt) as exc:
@@ -5338,11 +5342,13 @@ def joint_placement_save():
     +Y; on a stepped board, on the clicked origin's level). The clicks are read on the
     image's stored detection (:func:`_pairing_record`) and stored with the labels they
     land on. The rig is then labelled with the placement
-    (``joint_driver.label_joint_images``): a refusal it adds is the save's refusal (an
-    image the fiducials label, ``global_grid.PLACED_LABELLED``; the datum with clicks,
+    (``joint_driver.label_joint_images``): a refusal of the placement itself (an image
+    the fiducials label, ``global_grid.PLACED_LABELLED``; the datum with clicks,
     ``global_grid.PLACED_DATUM_WITH_CLICKS``; an image a pairing ties to a labelled one,
     ``global_grid.PLACED_AND_TIED``; an index off the board,
-    ``click_records.PLACED_OFF_LATTICE``), and nothing is saved. A placement of the same
+    ``click_records.PLACED_OFF_LATTICE``; ``global_grid.placement_refusals``), even one
+    the saved placement it replaces already had, or any other refusal it adds, is the
+    save's refusal, and nothing is saved. A placement of the same
     image replaces the saved one in its place. A ChArUco board is refused
     (``click_records.CHARUCO_NOT_PLACED``). Answers ``{success: true}``, or
     ``{success: false, error}``. A malformed body is a 400 naming the field; an index
@@ -5402,12 +5408,14 @@ def joint_placement_save():
             side.detections, params, detect, datum_frame, with_it
         ).errors
         if added:
-            # Only the refusals the placement adds are its own: one the saved inputs
-            # already had (labelled again only when there is one) is not.
+            # The placement's own refusals are its own even where the saved placement it
+            # replaces held them; any other is its own only when the saved inputs did
+            # not have it (labelled again only when there is a refusal).
+            own = placement_refusals(added, placement)
             before = label_joint_images(
                 side.detections, params, detect, datum_frame, inputs
             ).errors
-            added = [e for e in added if e not in before]
+            added = [e for e in added if e in own or e not in before]
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the image
     except (ValueError, OSError, InputsCorrupt) as exc:
