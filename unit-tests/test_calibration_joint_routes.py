@@ -670,12 +670,12 @@ def test_clearing_the_datum_replaces_an_inputs_file_made_by_an_older_pivtools(
     model_dir = rec.joint_model_dir_for_source(tmp_path, "dotboard")
     _rewrite_version(model_dir, INP.SCHEMA_VERSION - 1)
     refused = _model(client)
-    assert "older PIVTOOLs" in refused["error"]
+    assert "older PIVTOOLs" in refused["inputs_error"]
     assert all(refused[k] in (None, []) for k in INPUT_KEYS)
 
     status, reply = _post(client, "datum/save", clicks=None, origin_mm=None)
     assert (status, reply) == (200, {"success": True})
-    assert "error" not in _model(client)
+    assert _model(client)["inputs_error"] is None
 
 
 # ---------------------------------------------------------------------------

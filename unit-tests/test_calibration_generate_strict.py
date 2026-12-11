@@ -1128,6 +1128,37 @@ def test_joint_generate_reports_excluded_views(tmp_path, monkeypatch):
     assert model["excluded_views"] == [[cam, view + 1]]
 
 
+def test_joint_model_answers_a_saved_model_beside_inputs_that_cannot_be_read(
+    tmp_path, monkeypatch
+):
+    """The saved inputs and the model are separate files: a damaged inputs.mat is named
+    in ``inputs_error`` (null when they read), with no inputs, and the model is still
+    answered."""
+    from pivtools_gui.calibration import inputs_store as INP
+    from pivtools_gui.calibration import record as rec
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+    resp = client.post("/calibration/joint/generate", json=body).get_json()
+    assert _wait_joint(client, resp["job_id"])["status"] == "completed"
+    read = _joint_model(client)
+    assert (read["exists"], read["inputs_error"]) == (True, None)
+
+    inputs = INP.inputs_path(rec.joint_model_dir_for_source(tmp_path, "charuco"))
+    inputs.write_bytes(b"not a MAT file" * 16)
+    model = _joint_model(client)
+
+    assert model["inputs_error"].startswith(f"inputs.mat unreadable at {inputs}")
+    assert model == {
+        **read,
+        "datum_clicks": None,
+        "origin_mm": None,
+        "pairings": [],
+        "skipped": [],
+        "placements": [],
+        "inputs_error": model["inputs_error"],
+    }
+
+
 def _poly_model(client) -> dict:
     return client.get(
         "/calibration/joint/model",

@@ -229,13 +229,15 @@ _JOINT_META = {
     "n_board_dots": 2,
     "image_rows": rec.format_image_rows([]),
 }
-# Every joint model reply carries the saved multi-camera inputs: none are saved here.
+# Every joint model reply carries the saved multi-camera inputs, and whether they were
+# read: none are saved here, which reads.
 _NO_INPUTS = {
     "datum_clicks": None,
     "origin_mm": None,
     "pairings": [],
     "skipped": [],
     "placements": [],
+    "inputs_error": None,
 }
 
 

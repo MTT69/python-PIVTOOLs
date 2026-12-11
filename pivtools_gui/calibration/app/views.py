@@ -5863,9 +5863,10 @@ def joint_model():
     board to unify).
 
     Every reply carries the saved inputs (:func:`_joint_inputs_payload`): ``datum_clicks``,
-    ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model. A joint
-    inputs.mat that cannot be read (made by another PIVTOOLs, damaged, unread) answers its
-    reason as ``error`` with none saved. A model that exists answers ``exists: true``, its
+    ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model,
+    and ``inputs_error``: null when they were read, else the reason a joint inputs.mat
+    could not be (made by another PIVTOOLs, damaged, unread), with none answered. The
+    inputs and the model are separate files, so the model is answered either way. A model that exists answers ``exists: true``, its
     summary, ``geometry`` and ``images``: the per-image rows its records saved
     (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
     record without them was made by an older PIVTOOLs and answers its refusal as
@@ -5889,13 +5890,14 @@ def joint_model():
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
     model_type = _model_type_arg(get, board)
+    inputs_error: Optional[str] = None
     try:
         side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
     except (ValueError, OSError, InputsCorrupt) as exc:
         # Made by another PIVTOOLs (ValueError), damaged or unread: its reason, so the
         # user can Detect or Clear, never shown as nothing saved.
-        return jsonify({"error": str(exc), **_joint_inputs_payload(None)}), 200
-    inputs = _joint_inputs_payload(side)
+        side, inputs_error = None, str(exc)
+    inputs = {**_joint_inputs_payload(side), "inputs_error": inputs_error}
 
     def answer(body: Dict[str, Any]):
         return jsonify({**body, **inputs}), 200
