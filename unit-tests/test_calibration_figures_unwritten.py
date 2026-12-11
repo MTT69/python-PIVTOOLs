@@ -120,7 +120,7 @@ def test_a_figure_that_cannot_be_written_is_named_and_the_others_are_written(
         "PermissionError",
         "IsADirectoryError",
     }
-    for name in ("reprojection_cam1.png", "detection_cam2_00.png", "dewarp_dots.png"):
+    for name in ("reprojection_cam1.png", "detection_cam2_01.png", "dewarp_dots.png"):
         assert (figd / name).is_file(), name
 
 
