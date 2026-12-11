@@ -29,6 +29,12 @@ from pivtools_core.vector_loading import (
     load_coords_from_directory,
     read_mat_contents,
 )
+from pivtools_gui.transforms.transform_operations import (
+    COORDINATES_FILENAME,
+    load_mat_for_transform,
+    read_applied_transformations,
+    simplify_transformations,
+)
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
 # ===================== CONFIGURATION =====================
@@ -98,6 +104,42 @@ def _convert_to_single_precision(arr: np.ndarray) -> np.ndarray:
     if arr.dtype.kind == "f":
         return arr.astype(np.float32)
     return arr
+
+
+# A flip or rotation turns a camera's positions and vectors about the coordinate origin,
+# so cameras transformed with different lists lie in different frames and one blended
+# field would mix them.
+CAMERAS_TRANSFORMED_DIFFERENTLY = (
+    "the cameras are transformed with different lists ({held}), so their vectors lie "
+    "in different frames and cannot be merged: transform every camera with the same "
+    "list, or clear the transforms, then merge"
+)
+
+
+def require_one_transform_list(camera_paths: dict) -> None:
+    """Refuse cameras whose trees are transformed with different lists.
+
+    Args:
+        camera_paths: ``{camera: {"data_dir": Path, ...}}``, the trees to merge.
+
+    Raises:
+        ValueError: the lists recorded on the cameras' coordinates.mat
+            (``read_applied_transformations``), simplified, differ
+            (:data:`CAMERAS_TRANSFORMED_DIFFERENTLY`, naming each camera and its
+            list); or a record is damaged, naming its file.
+    """
+    lists = {}
+    for camera in sorted(camera_paths):
+        coords_file = Path(camera_paths[camera]["data_dir"]) / COORDINATES_FILENAME
+        applied = read_applied_transformations(
+            load_mat_for_transform(coords_file), coords_file
+        )
+        lists[camera] = simplify_transformations(applied)
+    if len({tuple(ops) for ops in lists.values()}) > 1:
+        held = "; ".join(
+            f"camera {cam}: {', '.join(ops) or 'none'}" for cam, ops in lists.items()
+        )
+        raise ValueError(CAMERAS_TRANSFORMED_DIFFERENTLY.format(held=held))
 
 
 def _process_frame_worker(args: tuple) -> tuple:
@@ -1363,9 +1405,10 @@ class VectorMerger:
         # Camera 1 (the lowest-numbered camera) decides the merged grid's layout
         # (merge_n_camera_fields). A grid that gives no direction is refused here,
         # before any output is written: inside a worker it would only count as failed
-        # frames.
+        # frames. So are cameras transformed with different lists.
         first = camera_paths[min(camera_paths)]
         try:
+            require_one_transform_list(camera_paths)
             for cx, cy in zip(first["coords_x"], first["coords_y"], strict=True):
                 if np.ndim(cx) == 1:
                     cx, cy = np.meshgrid(cx, cy)
