@@ -132,6 +132,7 @@ from pivtools_gui.calibration.inputs_store import (
     NewerInputsError,
     joint_det_key,
     load_inputs_for_detection,
+    persist_generate_inputs,
     save_inputs,
     save_typed_origin_mm,
     try_load_inputs,
@@ -2633,31 +2634,6 @@ def _frame_inputs(side: Any, camera: int, datum_frame: int) -> Tuple[Any, Any]:
     return side.frame_inputs(camera, datum_frame) if side else (None, None)
 
 
-def _persist_generate_inputs(
-    model_dir: Path, camera: int, datum_frame: int, used: Tuple[Any, Any], fields: dict
-) -> str:
-    """Write a generate's detections into the sidecar under its lock, and return the
-    ``detection_stamp`` of the detection set written.
-
-    The world-frame inputs are the click route's and are never written here. When the
-    ones saved now differ from those the solve read (``used``, from
-    :func:`_frame_inputs`: saved from another tab or the CLI meanwhile) the generate is
-    refused before the model is saved, since the model would carry a frame the sidecar no
-    longer holds.
-    """
-
-    def _mutate(prev) -> dict:
-        if _frame_inputs(prev, camera, datum_frame) != used:
-            raise ValueError(
-                f"the world-frame clicks in {model_dir / 'inputs.mat'} changed while this "
-                "model was being solved (saved from another tab or the CLI) -- nothing was "
-                "saved; re-run Generate"
-            )
-        return dict(fields)
-
-    return update_inputs(model_dir, _mutate).detection_stamp
-
-
 REQUEST_MODEL_TYPE_REFUSED = (
     "the request names a model_type, and a planar fit's model is read from the "
     "calibration source's settings.yaml (methods.planar.model_type)"
@@ -2807,7 +2783,7 @@ def _generate_mono_camera(
     if image_format:
         record.board_meta["image_format"] = str(image_format)
     isz = record.camera_model.image_size
-    detection_stamp = _persist_generate_inputs(
+    detection_stamp = persist_generate_inputs(
         model_dir,
         camera,
         datum_frame,
@@ -3048,7 +3024,7 @@ def generate_model():
             record.board_meta["dt"] = gen_dt
             if image_format:
                 record.board_meta["image_format"] = str(image_format)
-            detection_stamp = _persist_generate_inputs(
+            detection_stamp = persist_generate_inputs(
                 model_dir,
                 cam1,
                 datum_frame,

@@ -1167,6 +1167,48 @@ def test_the_cli_record_names_the_view_its_world_frame_was_set_on(
     assert (geometry["datum_frame"], geometry["datum_camera"]) == (2, 1)
 
 
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_a_frame_saved_while_the_cli_solves_refuses_before_the_model_is_written(
+    tmp_path, monkeypatch, stereo
+):
+    """The GUI saves a typed origin while the CLI solves: the CLI writes its detections
+    first, as the GUI generate does, and that write refuses, so no model carries a
+    world frame the saved inputs no longer hold."""
+    from pivtools_gui.calibration.inputs_store import save_inputs
+
+    src = _dotboard_stereo_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    saved: list = []
+    if stereo:
+        _stub_stereo_solve(monkeypatch, [])
+        mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
+        monkeypatch.setattr(
+            cli.rec, "save_stereo", lambda r, d: saved.append(r) or Path(d) / "s.mat"
+        )
+        solver, method = "StereoCalibrator", "run_stereo"
+    else:
+        _stub_mono_solve(monkeypatch, saved)
+        mdir = cli.rec.mono_model_dir_for_source(src, 1, "dotboard")
+        solver, method = "Calibrator", "run_mono"
+    stub = getattr(cli, solver)
+
+    class _GuiSavesMeanwhile(stub):
+        def solve(self, *a, **kwargs):
+            save_inputs(
+                mdir, path_type="mono", board_type="dotboard", origin_mm=[3.0, 4.0]
+            )
+            return getattr(stub, method)(self, *a, **kwargs)
+
+    setattr(_GuiSavesMeanwhile, method, _GuiSavesMeanwhile.solve)
+    monkeypatch.setattr(cli, solver, _GuiSavesMeanwhile)
+    command = cli.detect_stereo_command if stereo else cli.detect_mono_command
+
+    with pytest.raises(ValueError, match="changed while this model was being solved"):
+        command(_detect_args(camera=1))
+
+    assert saved == []
+
+
 def test_main_reports_inputs_read_error(monkeypatch, capsys):
     from pivtools_gui.calibration.inputs_store import InputsReadError
 

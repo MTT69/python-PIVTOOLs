@@ -97,6 +97,7 @@ from pivtools_gui.calibration.inputs_store import (
     InputsRecord,
     joint_det_key,
     load_inputs_for_detection,
+    persist_generate_inputs,
     save_inputs,
     try_load_inputs,
 )
@@ -625,10 +626,9 @@ def detect_mono_command(args):
         )
     )
     # The world frame: the datum clicks the GUI saved, else its typed origin_mm.
+    datum_frame = _view_frames(n_views)[datum_index]
     frame_clicks, origin_mm = (
-        stored.frame_inputs(camera, _view_frames(n_views)[datum_index])
-        if stored
-        else (None, None)
+        stored.frame_inputs(camera, datum_frame) if stored else (None, None)
     )
 
     calr = Calibrator(
@@ -650,25 +650,30 @@ def detect_mono_command(args):
         figures_unwritten=figures_unwritten,
     )
     rec.stamp_datum_view(
-        record.board_meta,
-        datum_frame=_view_frames(n_views)[datum_index],
-        datum_camera=camera,
+        record.board_meta, datum_frame=datum_frame, datum_camera=camera
     )
     record.board_meta["dt"] = gen_dt
     if image_format:
         record.board_meta["image_format"] = str(image_format)
-    path = rec.save_mono(record, model_dir)
     isz = record.camera_model.image_size
-    save_inputs(
+    # The detections first, as the GUI generate writes them: a world frame saved from
+    # the GUI while this solved refuses the write, and no model is saved.
+    persist_generate_inputs(
         model_dir,
-        path_type="mono",
-        board_type=board,
-        detections={camera: list(dets)},
-        image_size_by_cam={camera: (int(isz[0]), int(isz[1]))},
-        det_key=det_key,
-        board_params=rec.geometry_meta(board, params),
+        camera,
+        datum_frame,
+        (frame_clicks, origin_mm),
+        {
+            "path_type": "mono",
+            "board_type": board,
+            "detections": {camera: list(dets)},
+            "image_size_by_cam": {camera: (int(isz[0]), int(isz[1]))},
+            "det_key": det_key,
+            "board_params": rec.geometry_meta(board, params),
+        },
         replace_unreadable=force,
     )
+    path = rec.save_mono(record, model_dir)
     figmsg = f" figures->{fig_dir}" if fig_dir else ""
     print(
         f"[calibration] {board} cam{camera} {_model_rms_str(record.camera_model)} "
@@ -777,10 +782,9 @@ def detect_stereo_command(args):
         **knobs,
     )
     # The world frame: camera 1's datum clicks the GUI saved, else its typed origin_mm.
+    datum_frame = frames[datum_index]
     frame_clicks, origin_mm = (
-        stored.frame_inputs(cam1, _view_frames(n_views)[datum_index])
-        if stored
-        else (None, None)
+        stored.frame_inputs(cam1, datum_frame) if stored else (None, None)
     )
     figures_unwritten: Dict[str, str] = {}
     record = sc.run_stereo(
@@ -800,28 +804,36 @@ def detect_stereo_command(args):
         view_clicks2=[records.get(cam2, {}).get(f) for f in frames],
         figures_unwritten=figures_unwritten,
     )
-    rec.stamp_datum_view(
-        record.board_meta,
-        datum_frame=_view_frames(n_views)[datum_index],
-        datum_camera=cam1,
-    )
+    rec.stamp_datum_view(record.board_meta, datum_frame=datum_frame, datum_camera=cam1)
     record.board_meta["dt"] = gen_dt
     if image_format:
         record.board_meta["image_format"] = str(image_format)
-    path = rec.save_stereo(record, model_dir)
-    save_inputs(
+    # The detections first, as the GUI generate writes them (see detect_mono_command).
+    persist_generate_inputs(
         model_dir,
-        path_type="stereo",
-        board_type=board,
-        detections={cam1: list(det1), cam2: list(det2)},
-        image_size_by_cam={
-            cam1: (int(record.model1.image_size[0]), int(record.model1.image_size[1])),
-            cam2: (int(record.model2.image_size[0]), int(record.model2.image_size[1])),
+        cam1,
+        datum_frame,
+        (frame_clicks, origin_mm),
+        {
+            "path_type": "stereo",
+            "board_type": board,
+            "detections": {cam1: list(det1), cam2: list(det2)},
+            "image_size_by_cam": {
+                cam1: (
+                    int(record.model1.image_size[0]),
+                    int(record.model1.image_size[1]),
+                ),
+                cam2: (
+                    int(record.model2.image_size[0]),
+                    int(record.model2.image_size[1]),
+                ),
+            },
+            "det_key": det_key,
+            "board_params": rec.geometry_meta(board, params),
         },
-        det_key=det_key,
-        board_params=rec.geometry_meta(board, params),
         replace_unreadable=force,
     )
+    path = rec.save_stereo(record, model_dir)
     ang = np.degrees(np.arccos(np.clip((np.trace(record.R_stereo) - 1) / 2, -1, 1)))
     print(
         f"[calibration] stereo {board} cam{cam1}-cam{cam2} "
