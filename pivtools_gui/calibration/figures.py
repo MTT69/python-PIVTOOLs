@@ -1976,7 +1976,8 @@ def write_joint_figures(
         no_datum = [c for c in cams if datum_imgs[c] is None]
         if no_datum:
             logger.warning(
-                f"joint figures: cameras {no_datum} have no image for datum view {datum_view}; "
+                f"joint figures: cameras {no_datum} have no image for the datum image "
+                f"{datum_view + 1}; "
                 f"their dewarp proof figure is skipped (the solve itself does not need it)"
             )
         if len(cams) == 1:
