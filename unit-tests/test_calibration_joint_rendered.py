@@ -327,7 +327,8 @@ def test_d_a_custom_board_with_every_image_tied_solves_to_the_true_rig(tmp_path)
 # ---------------------------------------------------------------------------
 
 # An honest rendered solve sits at 0.010-0.012 px on every image, and real images at
-# 0.19-0.56 px (Bailey); a solve whose every image is under this is at the noise floor.
+# 0.19-0.56 px (bailey_calibration); a solve whose every image is under this is at the
+# noise floor.
 FLOOR_PX = 0.05
 # A wrong tie that contradicts other labels fails the whole solve: measured 5.7-6.0 px
 # overall, over a hundred times the floor.

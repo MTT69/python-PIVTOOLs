@@ -74,7 +74,7 @@ MULTI_VIEW_MIN_VIEWS = 3
 # max(_GATE_FLOOR_PX, _GATE_MEDIAN_FACTOR * median residual) is removed and the fit
 # repeated, at most _GATE_ROUNDS times. The floor keeps a tight sub-pixel fit from
 # shedding its own tail (a 0.4 px RMS board has a p99 near 1.5 px, all real dots);
-# the factor scales the limit up on noisier boards. Zefanya cam2 (2026-10-22): three
+# the factor scales the limit up on noisier boards. On camera 2 of the zefanya set three
 # two-tone edge dots at 10.7 / 14.7 / 3.1 px against a next-worst 1.9 px dragged fx
 # by 0.9% and the principal point by ~100 px; the gate removes those three and
 # nothing else, and a 1 px limit would have stripped a whole edge row instead.
@@ -83,6 +83,11 @@ _GATE_MEDIAN_FACTOR = 4.0
 _GATE_ROUNDS = 2
 # A view must keep this many dots to stay in the fit after gating.
 _GATE_MIN_VIEW_POINTS = 6
+# The coplanar Zhang seed of fit_pinhole takes the dots within this height (mm) of the
+# level nearest z = 0: the board-frame heights are drawing values, exact to float
+# rounding, so this keeps one level and drops the other on a board whose step is over
+# it (the 309-15-3's is 3 mm).
+_SEED_LEVEL_TOL_MM = 0.5
 
 
 def _view_residuals(
@@ -139,7 +144,7 @@ def fit_pinhole(
     init_objs = []
     init_imgs = []
     for obj, img in zip(obj_views, img_views, strict=True):
-        mask = np.abs(obj[:, 2] - z_for_init) < 0.5
+        mask = np.abs(obj[:, 2] - z_for_init) < _SEED_LEVEL_TOL_MM
         if mask.sum() < 4:
             continue
         obj_z0 = np.column_stack(
@@ -437,7 +442,7 @@ def calibrate_stepped_mono(
     datum = detections[datum_index]
     if not _usable(datum):
         raise ValueError(
-            f"cam{camera}: the datum view (pose {datum_index}) cannot anchor the board "
+            f"cam{camera}: the datum view (image {datum_index + 1}) cannot anchor the board "
             f"frame: {_why_unusable(datum)}"
         )
     z_toward_own = _z_toward_camera(datum, camera)
@@ -490,7 +495,7 @@ def calibrate_stepped_mono(
             continue
         if not _usable(det):
             logger.warning(
-                f"cam{camera} pose {pose_idx}: skipped, {_why_unusable(det)}"
+                f"cam{camera} image {pose_idx + 1}: skipped, {_why_unusable(det)}"
             )
             continue
         pose_obj_views.append(np.asarray(det.board_local_points, dtype=np.float32))
@@ -536,12 +541,12 @@ def calibrate_stepped_mono(
         for vi, k in enumerate(keep):
             if k.sum() < _GATE_MIN_VIEW_POINTS:
                 raise RuntimeError(
-                    f"cam{camera} pose {used_pose_indices[vi]}: only {int(k.sum())} dots "
+                    f"cam{camera} image {used_pose_indices[vi] + 1}: only {int(k.sum())} dots "
                     f"within the {gate_limit:.2f} px reprojection gate (of {len(k)}); "
                     "the view does not fit the model"
                 )
         dropped = [
-            f"pose {used_pose_indices[vi]} ({x:.1f}, {y:.1f}) {r:.1f} px"
+            f"image {used_pose_indices[vi] + 1} ({x:.1f}, {y:.1f}) {r:.1f} px"
             for vi, (img, k, res) in enumerate(
                 zip(pose_img_views, keep, resid, strict=True)
             )
@@ -562,7 +567,13 @@ def calibrate_stepped_mono(
 
     # ---- Datum pose in the world frame (SQPNP, both levels non-coplanar) ----
     R, t = fit_pose(
-        apply_frame(wf, datum_obj), datum_img, K, dist, planar=False, camera=camera
+        apply_frame(wf, datum_obj),
+        datum_img,
+        K,
+        dist,
+        planar=False,
+        camera=camera,
+        view=datum_index + 1,
     )
     cam = CameraModel(
         K=K,
@@ -718,7 +729,7 @@ def calibrate_stepped_stereo(
                 else "it is out of range"
             )
             raise ValueError(
-                f"cam{cam}: the datum view (pose {datum_index}) cannot anchor the board "
+                f"cam{cam}: the datum view (image {datum_index + 1}) cannot anchor the board "
                 f"frame: {reason}"
             )
     # The cameras are tied together at the datum view alone (camera 2's datum pose is

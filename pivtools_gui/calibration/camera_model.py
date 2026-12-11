@@ -18,6 +18,7 @@ sheet plane; the projection Jacobian is six vectorised ``projectPoints`` calls
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from enum import Enum
@@ -27,6 +28,8 @@ import cv2
 import numpy as np
 
 from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
+
+log = logging.getLogger(__name__)
 
 # OpenCV LM termination: match the existing stereo calibration code.
 CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 1000, 1e-5)
@@ -889,12 +892,17 @@ def fit_pose(
     planar: bool = True,
     *,
     camera: int,
+    view: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Stage-2 pose with intrinsics fixed (world -> camera R, t).
 
     ``planar=True`` uses ``SOLVEPNP_IPPE`` (board points coplanar in their own
-    frame); otherwise ``SOLVEPNP_SQPNP`` (general 3D, e.g. stepped). Refined with
-    Levenberg-Marquardt. ``camera`` is the camera posed, named if the solve is refused.
+    frame); otherwise ``SOLVEPNP_SQPNP`` (general 3D, e.g. stepped). When that method
+    finds no pose, or refuses the points' geometry with a failed assertion (SQPNP does
+    on points near one line), ``SOLVEPNP_ITERATIVE`` solves instead and a warning names
+    the view and OpenCV's reason. Refined with Levenberg-Marquardt. ``camera`` and
+    ``view`` (the image number, counted from 1) name the view posed in a warning or a
+    refusal.
 
     Raises:
         PoseNotFoundError: No solvePnP method found a pose.
@@ -904,17 +912,36 @@ def fit_pose(
     img = np.asarray(image_points, dtype=np.float64).reshape(-1, 1, 2)
     K = np.asarray(K, dtype=np.float64)
     dist = np.asarray(dist, dtype=np.float64)
+    posed = f"camera {camera} image {view} pose"
 
     # IPPE requires planar object points; if z varies, force SQPNP.
     if planar and not np.allclose(obj[:, 0, 2], obj[0, 0, 2], atol=1e-6):
         planar = False
 
-    flag = cv2.SOLVEPNP_IPPE if planar else cv2.SOLVEPNP_SQPNP
+    flag, method = (
+        (cv2.SOLVEPNP_IPPE, "SOLVEPNP_IPPE")
+        if planar
+        else (cv2.SOLVEPNP_SQPNP, "SOLVEPNP_SQPNP")
+    )
     try:
         ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=flag)
-    except cv2.error:
+    except cv2.error as exc:
+        # A failed assertion is the method refusing these points' geometry, which the
+        # iterative solve may still pose; any other OpenCV fault is the solve's answer.
+        if exc.code != cv2.Error.StsAssert:
+            raise opencv_refusal(exc, f"{posed} ({method})") from exc
+        log.warning(
+            "%s: %s refused the points (%s); solving with SOLVEPNP_ITERATIVE",
+            posed,
+            method,
+            exc.err.strip(),
+        )
         ok = False
-        rvec = tvec = None
+    else:
+        if not ok:
+            log.warning(
+                "%s: %s found no pose; solving with SOLVEPNP_ITERATIVE", posed, method
+            )
     try:
         if not ok:
             ok, rvec, tvec = cv2.solvePnP(
@@ -922,14 +949,12 @@ def fit_pose(
             )
         if not ok:
             raise PoseNotFoundError(
-                f"camera {camera} pose: solvePnP found no pose of the board in the "
-                f"view ({len(obj)} points) by any method"
+                f"{posed}: solvePnP found no pose of the board in the view "
+                f"({len(obj)} points) by any method"
             )
         rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, dist, rvec, tvec)
     except cv2.error as exc:
-        raise opencv_refusal(
-            exc, f"camera {camera} pose (solvePnP, solvePnPRefineLM)"
-        ) from exc
+        raise opencv_refusal(exc, f"{posed} (solvePnP, solvePnPRefineLM)") from exc
     R, _ = cv2.Rodrigues(rvec)
     return R, np.asarray(tvec, dtype=np.float64).reshape(3, 1)
 

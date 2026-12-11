@@ -7,15 +7,15 @@ multi-camera labelling (``global_grid.detect_paired_images`` and
 ``MarkPositionTable.xml`` is the comparison for the labels and its ``Calibration.xml`` for
 the camera positions: a second, closed calibration, not truth.
 
-* Stepped boards (Andre's three projects and Zefanya on the 309-15-3, a two-camera Type 11
-  run): every image the fiducials label is labelled with no clicks, identically to DaVis,
+* Stepped boards (the three ``andre`` projects and ``zefanya`` on the 309-15-3, a
+  two-camera Type 11 run): every image the fiducials label is labelled with no clicks, identically to DaVis,
   under one relation for the whole rig.
-* Bailey (QR7, two cameras, six positions): the two cameras never see the same dot (their
+* ``bailey_calibration`` (QR7, two cameras, six positions): the two cameras never see the same dot (their
   fields of view abut on the board), so every image that needs clicks is tied to the same
   camera at another position. The clicks are DaVis's own marks. The labels then equal DaVis's, and the solved camera positions are
   compared with DaVis's six-view pinhole calibration.
 
-Merle's QR7 run is not used: its views are overexposed (``test_calibration_acceptance.py``).
+The ``merle`` QR7 run is not used: its views are overexposed (``test_calibration_acceptance.py``).
 """
 
 from __future__ import annotations
@@ -71,21 +71,21 @@ BAILEY_RUN = (
 # The pass mark on a camera position against DaVis's calibration (mm).
 CAMERA_POSITION_TOL_MM = 0.1
 # A DaVis bundled rig's camera-to-camera pose read from its views agrees to float rounding
-# (measured on Bailey: under 1e-9 mm).
+# (measured on ``bailey_calibration``: under 1e-9 mm).
 RIG_READ_TOL_MM = 1e-6
 # For 2D Gaussian residuals the median distance is sqrt(ln 2) of the RMS distance, and unlike
 # the RMS it ignores the few marks DaVis's bundle rejected (it does not say which).
 RAYLEIGH_MEDIAN_OVER_RMS = float(np.sqrt(np.log(2.0)))
 # DaVis's marks' median residual through its fitted board against the median its FitError
-# predicts (measured on Bailey: within 10 % on both cameras).
+# predicts (measured on ``bailey_calibration``: within 10 % on both cameras).
 FIT_ERROR_MEDIAN_REL_TOL = 0.2
 # Through the drawing's WorldPos instead of the fitted board, DaVis's marks reproject at a
-# multiple of FitError (measured on Bailey: 16 and 28 times); a reader for which the drawing
-# were DaVis's board would sit near 1.
+# multiple of FitError (measured on ``bailey_calibration``: 16 and 28 times); a reader for
+# which the drawing were DaVis's board would sit near 1.
 DRAWING_OFF_FIT_ERROR_FACTOR = 4.0
 # Our released board and DaVis's fitted board, the same marks by label, after one rigid
-# motion: what is left is the two bundles' board shapes (measured on Bailey: 0.17 mm RMS). A
-# wrong label relation would misplace dots by a pitch (21.2 mm on QR7).
+# motion: what is left is the two bundles' board shapes (measured on ``bailey_calibration``:
+# 0.17 mm RMS). A wrong label relation would misplace dots by a pitch (21.2 mm on QR7).
 BOARD_MAP_TOL_MM = 1.0
 
 
@@ -107,7 +107,7 @@ STEPPED_RUNS = (
     Run("type11_rig", TYPE_11_RIG, TYPE_11),
 )
 BAILEY = Run("bailey", BAILEY_RUN, QR7)
-# Bailey's images whose fiducial rings are out of view (as the acceptance test pins them).
+# The ``bailey_calibration`` images whose fiducial rings are out of view (as the acceptance test pins them).
 BAILEY_NEEDS_CLICKS = {(1, 3), (1, 4), (1, 5), (1, 6), (2, 1), (2, 2), (2, 4)}
 
 
@@ -200,7 +200,7 @@ def test_f_zero_click_labels_on_a_stepped_rig_equal_davis(real_calibration_data,
 
 
 # ---------------------------------------------------------------------------
-# (g) Bailey: ties clicked on DaVis's marks; labels and camera positions
+# (g) bailey_calibration: ties clicked on DaVis's marks; labels and camera positions
 # ---------------------------------------------------------------------------
 
 
@@ -244,7 +244,8 @@ def _davis_ties(run: RealRun, dets) -> TieScript:
 
 @pytest.fixture(scope="module")
 def bailey(real_calibration_data):
-    """Bailey with every image that needs clicks tied: ``(run, detections, pairings, grid)``."""
+    """The ``bailey_calibration`` run with every image that needs clicks tied:
+    ``(run, detections, pairings, grid)``."""
     run = RealRun(real_calibration_data, BAILEY)
     dets = run.detect()
     pairings = _davis_ties(run, dets).tie_all(run.params)
@@ -264,8 +265,8 @@ def bailey(real_calibration_data):
     return run, dets, pairings, grid
 
 
-def test_g_baileys_cameras_share_no_dot_at_any_position(real_calibration_data):
-    """Why every Bailey image that needs clicks is tied to its own camera at another
+def test_g_the_bailey_cameras_share_no_dot_at_any_position(real_calibration_data):
+    """Why every ``bailey_calibration`` image that needs clicks is tied to its own camera at another
     position: DaVis marks no dot in both cameras at any position."""
     run = RealRun(real_calibration_data, BAILEY)
     for f in range(1, run.n_frames + 1):
@@ -356,7 +357,7 @@ def _board_to_davis(
     """``(R, t)`` taking our world (mm) to DaVis's view-1 world: the rigid motion that best
     lays our released board on DaVis's fitted board (:func:`davis_fitted_board`), dot by
     dot through the label relation. DaVis's poses are on its fitted board, so a camera
-    centre compares in that frame, not the drawing's. Bailey's board has one level, z 0."""
+    centre compares in that frame, not the drawing's. The ``bailey_calibration`` board has one level, z 0."""
     M, shift = np.array(relation[0]), np.array(relation[1])
     davis = davis_fitted_board(run.table)
     pairs = [
@@ -532,7 +533,7 @@ def _bailey_figure(run: RealRun, grid, pairings: Sequence[dict], rows) -> Path:
         sc, ax=axes, shrink=0.8, label="global X label (board column, pitches)"
     )
     fig.suptitle(
-        "Bailey (QR7, 2 cameras x 6 positions), ties clicked on "
+        "bailey_calibration (QR7, 2 cameras x 6 positions), ties clicked on "
         "DaVis's marks\ndots coloured by global X label; white triangles = the three "
         "clicked dots (origin, +X, +Y) of each pairing; red title = tied by a moved-board "
         "link; RMS = reprojection RMS of the rigid-rig solve",

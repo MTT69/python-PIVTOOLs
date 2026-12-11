@@ -1094,10 +1094,6 @@ WORLD_ORIGIN_NOT_A_DOT = (
     "the world origin is on no dot of the board's {side} face, which {image} sees, so its "
     "index cannot count from it"
 )
-PLACED_TURNS_AGAINST_THE_WORLD = (
-    "the +X and +Y clicks of {image} turn the other way from the world's +X and +Y on the "
-    "board; click +Y on the other side of the origin"
-)
 PLACED_OFF_LATTICE = (
     "{image}'s dots do not fall on the board's lattices when its clicked origin dot is "
     "placed at index {index}"
@@ -1157,9 +1153,8 @@ def place_image(
     Raises ``TieRefused`` naming why: a ChArUco board (:data:`CHARUCO_NOT_PLACED`), an
     image with no labelled dots (:data:`IMAGE_NOT_DETECTED`), an index that is not two
     whole numbers (:data:`PLACEMENT_INDEX_REFUSED`), the world origin on no dot of the face
-    the image sees (:data:`WORLD_ORIGIN_NOT_A_DOT`), clicks that turn against the world's
-    axes (:data:`PLACED_TURNS_AGAINST_THE_WORLD`), or dots off the board's lattices once
-    placed (:data:`PLACED_OFF_LATTICE`). A wrong index is not seen here.
+    the image sees (:data:`WORLD_ORIGIN_NOT_A_DOT`), or dots off the board's lattices
+    once placed (:data:`PLACED_OFF_LATTICE`). A wrong index is not seen here.
     """
     if not isinstance(params, DotBoardParams):
         raise TieRefused(CHARUCO_NOT_PLACED)
@@ -1190,8 +1185,6 @@ def place_image(
     # The world's +X and +Y as board-frame in-plane units: the rows of the rotation.
     world_axes = np.asarray(rotation, dtype=np.float64)[:2, :2]
     turn = np.rint(world_axes.T @ np.column_stack(found).T)
-    if np.linalg.det(turn) < 0.0:
-        raise TieRefused(PLACED_TURNS_AGAINST_THE_WORLD.format(image=clicked.name))
     # The index along the world's axes, as a drawing index step: the drawing's i runs along
     # the board's x and its j against the board's y.
     along = column_row @ world_axes

@@ -105,6 +105,13 @@ _AXIS_CANDIDATES = (
     np.array([0.0, 1.0]),
     np.array([0.0, -1.0]),
 )
+# Why a ChArUco view gets no image-anchored frame. On a front view the axis perpendicular
+# to the one nearest image-right that is nearest image-up always turns counter-clockwise
+# from it, at any angle in the image, so only a view seen from behind is refused.
+IMAGE_FRAME_MIRRORED = (
+    "the board axes nearest image-right and image-up make a mirrored frame (the board is "
+    "seen from behind); click the origin, +X and +Y"
+)
 
 
 class FrameError(ValueError):
@@ -474,12 +481,7 @@ def _image_frame(
     ey = max(perpendicular, key=lambda c: float(image_dir(c) @ _IMAGE_UP))
     rotation = _rotation(ex, ey)
     if rotation[2, 2] < 0.0:
-        raise FrameError(
-            REFUSED,
-            "the board axes nearest image-right and image-up make a mirrored frame (the "
-            "board is seen from behind, or sits near 45 degrees in the image); click the "
-            "origin, +X and +Y",
-        )
+        raise FrameError(REFUSED, IMAGE_FRAME_MIRRORED)
     cols, rows = board_params.interior_cols, board_params.interior_rows
     corners = _charuco_points(
         np.array([(c, r) for r in range(rows) for c in range(cols)]),
