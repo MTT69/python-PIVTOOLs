@@ -276,5 +276,14 @@ def test_resolve_dt_precedence_and_no_silent_default():
     ).board_meta["dt"]
     assert runio.resolve_dt(None, rec_a) == 0.5
     assert runio.resolve_dt(None, rec_b) == 2.0
-    with pytest.raises(ValueError, match="re-generate the model"):
+    with pytest.raises(ValueError) as unresolved:
         runio.resolve_dt(None, None)
+    assert str(unresolved.value) == runio.DT_NOT_RESOLVED
+
+
+def test_an_unresolved_dt_names_the_gui_field_the_cli_flag_and_regenerating():
+    """The apply answers a model with no dt as the generate answers a missing one: the
+    Calibration tab's field, the command-line flag, and no dash."""
+    text = runio.DT_NOT_RESOLVED
+    assert "Δt (seconds)" in text and "--dt" in text and "generate" in text
+    assert "\u2014" not in text and "pass dt" not in text

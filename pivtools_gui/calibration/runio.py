@@ -117,6 +117,15 @@ DT_NOT_SET = (
     "default. Set Δt (seconds) in the Calibration tab, or rig.dt in the source's "
     "calibration/settings.yaml, or pass --dt on the command line."
 )
+# An apply with no dt given and none recorded in the model: the GUI and the command line
+# answer it alike. Every generated model records its dt, so a model without one was made
+# by an older PIVTOOLs.
+DT_NOT_RESOLVED = (
+    "No Δt (the time between frames) is set, and the model does not record one, so it "
+    "was made by an older PIVTOOLs. Velocity scales with Δt, so it has no default. Set "
+    "Δt (seconds) in the Calibration tab, or pass --dt on the command line, or generate "
+    "the model again, which records it."
+)
 
 
 def require_positive_dt(dt, where: str) -> float:
@@ -154,10 +163,7 @@ def resolve_dt(explicit_dt, model_dt) -> float:
         return require_positive_dt(explicit_dt, "the explicit request/--dt")
     if model_dt is not None:
         return require_positive_dt(model_dt, "the model-stamped board_meta")
-    raise ValueError(
-        "dt could not be resolved — not given explicitly and not stamped in the "
-        "model; re-generate the model (generation stamps dt) or pass dt"
-    )
+    raise ValueError(DT_NOT_RESOLVED)
 
 
 def apply_settings(source, method: str, stereo: bool) -> Optional[Dict[str, object]]:
