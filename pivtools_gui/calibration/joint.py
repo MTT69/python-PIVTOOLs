@@ -60,6 +60,7 @@ from scipy.optimize import least_squares
 from pivtools_core.calibration_settings import fix_k2_applies
 
 from .camera_model import (
+    MIN_VIEW_POINTS,
     CameraModel,
     DistortionModel,
     ImpossibleIntrinsicsError,
@@ -88,9 +89,8 @@ _SEED_DROPPED = (ImpossibleIntrinsicsError, OpenCVRefusedError)
 # way: no solvePnP method found a pose with its intrinsics, or OpenCV refused the pose.
 _POSE_REFUSED = (PoseNotFoundError, OpenCVRefusedError)
 _MIN_COMMON_CORE = 6  # dots a camera must see in ALL its views to use calibrateCameraRO
-_MIN_VIEW_DOTS = 4  # dots a view must have to contribute a pose
 # A view of the solve with too few dots to place the board: OpenCV's pose solvers need
-# _MIN_VIEW_DOTS, so it is refused by name before they are asked.
+# MIN_VIEW_POINTS, so it is refused by name before they are asked.
 VIEW_TOO_FEW_DOTS_REFUSED = (
     "camera {camera} image {image} has {n} labelled dots; placing the board in an image "
     "needs at least {need}, so leave this image out or label more of its dots"
@@ -681,7 +681,7 @@ def _seed_reproj(
     sq, n = 0.0, 0
     for v in views:
         rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
-        if len(rows) < _MIN_VIEW_DOTS:
+        if len(rows) < MIN_VIEW_POINTS:
             continue
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
@@ -737,7 +737,7 @@ def _bootstrap_camera(
     objs, imgs = [], []
     for v in views:
         rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
-        if len(rows) < _MIN_VIEW_DOTS:
+        if len(rows) < MIN_VIEW_POINTS:
             continue
         objs.append(nominal[rows].astype(np.float64))
         imgs.append(det_of[(cam, v)].image_points)
@@ -876,7 +876,8 @@ def _bootstrap_camera_stepped(
     of every view is refined on both levels (``stepped_calibrate.fit_pinhole``); with fewer,
     one view's two levels pin the lens from a start at the image's size
     (``stepped_calibrate.fit_pinhole_single_view``). Views with fewer than
-    ``_MIN_VIEW_DOTS`` dots are left out. ``fix_k2`` holds k2 at 0 (``CALIB_FIX_K2``).
+    :data:`~.camera_model.MIN_VIEW_POINTS` dots are left out. ``fix_k2`` holds k2 at 0
+    (``CALIB_FIX_K2``).
     Returns ``(K, dist, how)``.
 
     Raises:
@@ -886,7 +887,7 @@ def _bootstrap_camera_stepped(
     objs, imgs = [], []
     for v in views:
         rows = [row_of[tuple(int(c) for c in g)] for g in global_of[(cam, v)]]
-        if len(rows) < _MIN_VIEW_DOTS:
+        if len(rows) < MIN_VIEW_POINTS:
             continue
         objs.append(nominal[rows].astype(np.float64))
         imgs.append(np.asarray(det_of[(cam, v)].image_points, dtype=np.float64))
@@ -1472,10 +1473,10 @@ def run_joint(
     # Every view's board pose is solved below; one too sparse to pose is refused here.
     for cam, view in view_keys:
         n = len(global_of[(cam, view)])
-        if n < _MIN_VIEW_DOTS:
+        if n < MIN_VIEW_POINTS:
             raise ValueError(
                 VIEW_TOO_FEW_DOTS_REFUSED.format(
-                    camera=cam, image=view + 1, n=n, need=_MIN_VIEW_DOTS
+                    camera=cam, image=view + 1, n=n, need=MIN_VIEW_POINTS
                 )
             )
 
