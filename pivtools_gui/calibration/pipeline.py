@@ -205,6 +205,8 @@ class Calibrator:
                         model=model,
                         wf=wf,
                         spacing=sp,
+                        camera=camera,
+                        datum_index=datum_index,
                         prefix=figure_prefix,
                     )
                 )

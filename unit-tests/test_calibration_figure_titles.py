@@ -201,6 +201,33 @@ def test_the_stepped_figures_name_each_image_by_its_camera_and_number_from_1(
     }
 
 
+def test_the_polynomial_figures_name_the_datum_image_by_its_camera_and_number_from_1(
+    tmp_path, monkeypatch
+):
+    titles = _detection_titles(monkeypatch)
+    _skip(
+        monkeypatch,
+        "write_world_frame_figure",
+        "write_polynomial_fit_figure",
+        "write_dewarp_single_poly",
+    )
+    det = _dataset(seed=0)[0][2][DATUM_VIEW]
+
+    FIG.write_polynomial_figures(
+        tmp_path,
+        image=_gradient_image(2, DATUM_VIEW),
+        detection=det,
+        world_pts=None,
+        model=None,
+        wf=None,
+        spacing=SPACING,
+        camera=2,
+        datum_index=DATUM_VIEW,
+    )
+
+    assert titles == {"detection_datum.png": f"camera 2 image {DATUM_VIEW + 1} (datum)"}
+
+
 def test_the_joint_polynomial_detection_figures_number_the_datum_image_from_1(
     tmp_path, monkeypatch
 ):
@@ -233,6 +260,9 @@ def test_the_joint_polynomial_detection_figures_number_the_datum_image_from_1(
         image_loader=_gradient_image,
     )
 
-    assert sorted(titles) == [
-        f"detection_cam{camera}_{DATUM_VIEW + 1:02d}.png" for camera in (1, 2, 3)
-    ]
+    assert titles == {
+        f"detection_cam{camera}_{DATUM_VIEW + 1:02d}.png": (
+            f"camera {camera} image {DATUM_VIEW + 1} (datum)"
+        )
+        for camera in (1, 2, 3)
+    }
