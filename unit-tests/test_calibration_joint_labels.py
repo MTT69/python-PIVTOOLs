@@ -223,6 +223,47 @@ def test_a_custom_board_is_placed_from_the_datums_clicks_through_its_ties():
     assert _row(grid, (1, 1)).labelled_by == GG.LABELLED_BY_DATUM_CLICKS
 
 
+def _custom_loop(closing_datum_dots):
+    """A custom board's loop: the datum (camera 1 image 1, labelled by its own clicks) tied
+    to camera 2 image 1, that tied to camera 1 image 2, and a closing pairing of camera 1
+    image 2 (its clicks on the pairing's dots) with the datum (its clicks on
+    ``closing_datum_dots``). Returns the labelling."""
+    imgs = J.rig(2)
+    params = custom_dot_params(J.PITCH_MM)
+    dets = {c: [J.needs_clicks() for _ in range(2)] for c in (1, 2)}
+    datum_det, datum_rec = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    dets[1][0] = datum_det
+    pairings = [_tie(imgs, dets, (1, 1), (2, 1)), _tie(imgs, dets, (2, 1), (1, 2))]
+    closing = J.pairing(
+        (1, 2),
+        J.clicked(imgs[(1, 2)], *PAIR_DOTS)[1],
+        (1, 1),
+        J.labelled_record(datum_det, imgs[(1, 1)], *closing_datum_dots),
+    )
+    return _resolve(
+        dets, [*pairings, closing], datum_clicks=datum_rec, params=params
+    ), imgs
+
+
+def test_a_loop_closing_on_the_datum_labelled_by_its_clicks_is_checked_and_agrees():
+    grid, imgs = _custom_loop(PAIR_DOTS)
+    assert grid.errors == []
+    _assert_placed(grid, imgs, origin_ij=DATUM_DOTS[0], keys=[(1, 1), (2, 1), (1, 2)])
+
+
+def test_a_loop_closing_on_the_wrong_dots_of_the_datum_labelled_by_its_clicks_is_refused():
+    """Both images are labelled, so the closing pairing can only check that their labels
+    agree; clicks one column off on the datum disagree and are refused by name."""
+    one_column_off = tuple((i - 1, j) for i, j in PAIR_DOTS)
+    grid, _ = _custom_loop(one_column_off)
+    assert len(grid.errors) == 1
+    assert grid.errors[0].startswith(
+        GG.PAIRING_REFUSED.format(
+            first="camera 1 image 2", second="camera 1 image 1", why=""
+        )
+    )
+
+
 def test_a_preset_datum_its_fiducials_miss_is_tied_to_the_boards_labels_and_keeps_its_frame():
     """Camera 1's datum is labelled by its datum clicks; camera 2 sees the fiducials. The pairing's clicks on the datum
     are read on those labels by their pixels; the pairing ties the datum onto the drawing's labels, and the frame its

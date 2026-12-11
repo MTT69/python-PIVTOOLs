@@ -714,10 +714,13 @@ def resolve_joint_grid(
                     o_rec = _snapped_record(o_det, o_side["clicks"])
                 else:
                     o_rec = dict(o_side["clicks"])
+                # Both labelled (a loop closing, or the datum labelled by its own
+                # clicks): the pairing only checks that their labels agree.
                 tie = CR.tie_pair(
                     CR.PairImage(_image_name(lk), current[lk], l_rec),
                     CR.PairImage(_image_name(ok_), o_det, o_rec),
                     board_params,
+                    agree=ok_ in labelled,
                 )
                 if ok_ == datum and datum_record is not None and ok_ not in labelled:
                     datum_record = tie.carry(datum_record)
