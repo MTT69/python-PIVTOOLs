@@ -83,6 +83,11 @@ _GATE_MEDIAN_FACTOR = 4.0
 _GATE_ROUNDS = 2
 # A view must keep this many dots to stay in the fit after gating.
 _GATE_MIN_VIEW_POINTS = 6
+# The coplanar Zhang seed of fit_pinhole takes the dots within this height (mm) of the
+# level nearest z = 0: the board-frame heights are drawing values, exact to float
+# rounding, so this keeps one level and drops the other on a board whose step is over
+# it (the 309-15-3's is 3 mm).
+_SEED_LEVEL_TOL_MM = 0.5
 
 
 def _view_residuals(
@@ -139,7 +144,7 @@ def fit_pinhole(
     init_objs = []
     init_imgs = []
     for obj, img in zip(obj_views, img_views, strict=True):
-        mask = np.abs(obj[:, 2] - z_for_init) < 0.5
+        mask = np.abs(obj[:, 2] - z_for_init) < _SEED_LEVEL_TOL_MM
         if mask.sum() < 4:
             continue
         obj_z0 = np.column_stack(
