@@ -565,6 +565,69 @@ def test_resolve_grid_refuses_the_datum_and_links_by_name(client, field):
 # ---------------------------------------------------------------------------
 
 
+def test_resolve_grid_cached_only_names_detections_made_with_other_settings(client):
+    _detect(client)
+
+    status, body = _post(client, "resolve_grid", cached_only=True, n_views=3)
+
+    assert (status, body) == (
+        200,
+        {
+            "success": False,
+            "reason": "stale_detections",
+            "stale_reason": V.JOINT_DETECTIONS_STALE.format(
+                what=f"{N_FRAMES} views, now 3"
+            ),
+        },
+    )
+
+
+def _now_three_views(monkeypatch):
+    """The rig's images now count three views, so the saved detections of four are
+    stale."""
+    monkeypatch.setattr(
+        V,
+        "get_calibration_frame_count",
+        lambda cam, cfg, src: FrameCount(3, "files"),
+    )
+
+
+@pytest.mark.parametrize(
+    "route", ["datum/save", "skip", "pairing/save", "placement/save"]
+)
+def test_a_save_on_detections_made_with_other_settings_is_refused_by_name(
+    client, rig, monkeypatch, route
+):
+    _detect(client)
+    _now_three_views(monkeypatch)
+    bodies = {
+        "datum/save": {"clicks": _datum_request(rig), "origin_mm": None},
+        "skip": {"camera": 2, "frame": 3, "skipped": True},
+        "pairing/save": {
+            "a": _pairing_side(rig, (1, 2)),
+            "b": _pairing_side(rig, (2, 2)),
+        },
+        "placement/save": _placement_request(rig, (2, 2)),
+    }
+
+    status, reply = _post(client, route, **bodies[route])
+
+    assert (status, reply) == (
+        200,
+        {
+            "success": False,
+            "error": V.JOINT_DETECTIONS_STALE.format(what=f"{N_FRAMES} views, now 3"),
+        },
+    )
+    model = _model(client)
+    assert (model["datum_clicks"], model["skipped"], model["pairings"]) == (
+        None,
+        [],
+        [],
+    )
+    assert model["placements"] == []
+
+
 @pytest.mark.parametrize("missing", ["clicks", "origin_mm"])
 def test_a_datum_save_must_name_both_clicks_and_origin(client, missing):
     body = {"clicks": None, "origin_mm": None}
