@@ -60,7 +60,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    TypedDict,
 )
 
 import numpy as np
@@ -158,32 +157,20 @@ GRID_RECORD_PASS_MISSING = (
 
 
 # =============================================================================
-# TypedDict Return Types
-# =============================================================================
-
-
-class TransformResult(TypedDict, total=False):
-    """Return type for single-frame transform operations."""
-
-    success: bool
-    has_original: bool
-    pending_transformations: List[str]
-    error: str
-
-
-class TransformAllResult(TypedDict, total=False):
-    """Return type for batch transform operations."""
-
-    success: bool
-    total_frames: int
-    total_cameras: int
-    elapsed_time: float
-    error: str
-
-
-# =============================================================================
 # Mat File Helpers
 # =============================================================================
+
+
+# scipy raises no single error for a file that is not a readable .mat file: MatReadError,
+# IndexError and ValueError are seen on garbage contents (scipy 1.16), TypeError on
+# some damaged headers and NotImplementedError on a MATLAB v7.3 (HDF5) file.
+UNREADABLE_MAT_ERRORS = (
+    MatReadError,
+    IndexError,
+    ValueError,
+    TypeError,
+    NotImplementedError,
+)
 
 
 def load_mat_for_transform(mat_file: Path) -> dict:
@@ -195,8 +182,18 @@ def load_mat_for_transform(mat_file: Path) -> dict:
 
     Returns:
         Dictionary containing mat file contents
+
+    Raises:
+        ValueError: scipy cannot read the file (:data:`UNREADABLE_MAT_ERRORS`); the
+            message names it and scipy's error.
+        OSError: the file cannot be opened (missing, no permission).
     """
-    return loadmat(str(mat_file), **LOADMAT_OPTIONS)
+    try:
+        return loadmat(str(mat_file), **LOADMAT_OPTIONS)
+    except UNREADABLE_MAT_ERRORS as err:
+        raise ValueError(
+            f"{mat_file}: cannot be read as a .mat file ({type(err).__name__}: {err})"
+        ) from err
 
 
 def pending_transformations_to_saveable(names: List[str]) -> np.ndarray:
@@ -595,7 +592,7 @@ def piv_result_to_structured_array(piv_result: np.ndarray) -> np.ndarray:
     return piv_struct
 
 
-def mat_dict_to_saveable(mat: dict) -> dict:
+def mat_dict_to_saveable(mat: dict, mat_file: Path) -> dict:
     """
     Convert a loaded mat dictionary to a format suitable for saving.
 
@@ -605,9 +602,14 @@ def mat_dict_to_saveable(mat: dict) -> dict:
 
     Args:
         mat: Dictionary loaded from a .mat file
+        mat_file: That file, for the messages
 
     Returns:
         Dictionary with all structs converted to structured arrays
+
+    Raises:
+        ValueError: the pending list or the record of the applied list is not a
+            list of transformation names; the message names ``mat_file``.
     """
     result = {}
 
@@ -629,11 +631,11 @@ def mat_dict_to_saveable(mat: dict) -> dict:
             result[key] = coords_to_structured_array(value)
         elif key == PENDING_KEY:
             result[key] = pending_transformations_to_saveable(
-                _pending_names(value, PENDING_KEY)
+                _pending_names(value, mat_file)
             )
         elif key == APPLIED_KEY:
             result[key] = pending_transformations_to_saveable(
-                read_applied_transformations(mat, Path(APPLIED_KEY))
+                read_applied_transformations(mat, mat_file)
             )
         else:
             # Keep other values as-is
@@ -642,15 +644,20 @@ def mat_dict_to_saveable(mat: dict) -> dict:
     return result
 
 
-def coords_mat_to_saveable(coords_mat: dict) -> dict:
+def coords_mat_to_saveable(coords_mat: dict, coords_file: Path) -> dict:
     """
     Convert a loaded coordinates mat dictionary to a format suitable for saving.
 
     Args:
         coords_mat: Dictionary loaded from coordinates.mat
+        coords_file: That file, for the messages
 
     Returns:
         Dictionary with all structs converted to structured arrays
+
+    Raises:
+        ValueError: the record of the applied list is not a list of transformation
+            names; the message names ``coords_file``.
     """
     result = {}
 
@@ -665,7 +672,7 @@ def coords_mat_to_saveable(coords_mat: dict) -> dict:
             result[key] = _grid_record_to_saveable(coords_mat, key)
         elif key == APPLIED_KEY:
             result[key] = pending_transformations_to_saveable(
-                read_applied_transformations(coords_mat, Path(COORDINATES_FILENAME))
+                read_applied_transformations(coords_mat, coords_file)
             )
         else:
             result[key] = value
@@ -1368,9 +1375,10 @@ def process_frame_worker(
         or writable) is left as it was.
 
     Raises:
-        Any fault other than those refusals (``OSError``, ``ValueError``, scipy's
-        ``MatReadError``): it reaches the caller through ``future.result()``, never
-        reported as a refused frame.
+        Any fault other than those refusals (``OSError``, or ``ValueError``, which a
+        file scipy cannot read is raised as by :func:`load_mat_for_transform`): it
+        reaches the caller through ``future.result()``, never reported as a refused
+        frame.
     """
     mat_file = Path(mat_file)
     try:
@@ -1387,15 +1395,15 @@ def process_frame_worker(
             # Already transformed with the list; a preview put back is written.
             if write and restored:
                 stamp_transform_rules(mat, applied)
-                save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
+                save_mat_from_transform(mat_file, mat_dict_to_saveable(mat, mat_file))
             return FrameOutcome(refused=None, already_transformed=True)
         transform_result_runs(mat[result_key_of(mat)], transformations)
         if write:
             stamp_transform_rules(mat, [*applied, *transformations])
-            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat, mat_file))
         return FrameOutcome(refused=None, already_transformed=False)
 
-    except (OSError, ValueError, MatReadError) as e:
+    except (OSError, ValueError) as e:
         # Not readable or writable, or refused by name: the reason goes back to the
         # caller, which names the frame.
         return FrameOutcome(

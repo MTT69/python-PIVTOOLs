@@ -244,10 +244,11 @@ def test_joint_polynomial_shares_one_global_frame():
 
 
 def test_joint_polynomial_requires_datum_view_in_grid():
-    """A camera whose datum view is not resolved raises, never silently drops it."""
+    """A camera whose datum view is not resolved raises, never silently drops it. The
+    image is named 1-based, as the Datum view setting is."""
     detections, gi, _ = _dataset(seed=8, flat=True)
     gi.pop((2, 0))  # cam2's datum view is no longer in the resolved global grid
-    with pytest.raises(ValueError, match="no resolved global grid for camera 2"):
+    with pytest.raises(ValueError) as refusal:
         run_joint_polynomial(
             detections,
             gi,
@@ -257,6 +258,28 @@ def test_joint_polynomial_requires_datum_view_in_grid():
             origin_mm=(0.0, 0.0),
             image_size_by_cam=_IMG_SIZES,
         )
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_NOT_IN_GRID.format(
+        camera=2, image=1
+    )
+    assert "image 1" in str(refusal.value) and "\u2014" not in str(refusal.value)
+
+
+def test_joint_polynomial_requires_a_detection_of_the_datum_view():
+    detections, gi, _ = _dataset(seed=8, flat=True)
+    del detections[2]
+    with pytest.raises(ValueError) as refusal:
+        run_joint_polynomial(
+            detections,
+            gi,
+            SPACING,
+            cameras=[1, 2],
+            datum_view=0,
+            origin_mm=(0.0, 0.0),
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_NOT_DETECTED.format(
+        camera=2, image=1
+    )
 
 
 def test_joint_polynomial_requires_image_size():
@@ -278,7 +301,7 @@ def test_joint_polynomial_rejects_count_mismatch():
     """Global indices and image points must correspond one-for-one."""
     detections, gi, _ = _dataset(seed=10, flat=True)
     gi[(1, 0)] = gi[(1, 0)][:-1]  # drop one global index so the counts disagree
-    with pytest.raises(ValueError, match="global indices but"):
+    with pytest.raises(ValueError) as refusal:
         run_joint_polynomial(
             detections,
             gi,
@@ -288,6 +311,10 @@ def test_joint_polynomial_rejects_count_mismatch():
             origin_mm=(0.0, 0.0),
             image_size_by_cam=_IMG_SIZES,
         )
+    n_points = len(detections[1][0].image_points)
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_COUNTS_DIFFER.format(
+        camera=1, image=1, n_index=n_points - 1, n_points=n_points
+    )
 
 
 def test_joint_requires_image_size():

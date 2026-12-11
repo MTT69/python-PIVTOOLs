@@ -1768,6 +1768,23 @@ def run_joint(
     )
 
 
+# run_joint_polynomial's refusals. ``image`` is the Datum view as the settings and the GUI
+# number it, 1-based.
+POLYNOMIAL_DATUM_NOT_IN_GRID = (
+    "run_joint_polynomial: no resolved global grid for camera {camera} image {image}, "
+    "the Datum view: the polynomial fits each camera on its Datum view image, so pair "
+    "that image with a labelled one, or pick a Datum view every camera shares"
+)
+POLYNOMIAL_DATUM_NOT_DETECTED = (
+    "run_joint_polynomial: camera {camera} has no detection for image {image}, the "
+    "Datum view"
+)
+POLYNOMIAL_DATUM_COUNTS_DIFFER = (
+    "run_joint_polynomial: camera {camera} image {image} (the Datum view) has "
+    "{n_index} global indices but {n_points} image points"
+)
+
+
 def run_joint_polynomial(
     detections_by_cam: Dict[int, List[DetectionResult]],
     global_index: Dict[ViewKey, np.ndarray],
@@ -1796,9 +1813,7 @@ def run_joint_polynomial(
         key = (int(cam), int(datum_view))
         if key not in global_index:
             raise ValueError(
-                f"run_joint_polynomial: no resolved global grid for camera {cam} view "
-                f"{datum_view} — the polynomial datum view must be in the global grid (pair "
-                f"that image with a labelled one, or pick a Datum view every camera shares)"
+                POLYNOMIAL_DATUM_NOT_IN_GRID.format(camera=cam, image=datum_view + 1)
             )
         if cam not in image_size_by_cam:
             raise ValueError(
@@ -1806,14 +1821,18 @@ def run_joint_polynomial(
             )
         if cam not in detections_by_cam or datum_view >= len(detections_by_cam[cam]):
             raise ValueError(
-                f"run_joint_polynomial: camera {cam} has no detection for datum view {datum_view}"
+                POLYNOMIAL_DATUM_NOT_DETECTED.format(camera=cam, image=datum_view + 1)
             )
         det = detections_by_cam[cam][datum_view]
         gi = np.asarray(global_index[key], dtype=np.float64).reshape(-1, 2)
         if len(gi) != len(det.image_points):
             raise ValueError(
-                f"run_joint_polynomial: camera {cam} view {datum_view} has {len(gi)} global "
-                f"indices but {len(det.image_points)} image points"
+                POLYNOMIAL_DATUM_COUNTS_DIFFER.format(
+                    camera=cam,
+                    image=datum_view + 1,
+                    n_index=len(gi),
+                    n_points=len(det.image_points),
+                )
             )
         world = np.column_stack(
             [gi[:, 0] * spacing_mm + ox, gi[:, 1] * spacing_mm + oy, np.zeros(len(gi))]

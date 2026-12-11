@@ -37,6 +37,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -44,7 +45,6 @@ from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tup
 
 import cv2
 import numpy as np
-import scipy.io
 from flask import Blueprint, Response, jsonify, request
 
 from pivtools_cli import calibration_cli as c2
@@ -62,11 +62,8 @@ from pivtools_core.config_schema.spec import (
     STEREO_CALIBRATION_METHOD,
 )
 from pivtools_core.coordinate_utils import (
-    GRID_PERMUTATION_VARIABLE,
     extract_coordinates,
     get_num_coordinate_runs,
-    grid_permutation_record,
-    read_grid_permutation,
 )
 from pivtools_core.image_handling.calibration_loader import (
     get_calibration_frame_count,
@@ -171,6 +168,11 @@ from pivtools_gui.config_gate import (
 from pivtools_gui.errors import BAD_INPUT_ERRORS
 from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.services.job_manager import job_manager
+from pivtools_gui.transforms.transform_operations import (
+    coords_mat_to_saveable,
+    load_coords_for_transform,
+    save_mat_from_transform,
+)
 from pivtools_gui.utils import (
     get_display_contrast_stats,
     location_from_body,
@@ -3832,6 +3834,15 @@ DATUM_HALF_GIVEN = (
     "a datum is a point: the request gives {given} without {missing}; send both, or "
     "neither to apply only the offsets"
 )
+# A viewer preview turns the coordinates by its map M and keeps the copy from before it,
+# which clearing the preview restores. A datum d set on the turned coordinates moves
+# that copy by M⁻¹·d, not d, for clearing and re-applying the preview to give the same
+# coordinates; that shift is not made here, so the datum waits for the preview.
+DATUM_UNDER_PREVIEW = (
+    "{coords}: a transform preview is held on these coordinates, and a datum set on "
+    "them cannot be carried to the copy that clearing the preview restores: apply the "
+    "preview to all frames or clear it first"
+)
 
 
 @calibration_bp.route("/calibration/set_datum", methods=["POST"])
@@ -3841,8 +3852,11 @@ def calibration_set_datum():
     Serves the vector viewer's Coordinate System panel. The datum ``x``/``y`` (a clicked
     physical position) is subtracted from every coordinate, then ``x_offset``/``y_offset``
     is added — offsets are additive per request, not absolute. Every run in the type's
-    ``coordinates.mat`` is rewritten; stereo ``z`` and a calibrated mono run's layout
-    record (``coordinate_utils.GRID_PERMUTATION_VARIABLE``) are preserved untouched. Statistics
+    ``coordinates.mat`` is rewritten; stereo ``z`` and every other variable (a calibrated
+    mono run's layout record, ``coordinate_utils.GRID_PERMUTATION_VARIABLE``, and a
+    transform's record of its rules and applied list) are preserved untouched. A file
+    holding a transform preview's copy of the coordinates is refused 400 naming it
+    (:data:`DATUM_UNDER_PREVIEW`). Statistics
     coordinates (``statistics/.../mean_stats/coordinates.mat``) are NOT modified — the
     viewer hides coordinate editing for mean-stats variables.
 
@@ -3912,13 +3926,23 @@ def calibration_set_datum():
 
     # Past the refusals above, any failure (an unreadable or malformed coordinates
     # file, a write the disk refuses) is a fault the app answers 500 "Type: message".
-    mat = scipy.io.loadmat(str(coords_path), struct_as_record=False, squeeze_me=True)
+    mat = load_coords_for_transform(coords_path)
     if "coordinates" not in mat:
         return (
             jsonify(
                 {
                     "success": False,
                     "error": f"Variable 'coordinates' not found in {coords_path}",
+                }
+            ),
+            400,
+        )
+    if "coordinates_original" in mat:
+        return (
+            jsonify(
+                {
+                    "success": False,
+                    "error": DATUM_UNDER_PREVIEW.format(coords=coords_path),
                 }
             ),
             400,
@@ -3941,14 +3965,13 @@ def calibration_set_datum():
             el = coordinates[i] if is_multi else coordinates
             coords_struct["z"][i] = np.asarray(el.z)
 
-    # A calibrated mono run's layout record is kept: the datum moves positions, not the
-    # order of the grid, and statistics needs it to place the correlation-quality maps.
-    out = {"coordinates": coords_struct}
-    if GRID_PERMUTATION_VARIABLE in mat:
-        out[GRID_PERMUTATION_VARIABLE] = grid_permutation_record(
-            read_grid_permutation(coords_path), num_runs
-        )
-    scipy.io.savemat(str(coords_path), out, do_compression=True)
+    # The datum moves positions only, so every other variable is written back as read:
+    # a calibrated mono run's layout record (statistics places the correlation-quality
+    # maps with it) and a transform's record of its rules and applied list (the command
+    # line reads it to leave a transformed run as it is).
+    out = coords_mat_to_saveable(mat, coords_path)
+    out["coordinates"] = coords_struct
+    save_mat_from_transform(coords_path, out)
     logger.info(
         f"[set_datum] {type_name} Cam{camera}: datum=({x0}, {y0}) "
         f"offset=({x_offset}, {y_offset}) -> {num_runs} runs in {coords_path}"
@@ -5831,6 +5854,10 @@ JOINT_STORED_MODEL_TYPE_REFUSED = (
     "the calibration source's settings.yaml gives the planar fit model_type {value!r}, "
     "and a joint model is one of {known}"
 )
+JOINT_CAMERA_RMS_NOT_FINITE = (
+    "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
+    "not a number: generate the joint model again"
+)
 JOINT_CAMERAS_DIFFER = (
     "the saved joint model {path} was solved over cameras {solved}, not the requested "
     "{requested}: generate the joint model again for these cameras"
@@ -5866,7 +5893,9 @@ def joint_model():
     summary, ``geometry`` and ``images``: the per-image rows its records saved
     (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
     record without them was made by an older PIVTOOLs and answers its refusal as
-    ``error``.
+    ``error``. A pinhole model answers each camera's RMS and image size in
+    ``per_camera``; a camera whose RMS is missing or not finite is refused by name
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`).
 
     The model type is the request's ``model_type``, else the settings' planar type: a
     joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
@@ -6001,6 +6030,18 @@ def joint_model():
     per_camera = {}
     positions = {}
     for c in jr.cameras:
+        # The solve gives every camera a finite RMS: a record holding none, or NaN, is
+        # named, never shown as a camera with no residual.
+        rms = float(jr.per_camera_rms.get(c, float("nan")))
+        if not math.isfinite(rms):
+            return answer(
+                {
+                    "exists": False,
+                    "error": JOINT_CAMERA_RMS_NOT_FINITE.format(
+                        path=jp, camera=int(c), value=rms
+                    ),
+                }
+            )
         m = jr.models[c]
         K = np.asarray(m.K, dtype=np.float64)
         R = np.asarray(m.R, dtype=np.float64)
@@ -6015,7 +6056,7 @@ def joint_model():
             "cy": float(K[1, 2]),
             "dist": [float(x) for x in np.asarray(m.dist, dtype=np.float64).ravel()],
             "image_size": [int(m.image_size[0]), int(m.image_size[1])],
-            "rms_px": float(jr.per_camera_rms.get(c, float("nan"))),
+            "rms_px": rms,
             "position_mm": [float(x) for x in pos],
             "rotation_deg": [
                 float(x) for x in np.asarray(euler, dtype=np.float64).ravel()
@@ -6035,7 +6076,6 @@ def joint_model():
             "model_type": "pinhole",
             "board": jr.board_type,
             "cameras": [int(c) for c in jr.cameras],
-            "per_camera_rms": {str(c): float(r) for c, r in jr.per_camera_rms.items()},
             "rms_px": float(jr.rms_px),
             "spacing_mm": float(jr.spacing_mm),
             "board_release": jr.board_release,
@@ -6047,13 +6087,6 @@ def joint_model():
                 meta["cross_camera_board_agreement_mm"]
             ),
             "n_board_dots": int(meta["n_board_dots"]),
-            "image_sizes": {
-                str(c): [
-                    int(jr.models[c].image_size[0]),
-                    int(jr.models[c].image_size[1]),
-                ]
-                for c in jr.cameras
-            },
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
             "geometry": geometry,

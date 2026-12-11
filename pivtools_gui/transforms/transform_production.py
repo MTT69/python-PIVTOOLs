@@ -35,6 +35,14 @@ from .transform_operations import (
 
 logger = logging.getLogger(__name__)
 
+# A tree whose coordinates.mat has no vector files beside it: its coordinates turned
+# alone would be out of step with vectors written there later.
+NO_VECTOR_FILES = (
+    "{data_dir} holds no vector files, so its coordinates would be transformed without "
+    "the vectors they place: re-run the step that made the run, or transform another "
+    "tree"
+)
+
 
 # ===================== PROCESSOR CLASS =====================
 
@@ -89,12 +97,12 @@ class TransformProcessor:
         self.stereo_camera_pair = stereo_camera_pair
         self._config = config or get_config()
 
-        # Simplify transforms before storing
-        self.camera_transforms = {}
-        for cam, ops in camera_transforms.items():
-            simplified = simplify_transformations(ops)
-            if simplified:  # Only store non-empty
-                self.camera_transforms[cam] = simplified
+        # Every configured camera is kept, its list simplified: one whose list
+        # cancels out is reported by process_camera as left alone, never dropped
+        # without a word.
+        self.camera_transforms = {
+            cam: simplify_transformations(ops) for cam, ops in camera_transforms.items()
+        }
 
         logger.info(f"Simplified transforms: {self.camera_transforms}")
 
@@ -120,11 +128,13 @@ class TransformProcessor:
         Raises:
             ValueError: the cameras hold different lists, naming each.
         """
-        lists = {tuple(ops) for ops in self.camera_transforms.values()}
+        held_lists = {
+            cam: ops for cam, ops in sorted(self.camera_transforms.items()) if ops
+        }
+        lists = {tuple(ops) for ops in held_lists.values()}
         if len(lists) > 1:
             held = "; ".join(
-                f"camera {cam}: {', '.join(ops)}"
-                for cam, ops in sorted(self.camera_transforms.items())
+                f"camera {cam}: {', '.join(ops)}" for cam, ops in held_lists.items()
             )
             raise ValueError(
                 "the Merged tree is one tree for all cameras, so it takes one list "
@@ -242,6 +252,13 @@ class TransformProcessor:
             already_transformed_files (files that already held the list, left
             as they were), total_files, elapsed_time; error (naming the files
             not written) when it fails.
+
+        Raises
+        ------
+        Exception
+            Any fault other than a refusal (``ValueError``: a file refused by
+            name or not readable as a .mat file; ``OSError``: a file not read or
+            written), raised with its traceback, never reported as a failed tree.
         """
         start_time = time.time()
         try:
@@ -261,6 +278,12 @@ class TransformProcessor:
                     self._config.vector_format,
                     self._config.num_frame_pairs,
                 )
+            if not vector_files:
+                return {
+                    "success": False,
+                    "error": NO_VECTOR_FILES.format(data_dir=data_dir),
+                    "elapsed_time": time.time() - start_time,
+                }
 
             total_files = len(vector_files)
             processed_files = 0
@@ -334,14 +357,9 @@ class TransformProcessor:
                         else:
                             transformed_files += 1
                     if progress_callback:
-                        progress = (
-                            int(processed_files / total_files * 100)
-                            if total_files > 0
-                            else 100
-                        )
                         progress_callback(
                             {
-                                "progress": progress,
+                                "progress": int(processed_files / total_files * 100),
                                 "processed_files": processed_files,
                                 "total_files": total_files,
                             }
@@ -371,8 +389,8 @@ class TransformProcessor:
                 "elapsed_time": time.time() - start_time,
             }
 
-        except Exception as e:
-            logger.exception(f"Error transforming {label}: {e}")
+        except (OSError, ValueError) as e:
+            logger.info(f"Refused transforming {label}: {e}")
             return {
                 "success": False,
                 "error": str(e),

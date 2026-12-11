@@ -4,7 +4,9 @@ The layers compared, for every key of a fresh config.yaml:
 
 1. **CLI template.** The file ``create_default_config`` writes.
 2. **Config.** With the key removed, ``Config`` refuses the file and names the
-   key, so no property can stand in a default of its own.
+   key, so no property can stand in a default of its own. A key the schema marks
+   optional by design (an older config.yaml lacks it) is accepted absent and left
+   out of the held document, so no default stands in for it either.
 3. **Consumers.** The method functions that outlier and infill entries dispatch
    to keep keyword defaults for direct callers; each equals the schema's value
    for a new entry. No module outside the config reader reads a section of
@@ -30,7 +32,8 @@ import yaml
 from pivtools_cli.cli import create_default_config
 from pivtools_cli.piv.piv_backend import infilling, outlier_detection
 from pivtools_core.config import Config
-from pivtools_core.config_schema import ConfigRefused, defaults_for
+from pivtools_core.config_schema import SCHEMA, ConfigRefused, defaults_for
+from pivtools_core.config_schema.engine import REQUIRED, Block, Field, Spec
 
 REPO = Path(__file__).resolve().parent.parent
 PACKAGES = ("pivtools_core", "pivtools_cli", "pivtools_gui")
@@ -92,9 +95,59 @@ def _leaf_paths(doc: dict, prefix: str = "") -> Iterator[str]:
             yield path
 
 
-def _template_leaf_paths() -> List[str]:
-    """The template's leaf paths, read once at collection for the parametrisation."""
-    return list(_leaf_paths(yaml.safe_load(_template_text())))
+def _is_required(spec: Spec) -> bool:
+    """Whether the validator refuses a file without a key of this spec.
+
+    A Field is required unless its schema gives it a default; a Block unless it is
+    marked optional; a Tagged entry always (the validator's rule for an absent key).
+    """
+    if isinstance(spec, Field):
+        return spec.default is REQUIRED
+    if isinstance(spec, Block):
+        return not spec.optional
+    return True
+
+
+def _child_is_required(spec: Spec, key: str, block: dict) -> Tuple[Spec, bool]:
+    """The spec of ``key`` inside a template mapping of ``spec``, and whether it is required.
+
+    A Tagged entry's tag key is always required; its other keys belong to the
+    variant the template's tag names, or to the keys every variant shares.
+    """
+    if isinstance(spec, Block):
+        child = spec.fields[key]
+        return child, _is_required(child)
+    if key == spec.tag:
+        return spec, True
+    child = spec.common.get(key) or spec.variants[block[spec.tag]].fields[key]
+    return child, _is_required(child)
+
+
+def _template_leaves(
+    spec: Spec, doc: dict, prefix: str = ""
+) -> Iterator[Tuple[str, bool]]:
+    """Each template leaf path (as ``_leaf_paths`` reads them) and whether it is required."""
+    for key, value in doc.items():
+        path = f"{prefix}.{key}" if prefix else str(key)
+        child, required = _child_is_required(spec, key, doc)
+        if isinstance(value, dict) and value:
+            yield from _template_leaves(child, value, path)
+        else:
+            yield path, required
+
+
+def _template_leaf_paths(required: bool) -> List[str]:
+    """The template's required, or optional, leaf paths, read once at collection.
+
+    Every template key is required unless the schema marks it optional by design
+    (an older config.yaml lacks it, and its reader refuses only what needs it).
+    """
+    template = yaml.safe_load(_template_text())
+    return [
+        path
+        for path, is_required in _template_leaves(SCHEMA, template)
+        if is_required is required
+    ]
 
 
 def _template_text() -> str:
@@ -119,7 +172,16 @@ def test_the_cli_template_is_the_schema_template(template: dict) -> None:
     assert template == yaml.safe_load(_template_text())
 
 
-@pytest.mark.parametrize("path", _template_leaf_paths())
+def test_the_template_leaves_are_read_whole() -> None:
+    """The required and optional leaves together are every leaf of the template."""
+    every_leaf = list(_leaf_paths(yaml.safe_load(_template_text())))
+
+    assert sorted(_template_leaf_paths(True) + _template_leaf_paths(False)) == sorted(
+        every_leaf
+    )
+
+
+@pytest.mark.parametrize("path", _template_leaf_paths(required=True))
 def test_config_refuses_a_file_without_the_key_naming_it(
     template_dir: Path, template: dict, path: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -132,6 +194,27 @@ def test_config_refuses_a_file_without_the_key_naming_it(
         Config(path=str(probe))
 
     assert path in [issue.path for issue in refused.value.issues]
+
+
+@pytest.mark.parametrize("path", _template_leaf_paths(required=False))
+def test_config_leaves_an_optional_template_key_absent(
+    template_dir: Path, template: dict, path: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A template key optional by design is accepted absent, and no default fills it.
+
+    Its reader then refuses only what needs it (a camera transform list saved
+    without the rules version, say), so Config holds the file as written.
+    """
+    monkeypatch.chdir(template_dir)
+    probe = template_dir / "without_optional_key.yaml"
+    probe.write_text(yaml.safe_dump(_without(template, path)), encoding="utf-8")
+
+    held = Config(path=str(probe)).data
+
+    *parents, leaf = path.split(".")
+    for part in parents:
+        held = held[part]
+    assert leaf not in held
 
 
 # ------------------------------------------------------------------- layer 3
