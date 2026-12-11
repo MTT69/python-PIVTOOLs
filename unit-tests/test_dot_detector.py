@@ -153,6 +153,17 @@ def test_a_drawing_without_a_pitch_asks_for_clicks_instead_of_reading_fiducials(
     assert det.status == NEEDS_CLICKS, (det.status, det.reason)
 
 
+def test_a_face_that_is_neither_front_nor_back_asks_for_clicks():
+    """Which way the triangle points is known for the two faces of a plate; a drawing may name a side anything."""
+    board = _board("lavision-type-11")
+    r = render_board(board, size=(1400, 1300), seed=3, side="back")
+    one_side = {**board, "sides": {"lid": board["sides"]["back"]}}
+
+    det = detect_dots(r.image, one_side)
+
+    assert det.status == NEEDS_CLICKS, (det.status, det.reason)
+
+
 def _custom_board(stepped: bool) -> dict:
     """A custom dot board as the user types it: spacing, dot diameter, flat or stepped, no fiducials, no size."""
     level_a = {

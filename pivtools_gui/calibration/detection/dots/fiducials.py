@@ -449,7 +449,7 @@ def _direction_error_deg(direction: np.ndarray, tip: tuple[float, float]) -> flo
 
 
 def drawing_pairs(board: dict) -> dict[str, DrawnPair]:
-    """The triangle and square of every side that draws exactly one of each between its dots.
+    """The triangle and square of every face (front or back) that draws exactly one of each between its dots.
 
     Positions come from each level's own offset_mm: LaVision puts lattice B half a pitch to either side of lattice A
     (plus on Type 11, minus on Type 7). A drawing without a pitch has no positions, so no pairs.
@@ -459,6 +459,8 @@ def drawing_pairs(board: dict) -> dict[str, DrawnPair]:
         return {}
     pairs = {}
     for side, sd in board["sides"].items():
+        if side not in TRIANGLE_TIP:
+            continue
         drawn: dict[str, list[DrawnFiducial]] = {"asym": [], "sym": []}
         for li, level in enumerate(sd["levels"]):
             off = 2.0 * np.array(level.get("offset_mm") or (0.0, 0.0), float) / pitch
