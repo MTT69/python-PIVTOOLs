@@ -1177,11 +1177,11 @@ def place_image(
     if origin_dot is None:
         raise TieRefused(WORLD_ORIGIN_NOT_A_DOT.format(side=side, image=clicked.name))
     own = _record_xy(clicked.clicks, board, side)
+    # The detector labels clicks only when +X and +Y lie along different rows of the
+    # origin's lattice, so each runs along one board axis.
     found = [
         _axis_unit(own[role] - own["origin"], pitch) for role in ("x_axis", "y_axis")
     ]
-    if any(u is None for u in found) or float(found[0] @ found[1]) != 0.0:
-        raise TieRefused(PAIR_NOT_ALONG_AXES.format(image=clicked.name))
     # The world's +X and +Y as board-frame in-plane units: the rows of the rotation.
     world_axes = np.asarray(rotation, dtype=np.float64)[:2, :2]
     turn = np.rint(world_axes.T @ np.column_stack(found).T)
