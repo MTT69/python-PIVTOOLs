@@ -2,7 +2,7 @@
 
 DaVis codes a run of 16-bit values as a stream of tokens that update a running
 value. The grammar was measured against LaVision's lvpyio 1.3.1, which is the
-oracle (container-unknowns C5-C7, numba-decoder report, 2026-11-16/17)::
+oracle::
 
     int8 byte (not 0x7f/0x80/0x81)  signed delta added to the running value
     0x80 lo hi                      one absolute 16-bit little-endian value
@@ -37,12 +37,11 @@ _STATUS_TRUNCATED = 1  # the input ended inside a token
 _STATUS_OVERRUN = 2  # a 0x7f run would write past the requested value count
 _STATUS_RANGE = 3  # the running value left 0..65535
 
-# "01 01 00" before frame 0 of an .im7 pack-1 buffer only (drive-survey D2,
-# container-unknowns C7: 28 of 28 real files).
+# "01 01 00" before frame 0 of an .im7 pack-1 buffer only (28 of 28 real files).
 PACK1_PREAMBLE_BYTES = 3
 
 # Output is uint16. lvpyio's behaviour outside this range is unmeasured, so the
-# kernel stops there rather than wrapping (Morgan, 2026-11-17).
+# kernel stops there rather than wrapping.
 _UINT16_MAX = 65535
 
 
@@ -183,7 +182,7 @@ def _check_input(data: np.ndarray, where: str) -> None:
 
     numba compiles one specialisation per array type. A read-only array (from
     ``np.frombuffer(bytes)``) or a strided one would silently compile and cache
-    a second copy of the kernel (numba-decoder claim 11), and another dtype
+    a second copy of the kernel, and another dtype
     would decode the wrong values. Readers fill a pre-allocated array instead.
     """
     if not isinstance(data, np.ndarray):
@@ -258,8 +257,8 @@ def decode_imx_words(data: np.ndarray, n_words: int) -> np.ndarray:
 
     The entry has no preamble and its running value starts at 0. The words are
     the packed payload the pixel decoder (e.g. mono-12p) reads next, not pixels.
-    Every real entry's tokens end exactly at its last byte (container-unknowns
-    C5, 6 of 6 streams), so trailing bytes are refused.
+    Every real entry's tokens end exactly at its last byte (6 of 6 streams), so
+    trailing bytes are refused.
 
     Parameters
     ----------

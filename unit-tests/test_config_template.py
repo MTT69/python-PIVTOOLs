@@ -45,7 +45,7 @@ WRITTEN_WALLTIME = "  #   walltime: 01:00:00"
 # The old template's lines the differences above touch: two same-line comments
 # and the Slurm walltime.
 LINES_WITH_ACCEPTED_DIFFERENCES = 3
-OLD_COMMENT_COUNT = 46
+OLD_COMMENT_COUNT = 58
 
 
 def written_bytes() -> bytes:

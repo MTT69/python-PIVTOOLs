@@ -97,15 +97,35 @@ def location_from_body(data: dict) -> dict:
             raise ValueError(
                 f"stereo data needs 'camera_pair' as [cam1, cam2] (got {raw!r})"
             )
-        pair = (camera_number(raw[0]), camera_number(raw[1]))
+        pair = (
+            _location_camera(raw[0], "camera_pair"),
+            _location_camera(raw[1], "camera_pair"),
+        )
     return {
-        "cam": camera_number(data["camera"]),
+        "cam": _location_camera(data["camera"], "camera"),
         "type_name": type_name,
         "use_merged": flags["merged"],
         "use_uncalibrated": flags["is_uncalibrated"],
         "use_stereo": flags["is_stereo"],
         "stereo_camera_pair": pair,
     }
+
+
+def _location_camera(value: object, field: str) -> int:
+    """A location's camera ``value`` (a number, or its text such as "1" or "Cam1"),
+    by :func:`camera_number`.
+
+    Raises:
+        ValueError: It is a flag, a fraction, a list or text naming no camera; the
+            message names ``field`` and quotes the value.
+    """
+    refused = ValueError(f"'{field}' must be a camera number (got {value!r})")
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise refused
+    try:
+        return camera_number(value)
+    except ValueError:
+        raise refused from None
 
 
 def camera_number(camera: Union[str, int]) -> int:
@@ -392,6 +412,13 @@ def encode_display_frame(
     return b64, stats
 
 
+# The encodings numpy_to_base64 writes, by the names its callers give them (and the
+# MIME subtype they label the bytes with). Any other name is refused, never written as
+# one of these under the caller's name.
+ENCODED_IMAGE_FORMATS = ("png", "jpeg")
+ENCODED_FORMAT_REFUSED = "img_format must be one of {formats}, got {value!r}"
+
+
 def numpy_to_base64(
     arr: np.ndarray,
     img_format: str = "png",
@@ -414,14 +441,24 @@ def numpy_to_base64(
 
     Args:
         arr: Input numpy array
-        img_format: Image format - "png" or "jpeg"
+        img_format: Image format, one of :data:`ENCODED_IMAGE_FORMATS`.
         compress_level: PNG compression level (0-9). Lower = faster, higher = smaller.
         jpeg_quality: JPEG quality (1-95). Higher = better quality, larger files.
         vmin: If provided, clip sqrt-domain values below this before normalising
               to 0-255. When omitted, the 0.5th percentile is used.
         vmax: If provided, clip sqrt-domain values above this before normalising
               to 0-255. When omitted, the 99.5th percentile is used.
+
+    Raises:
+        ValueError: ``img_format`` is not one of :data:`ENCODED_IMAGE_FORMATS`
+            (:data:`ENCODED_FORMAT_REFUSED`).
     """
+    if img_format not in ENCODED_IMAGE_FORMATS:
+        raise ValueError(
+            ENCODED_FORMAT_REFUSED.format(
+                formats=", ".join(ENCODED_IMAGE_FORMATS), value=img_format
+            )
+        )
     if arr.dtype != np.uint8:
         # Apply sqrt for variance-stabilised normalisation of photon-count data.
         # This dramatically improves contrast for low-count PIV images (12/16-bit
@@ -454,12 +491,11 @@ def numpy_to_base64(
     img = Image.fromarray(arr)
     buf = BytesIO()
 
-    if img_format.lower() == "jpeg":
+    if img_format == "jpeg":
         # PIL handles 'L' (grayscale) mode JPEG natively — no need to convert to RGB.
         # Skipping the conversion avoids tripling the data size before compression.
         img.save(buf, format="JPEG", quality=jpeg_quality, optimize=False)
     else:
-        # Default to PNG
         img.save(buf, format="PNG", compress_level=compress_level, optimize=False)
 
     return base64.b64encode(buf.getvalue()).decode("utf-8")

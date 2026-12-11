@@ -1,15 +1,15 @@
 """
 Closed-form (GSL-free) k-space transfer-function fitting for ensemble PIV.
 
-DORMANT — NOT SELECTABLE IN PRODUCTION since 2026-07-21. The
+DORMANT — NOT SELECTABLE IN PRODUCTION. The
 ``ensemble_piv.fit_method: kspace_linear`` option and its dispatch in
 ``single_pass_accumulator`` were removed (the batched-LM fitter,
 ``kspace_lm_fitting``, is the only production path). This module is kept as a
 reference implementation of the closed-form recipe (floor_mode='joint',
 weight_mode='refc', shape_mode='gauss') and is exercised only by its unit
 tests (``test_kspace_fitting.py``, ``test_ensemble_options.py``) and the
-manual_tools/kspace research scripts. Was production-selectable
-2026-07-10 → 2026-07-21.
+manual_tools/kspace research scripts. It was production-selectable before the
+batched-LM fitter replaced it.
 
 This is the *de-janked* fitter: single stage, no beta, no nonlinear solver. It is a
 drop-in replacement for ``fit_windows_kspace`` (same positional signature and the same
@@ -311,7 +311,7 @@ def _fit_chunk(
     #   'flat'      floor = median(refn) over a high-k ring           (captures the white
     #               pedestal; the recommended default -- matches DNS best at 4000 images).
     #   'autocross' floor = k->0 intercept of (ref - |F_AB|)/ref_dc   (ring-free; reads the
-    #               white pedestal at low k via A-B noise independence -- see PRD H1).
+    #               white pedestal at low k via A-B noise independence).
     #   'coloured'  floor = level * P_noise, level = median(refn/P).  KNOWN DEAD END: forces
     #               the white pedestal to be coloured -> over-subtracts near half-integer
     #               shift. Kept only as a cross-check.
@@ -326,7 +326,7 @@ def _fit_chunk(
         floor = np.median(refn[:, ring], axis=1)[:, None, None]
     elif floor_mode == "autofit":
         # ring-free auto-only S+N model fit; N (the white pedestal) with the envelope fitted
-        # out. The corrected H1 estimator (see _autofit_floor) for real PIV.
+        # out. The corrected ring-free estimator (see _autofit_floor) for real PIV.
         a = _autofit_floor(refn, KR)
         floor = np.maximum(a, 0.0)[:, None, None]
     elif floor_mode == "autocross":
@@ -407,7 +407,7 @@ def _fit_chunk(
         # DERIVED from Sigma itself -- w_soft = exp(-2 pi^2 (Sigma_xx kx^2 + Sigma_yy ky^2)),
         # anisotropic, no hard k cap; w_snr = refc/floor (SNR). Sigma is needed to build the
         # weight, so seed with a refc fit then refine twice. This is the self-adapting,
-        # cap-free weighting the old GSL fitter used (and what H2's invvar fumbled).
+        # cap-free weighting the old GSL fitter used (and what the invvar weighting below fumbled).
         refc_f = refc.reshape(n, -1)
         floor_b = np.broadcast_to(floor, refc.shape).reshape(n, -1)
         w_snr = np.where(sane_f, refc_f / np.maximum(floor_b, 1e-6), 0.0)
@@ -422,8 +422,8 @@ def _fit_chunk(
             W = w_snr * w_soft
             coeffs, ok_mag = _batched_wls(feat_mag, W, lnT_flat, K, ridge_diag=ridge)
     elif weight_mode == "invvar":
-        # H2: continuous cross-power inverse-variance weighting (see PRD H2; biased low on real
-        # data -- the cap-free soft weighting above is preferred).
+        # Continuous cross-power inverse-variance weighting (biased low on real data -- the
+        # cap-free soft weighting above is preferred).
         W = np.where(sane_f, fabn.reshape(n, -1) ** 2, 0.0)
         coeffs, ok_mag = _batched_wls(feat_mag, W, lnT_flat, K, ridge_diag=ridge)
     else:  # 'refc' -- original hard-cap trust region + refc weighting
@@ -535,7 +535,7 @@ def fit_windows_kspace_linear(
 
     ``weight_mode`` selects the magnitude-fit weighting: ``'refc'`` (default, the original
     hard-cap trust region weighted by refc) or ``'invvar'`` (continuous cross-power
-    inverse-variance weighting ``w=|F_AB|^2`` with no hard k cap -- PRD H2).
+    inverse-variance weighting ``w=|F_AB|^2`` with no hard k cap).
 
     Returns ``(gauss_flat[n,16] float64, status_flat[n] int32, initial_guess_flat[n,16])``.
 

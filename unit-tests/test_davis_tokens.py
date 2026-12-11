@@ -1,7 +1,7 @@
 """DaVis token decoder shared by .im7 pack 1 and IMX-compressed .set entries.
 
 Expected values are worked by hand from the token grammar measured against
-lvpyio 1.3.1 (container-unknowns C5-C7, numba-decoder REPORT): an int8 byte is a
+lvpyio 1.3.1: an int8 byte is a
 signed delta, 0x80 lo hi one absolute, 0x7f n (lo hi)*n n absolutes, 0x81 a run
 of signed nibbles, high first, where only a LOW nibble 8 ends the run.
 """

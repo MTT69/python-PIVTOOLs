@@ -1,7 +1,7 @@
 """calibration.joint — joint multi-camera calibration over one shared released board.
 
 This is the DaVis-matching solve. Every camera observes the SAME rigid board (each its own
-part), tied together by the global grid (``global_grid.resolve_global_grid``). We solve, in
+part), tied together by the global grid (``global_grid.resolve_joint_grid``). We solve, in
 one shared world frame: per-camera intrinsics ``(K_c, dist_c)``, ONE rigid-rig pose per camera,
 ONE board pose per view, and ONE released board ``{P_g}`` that all cameras agree on.
 
@@ -14,7 +14,7 @@ baseline scatter at 0.3 px noise on a 3-camera rig, 389x the rigid-rig value at 
 Gauge: the factorisation is ambiguous under ``rig_c -> rig_c o G``, ``board_v -> G^-1 o board_v``.
 It is pinned by ``board_pose[datum_view] = (I, 0)`` and excluding that pose from the parameter
 vector, so the world frame IS the datum board plane -- the frame ``apply.py`` back-projects onto
-at ``z_world = 0``, the wizard's clicked origin, and ``stereo_model``'s camera-height sign test.
+at ``z_world = 0``, the datum's clicked origin, and ``stereo_model``'s camera-height sign test.
 Under that pin ``pose(c, datum) = rig_c``, so the per-camera model is the rig pose itself. The
 datum view only has to exist in the grid; every camera need not observe it, which is what lets a
 traverse chain (no view common to all cameras) solve. What IS required is that the camera graph
@@ -57,33 +57,69 @@ import cv2
 import numpy as np
 from scipy.optimize import least_squares
 
+from pivtools_core.calibration_settings import fix_k2_applies
+
 from .camera_model import (
+    MIN_VIEW_POINTS,
     CameraModel,
     DistortionModel,
+    ImpossibleIntrinsicsError,
+    OpenCVRefusedError,
     PolynomialModel,
+    PoseNotFoundError,
     fit_intrinsics,
     fit_polynomial,
     fit_pose,
+    require_physical_intrinsics,
 )
 from .detection.base import DetectionResult
-from .record import WorldFrame
+from .record import POSE_DIVERSITY_CAMERA_FIELDS
+from .stepped_calibrate import (
+    MULTI_VIEW_MIN_VIEWS,
+    fit_pinhole,
+    fit_pinhole_single_view,
+)
 
 log = logging.getLogger(__name__)
 
 ViewKey = Tuple[int, int]
+# A joint seed candidate whose solve raises one of these is dropped, not fatal: the views
+# gave that candidate impossible intrinsics, or OpenCV refused them for it.
+_SEED_DROPPED = (ImpossibleIntrinsicsError, OpenCVRefusedError)
+# A seed candidate whose views cannot be posed while it is scored is dropped the same
+# way: no solvePnP method found a pose with its intrinsics, or OpenCV refused the pose.
+_POSE_REFUSED = (PoseNotFoundError, OpenCVRefusedError)
 _MIN_COMMON_CORE = 6  # dots a camera must see in ALL its views to use calibrateCameraRO
-_MIN_VIEW_DOTS = 4  # dots a view must have to contribute a pose
+# A view of the solve with too few dots to place the board: OpenCV's pose solvers need
+# MIN_VIEW_POINTS, so it is refused by name before they are asked.
+VIEW_TOO_FEW_DOTS_REFUSED = (
+    "camera {camera} image {image} has {n} labelled dots; placing the board in an image "
+    "needs at least {need}, so leave this image out or label more of its dots"
+)
 _MIN_RELEASE_RAYS = 2  # a dot is triangulable (released) only if seen by >= 2 rays
 _MAX_ALT_ITERS = 25
 # Alternation stop: |d rms| between rounds below this many PIXELS (the test is on the
 # reprojection RMS, so the unit is px, not mm).
 _CONV_TOL_RMS_PX = 1e-4
 _CRIT = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 300, 1e-11)
+# A dot's key: a flat board's (X, Y) world-grid index, a stepped board's drawing label
+# (index i, j, level, lattice number; ``world_frame.stepped_board_keys``).
+FLAT_KEY_WIDTH = 2
+STEPPED_KEY_WIDTH = 4
+# Two images' drawing positions of one dot are the same label through the same frame, so
+# they agree to float rounding; this fraction of the pitch is far above rounding and far
+# below any real disagreement (the nearest other dot is half a pitch away or more).
+_DRAWING_AGREE_TOL_PITCH = 1e-9
+STEPPED_Z_ONLY_REFUSED = (
+    "board_release z_only measures each dot's height from one plane fitted through the "
+    "whole board and puts a dot seen only once at height 0, which moves a stepped board's "
+    "levels off the drawing's heights; use full3d or none on a stepped board"
+)
 
 
 @dataclass
 class JointResult:
-    """Output of the joint solve, in one shared world frame."""
+    """Output of the joint solve, in the global grid's world frame (offset by ``origin_mm``)."""
 
     cameras: List[int]
     models: Dict[
@@ -93,7 +129,6 @@ class JointResult:
     view_poses: Dict[
         ViewKey, Tuple[np.ndarray, np.ndarray]
     ]  # (cam,view) -> rig_c o board_v
-    world_frame: WorldFrame
     spacing_mm: float
     board_release: str
     rms_px: float  # overall reprojection RMS
@@ -105,6 +140,8 @@ class JointResult:
     # the answer: x10 cap moves it 0.14 mm / 1e-4 px), so it would read 'no' on every solve.
     converged: bool
     pose_diversity: "PoseDiversity"  # read-only diagnostic, see pose_diversity()
+    # Cameras whose k2 was held at 0 (``fix_k2_applies``: few images and fit.fix_k2 set).
+    k2_fixed_cameras: List[int]
     info: Dict[str, object] = field(default_factory=dict)
 
 
@@ -327,15 +364,30 @@ def _factorise_rig_seed(
 # ---------------------------------------------------------------------------
 
 
+# Each camera's pinhole intrinsics in the bundle's vector, in order, with the columns of
+# ``cv2.projectPoints``' Jacobian each one's derivative sums (fx sums the fx and fy columns:
+# the aspect ratio is locked, fx == fy).
+_INTRINSIC_JAC_COLS = {
+    "fx": [6, 7],
+    "cx": [8],
+    "cy": [9],
+    "k1": [10],
+    "k2": [11],
+    "p1": [12],
+    "p2": [13],
+}
+
+
 class _JointBA:
     """Sparse multi-camera release bundle: intrinsics + rig poses + board poses + board.
 
     Parameter vector =
-        [ (fx,cx,cy,k1,k2,p1,p2) x n_cam, rig (rvec,tvec) x n_cam,
+        [ (fx,cx,cy,k1,k2,p1,p2) per camera, rig (rvec,tvec) x n_cam,
           board (rvec,tvec) x (n_view - 1), free board ].
-    The datum view's board pose is the identity and is NOT in the vector (gauge pin). Free board
-    entries are 3 per row for ``full3d``, 1 (z) per row for ``z_only``, none for ``none``; gauge
-    anchors and never-released dots are held at their current value.
+    A camera in ``fixed_k2_cams`` has no k2 entry: its k2 is held at 0 (its seed's k2 must
+    be 0). The datum view's board pose is the identity and is NOT in the vector (gauge pin).
+    Free board entries are 3 per row for ``full3d``, 1 (z) per row for ``z_only``, none for
+    ``none``; gauge anchors and never-released dots are held at their current value.
     """
 
     def __init__(
@@ -347,6 +399,7 @@ class _JointBA:
         free_rows: Sequence[int],
         mode: str,
         datum_view: int,
+        fixed_k2_cams: Sequence[int] = (),
     ):
         if mode not in ("full3d", "z_only", "none"):
             raise ValueError(f"_JointBA supports full3d|z_only|none, got {mode!r}")
@@ -359,7 +412,9 @@ class _JointBA:
         self.view_keys = list(view_keys)
         self.views = sorted({v for _, v in self.view_keys})
         if datum_view not in self.views:
-            raise ValueError(f"_JointBA: datum view {datum_view} is not in the grid")
+            raise ValueError(
+                f"_JointBA: the datum image {datum_view + 1} is not in the grid"
+            )
         self.datum_view = datum_view
         self.free_views = [v for v in self.views if v != datum_view]
         self.fview_index = {v: i for i, v in enumerate(self.free_views)}
@@ -367,7 +422,24 @@ class _JointBA:
         self.free_rows = sorted(free_rows)
         self.free_index = {j: i for i, j in enumerate(self.free_rows)}
         self._per_board = {"full3d": 3, "z_only": 1, "none": 0}[mode]
-        self._n_intr = 7 * len(self.cams)
+        self.fixed_k2_cams = sorted(int(c) for c in fixed_k2_cams)
+        unknown = sorted(set(self.fixed_k2_cams) - set(self.cams))
+        if unknown:
+            raise ValueError(
+                f"_JointBA: k2 held for camera(s) {unknown} not in the rig"
+            )
+        # camera -> {intrinsic name: its column}, in _INTRINSIC_JAC_COLS order.
+        self._intr_col: Dict[int, Dict[str, int]] = {}
+        col = 0
+        for c in self.cams:
+            names = [
+                n
+                for n in _INTRINSIC_JAC_COLS
+                if not (n == "k2" and c in self.fixed_k2_cams)
+            ]
+            self._intr_col[c] = {n: col + i for i, n in enumerate(names)}
+            col += len(names)
+        self._n_intr = col
         self._n_rig = 6 * len(self.cams)
         self._n_pose = self._n_rig + 6 * len(self.free_views)
         # group observations per view for vectorised projection
@@ -390,7 +462,20 @@ class _JointBA:
         intr = []
         for c in self.cams:
             K, d = K_by_cam[c], dist_by_cam[c]
-            intr += [K[0, 0], K[0, 2], K[1, 2], d[0], d[1], d[2], d[3]]
+            if c in self.fixed_k2_cams and d[1] != 0.0:
+                raise ValueError(
+                    f"_JointBA: camera {c} holds k2 at 0 but its seed has k2 = {d[1]!r}"
+                )
+            value = {
+                "fx": K[0, 0],
+                "cx": K[0, 2],
+                "cy": K[1, 2],
+                "k1": d[0],
+                "k2": d[1],
+                "p1": d[2],
+                "p2": d[3],
+            }
+            intr += [value[n] for n in self._intr_col[c]]
         pose = []
         for c in self.cams:
             R, t = rig_by_cam[c]
@@ -407,10 +492,11 @@ class _JointBA:
         return np.concatenate([np.asarray(intr), np.asarray(pose), free])
 
     def _K_dist(self, x, c):
-        o = 7 * self.cam_index[c]
-        fx, cx, cy = x[o], x[o + 1], x[o + 2]
+        col = self._intr_col[c]
+        fx, cx, cy = x[col["fx"]], x[col["cx"]], x[col["cy"]]
         K = np.array([[fx, 0, cx], [0, fx, cy], [0, 0, 1.0]])
-        dist = np.array([x[o + 3], x[o + 4], x[o + 5], x[o + 6], 0.0])
+        k2 = x[col["k2"]] if "k2" in col else 0.0
+        dist = np.array([x[col["k1"]], k2, x[col["p1"]], x[col["p2"]], 0.0])
         return K, dist
 
     def _rig_col(self, c) -> int:
@@ -489,7 +575,6 @@ class _JointBA:
         r0 = 0
         for k in self.view_keys:
             cam = k[0]
-            ci = 7 * self.cam_index[cam]
             K, dist = self._K_dist(x, cam)
             rvec, tvec, J_rig, J_board = self._pose_with_jac(x, k)
             rows = self.grp_rows[k]
@@ -504,15 +589,10 @@ class _JointBA:
                 ridx.append(rr)
                 cidx.append(np.full(2 * M, col))
 
-            add(ci + 0, jc[:, 6] + jc[:, 7])  # fx (== fy, aspect locked)
-            add(ci + 1, jc[:, 8])  # cx
-            add(ci + 2, jc[:, 9])  # cy
-            add(ci + 3, jc[:, 10])  # k1
-            add(ci + 4, jc[:, 11])  # k2
-            add(ci + 5, jc[:, 12])  # p1
-            add(ci + 6, jc[:, 13])  # p2
+            for name, col in self._intr_col[cam].items():
+                add(col, jc[:, _INTRINSIC_JAC_COLS[name]].sum(axis=1))
             # NumPy 2.2.6 on arm64 Apple Accelerate raises spurious divide/invalid/overflow FP
-            # status flags on these finite matmuls (measured 2026-10-21 on the Merle joint solve:
+            # status flags on these finite matmuls (measured on the merle set's joint solve:
             # 300 jac calls, all warned, every product finite). Silence the flags, then check
             # finiteness explicitly so a real non-finite product still fails loudly.
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -594,18 +674,19 @@ def _seed_reproj(
     Poses are solved per view against the nominal board; the bow biases every candidate
     equally, so the comparison reflects intrinsic/focal quality — the thing that decides
     which seed lands the downstream bundle in the right basin.
+
+    Raises:
+        PoseNotFoundError: No solvePnP method posed one of the views.
+        OpenCVRefusedError: OpenCV refused the pose of one of the views.
     """
     sq, n = 0.0, 0
     for v in views:
         rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
-        if len(rows) < _MIN_VIEW_DOTS:
+        if len(rows) < MIN_VIEW_POINTS:
             continue
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
-        try:
-            R, t = fit_pose(obj, img, K, dist, planar=True)
-        except RuntimeError:
-            return np.inf
+        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam, view=v + 1)
         proj, _ = cv2.projectPoints(
             obj, cv2.Rodrigues(R)[0], np.asarray(t).reshape(3), K, dist
         )
@@ -634,14 +715,30 @@ def _bootstrap_camera(
     is better-conditioned on normal lenses (merle) but can mis-estimate a long telephoto focal
     from a flat board. So we compute both candidates and keep whichever reprojects better — the
     data picks the basin, not a lens-specific rule. The release itself happens later.
+
+    A candidate whose solve returns impossible intrinsics (``ImpossibleIntrinsicsError``) or
+    that OpenCV refuses (``OpenCVRefusedError``) is dropped and the choice is made among the
+    others, and so is one whose views cannot be posed while it is scored (``_POSE_REFUSED``);
+    the returned label names the kept seed and each dropped candidate with its reason, and
+    each drop is logged with its traceback (OpenCV's own file and line, chained). Any other
+    error in a candidate's solve or scoring is raised as it is.
+
+    Raises:
+        ImpossibleIntrinsicsError: Every candidate returned impossible intrinsics.
+        OpenCVRefusedError: OpenCV refused every candidate.
+        ValueError: No candidate survived for mixed reasons, too few usable views, or no
+            seed could be posed or reprojects finitely. Each refusal of every candidate
+            names the candidate and its reason.
     """
     candidates = []  # (label, K, dist)
+    # (label, error) of each candidate dropped: impossible intrinsics or refused by OpenCV
+    dropped: List[Tuple[str, ValueError]] = []
 
     # Candidate A: union, plain calibrateCamera (most dots, best on normal lenses)
     objs, imgs = [], []
     for v in views:
         rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
-        if len(rows) < _MIN_VIEW_DOTS:
+        if len(rows) < MIN_VIEW_POINTS:
             continue
         objs.append(nominal[rows].astype(np.float64))
         imgs.append(det_of[(cam, v)].image_points)
@@ -649,18 +746,22 @@ def _bootstrap_camera(
         raise ValueError(
             f"joint: camera {cam} has too few usable views ({len(objs)}) to seed intrinsics"
         )
-    Ka, da, *_ = fit_intrinsics(
-        objs,
-        imgs,
-        image_size,
-        distortion_model,
-        fix_aspect_ratio,
-        fix_k3,
-        use_release_object=False,
-    )
-    candidates.append(
-        ("calibrateCamera(union=%d dots)" % sum(len(o) for o in objs), Ka, da)
-    )
+    label_a = "calibrateCamera(union=%d dots)" % sum(len(o) for o in objs)
+    try:
+        Ka, da, *_ = fit_intrinsics(
+            objs,
+            imgs,
+            image_size,
+            distortion_model,
+            fix_aspect_ratio,
+            fix_k3,
+            use_release_object=False,
+            camera=cam,
+        )
+    except _SEED_DROPPED as exc:
+        dropped.append((label_a, exc))
+    else:
+        candidates.append((label_a, Ka, da))
 
     # Candidate B: all-view common core released by calibrateCameraRO (clean focal on telephoto)
     per_view_rows = [set(row_of[tuple(g)] for g in global_of[(cam, v)]) for v in views]
@@ -672,33 +773,146 @@ def _bootstrap_camera(
             rows = [row_of[tuple(g)] for g in global_of[(cam, v)]]
             idx = {r: i for i, r in enumerate(rows)}
             imgp.append(det_of[(cam, v)].image_points[[idx[r] for r in common]])
-        Kb, db, *_ = fit_intrinsics(
-            [objp] * len(views),
-            imgp,
-            image_size,
-            distortion_model,
-            fix_aspect_ratio,
-            fix_k3,
-            use_release_object=True,
-        )
-        candidates.append(("calibrateCameraRO(common-core=%d)" % len(common), Kb, db))
+        label_b = "calibrateCameraRO(common-core=%d)" % len(common)
+        try:
+            Kb, db, *_ = fit_intrinsics(
+                [objp] * len(views),
+                imgp,
+                image_size,
+                distortion_model,
+                fix_aspect_ratio,
+                fix_k3,
+                use_release_object=True,
+                camera=cam,
+            )
+        except _SEED_DROPPED as exc:
+            dropped.append((label_b, exc))
+        else:
+            candidates.append((label_b, Kb, db))
 
-    scored = [
-        (
-            lab,
-            K,
-            dist,
-            _seed_reproj(cam, views, det_of, global_of, row_of, nominal, K, dist),
-        )
-        for (lab, K, dist) in candidates
-    ]
+    if not candidates:
+        dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
+        # One kind of refusal keeps its type, so a caller still tells them apart.
+        kinds = {type(why) for _, why in dropped}
+        refusal = kinds.pop() if len(kinds) == 1 else ValueError
+        raise refusal(f"joint: camera {cam} has no intrinsic seed — {dropped_text}")
+    for lab, why in dropped:
+        _log_dropped_seed(cam, lab, why)
+
+    scored = []  # (label, K, dist, reprojection RMS px) of each candidate posed
+    for lab, K, dist in candidates:
+        try:
+            rms = _seed_reproj(cam, views, det_of, global_of, row_of, nominal, K, dist)
+        except _POSE_REFUSED as exc:
+            dropped.append((lab, exc))
+            _log_dropped_seed(cam, lab, exc)
+        else:
+            scored.append((lab, K, dist, rms))
+    dropped_text = "; ".join(f"dropped {lab}: {why}" for lab, why in dropped)
     scored.sort(key=lambda s: s[3])
-    lab, K, dist, r = scored[0]
-    if not np.isfinite(r):
+    if not scored or not np.isfinite(scored[0][3]):
+        reasons = f" — {dropped_text}" if dropped else ""
         raise ValueError(
-            f"joint: camera {cam} — no intrinsic seed produced a finite reprojection"
+            f"joint: camera {cam} — no intrinsic seed produced a finite "
+            f"reprojection{reasons}"
         )
-    return K, dist, lab
+    lab, K, dist, _rms = scored[0]
+    return K, dist, f"{lab}; {dropped_text}" if dropped else lab
+
+
+def _drawing_board(
+    n_dots: int,
+    row_of: Dict[Tuple[int, ...], int],
+    global_of: Dict[ViewKey, np.ndarray],
+    board_points: Dict[ViewKey, np.ndarray],
+    spacing_mm: float,
+) -> np.ndarray:
+    """The shared board of a stepped board, (n_dots, 3) world mm: each dot's drawing position
+    from the images that place it (``board_points``, row-aligned with ``global_of``).
+
+    Raises ``ValueError`` when an image has keys but no positions (or another count of them),
+    or when two images place one dot at two positions.
+    """
+    if set(board_points) != set(global_of):
+        raise ValueError(
+            "joint: the stepped board's drawing positions cover images "
+            f"{sorted(board_points)} but its labels cover {sorted(global_of)}"
+        )
+    nominal = np.full((n_dots, 3), np.nan)
+    tol = _DRAWING_AGREE_TOL_PITCH * float(spacing_mm)
+    for k, gi in global_of.items():
+        pts = np.asarray(board_points[k], dtype=np.float64).reshape(-1, 3)
+        if len(pts) != len(gi):
+            raise ValueError(
+                f"joint: ({k}) has {len(gi)} dot labels but {len(pts)} drawing positions"
+            )
+        rows = np.array([row_of[tuple(int(c) for c in g)] for g in gi], dtype=np.int64)
+        known = ~np.isnan(nominal[rows, 0])
+        off = np.abs(nominal[rows[known]] - pts[known]).max(axis=1)
+        if np.any(off > tol):
+            worst = int(np.argmax(off))
+            raise ValueError(
+                f"joint: dot {tuple(int(c) for c in gi[known][worst])} is placed "
+                f"{float(off[worst]):.3g} mm apart by two images; the images' labels "
+                "disagree"
+            )
+        nominal[rows] = pts
+    return nominal
+
+
+def _bootstrap_camera_stepped(
+    cam: int,
+    views: Sequence[int],
+    det_of: Dict[ViewKey, DetectionResult],
+    global_of: Dict[ViewKey, np.ndarray],
+    row_of: Dict[Tuple[int, ...], int],
+    nominal: np.ndarray,
+    image_size: Tuple[int, int],
+    fix_k2: bool,
+) -> Tuple[np.ndarray, np.ndarray, str]:
+    """A camera's first lens estimate on a stepped board, as the stepped single-camera and
+    stereo fits make it, on the shared board's drawing positions.
+
+    OpenCV's own start needs a flat board, so with 3 or more views a flat start on one level
+    of every view is refined on both levels (``stepped_calibrate.fit_pinhole``); with fewer,
+    one view's two levels pin the lens from a start at the image's size
+    (``stepped_calibrate.fit_pinhole_single_view``). Views with fewer than
+    :data:`~.camera_model.MIN_VIEW_POINTS` dots are left out. ``fix_k2`` holds k2 at 0
+    (``CALIB_FIX_K2``).
+    Returns ``(K, dist, how)``.
+
+    Raises:
+        ValueError: The camera has no view to fit, or OpenCV refused the fit.
+        ImpossibleIntrinsicsError: The fit returned impossible intrinsics.
+    """
+    objs, imgs = [], []
+    for v in views:
+        rows = [row_of[tuple(int(c) for c in g)] for g in global_of[(cam, v)]]
+        if len(rows) < MIN_VIEW_POINTS:
+            continue
+        objs.append(nominal[rows].astype(np.float64))
+        imgs.append(np.asarray(det_of[(cam, v)].image_points, dtype=np.float64))
+    if not objs:
+        raise ValueError(f"joint: camera {cam} has no usable view to seed intrinsics")
+    if len(objs) >= MULTI_VIEW_MIN_VIEWS:
+        fit, how = fit_pinhole, "stepped two-stage fit"
+    else:
+        fit, how = fit_pinhole_single_view, "stepped single-view 3D fit"
+    _, K, dist, _, _ = fit(objs, imgs, image_size, fix_k2=fix_k2, camera=cam)
+    # OpenCV returns the distortion as a (1, 5) row; the solve reads it as a vector.
+    return (
+        K,
+        np.asarray(dist, dtype=np.float64).reshape(-1),
+        f"{how} ({len(objs)} views)",
+    )
+
+
+def _log_dropped_seed(cam: int, label: str, why: ValueError) -> None:
+    """Log a dropped seed candidate with its traceback: the user's sentence carries
+    OpenCV's description only, the log keeps its chained exception (file and line)."""
+    log.warning(
+        "joint: camera %s intrinsic seed %s dropped: %s", cam, label, why, exc_info=why
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -707,13 +921,13 @@ def _bootstrap_camera(
 #
 # A low reprojection rms is NOT evidence that the intrinsics are identifiable. Measured on the
 # unit-test 3-camera charuco rig (12 views, 0.3 px noise, figures/debug/
-# synth3cam_fx-error_fronto-vs-tilted-standoff.png, 2026-08-26): a board that never tilts gives
+# synth3cam_fx-error_fronto-vs-tilted-standoff.png): a board that never tilts gives
 # ~1000 % fx error at exactly the tilted reference's 0.4 px rms, and sliding it +-20 % in
 # standoff does not help (each view adds one unknown Z_v and one equation fx/Z_v). Under a
 # released board (``full3d``) one untilted camera drags every camera's fx off by ~14 % even when
 # the others saw 14 deg of tilt, so ``degenerate`` is a rig-level verdict.
 #
-# Thresholds are anchored on the reference set (Downloads/calibration-test-morgan, 3 cameras,
+# Thresholds are anchored on the reference set (3 cameras,
 # 20 views, healthy: tilt 2.5-64 deg, azimuth spread ~178 deg, standoff range ~160 mm) and on
 # the synthetic above. They are detectors for the unambiguous corner, not a grade: absence of a
 # flag is not a certificate, and no GOOD verdict is ever printed.
@@ -733,7 +947,7 @@ _DEGENERATE_DEPTH_RATIO = (
 )
 # A view whose rms exceeds this multiple of its camera's median view rms is flagged. On the
 # reference set the settled views fit at 0.5-0.8 px and three views shot before the rig
-# settled fit at 1.1-1.6 px (validation/pre_change/README.md, 2026-08-26).
+# settled fit at 1.1-1.6 px (validation/pre_change/README.md).
 _VIEW_RMS_OUTLIER_FACTOR = 2.0
 
 
@@ -803,8 +1017,8 @@ def _circular_range_deg(angles_deg: Sequence[float], period: float = 360.0) -> f
 
     ``{10, 350}`` spans 20 deg, not 340. One angle spans 0. With ``period=180`` the angles
     are tilt AXES: a board hinged forward (azimuth 0) and back (azimuth 180) is one axis and
-    spans 0, which is what the single-axis detector needs (measured on the reference set,
-    2026-08-26: azimuth spread 178 deg but anisotropy 0.06 -- one hinge leaned both ways).
+    spans 0, which is what the single-axis detector needs (on the reference set the
+    azimuth spread is 178 deg but the anisotropy 0.06: one hinge leaned both ways).
     """
     a = np.sort(np.mod(np.asarray(angles_deg, dtype=np.float64), period))
     if a.size < 2:
@@ -957,24 +1171,6 @@ def pose_diversity(
     )
 
 
-_POSE_DIVERSITY_CAMERA_FIELDS = (
-    "n_views",
-    "n_views_tilt_above_floor",
-    "tilt_deg_min",
-    "tilt_deg_median",
-    "tilt_deg_max",
-    "tilt_azimuth_spread_deg",
-    "tilt_anisotropy",
-    "standoff_mm_min",
-    "standoff_mm_median",
-    "standoff_mm_max",
-    "standoff_range_fraction",
-    "depth_ratio_max",
-    "flag_low_tilt",
-    "flag_single_azimuth",
-    "flag_constant_standoff",
-    "view_rms_median_px",
-)
 _POSE_DIVERSITY_INT_FIELDS = (
     "n_views",
     "n_views_tilt_above_floor",
@@ -999,7 +1195,7 @@ def pose_diversity_to_meta(pd: PoseDiversity) -> Dict[str, object]:
         "board_planarity_rms_mm": float(pd.board_planarity_rms_mm),
         "degenerate": int(pd.degenerate),
     }
-    for name in _POSE_DIVERSITY_CAMERA_FIELDS:
+    for name in POSE_DIVERSITY_CAMERA_FIELDS:
         d = getattr(pd, name)
         dtype = np.int64 if name in _POSE_DIVERSITY_INT_FIELDS else np.float64
         meta[name] = np.asarray([d[c] for c in pd.cameras], dtype=dtype).reshape(1, -1)
@@ -1028,7 +1224,7 @@ def pose_diversity_from_meta(meta: Dict[str, object]) -> PoseDiversity:
 
     cams = [int(c) for c in arr("cameras", np.int64)]
     per_cam = {}
-    for name in _POSE_DIVERSITY_CAMERA_FIELDS:
+    for name in POSE_DIVERSITY_CAMERA_FIELDS:
         if name in _POSE_DIVERSITY_INT_FIELDS:
             v = arr(name, np.int64)
             cast = bool if name.startswith("flag_") else int
@@ -1142,6 +1338,8 @@ def run_joint(
     fix_k3: bool = True,
     max_iters: int = _MAX_ALT_ITERS,
     run_bundle: bool = True,
+    board_points: Optional[Dict[ViewKey, np.ndarray]] = None,
+    few_view_fix_k2: bool = False,
 ) -> JointResult:
     """Solve the joint multi-camera shared-board calibration. See module docstring.
 
@@ -1152,11 +1350,31 @@ def run_joint(
     deselects one, or no observation for it resolved) rather than calibrating a quiet subset.
     Contract: for each (camera, view), ``global_index`` rows correspond one-for-one with that
     detection's ``image_points``.
+
+    The board. A flat board's dots sit at ``index * spacing_mm + origin_mm``, z = 0, its
+    ``global_index`` rows each dot's (X, Y) world-grid index. A stepped board's dots lie on
+    two lattices at two heights, so ``global_index`` rows are each dot's drawing label
+    (``world_frame.stepped_board_keys``) and ``board_points[(camera, view)]``, row-aligned
+    with them, its drawing position in the world frame (mm, ``origin_mm`` already in it): the
+    shared board is those 3D positions, and each camera's lens is first estimated as the
+    stepped single-camera fit estimates it (:func:`_bootstrap_camera_stepped`). Two images
+    that place one dot at two positions are refused. ``board_release`` ``z_only`` measures
+    each dot's height from one plane through the whole board, which moves a stepped board's
+    levels off the drawing's heights, so it is refused on one (:data:`STEPPED_Z_ONLY_REFUSED`).
+
+    ``few_view_fix_k2`` is the stored ``fit.fix_k2``. A camera with fewer labelled images
+    than ``FEW_VIEW_LIMIT`` (``fix_k2_applies``) then holds k2 at 0 in its first lens
+    estimate and in the bundle, and is listed in ``k2_fixed_cameras``; every other camera
+    fits k2. Only a stepped board's camera can have so few: a flat board's camera with
+    fewer than three usable images is refused at its first lens estimate.
     """
     if board_release not in ("full3d", "z_only", "none"):
         raise ValueError(
             f"board_release must be full3d|z_only|none, got {board_release!r}"
         )
+    stepped = board_points is not None
+    if stepped and board_release == "z_only":
+        raise ValueError(STEPPED_Z_ONLY_REFUSED)
     if (
         distortion_model != DistortionModel.STANDARD
         or not fix_aspect_ratio
@@ -1174,14 +1392,19 @@ def run_joint(
     )
     row_of = {g: i for i, g in enumerate(keys)}
     N = len(keys)
-    nominal = np.array(
-        [[g[0] * spacing_mm + ox, g[1] * spacing_mm + oy, 0.0] for g in keys]
-    )
 
     det_of = {k: detections_by_cam[k[0]][k[1]] for k in global_index}
+    key_width = STEPPED_KEY_WIDTH if stepped else FLAT_KEY_WIDTH
     global_of = {
-        k: np.asarray(v, dtype=np.int64).reshape(-1, 2) for k, v in global_index.items()
+        k: np.asarray(v, dtype=np.int64).reshape(-1, key_width)
+        for k, v in global_index.items()
     }
+    if stepped:
+        nominal = _drawing_board(N, row_of, global_of, board_points, spacing_mm)
+    else:
+        nominal = np.array(
+            [[g[0] * spacing_mm + ox, g[1] * spacing_mm + oy, 0.0] for g in keys]
+        )
 
     # Each observation is a tuple of camera, view, row, u and v.
     observations = []
@@ -1204,12 +1427,14 @@ def run_joint(
             raise ValueError(
                 f"run_joint: the resolved global grid covers cameras {cams} but {exp} were "
                 f"expected — a camera was dropped from the grid (no observations resolved for "
-                f"it); fix its anchors/links rather than calibrate a silent subset"
+                f"it); label its images (pair them with labelled ones) rather than "
+                f"calibrate a silent subset"
             )
     view_keys = sorted(global_index.keys())
     if (datum_camera, datum_view) not in view_keys:
         raise ValueError(
-            f"joint: datum ({datum_camera},{datum_view}) not in the resolved grid"
+            f"joint: the datum, camera {datum_camera} image {datum_view + 1}, is not "
+            "in the resolved grid"
         )
     # Every camera need NOT observe the datum view (that is what lets a traverse chain solve);
     # what the rigid rig needs is one connected chain of shared views across all cameras.
@@ -1228,23 +1453,46 @@ def run_joint(
     image_size_by_cam = {
         c: (int(image_size_by_cam[c][0]), int(image_size_by_cam[c][1])) for c in cams
     }
+    # Every view's board pose is solved below; one too sparse to pose is refused here.
+    for cam, view in view_keys:
+        n = len(global_of[(cam, view)])
+        if n < MIN_VIEW_POINTS:
+            raise ValueError(
+                VIEW_TOO_FEW_DOTS_REFUSED.format(
+                    camera=cam, image=view + 1, n=n, need=MIN_VIEW_POINTS
+                )
+            )
 
     # ---- 1. bootstrap intrinsics per camera ----
+    views_of = {c: sorted(v for (cc, v) in view_keys if cc == c) for c in cams}
+    k2_fixed = [c for c in cams if fix_k2_applies(few_view_fix_k2, len(views_of[c]))]
     K_by_cam, dist_by_cam, boot_info = {}, {}, {}
     for c in cams:
-        views_c = sorted(v for (cc, v) in view_keys if cc == c)
-        K, dist, how = _bootstrap_camera(
-            c,
-            views_c,
-            det_of,
-            global_of,
-            row_of,
-            nominal,
-            image_size_by_cam[c],
-            distortion_model,
-            fix_aspect_ratio,
-            fix_k3,
-        )
+        views_c = views_of[c]
+        if stepped:
+            K, dist, how = _bootstrap_camera_stepped(
+                c,
+                views_c,
+                det_of,
+                global_of,
+                row_of,
+                nominal,
+                image_size_by_cam[c],
+                fix_k2=c in k2_fixed,
+            )
+        else:
+            K, dist, how = _bootstrap_camera(
+                c,
+                views_c,
+                det_of,
+                global_of,
+                row_of,
+                nominal,
+                image_size_by_cam[c],
+                distortion_model,
+                fix_aspect_ratio,
+                fix_k3,
+            )
         K_by_cam[c], dist_by_cam[c], boot_info[c] = K, dist, how
 
     # ---- seed board + poses ----
@@ -1258,6 +1506,8 @@ def run_joint(
             K_by_cam[k[0]],
             dist_by_cam[k[0]],
             planar=True,
+            camera=k[0],
+            view=k[1] + 1,
         )
         pose_by_view[k] = (R, t)
 
@@ -1338,6 +1588,8 @@ def run_joint(
                     K_by_cam[k[0]],
                     dist_by_cam[k[0]],
                     planar=False,
+                    camera=k[0],
+                    view=k[1] + 1,
                 )
                 pose_by_view[k] = (R, t)
 
@@ -1381,7 +1633,16 @@ def run_joint(
                 len(released_rows),
             )
     info["effective_board_release"] = ba_mode
-    ba = _JointBA(board, observations, cams, view_keys, free_rows, ba_mode, datum_view)
+    ba = _JointBA(
+        board,
+        observations,
+        cams,
+        view_keys,
+        free_rows,
+        ba_mode,
+        datum_view,
+        fixed_k2_cams=k2_fixed,
+    )
     x_seed = ba.pack(K_by_cam, dist_by_cam, rig_by_cam, board_pose_by_view, board)
     rms_rigid_seed = ba.rms(
         x_seed
@@ -1425,6 +1686,9 @@ def run_joint(
     board = ba.board_from(x_out)
     for c in cams:
         K_by_cam[c], dist_by_cam[c] = ba._K_dist(x_out, c)
+        # The bundle refines the seeded intrinsics freely (a camera turned half a turn
+        # about its axis with -fx reprojects identically), so its output is checked too.
+        require_physical_intrinsics(K_by_cam[c], dist_by_cam[c], camera=c)
     rig_by_cam = {}
     for c in cams:
         rvec, tvec = ba._rig(x_out, c)
@@ -1470,7 +1734,6 @@ def run_joint(
     diversity = pose_diversity(board, pose_by_view, rows_of_view, view_rms_px)
 
     board_dict = {keys[i]: board[i].copy() for i in range(N)}
-    wf = WorldFrame(mode="global_grid", origin_mm=np.array([ox, oy], dtype=np.float64))
     # Cross-camera board agreement is EXACTLY 0: every camera references the one shared ``board``
     # object above, so there is no second board to disagree with (this is the DaVis 0.0000mm
     # property by construction, not a measured residual). It is surfaced so a consumer can assert
@@ -1480,7 +1743,6 @@ def run_joint(
         models=models,
         board=board_dict,
         view_poses=pose_by_view,
-        world_frame=wf,
         spacing_mm=float(spacing_mm),
         board_release=board_release,
         rms_px=float(rms_final),
@@ -1488,8 +1750,26 @@ def run_joint(
         cross_camera_board_agreement_mm=0.0,
         converged=converged,
         pose_diversity=diversity,
+        k2_fixed_cameras=k2_fixed,
         info=info,
     )
+
+
+# run_joint_polynomial's refusals. ``image`` is the Datum view as the settings and the GUI
+# number it, 1-based.
+POLYNOMIAL_DATUM_NOT_IN_GRID = (
+    "run_joint_polynomial: no resolved global grid for camera {camera} image {image}, "
+    "the Datum view: the polynomial fits each camera on its Datum view image, so pair "
+    "that image with a labelled one, or pick a Datum view every camera shares"
+)
+POLYNOMIAL_DATUM_NOT_DETECTED = (
+    "run_joint_polynomial: camera {camera} has no detection for image {image}, the "
+    "Datum view"
+)
+POLYNOMIAL_DATUM_COUNTS_DIFFER = (
+    "run_joint_polynomial: camera {camera} image {image} (the Datum view) has "
+    "{n_index} global indices but {n_points} image points"
+)
 
 
 def run_joint_polynomial(
@@ -1520,9 +1800,7 @@ def run_joint_polynomial(
         key = (int(cam), int(datum_view))
         if key not in global_index:
             raise ValueError(
-                f"run_joint_polynomial: no resolved global grid for camera {cam} view "
-                f"{datum_view} — the polynomial datum view must be in the global grid (add an "
-                f"anchor for it, or pick a datum_view every camera shares)"
+                POLYNOMIAL_DATUM_NOT_IN_GRID.format(camera=cam, image=datum_view + 1)
             )
         if cam not in image_size_by_cam:
             raise ValueError(
@@ -1530,14 +1808,18 @@ def run_joint_polynomial(
             )
         if cam not in detections_by_cam or datum_view >= len(detections_by_cam[cam]):
             raise ValueError(
-                f"run_joint_polynomial: camera {cam} has no detection for datum view {datum_view}"
+                POLYNOMIAL_DATUM_NOT_DETECTED.format(camera=cam, image=datum_view + 1)
             )
         det = detections_by_cam[cam][datum_view]
         gi = np.asarray(global_index[key], dtype=np.float64).reshape(-1, 2)
         if len(gi) != len(det.image_points):
             raise ValueError(
-                f"run_joint_polynomial: camera {cam} view {datum_view} has {len(gi)} global "
-                f"indices but {len(det.image_points)} image points"
+                POLYNOMIAL_DATUM_COUNTS_DIFFER.format(
+                    camera=cam,
+                    image=datum_view + 1,
+                    n_index=len(gi),
+                    n_points=len(det.image_points),
+                )
             )
         world = np.column_stack(
             [gi[:, 0] * spacing_mm + ox, gi[:, 1] * spacing_mm + oy, np.zeros(len(gi))]

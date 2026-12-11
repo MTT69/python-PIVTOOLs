@@ -19,7 +19,9 @@ invalidation case it cannot see.
 """
 
 import os
+import struct
 import threading
+import xml.etree.ElementTree as ET
 from collections import OrderedDict
 from pathlib import Path
 from typing import Any, Dict, NamedTuple, Optional, Tuple
@@ -27,12 +29,15 @@ from typing import Any, Dict, NamedTuple, Optional, Tuple
 import numpy as np
 
 from ..calibration_settings import (
+    CalibrationSettingsError,
     CalibrationSettingsMissing,
+    CalibrationSettingsRefused,
     default_settings,
     refuse_non_calibration_type,
     try_load_settings,
 )
-from ..config import Config
+from ..config import CalibrationSourceError, Config
+from ..config_schema import ConfigRefused
 from .load_images import read_single_frame
 from .path_utils import (
     CONTAINER_IMAGE_TYPES,
@@ -44,6 +49,7 @@ from .path_utils import (
     resolve_file_path,
     validate_images_generic,
 )
+from .readers import get_reader
 from .readers.cine_reader import get_cine_frame_count
 
 # Import from the concrete submodule: get_set_entry_count is NOT re-exported from
@@ -419,6 +425,56 @@ def read_calibration_image(
     )
 
 
+def _check_frame_source(
+    camera_path: Path, image_format: str, image_type: str, zero_based_indexing: bool
+) -> None:
+    """Refuse what makes every frame of a source unreadable, before any frame is read.
+
+    ``ValueError`` for an image type that is never a calibration type, a 0-based
+    numbering on a container, or a per-file format (a container's reader is its image
+    type's) whose file type no reader reads.
+    """
+    refuse_non_calibration_type(image_type, f"Calibration frame read in {camera_path}")
+    if zero_based_indexing and image_type in CONTAINER_IMAGE_TYPES:
+        raise ValueError(
+            f"image.zero_based_indexing is set, but {image_type} calibration "
+            "sources are containers whose entries the reader numbers itself "
+            "(there are no numbered files to shift). Set the First Frame "
+            "Number back to 1 (image.zero_based_indexing: false) for this source."
+        )
+    if image_type not in CONTAINER_IMAGE_TYPES:
+        get_reader(image_format)
+
+
+def check_calibration_source(
+    camera: int,
+    config: Config,
+    source_path_idx: int = 0,
+    image_format: Optional[str] = None,
+    image_type: Optional[str] = None,
+) -> None:
+    """Refuse a calibration source no frame of ``camera`` can be read from, reading none.
+
+    The checks :func:`read_calibration_image` makes before it opens a frame, with the
+    same arguments: the source's settings (or the overrides) resolve, the image type
+    is a calibration type, and the format's file type has a reader. A caller reading
+    many frames checks once, so a source-wide problem is one error rather than one per
+    frame. Raises as :func:`read_calibration_image` would.
+    """
+    source, image = _resolve_image_settings(
+        config, source_path_idx, image_format, image_type
+    )
+    camera_path = build_calibration_camera_path(
+        source, image, camera, config.camera_count
+    )
+    _check_frame_source(
+        camera_path,
+        image["image_format"],
+        image["image_type"],
+        bool(image.get("zero_based_indexing", False)),
+    )
+
+
 def read_calibration_frame_at(
     camera_path: Path,
     camera: int,
@@ -463,14 +519,7 @@ def read_calibration_frame_at(
         through its ``FirstImageNo``), not by filenames, so the flag has nothing
         to shift; refusing it keeps a 0/1 setting from being silently ignored.
     """
-    refuse_non_calibration_type(image_type, f"Calibration frame read in {camera_path}")
-    if zero_based_indexing and image_type in CONTAINER_IMAGE_TYPES:
-        raise ValueError(
-            f"image.zero_based_indexing is set, but {image_type} calibration "
-            "sources are containers whose entries the reader numbers itself "
-            "(there are no numbered files to shift). Set the First Frame "
-            "Number back to 1 (image.zero_based_indexing: false) for this source."
-        )
+    _check_frame_source(camera_path, image_format, image_type, zero_based_indexing)
     # Pure path arithmetic (no I/O), so building the cache key below is free.
     file_path = resolve_file_path(
         camera_path=camera_path,
@@ -706,6 +755,24 @@ def validate_calibration_images(
     )
 
 
+# The faults of the config or a source's settings file, each a ValueError the app
+# answers itself: never read as a container that will not give its count.
+CONFIG_FAULTS = (
+    CalibrationSourceError,
+    CalibrationSettingsError,
+    CalibrationSettingsRefused,
+    ConfigRefused,
+)
+# What the .set reader raises for a container it cannot read: a file or companion
+# folder the disk will not give up (OSError), a layout it refuses by name (ValueError),
+# a decoder or scales XML that will not parse (ElementTree.ParseError).
+SET_UNREADABLE = (OSError, ValueError, ET.ParseError)
+# What the .cine reader (cinereader) raises for a header it cannot read, measured on
+# truncated and garbled files: a short read (struct.error), a file-type field that is
+# not text (UnicodeDecodeError, a ValueError), a file the disk will not give up.
+CINE_UNREADABLE = (OSError, ValueError, struct.error)
+
+
 class FrameCount(NamedTuple):
     """A calibration view count and where it was read from.
 
@@ -746,9 +813,17 @@ def get_calibration_frame_count(
     ------
     FileNotFoundError
         The camera path (directory, or the ``.set`` file itself) does not exist.
+    OSError
+        The disk would not list the camera folder.
     ValueError
         No images match the format, the ``.cine`` file is missing, a container
-        reader fails (chained), or a container reports zero frames.
+        reader cannot read the container (:data:`SET_UNREADABLE`,
+        :data:`CINE_UNREADABLE`, chained), or a container reports zero frames.
+
+    A fault of the config or the source's settings file (an unlisted source, a
+    settings value unset, a file the schema refuses, :data:`CONFIG_FAULTS`) is raised
+    as its own type, and so is any other error of a reader (a coding fault): neither
+    is an unreadable container.
     """
     # Image sourcing comes from the source's settings sidecar.
     source, image = _resolve_image_settings(config, source_path_idx)
@@ -769,7 +844,9 @@ def get_calibration_frame_count(
         # images per Frame stream, i.e. views per camera.
         try:
             n = get_set_entry_count(camera_path)
-        except Exception as exc:
+        except CONFIG_FAULTS:
+            raise  # the config's or the settings' to fix, not the container's
+        except SET_UNREADABLE as exc:
             raise ValueError(
                 f"could not read the entry count of {camera_path}: {exc}"
             ) from exc
@@ -785,7 +862,9 @@ def get_calibration_frame_count(
             raise ValueError(mismatch)
         try:
             n = get_cine_frame_count(str(cine_path))
-        except Exception as exc:
+        except CONFIG_FAULTS:
+            raise  # the config's or the settings' to fix, not the container's
+        except CINE_UNREADABLE as exc:
             raise ValueError(
                 f"could not read the frame count of {cine_path}: {exc}"
             ) from exc

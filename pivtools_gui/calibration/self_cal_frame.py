@@ -7,7 +7,7 @@ plane but the plane
     Z = z_offset + X*tan(tilt_y) + Y*tan(tilt_x)
 
 in the calibration (clicked) world frame — the same plane equation as
-``camera_model.back_project_to_plane`` (post-A1, pinhole and poly3d agree).
+``camera_model.back_project_to_plane`` (pinhole and poly3d agree).
 
 Two ways to use that correction. The legacy path keeps the three numbers and applies
 them at reconstruction time (``regular_world_grid(..., z_world, tilt_x, tilt_y)``).

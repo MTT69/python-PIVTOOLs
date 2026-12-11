@@ -1,33 +1,47 @@
-"""Generate / detect / restore routes: no fabricated values, no silent fallbacks (P4 1b).
+"""Generate / detect / restore routes: no fabricated values, no silent fallbacks.
 
 Drives the REAL Flask handlers against a tmp workspace with ``get_config``, image loading
 and the board detector mocked (the ``env`` fixture of the ``detect_views`` suite):
 
-- Design A: a stereo dotboard needs world-frame picks on BOTH cameras (dotboard grid
-  indices are re-zeroed per view); the sidecar stores them per camera
-  (``{"cameras": {"<cam>": {...}}, "origin_mm": [X, Y]}``), ``load_model`` returns
-  camera 2's frame as ``world_frame2``, and a stereo sidecar in the old flat shape is
-  reported stale instead of being read as camera 1's picks.
+- The world frame is read from what the click route saved: camera 1's datum clicks
+  (kept with the drawing's labels on a view the detector labelled), else a typed
+  ``origin_mm``. A generate request naming clicks, camera 2's clicks or origin_mm is
+  refused by name; clicks on a labelled view other than camera 1's datum are refused on
+  a mono save and kept (with the drawing's labels) on a stereo one, where they tie the
+  other camera's clicks;
+  a typed origin_mm beside saved datum clicks is refused; ``load_model`` returns the
+  saved clicks and origin_mm, with or without a model.
 - Stereo responses take ``method`` / ``num_pairs_used`` from the record or raise; every
   mono/stereo generate and load states ``rms_units`` (``px``, or ``mm`` for a planar
   polynomial).
 - ``snap_fiducial`` requires the click, resolves the camera like ``detect_datum`` and
   refuses a datum detection made for another source/board/frame.
-- ``model_type`` absent means the settings sidecar's ``methods.<board>.model_type``;
-  ``null`` is an error. ``camera_pair`` absent from request and rig is an error.
-- The generate write-back merges coords under the sidecar lock: a pick committed while
-  the model was solving is never overwritten with the stale read.
+- the model is the settings sidecar's ``methods.planar.model_type``; a request
+  naming a ``model_type`` is refused. ``camera_pair`` absent from request and rig is
+  an error.
+- A frame input saved while the model was solving refuses the generate: the model would
+  carry a frame the sidecar no longer holds.
+- A stereo generate with a view one camera labels by its clicks and the other camera has
+  no clicks at is refused before any solve, naming the camera and the view, from fresh
+  or stored detections.
 - ``_joint_detect``: a read-only sidecar write is reported, a ValueError raises.
-- ``DETECTOR_VERSION`` 4: detections cached by an older detector are stale.
+- The joint overlay and generate report each image's status and reason and the images
+  left out of the solve; the typed origin saved in the joint sidecar is what the overlay
+  and the solve read; an outdated joint sidecar is refused until a Detect replaces it.
+- ``DETECTOR_VERSION`` 5: detections cached by an older detector are stale.
 """
 
 from __future__ import annotations
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
+import dataclasses
 import time
 
 import numpy as np
 import pytest
+from fixtures import joint_views as J
+from fixtures.calibration_boards import charuco_board, dot_board
+from fixtures.frames import corner_clicks
 from flask import Flask
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse)
     FMT,
@@ -35,9 +49,11 @@ from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test 
     TILTS,
     H,
     W,
+    _FakeConfig,
     _frame_image,
     _mono_key,
     _post_views,
+    _RefusesFrameTwo,
     _tilt,
     env,  # noqa: F401  (pytest fixture)
 )
@@ -49,10 +65,13 @@ from test_calibration_sidecar_resolve import (  # noqa: E402
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
+from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import global_grid as GG
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
-from pivtools_gui.calibration.detection import grid_detection as GD
-from pivtools_gui.calibration.detection.dotboard import DotboardParams
+from pivtools_gui.calibration.detection import dots
+from pivtools_gui.calibration.detection.dot_board import DotBoardParams, detector_board
 from pivtools_gui.calibration.pipeline import Calibrator
 from pivtools_gui.calibration.stereo_model import StereoCalibrator
 
@@ -65,7 +84,6 @@ def _gen(client, **extra):
     """POST generate_model with the suite's defaults (figures off, dt given)."""
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         "datum_frame": 1,
@@ -76,11 +94,33 @@ def _gen(client, **extra):
     return client.post("/calibration/generate_model", json=body)
 
 
-def _pair_clicks():
-    """Picks on the same physical dots (the (0,0) corner, far +col, far +row) in each camera."""
-    c1 = _clicks_from_detection(_detection(_tilt(1, 1))[0])
-    c2 = _clicks_from_detection(_detection(_tilt(1, 2))[0])
-    return c1, c2
+def _frame_request(camera: int = 1, origin_mm=(2.5, 5.0)) -> dict:
+    """``camera``'s world-frame clicks on its datum view (frame 1), as the GUI sends them:
+    origin on the bottom-left dot, +X along the bottom row, +Y up the first column."""
+    px = _clicks_from_detection(_detection(_tilt(1, camera))[0])
+    return {
+        **{role: {"px": px[role]} for role in CR.CLICK_ROLES},
+        "origin_mm": None if origin_mm is None else list(origin_mm),
+    }
+
+
+def _save_frame(client, stereo: bool = False, **body):
+    """POST the click route: camera 1's datum clicks unless ``body`` names its own."""
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    payload = {
+        "source_path_idx": 0,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+        "datum_frame": 1,
+        **where,
+        "clicks": {"1": {"1": _frame_request()}},
+        **body,
+    }
+    return client.post("/calibration/clicks/save", json=payload)
+
+
+def _mono_dir(base):
+    return rec.mono_model_dir_for_source(base, 1, "dotboard")
 
 
 def _stereo_dir(base):
@@ -88,155 +128,414 @@ def _stereo_dir(base):
 
 
 def _load_model(client, **query):
-    q = {"source_path_idx": 0, "board": "dotboard", **query}
+    q = {"source_path_idx": 0, **query}
     return client.get("/calibration/model", query_string=q).get_json()
 
 
+# The drawing labels of the corner dots the clicks name (15 x 12 dots, row 0 at the top).
+CORNER_LABELS = [[0, 11], [14, 11], [0, 0]]
+
+
 # ---------------------------------------------------------------------------
-# Design A: stereo dotboard world-frame picks on both cameras
+# The world frame comes from the saved clicks
 # ---------------------------------------------------------------------------
 
 
-def test_stereo_dotboard_generate_refuses_without_cam2_picks(env):
-    client, _base, _params = env
-    c1, _c2 = _pair_clicks()
-
-    r = _gen(client, stereo=True, camera_pair=[1, 2], clicks=c1)
-
-    body = r.get_json()
-    assert r.status_code == 400, body
-    assert body["success"] is False
-    assert "camera 2" in body["error"] and "re-zeroed" in body["error"]
-
-
-def test_stereo_dotboard_generate_persists_per_camera_coords(env):
+def test_clicks_saved_on_camera_1s_labelled_datum_keep_the_drawing_labels(env):
     client, base, _params = env
-    c1, c2 = _pair_clicks()
 
-    body = _gen(
-        client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2
+    r = _save_frame(client)
+
+    assert r.status_code == 200, r.get_json()
+    view = r.get_json()["views"]["1"]["1"]
+    assert view["status"] == "ok", view
+    assert [view["record"][k]["index"] for k in CR.CLICK_ROLES] == CORNER_LABELS
+    assert view["record"]["origin_mm"] == [2.5, 5.0]
+    assert INP.load_inputs(_mono_dir(base)).clicks == {1: {1: view["record"]}}
+
+
+def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused(env):
+    client, base, _params = env
+
+    body = _save_frame(client, clicks={"1": {"2": _frame_request()}}).get_json()
+
+    ((camera, views),) = body["views"].items()
+    (view,) = views.values()
+    assert (view["status"], view["reason"]) == ("refused", CR.LABELLED_VIEW_NOT_FRAME)
+    assert INP.load_inputs(_mono_dir(base)).clicks == {}
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_clicks_over_detections_made_with_other_settings_are_refused_as_stale(
+    env, stereo
+):
+    """The views were detected, then the settings changed (here the first frame's
+    number) without a new detection: a click save would splice a view detected under
+    the new settings into a set detected under the old ones, so it is refused as stale
+    and nothing is saved, as on the joint routes."""
+    client, base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    detected = _post_views(client, **where)
+    assert detected["success"], detected
+    mdir = _stereo_dir(base) if stereo else _mono_dir(base)
+    before = INP.load_inputs(mdir)
+    cs.save_settings(base, {"image": {"zero_based_indexing": True}})
+
+    body = _save_frame(
+        client, stereo=stereo, detection_stamp=detected["detection_stamp"]
     ).get_json()
 
-    assert body["success"] is True, body
-    coords = INP.load_inputs(_stereo_dir(base)).coords
-    assert sorted(coords) == ["cameras", "origin_mm"]
-    assert sorted(coords["cameras"]) == ["1", "2"]
-    assert coords["origin_mm"] == [2.5, 5.0]
-    for cam, clicks in (("1", c1), ("2", c2)):
-        for role in ("origin", "x_axis", "y_axis"):
-            assert coords["cameras"][cam][role] == clicks[role]
-        assert sorted(coords["cameras"][cam]) == ["origin", "x_axis", "y_axis"]
+    assert body == {
+        "success": False,
+        "stale": True,
+        "error": V.JOINT_DETECTIONS_STALE.format(
+            what="the board, image format, image indexing or detector"
+        ),
+    }
+    after = INP.load_inputs(mdir)
+    assert after.detection_stamp == before.detection_stamp and after.clicks == {}
 
 
-def test_stereo_dotboard_regenerates_from_sidecar_picks(env):
-    """No picks in the request: both cameras' frames come back from the sidecar."""
+@pytest.mark.parametrize("camera, frame", [(2, 1), (2, 3), (1, 3)])
+def test_a_stereo_pair_keeps_clicks_on_a_labelled_view_as_the_dots_it_is_tied_by(
+    env, camera, frame
+):
+    """Every view of a flat pair is matched across the cameras, so clicks on a labelled
+    view of either camera are the dots the other camera's clicks there are tied to."""
+    client, base, _params = env
+    px = _clicks_from_detection(_detection(_tilt(frame, camera))[0])
+    request = {**{role: {"px": px[role]} for role in CR.CLICK_ROLES}, "origin_mm": None}
+    clicks = {str(camera): {str(frame): request}}
+
+    body = _save_frame(client, stereo=True, clicks=clicks).get_json()
+
+    view = body["views"][str(camera)][str(frame)]
+    assert view["status"] == "ok", view
+    assert [view["record"][k]["index"] for k in CR.CLICK_ROLES] == CORNER_LABELS
+    assert INP.load_inputs(_stereo_dir(base)).clicks == {
+        camera: {frame: view["record"]}
+    }
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_generate_reads_camera_1s_saved_datum_clicks(env, stereo):
     client, _base, _params = env
-    c1, c2 = _pair_clicks()
-    first = _gen(client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2)
-    assert first.get_json()["success"] is True
+    assert _save_frame(client, stereo=stereo).get_json()["success"]
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
 
-    again = _gen(client, stereo=True, camera_pair=[1, 2]).get_json()
+    body = _gen(client, **where).get_json()
+
+    assert body["success"] is True, body
+    query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
+    frame = _load_model(client, **query)["world_frame"]
+    assert frame["mode"] == "clicks" and frame["origin_mm"] == [2.5, 5.0]
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
+    """The GUI draws the frame's arrows on the datum view the RECORD names, whatever the
+    form's datum is now: camera 1's view 1 here (frame numbers count from 1)."""
+    client, _base, _params = env
+    assert _save_frame(client, stereo=stereo).get_json()["success"]
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    assert _gen(client, **where).get_json()["success"]
+
+    query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
+    frame = _load_model(client, **query)["world_frame"]
+    assert frame["image_used"] is True
+    assert (frame["datum_frame"], frame["datum_camera"]) == (1, 1)
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_datum_frame_past_the_views_is_refused_with_the_shared_sentence(env, stereo):
+    """The datum frame names no view of the set: refused with the sentence the CLI
+    detect commands give too."""
+    client, _base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    body = _gen(client, datum_frame=N_VIEWS + 1, **where).get_json()
+
+    assert body == {
+        "success": False,
+        "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+            datum_frame=N_VIEWS + 1, n_views=N_VIEWS
+        ),
+    }
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_model_that_does_not_name_its_datum_view_is_refused(env, stereo):
+    client, base, _params = env
+    assert _save_frame(client, stereo=stereo).get_json()["success"]
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    assert _gen(client, **where).get_json()["success"]
+    if stereo:
+        path = rec.resolve_stereo_path(_stereo_dir(base))
+        record = rec.load_stereo(path)
+    else:
+        path = rec.resolve_mono_path(_mono_dir(base))
+        record = rec.load_mono(path)
+    del record.board_meta["geometry"]["datum_frame"]
+    if stereo:
+        rec.save_stereo(record, _stereo_dir(base))
+    else:
+        rec.save_mono(record, _mono_dir(base))
+
+    query = {"method": "stereo", "camera_pair": "1,2"} if stereo else {"camera": 1}
+    body = _load_model(client, **query)
+    assert body["exists"] is False
+    assert body["error"] == rec.DATUM_VIEW_NOT_RECORDED.format(path=path)
+
+
+def test_generate_without_saved_datum_clicks_on_a_board_without_fiducials_says_to_click(
+    env,
+):
+    client, _base, _params = env
+
+    body = _gen(client, camera=1).get_json()
+
+    assert body["success"] is False
+    assert "click the origin, +X and +Y dots" in body["error"]
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+@pytest.mark.parametrize("key", ["clicks", "clicks2"])
+def test_a_generate_request_naming_clicks_is_refused(env, key, stereo):
+    """Whatever its value: clicks are saved with the click route only."""
+    client, _base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    r = _gen(client, **where, **{key: None})
+
+    assert r.status_code == 400
+    assert r.get_json()["error"] == V.REQUEST_FRAME_INPUT_REFUSED.format(key=key)
+
+
+def _spy_mono(monkeypatch) -> list:
+    """Record each mono solve's frame inputs, and stop there."""
+    seen: list = []
+
+    def _spy(self, images, **kwargs):
+        seen.append((kwargs["clicks"], kwargs["origin_mm"]))
+        raise RuntimeError("stop after the frame inputs")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _spy)
+    return seen
+
+
+def test_a_generate_requests_origin_mm_is_stored_and_read_by_every_regenerate(
+    env, monkeypatch
+):
+    """The request's origin_mm is a user input: it lives in inputs.mat, so a regenerate
+    without it never drops back to (0, 0)."""
+    client, base, _params = env
+    seen = _spy_mono(monkeypatch)
+
+    _gen(client, camera=1, origin_mm=[7.0, -2.0])
+    _gen(client, camera=1)
+
+    assert seen == [(None, [7.0, -2.0]), (None, [7.0, -2.0])]
+    assert INP.load_inputs(_mono_dir(base)).origin_mm == [7.0, -2.0]
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_generate_requests_origin_mm_beside_saved_datum_clicks_is_refused(
+    env, stereo
+):
+    client, base, _params = env
+    _save_frame(client, stereo=stereo)
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    body = _gen(client, **where, origin_mm=[7.0, -2.0]).get_json()
+
+    assert body["success"] is False
+    assert body["error"] == CR.TYPED_ORIGIN_BESIDE_CLICKS
+    side = INP.load_inputs(_stereo_dir(base) if stereo else _mono_dir(base))
+    assert side.origin_mm is None
+
+
+def test_a_generate_requests_malformed_origin_mm_is_a_caller_error(env):
+    client, _base, _params = env
+
+    r = _gen(client, camera=1, origin_mm=[7.0])
+
+    assert r.status_code == 400
+    assert "origin_mm" in r.get_json()["error"]
+
+
+def test_generate_uses_the_typed_origin_mm_of_a_datum_without_clicks(env, monkeypatch):
+    client, _base, _params = env
+    saved = _save_frame(client, clicks={}, origin_mm=[7.0, -2.0]).get_json()
+    assert saved["success"] is True and saved["origin_mm"] == [7.0, -2.0], saved
+    seen = {}
+
+    def _spy(self, images, **kwargs):
+        seen.update(clicks=kwargs["clicks"], origin_mm=kwargs["origin_mm"])
+        raise RuntimeError("stop after the frame inputs")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _spy)
+
+    _gen(client, camera=1)
+
+    assert seen == {"clicks": None, "origin_mm": [7.0, -2.0]}
+
+
+@pytest.mark.parametrize("typed_first", [False, True])
+def test_a_typed_origin_mm_beside_saved_datum_clicks_is_refused(env, typed_first):
+    """The datum's clicks carry their own origin_mm: one of the two names the origin."""
+    client, base, _params = env
+    first, second = (
+        ({"clicks": {}, "origin_mm": [7.0, -2.0]}, {})
+        if typed_first
+        else ({}, {"clicks": {}, "origin_mm": [7.0, -2.0]})
+    )
+    assert _save_frame(client, **first).get_json()["success"]
+    before = INP.load_inputs(_mono_dir(base))
+
+    body = _save_frame(client, **second).get_json()
+
+    assert body["success"] is False
+    assert body["error"] == CR.TYPED_ORIGIN_BESIDE_CLICKS
+    after = INP.load_inputs(_mono_dir(base))
+    assert (after.clicks, after.origin_mm) == (before.clicks, before.origin_mm)
+
+
+def test_load_model_returns_the_saved_frame_inputs_with_or_without_a_model(env):
+    client, base, _params = env
+    record = _save_frame(client, stereo=True).get_json()["views"]["1"]["1"]["record"]
+    assert _gen(client, method="stereo", camera_pair=[1, 2]).get_json()["success"]
+
+    live = _load_model(client, method="stereo", camera_pair="1,2")
+    assert live["exists"] is True
+    assert live["clicks"] == {"1": {"1": record}} and live["origin_mm"] is None
+    assert "world_frame2" not in live
+
+    for path in _stereo_dir(base).glob("*.mat"):
+        if path.name != INP.INPUTS_FILENAME:
+            path.unlink()
+    gone = _load_model(client, method="stereo", camera_pair="1,2")
+    assert gone["exists"] is False
+    assert gone["clicks"] == {"1": {"1": record}} and gone["origin_mm"] is None
+
+
+def test_stereo_regenerates_from_the_saved_clicks_and_detections(env):
+    client, _base, _params = env
+    _save_frame(client, stereo=True)
+    first = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
+    assert first["success"] is True, first
+
+    again = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
 
     assert again["success"] is True, again
     assert again["detections_cached"] is True
 
 
-def test_stereo_sidecar_with_flat_coords_is_stale(env):
-    """A stereo sidecar holding the old flat (cam1-only) shape is not read as cam1 picks."""
-    client, base, params = env
-    c1, _c2 = _pair_clicks()
+def _tie_clicks(*views) -> dict:
+    """The click route's ``clicks`` with each ``(camera, frame)`` in ``views`` clicked on its
+    corner dots, and camera 1's datum clicks."""
+    clicks: dict = {"1": {"1": _frame_request()}}
+    for camera, frame in views:
+        px = _clicks_from_detection(_detection(_tilt(frame, camera))[0])
+        request = {**{r: {"px": px[r]} for r in CR.CLICK_ROLES}, "origin_mm": None}
+        clicks.setdefault(str(camera), {})[str(frame)] = request
+    return clicks
+
+
+def _clicked(det):
+    """``det`` as its clicks alone would have labelled it."""
+    return dataclasses.replace(det, anchored_by=CR.ANCHORED_BY_CLICKS)
+
+
+def _label_by_clicks(monkeypatch, *views) -> None:
+    """Detect each ``(camera, frame)`` in ``views`` as a view its clicks alone label."""
+    detect = V._detect_parallel
+
+    def _detect(board, p, imgs, spacing_mm=None, on_done=None):
+        dets = detect(board, p, imgs, spacing_mm, on_done)
+        return [
+            _clicked(det) if (int(img[0, 1]), int(img[0, 0])) in views else det
+            for img, det in zip(imgs, dets, strict=True)
+        ]
+
+    monkeypatch.setattr(V, "_detect_parallel", _detect)
+
+
+@pytest.mark.parametrize(
+    "clicked, problem",
+    [
+        (
+            [(2, 2)],
+            CR.CLICKS_MISSING.format(where="view 2", clicked=2, other=1),
+        ),
+        (
+            [(1, 1), (2, 2), (2, 3)],
+            "; ".join(
+                [
+                    CR.CLICKS_MISSING.format(where="view 1", clicked=1, other=2),
+                    CR.CLICKS_MISSING.format(
+                        where="view 2 and view 3", clicked=2, other=1
+                    ),
+                ]
+            ),
+        ),
+    ],
+    ids=["one-view", "views-in-both-cameras"],
+)
+def test_a_stereo_generate_refuses_views_clicked_in_one_camera_only_before_any_solve(
+    env, monkeypatch, clicked, problem
+):
+    client, _base, _params = env
+    saved = _save_frame(client, stereo=True, clicks=_tie_clicks(*clicked)).get_json()
+    assert saved["success"], saved
+    _label_by_clicks(monkeypatch, *clicked)
+    seen = _spy_mono(monkeypatch)
+
+    body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
+
+    assert body == {
+        "success": False,
+        "error": CR.STEREO_LABELLING_REFUSED.format(problems=problem),
+    }
+    assert seen == []
+
+
+def test_a_stereo_regenerate_refuses_stored_detections_clicked_in_one_camera_only(
+    env, monkeypatch
+):
+    """The stored detections keep what labelled them, so a regenerate from them is
+    refused the same way."""
+    client, base, _params = env
+    saved = _save_frame(client, stereo=True, clicks=_tie_clicks((2, 2))).get_json()
+    assert saved["success"], saved
+    assert _gen(client, method="stereo", camera_pair=[1, 2]).get_json()["success"]
+    side = INP.load_inputs(_stereo_dir(base))
+    side.detections[2][1] = _clicked(side.detections[2][1])
     INP.save_inputs(
         _stereo_dir(base),
         path_type="stereo",
         board_type="dotboard",
-        detections={
-            c: [_detection(_tilt(f, c))[0] for f in range(1, N_VIEWS + 1)]
-            for c in (1, 2)
-        },
-        image_size_by_cam={1: (W, H), 2: (W, H)},
-        det_key=_mono_key(params, cameras=(1, 2)),
-        coords=c1,
+        detections=side.detections,
     )
+    seen = _spy_mono(monkeypatch)
 
-    body = _gen(client, stereo=True, camera_pair=[1, 2]).get_json()
+    body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
 
-    assert body["success"] is False
-    assert "stale" in body["error"] and "'cameras'" in body["error"]
-
-
-def test_load_model_stereo_returns_world_frame2(env):
-    client, base, _params = env
-    c1, c2 = _pair_clicks()
-    assert _gen(
-        client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2
-    ).get_json()["success"]
-
-    live = _load_model(client, stereo=1, camera_pair="1,2")
-    assert live["exists"] is True
-    assert live["world_frame2"]["origin"] == c2["origin"]
-    assert live["world_frame2"]["origin_mm"] == [2.5, 5.0]
-    assert live["rms_units"] == "px"
-
-    # Model deleted: both frames come back from the sidecar picks.
-    for p in _stereo_dir(base).glob("*.mat"):
-        if p.name != INP.INPUTS_FILENAME:
-            p.unlink()
-    gone = _load_model(client, stereo=1, camera_pair="1,2")
-    assert gone["exists"] is False
-    assert gone["world_frame"]["origin"] == c1["origin"]
-    assert gone["world_frame2"]["origin"] == c2["origin"]
-
-
-def test_inputs_world_frame_per_camera(env):
-    _client, base, _params = env
-    c1, c2 = _pair_clicks()
-    sdir = _stereo_dir(base)
-    INP.save_inputs(
-        sdir,
-        path_type="stereo",
-        board_type="dotboard",
-        coords=V._stereo_coords(1, 2, c1, c2),
+    assert body["error"] == CR.STEREO_LABELLING_REFUSED.format(
+        problems=CR.CLICKS_MISSING.format(where="view 2", clicked=2, other=1)
     )
-    assert V._inputs_world_frame(sdir, camera=2)["origin"] == c2["origin"]
-    assert V._inputs_world_frame(sdir, camera=1)["x_axis"] == c1["x_axis"]
-    assert V._inputs_world_frame(sdir, camera=1)["origin_mm"] == [2.5, 5.0]
-
-    mdir = rec.mono_model_dir_for_source(base, 1, "dotboard")
-    INP.save_inputs(mdir, path_type="mono", board_type="dotboard", coords=c1)
-    assert V._inputs_world_frame(mdir)["origin"] == c1["origin"]
-
-    flat = rec.stereo_model_dir_for_source(base, 1, 3, "dotboard")
-    INP.save_inputs(flat, path_type="stereo", board_type="dotboard", coords=c1)
-    with pytest.raises(ValueError, match="'cameras'"):
-        V._inputs_world_frame(flat, camera=1)
-
-
-def test_inputs_store_round_trips_stereo_coords_shape(tmp_path):
-    c1, c2 = _pair_clicks()
-    coords = V._stereo_coords(1, 2, c1, c2)
-    INP.save_inputs(tmp_path, path_type="stereo", board_type="dotboard", coords=coords)
-    assert INP.load_inputs(tmp_path).coords == coords
-
-
-def test_stereo_coords_requires_origin_mm():
-    c1, c2 = _pair_clicks()
-    del c1["origin_mm"]
-    with pytest.raises(ValueError, match="origin_mm"):
-        V._stereo_coords(1, 2, c1, c2)
+    assert seen == []
 
 
 # ---------------------------------------------------------------------------
-# Item 5: nothing fabricated in the responses; rms units stated
+# nothing fabricated in the responses; rms units stated
 # ---------------------------------------------------------------------------
 
 
 def test_stereo_generate_response_states_method_and_units(env):
     client, _base, _params = env
-    c1, c2 = _pair_clicks()
+    _save_frame(client, stereo=True)
 
-    body = _gen(
-        client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2
-    ).get_json()
+    body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
 
     assert body["success"] is True, body
     assert body["method"] == "stereoCalibrate"
@@ -246,7 +545,7 @@ def test_stereo_generate_response_states_method_and_units(env):
 
 def test_stereo_generate_refuses_record_without_n_stereo_views(env, monkeypatch):
     client, _base, _params = env
-    c1, c2 = _pair_clicks()
+    _save_frame(client, stereo=True)
     real = StereoCalibrator.run_stereo
 
     def _no_count(self, *a, **k):
@@ -256,9 +555,7 @@ def test_stereo_generate_refuses_record_without_n_stereo_views(env, monkeypatch)
 
     monkeypatch.setattr(StereoCalibrator, "run_stereo", _no_count)
 
-    body = _gen(
-        client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2
-    ).get_json()
+    body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
 
     assert body["success"] is False
     assert "n_stereo_views" in body["error"]
@@ -266,15 +563,13 @@ def test_stereo_generate_refuses_record_without_n_stereo_views(env, monkeypatch)
 
 def test_load_model_stereo_without_stereo_method_reports_it(env):
     client, base, _params = env
-    c1, c2 = _pair_clicks()
-    body = _gen(
-        client, stereo=True, camera_pair=[1, 2], clicks=c1, clicks2=c2
-    ).get_json()
+    _save_frame(client, stereo=True)
+    body = _gen(client, method="stereo", camera_pair=[1, 2]).get_json()
     record = rec.load_stereo(body["model_path"])
     record.board_meta.pop("stereo_method")
     rec.save_stereo(record, _stereo_dir(base))
 
-    loaded = _load_model(client, stereo=1, camera_pair="1,2")
+    loaded = _load_model(client, method="stereo", camera_pair="1,2")
 
     assert loaded["exists"] is False
     assert "stereo_method" in loaded["error"]
@@ -282,25 +577,24 @@ def test_load_model_stereo_without_stereo_method_reports_it(env):
 
 def test_mono_generate_and_load_state_rms_units(env):
     client, _base, _params = env
-    c1, _c2 = _pair_clicks()
+    _save_frame(client)
 
-    gen = _gen(client, camera=1, clicks=c1).get_json()
+    gen = _gen(client, camera=1).get_json()
     assert gen["success"] is True, gen
     assert gen["model_type"] == "pinhole" and gen["rms_units"] == "px"
 
-    loaded = _load_model(client, stereo=0, camera=1)
+    loaded = _load_model(client, camera=1)
     assert loaded["exists"] is True and loaded["rms_units"] == "px"
 
 
 # ---------------------------------------------------------------------------
-# Item 6: snap_fiducial
+# snap_fiducial
 # ---------------------------------------------------------------------------
 
 
 def _detect_datum(client, **extra):
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "camera": 1,
         "datum_frame": 1,
         "image_format": FMT,
@@ -311,13 +605,29 @@ def _detect_datum(client, **extra):
     return r
 
 
+class _OneCameraConfig(_FakeConfig):
+    """One camera: its Planar tab calibrates it alone, from its own inputs.mat (on two or
+    more cameras it is a multi-camera rig, whose datum clicks are the joint inputs')."""
+
+    camera_count = 1
+    camera_numbers = [1]
+
+
+@pytest.fixture
+def one_camera(env, monkeypatch):
+    """``env`` on a one-camera config."""
+    _client, base, _params = env
+    monkeypatch.setattr(V, "get_config", lambda: _OneCameraConfig(base))
+    return env
+
+
 def _snap(client, **extra):
-    body = {"source_path_idx": 0, "board": "dotboard", "datum_frame": 1, **extra}
+    body = {"source_path_idx": 0, "datum_frame": 1, **extra}
     return client.post("/calibration/snap_fiducial", json=body)
 
 
-def test_snap_fiducial_requires_the_click(env):
-    client, _base, _params = env
+def test_snap_fiducial_requires_the_click(one_camera):
+    client, _base, _params = one_camera
     _detect_datum(client)
 
     r = _snap(client, camera=1, click_y=10.0)
@@ -325,20 +635,30 @@ def test_snap_fiducial_requires_the_click(env):
     assert r.status_code == 400 and "click_x" in r.get_json()["error"]
 
 
-def test_snap_fiducial_camera_defaults_to_rig(env):
-    """No camera in the request: the rig camera (1 in the template), as detect_datum does."""
-    client, _base, _params = env
+def test_snap_fiducial_snaps_the_click_on_the_named_camera(one_camera):
+    client, _base, _params = one_camera
     datum = _detect_datum(client)
     px = datum["image_points"][0]
 
-    r = _snap(client, click_x=px[0] + 0.4, click_y=px[1] - 0.4)
+    r = _snap(client, camera=1, click_x=px[0] + 0.4, click_y=px[1] - 0.4)
 
     assert r.status_code == 200, r.get_json()
     assert r.get_json()["snapped_x"] == pytest.approx(px[0])
 
 
-def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(env):
-    client, _base, _params = env
+def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(one_camera):
+    client, _base, _params = one_camera
+    datum = _detect_datum(client)
+    px = datum["image_points"][0]
+
+    r = _snap(client, click_x=px[0], click_y=px[1])
+
+    assert r.status_code == 400
+    assert r.get_json() == {"error": V.CAMERA_REQUIRED.format(field="camera")}
+
+
+def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(one_camera):
+    client, _base, _params = one_camera
     _detect_datum(client, datum_frame=1)
 
     r = _snap(client, camera=1, datum_frame=2, click_x=10.0, click_y=10.0)
@@ -359,14 +679,42 @@ def test_two_cameras_keep_separate_datum_detections(env):
     assert r.status_code == 200 and r.get_json()["snapped_x"] == pytest.approx(px[0])
 
 
+@pytest.mark.parametrize("failure", ["refused", "unreadable"])
+def test_a_datum_detect_that_fails_drops_the_cameras_earlier_datum(
+    one_camera, monkeypatch, failure
+):
+    """Snap must never use a datum detected before a later detect of the same datum
+    failed: the image may have changed in between."""
+    client, _base, _params = one_camera
+    datum = _detect_datum(client)
+    px = datum["image_points"][0]
+    assert _snap(client, camera=1, click_x=px[0], click_y=px[1]).status_code == 200
+
+    def _load(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        if failure == "unreadable":
+            raise FileNotFoundError("calibration image not found: cal_001.tif")
+        return _frame_image(2, cam)  # a view the refusing detector finds no board in
+
+    monkeypatch.setattr(V, "_load_one", _load)
+    board = V._resolve_board(None)
+    monkeypatch.setattr(
+        V, "_resolve_board", lambda get: (*board[:3], _RefusesFrameTwo())
+    )
+    body = {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT}
+    failed = client.post("/calibration/detect_datum", json=body).get_json()
+    assert failed["success"] is False, failed
+
+    r = _snap(client, camera=1, click_x=px[0], click_y=px[1])
+    assert r.status_code == 400 and "detect the datum first" in r.get_json()["error"]
+
+
 # ---------------------------------------------------------------------------
-# Item 7: a cached re-solve that needs images raises naming the frame
+# a cached re-solve that needs images raises naming the frame
 # ---------------------------------------------------------------------------
 
 
 def test_cached_resolve_with_figures_and_missing_image_raises(env, monkeypatch):
     client, base, params = env
-    c1, _c2 = _pair_clicks()
     INP.save_inputs(
         rec.mono_model_dir_for_source(base, 1, "dotboard"),
         path_type="mono",
@@ -374,7 +722,7 @@ def test_cached_resolve_with_figures_and_missing_image_raises(env, monkeypatch):
         detections={1: [_detection(t)[0] for t in TILTS]},
         image_size_by_cam={1: (W, H)},
         det_key=_mono_key(params),
-        coords=c1,
+        clicks={1: {1: corner_clicks(_detection(TILTS[0])[0], [2.5, 5.0])}},
     )
 
     def _load(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
@@ -391,7 +739,7 @@ def test_cached_resolve_with_figures_and_missing_image_raises(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 8: model_type resolution
+# model_type resolution
 # ---------------------------------------------------------------------------
 
 
@@ -399,31 +747,31 @@ def test_generate_model_type_absent_uses_settings(env):
     client, base, _params = env
     settings = cs.default_settings()
     settings["image"].update(image_format=FMT, image_type="standard")
-    settings["methods"]["dotboard"].update(
-        dot_spacing_mm=SPACING_MM, model_type="polynomial"
-    )
+    settings["board"] = dot_board(pitch_mm=SPACING_MM)
+    settings["methods"]["planar"]["model_type"] = "polynomial"
     cs.save_settings(base, settings)
-    c1, _c2 = _pair_clicks()
+    _save_frame(client)
 
-    body = _gen(client, camera=1, clicks=c1).get_json()
+    body = _gen(client, camera=1).get_json()
 
     assert body["success"] is True, body
     assert body["model_type"] == "polynomial"
     assert body["rms_units"] == "mm"
 
 
-def test_generate_model_type_null_is_an_error(env):
+@pytest.mark.parametrize("model_type", ["pinhole", "polynomial", None])
+def test_a_request_model_type_is_refused(env, model_type):
+    """The model is the settings sidecar's: the route reads no model_type of its own."""
     client, _base, _params = env
-    c1, _c2 = _pair_clicks()
 
-    r = _gen(client, camera=1, clicks=c1, model_type=None)
+    r = _gen(client, camera=1, model_type=model_type)
 
     assert r.status_code == 400
-    assert "model_type" in r.get_json()["error"]
+    assert r.get_json()["error"] == V.REQUEST_MODEL_TYPE_REFUSED
 
 
 # ---------------------------------------------------------------------------
-# Item 10: camera_pair is required (request, else rig)
+# camera_pair is required (request, else rig)
 # ---------------------------------------------------------------------------
 
 
@@ -435,10 +783,9 @@ def test_detect_views_stereo_without_camera_pair_is_an_error(env, monkeypatch):
         "/calibration/detect_views",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "stereo": True,
+            "method": "stereo",
         },
     )
 
@@ -449,17 +796,18 @@ def test_detect_views_stereo_without_camera_pair_is_an_error(env, monkeypatch):
 def test_generate_stereo_without_camera_pair_is_an_error(env, monkeypatch):
     client, _base, _params = env
     monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
-    c1, c2 = _pair_clicks()
 
-    body = _gen(client, stereo=True, clicks=c1, clicks2=c2).get_json()
+    r = _gen(_json_app_client(), method="stereo")
+    body = r.get_json()
 
+    assert r.status_code == 400, body
     assert body["success"] is False
     assert "camera_pair is required" in body["error"]
 
 
 def test_stereo_pair_never_comes_from_the_defaults_template(env, monkeypatch):
     """No sidecar + no request pair is an error even though the defaults template
-    carries ``rig.camera_pair = [1, 2]`` (P6: the pair must be a user choice)."""
+    carries ``rig.camera_pair = [1, 2]`` (the pair must be a user choice)."""
     client, _base, _params = env
     monkeypatch.setattr(V, "_rig", lambda get: {"camera_pair": [1, 2]})
     monkeypatch.setattr(V.cs, "try_load_settings", lambda source: None)
@@ -468,10 +816,9 @@ def test_stereo_pair_never_comes_from_the_defaults_template(env, monkeypatch):
         "/calibration/detect_views",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "stereo": True,
+            "method": "stereo",
         },
     )
 
@@ -488,10 +835,9 @@ def test_restore_detections_stereo_rig_pair_is_used(env, monkeypatch):
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "stereo": True,
+            "method": "stereo",
         },
     ).get_json()
 
@@ -499,30 +845,25 @@ def test_restore_detections_stereo_rig_pair_is_used(env, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# Item 11: the generate write-back never overwrites a concurrent pick commit
+# a frame input saved while the model was solving refuses the generate
 # ---------------------------------------------------------------------------
 
 
-def test_generate_does_not_write_back_a_stale_coords_read(env, monkeypatch):
-    client, base, params = env
-    mdir = rec.mono_model_dir_for_source(base, 1, "dotboard")
-    c_old = _clicks_from_detection(_detection(TILTS[0])[0])
-    c_new = dict(c_old, origin_mm=[40.0, 50.0])
-    INP.save_inputs(
-        mdir,
-        path_type="mono",
-        board_type="dotboard",
-        detections={1: [_detection(t)[0] for t in TILTS]},
-        image_size_by_cam={1: (W, H)},
-        det_key=_mono_key(params),
-        coords=c_old,
-    )
+def test_frame_clicks_saved_while_solving_refuse_the_generate(env, monkeypatch):
+    client, base, _params = env
+    record = _save_frame(client).get_json()["views"]["1"]["1"]["record"]
+    moved = {**record, "origin_mm": [40.0, 50.0]}
     real = Calibrator.run_mono
 
     def _commit_during_solve(self, *a, **k):
-        record = real(self, *a, **k)
-        INP.save_inputs(mdir, path_type="mono", board_type="dotboard", coords=c_new)
-        return record
+        solved = real(self, *a, **k)
+        INP.save_inputs(
+            _mono_dir(base),
+            path_type="mono",
+            board_type="dotboard",
+            clicks={1: {1: moved}},
+        )
+        return solved
 
     monkeypatch.setattr(Calibrator, "run_mono", _commit_during_solve)
 
@@ -530,24 +871,19 @@ def test_generate_does_not_write_back_a_stale_coords_read(env, monkeypatch):
 
     assert body["success"] is False
     assert "changed while" in body["error"]
-    assert INP.load_inputs(mdir).coords["origin_mm"] == [40.0, 50.0]
-
-
-def test_generate_request_picks_are_written(env):
-    client, base, _params = env
-    c1, _c2 = _pair_clicks()
-    body = _gen(client, camera=1, clicks=c1).get_json()
-    assert body["success"] is True, body
-    coords = INP.load_inputs(rec.mono_model_dir_for_source(base, 1, "dotboard")).coords
-    assert coords["origin"] == c1["origin"] and coords["origin_mm"] == [2.5, 5.0]
+    assert INP.load_inputs(_mono_dir(base)).clicks == {1: {1: moved}}
+    assert sorted(q.name for q in _mono_dir(base).glob("*.mat")) == [
+        INP.INPUTS_FILENAME
+    ]
 
 
 # ---------------------------------------------------------------------------
-# Item 14: _joint_detect persist
+# _joint_detect persist
 # ---------------------------------------------------------------------------
 
 
 def _joint_env(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     monkeypatch.setattr(V, "_source_path", lambda idx: tmp_path)
     monkeypatch.setattr(
         V,
@@ -562,7 +898,7 @@ def _joint_env(tmp_path, monkeypatch):
         ],
     )
     V._joint_detect_cache.clear()
-    params = DotboardParams(dot_spacing_mm=SPACING_MM)
+    params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     return ("dotboard", params, [1], 2, 0, FMT, "standard", SPACING_MM)
 
 
@@ -606,14 +942,29 @@ def test_joint_detect_persisted_reports_none(tmp_path, monkeypatch):
 # no click spec is needed). (camera, 0-based view) whose detection fails in the route tests.
 _JOINT_FAILED_VIEW = (2, 3)
 _JOINT_WAIT_S = 120.0
+_JOINT_FAILED_REASON = "too few ChArUco corners"
 
 
-def _joint_route(tmp_path, monkeypatch):
-    """Real joint routes over the synthetic ChArUco rig with one failed view.
+class _JointConfig(_FakeConfig):
+    camera_numbers = [1, 2, 3]
 
-    ``_joint_env`` supplies the source path and the per-(frame, camera) tagged images;
+
+def _joint_route(
+    tmp_path,
+    monkeypatch,
+    failed_view=_JOINT_FAILED_VIEW,
+    model_type="pinhole",
+    datum_frame=1,
+):
+    """Real joint routes over the synthetic ChArUco rig with one failed view (``failed_view``,
+    (camera, 0-based view)), and the request body every joint route takes.
+
+    The config names the rig's three cameras and the settings everything else a generate
+    reads (the view count, ``rig.dt``, the Datum view, ``model_type``). ``_joint_env``
+    supplies the source
+    path and the per-(frame, camera) tagged images;
     ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
-    Figure writing is stubbed (it is guarded and orthogonal to the reported fields).
+    Figure writing is stubbed to write nothing (it is orthogonal to the reported fields).
     """
     from test_calibration_joint_charuco import _N_VIEWS as CH_VIEWS
     from test_calibration_joint_charuco import SPACING as CH_SPACING
@@ -623,13 +974,30 @@ def _joint_route(tmp_path, monkeypatch):
     from pivtools_gui.calibration.detection.base import DetectionResult
 
     _joint_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(V, "get_config", lambda: _JointConfig(tmp_path))
+    cs.save_settings(
+        tmp_path,
+        {
+            "image": {
+                "image_format": FMT,
+                "image_type": "standard",
+                "n_views": CH_VIEWS,
+            },
+            "board": charuco_board(
+                squares_h=15, squares_v=10, square_size=CH_SPACING / 1000.0
+            ),
+            "rig": {"dt": 1.0, "datum_frame": datum_frame},
+            "methods": {"planar": {"model_type": model_type}},
+        },
+    )
     dets = _dataset(seed=3, flat=False)
-    cam, view = _JOINT_FAILED_VIEW
+    cam, view = failed_view
     dets[cam][view] = DetectionResult(
         success=False,
         board_type="charuco",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        reason=_JOINT_FAILED_REASON,
     )
     monkeypatch.setattr(
         V,
@@ -639,26 +1007,152 @@ def _joint_route(tmp_path, monkeypatch):
             dets[int(i[0, 1])][int(i[0, 0]) - 1] for i in imgs
         ],
     )
-    monkeypatch.setattr(FIG, "write_joint_figures", lambda *a, **k: None)
+    monkeypatch.setattr(FIG, "write_joint_figures", lambda *a, **k: {})
     app = Flask(__name__)
     app.register_blueprint(V.calibration_bp)
-    body = {
-        "source_path_idx": 0,
-        "board": "charuco",
-        "model_type": "pinhole",
-        "cameras": [1, 2, 3],
-        "n_views": CH_VIEWS,
-        "image_format": FMT,
-        "datum_camera": 1,
-        "datum_view": 0,
-        "dt": 1.0,
-        "board_params": {
-            "squares_h": 15,
-            "squares_v": 10,
-            "square_size": CH_SPACING / 1000.0,
-        },
+    return app.test_client(), {"source_path_idx": 0, "method": "planar"}
+
+
+def test_joint_resolve_grid_gives_each_views_status_and_the_detectors_reason(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
+    assert out["success"], out
+    by_image = {(v["camera"], v["frame"]): v for v in out["images"]}
+    cam, view = _JOINT_FAILED_VIEW
+    failed = by_image[(cam, view + 1)]
+    assert failed["status"] == "refused"
+    assert failed["reason"] == _JOINT_FAILED_REASON
+    assert failed["global_index"] is None
+    assert {v["status"] for k, v in by_image.items() if k != (cam, view + 1)} == {"ok"}
+
+
+def test_joint_resolve_grid_on_a_damaged_sidecar_answers_its_sentence(
+    tmp_path, monkeypatch
+):
+    """Without refresh the sidecar is read, not replaced: a damaged one is named."""
+    from pivtools_gui.calibration import inputs_store as INP
+    from pivtools_gui.calibration import record as rec
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    joint_dir.mkdir(parents=True)
+    INP.inputs_path(joint_dir).write_bytes(b"not a MAT file" * 16)
+    r = client.post("/calibration/joint/resolve_grid", json=body)
+    assert r.status_code == 200
+    out = r.get_json()
+    assert out["success"] is False
+    assert out["error"].startswith(
+        f"inputs.mat unreadable at {INP.inputs_path(joint_dir)}"
+    )
+
+
+def test_joint_resolve_grid_on_a_sidecar_the_disk_will_not_give_up_says_so(
+    tmp_path, monkeypatch
+):
+    from pivtools_gui.calibration import inputs_store as INP
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+
+    def _locked(model_dir):
+        raise INP.InputsReadError("could not read inputs.mat at X: the file is locked")
+
+    monkeypatch.setattr(V, "try_load_inputs", _locked)
+    r = client.post("/calibration/joint/resolve_grid", json=body)
+    assert r.status_code == 200
+    assert r.get_json() == {
+        "success": False,
+        "error": "could not read inputs.mat at X: the file is locked",
     }
-    return app.test_client(), body
+
+
+def test_joint_resolve_grid_reports_an_undetected_datum_as_its_refusal(
+    tmp_path, monkeypatch
+):
+    """The datum image failed detection: the overlay still answers with every image's
+    dots, nothing is placed, and the refusal names the datum image."""
+    client, body = _joint_route(tmp_path, monkeypatch, failed_view=(1, 0))
+    out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
+    assert out["success"], out
+    assert out["errors"] == [
+        GG.DATUM_NOT_DETECTED.format(camera=1, frame=1, why=_JOINT_FAILED_REASON)
+    ]
+    by_image = {(v["camera"], v["frame"]): v for v in out["images"]}
+    assert by_image[(1, 1)]["status"] == "refused"
+    assert all(v["global_index"] is None for v in by_image.values())
+    assert all(v["n"] > 0 for k, v in by_image.items() if k != (1, 1))
+
+
+def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_reason(
+    tmp_path, monkeypatch
+):
+    from pivtools_gui.calibration.detection.base import DetectionResult
+
+    args = _joint_env(tmp_path, monkeypatch)
+    refused = DetectionResult(
+        success=False,
+        board_type="dotboard",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        reason="no lattice of marks was found",
+    )
+    monkeypatch.setattr(
+        V,
+        "_detect_parallel",
+        lambda board, p, imgs, spacing_mm=None, on_done=None: [refused for _ in imgs],
+    )
+    with pytest.raises(ValueError) as info:
+        V._joint_detect(*args)
+    msg = str(info.value)
+    assert "no usable view of the calibration target" in msg
+    assert "camera 1: view 1 refused: no lattice of marks was found" in msg
+
+
+def _detect_by_camera(monkeypatch, outcome_by_camera):
+    """Detection stubbed per camera: every view of camera ``c`` gets ``outcome_by_camera[c]``."""
+    monkeypatch.setattr(
+        V,
+        "_detect_parallel",
+        lambda board, p, imgs, spacing_mm=None, on_done=None: [
+            outcome_by_camera[int(img[0, 1])] for img in imgs
+        ],
+    )
+
+
+@pytest.mark.parametrize(
+    "outcome_by_camera",
+    [
+        # A custom board has no fiducials, so every image of every camera is labelled by clicks.
+        {1: J.needs_clicks(), 2: J.needs_clicks()},
+        # A camera whose board shows no fiducials is labelled through ties to another camera.
+        {1: _detection(TILTS[0])[0], 2: J.needs_clicks()},
+    ],
+    ids=["custom_board", "camera_labelled_only_through_ties"],
+)
+def test_joint_detect_keeps_a_camera_whose_images_need_clicks(
+    tmp_path, monkeypatch, outcome_by_camera
+):
+    board, params, _, *rest = _joint_env(tmp_path, monkeypatch)
+    _detect_by_camera(monkeypatch, outcome_by_camera)
+
+    dets, _, _ = V._joint_detect(board, params, [1, 2], *rest)
+
+    assert [d.status for d in dets[2]] == [dots.NEEDS_CLICKS] * 2
+
+
+def test_joint_detect_refuses_only_the_camera_that_detected_nothing(
+    tmp_path, monkeypatch
+):
+    board, params, _, *rest = _joint_env(tmp_path, monkeypatch)
+    _detect_by_camera(monkeypatch, {1: J.needs_clicks(), 2: J.refused()})
+
+    with pytest.raises(ValueError) as info:
+        V._joint_detect(board, params, [1, 2], *rest)
+
+    msg = str(info.value)
+    assert "no usable view of the calibration target — camera 2: view 1 refused" in msg
+    assert "camera 1" not in msg
 
 
 def _wait_joint(client, job_id: str) -> dict:
@@ -676,7 +1170,7 @@ def _joint_model(client) -> dict:
         "/calibration/joint/model",
         query_string={
             "source_path_idx": 0,
-            "board": "charuco",
+            "method": "planar",
             "model_type": "pinhole",
         },
     ).get_json()
@@ -698,12 +1192,43 @@ def test_joint_generate_reports_excluded_views(tmp_path, monkeypatch):
     assert model["excluded_views"] == [[cam, view + 1]]
 
 
+def test_joint_model_answers_a_saved_model_beside_inputs_that_cannot_be_read(
+    tmp_path, monkeypatch
+):
+    """The saved inputs and the model are separate files: a damaged inputs.mat is named
+    in ``inputs_error`` (null when they read), with no inputs, and the model is still
+    answered."""
+    from pivtools_gui.calibration import inputs_store as INP
+    from pivtools_gui.calibration import record as rec
+
+    client, body = _joint_route(tmp_path, monkeypatch)
+    resp = client.post("/calibration/joint/generate", json=body).get_json()
+    assert _wait_joint(client, resp["job_id"])["status"] == "completed"
+    read = _joint_model(client)
+    assert (read["exists"], read["inputs_error"]) == (True, None)
+
+    inputs = INP.inputs_path(rec.joint_model_dir_for_source(tmp_path, "charuco"))
+    inputs.write_bytes(b"not a MAT file" * 16)
+    model = _joint_model(client)
+
+    assert model["inputs_error"].startswith(f"inputs.mat unreadable at {inputs}")
+    assert model == {
+        **read,
+        "datum_clicks": None,
+        "origin_mm": None,
+        "pairings": [],
+        "skipped": [],
+        "placements": [],
+        "inputs_error": model["inputs_error"],
+    }
+
+
 def _poly_model(client) -> dict:
     return client.get(
         "/calibration/joint/model",
         query_string={
             "source_path_idx": 0,
-            "board": "charuco",
+            "method": "planar",
             "model_type": "polynomial",
             "cameras": "1,2,3",
         },
@@ -720,8 +1245,7 @@ def test_joint_model_polynomial_reports_missing_and_unreadable_cameras(
 
     from pivtools_gui.calibration import record as REC
 
-    client, body = _joint_route(tmp_path, monkeypatch)
-    body["model_type"] = "polynomial"
+    client, body = _joint_route(tmp_path, monkeypatch, model_type="polynomial")
     resp = client.post("/calibration/joint/generate", json=body).get_json()
     assert resp["success"] is True, resp
     status = _wait_joint(client, resp["job_id"])
@@ -744,7 +1268,7 @@ def test_joint_model_polynomial_reports_missing_and_unreadable_cameras(
     )
     path.write_bytes(b"not a mat file")
     model = _poly_model(client)
-    assert model["exists"] is False
+    assert model["exists"] is True
     assert "camera 2" in model["error"]
 
 
@@ -761,28 +1285,133 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 
     model = _joint_model(client)
 
-    assert model["exists"] is False
-    assert "excluded_views" in model["error"]
+    assert model["exists"] is True
+    assert model["error"] == (
+        f"{rec.resolve_joint_path(model_dir, 'pinhole')}: missing board_meta field "
+        "'excluded_views': it was written by an older build; regenerate the model"
+    )
 
 
 # ---------------------------------------------------------------------------
-# DETECTOR_VERSION 4
+# The joint origin: typed once, stored in the joint sidecar, read by every solve
+# ---------------------------------------------------------------------------
+
+TYPED_ORIGIN = [12.5, -3.0]
+
+
+def _save_origin(client, origin_mm) -> dict:
+    return client.post(
+        "/calibration/joint/datum/save",
+        json={
+            "method": "planar",
+            "source_path_idx": 0,
+            "clicks": None,
+            "origin_mm": origin_mm,
+        },
+    ).get_json()
+
+
+def test_the_joint_overlay_and_solve_read_the_stored_origin(tmp_path, monkeypatch):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    assert _save_origin(client, TYPED_ORIGIN) == {"success": True}
+    seen: list = []
+    label = V.label_joint_images
+
+    def _label(detections, params, load, datum_frame, inputs):
+        seen.append(("overlay", inputs.origin_mm))
+        return label(detections, params, load, datum_frame, inputs)
+
+    def _solve(*args, **kwargs):
+        seen.append(("solve", kwargs["inputs"].origin_mm))
+        raise RuntimeError("stop after the origin")
+
+    monkeypatch.setattr(V, "label_joint_images", _label)
+    monkeypatch.setattr(V, "run_joint_from_inputs", _solve)
+
+    assert client.post("/calibration/joint/resolve_grid", json=body).get_json()[
+        "success"
+    ]
+    job = client.post("/calibration/joint/generate", json=body).get_json()
+    status = _wait_joint(client, job["job_id"])
+
+    assert status["status"] == "failed" and "stop after the origin" in status["error"]
+    assert seen == [("overlay", TYPED_ORIGIN), ("solve", TYPED_ORIGIN)]
+
+
+def _outdate(model_dir) -> None:
+    """Rewrite the sidecar as an older PIVTOOLs wrote it (inputs schema 1)."""
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = 1
+    savemat(str(path), mat, oned_as="row")
+
+
+def test_an_outdated_joint_sidecar_is_refused_until_a_detect_replaces_it(
+    tmp_path, monkeypatch
+):
+    """The whole joint recovery: an old file refuses the overlay and the solve, saying
+    to detect again; the Detect (a refreshed resolve) replaces it without its inputs,
+    and the solve runs."""
+    client, body = _joint_route(tmp_path, monkeypatch)
+    assert _save_origin(client, TYPED_ORIGIN) == {"success": True}
+    joint_dir = rec.joint_model_dir_for_source(tmp_path, "charuco")
+    _outdate(joint_dir)
+    sentence = INP.OUTDATED_JOINT_INPUTS.format(path=INP.inputs_path(joint_dir))
+
+    overlay = client.post("/calibration/joint/resolve_grid", json=body).get_json()
+    assert overlay == {"success": False, "error": sentence}
+    assert client.post("/calibration/joint/generate", json=body).get_json() == {
+        "success": False,
+        "error": sentence,
+    }
+
+    detected = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert detected["success"], detected
+    assert detected["clicks_ignored"] == INP.STORED_CLICKS_NOT_USED.format(
+        why=f"{INP.inputs_path(joint_dir)} was made by an older PIVTOOLs"
+    )
+    side = INP.load_inputs(joint_dir)
+    assert side.origin_mm is None and side.datum_clicks is None and side.detections
+
+    job = client.post("/calibration/joint/generate", json=body).get_json()
+    assert _wait_joint(client, job["job_id"])["status"] == "completed"
+
+
+def test_a_joint_detect_on_a_current_sidecar_reports_no_ignored_clicks(
+    tmp_path, monkeypatch
+):
+    client, body = _joint_route(tmp_path, monkeypatch)
+    out = client.post(
+        "/calibration/joint/resolve_grid", json={**body, "refresh": True}
+    ).get_json()
+    assert out["success"] and out["clicks_ignored"] is None, out
+
+
+# ---------------------------------------------------------------------------
+# DETECTOR_VERSION 8
 # ---------------------------------------------------------------------------
 
 
-def test_detections_from_detector_version_1_are_stale(env, monkeypatch):
-    """The current detector (v4) returns different points: a v1 sidecar must not be reused."""
+def test_the_detection_cache_key_folds_in_the_dot_detectors_version():
+    assert dots.DETECTOR_VERSION == 8
+    assert INP.DETECTOR_VERSION is dots.DETECTOR_VERSION
+
+
+def test_detections_from_detector_version_4_are_stale(env, monkeypatch):
+    """The dot detector labels from the drawing: a v4 sidecar must not be reused."""
     client, _base, _params = env
-    assert GD.DETECTOR_VERSION == 4
-    monkeypatch.setattr(INP, "DETECTOR_VERSION", 1)
+    monkeypatch.setattr(INP, "DETECTOR_VERSION", 4)
     _post_views(client, camera=1)
-    monkeypatch.setattr(INP, "DETECTOR_VERSION", GD.DETECTOR_VERSION)
+    monkeypatch.setattr(INP, "DETECTOR_VERSION", dots.DETECTOR_VERSION)
 
     restored = client.post(
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "camera": 1,
@@ -792,3 +1421,196 @@ def test_detections_from_detector_version_1_are_stale(env, monkeypatch):
     assert restored["exists"] is True
     assert restored["fresh"] is False
     assert restored["by_camera"] is None
+
+
+def test_a_generate_answers_the_stamp_of_the_detections_it_stored(env):
+    client, base, _params = env
+    assert _save_frame(client).get_json()["success"]
+    body = _gen(client, camera=1).get_json()
+    assert body["success"], body
+    assert body["detection_stamp"] == INP.load_inputs(_mono_dir(base)).detection_stamp
+
+
+# ---------------------------------------------------------------------------
+# Named refusals keep their answer; anything else is a server error
+# ---------------------------------------------------------------------------
+
+
+class _BackendClient:
+    """The calibration blueprint mounted as production mounts it, under ``/backend`` with
+    the app's JSON error handlers, so an exception the route does not name arrives as a
+    500 carrying its message. ``post`` takes the route path without the prefix."""
+
+    def __init__(self):
+        from pivtools_gui.errors import register_json_error_handlers
+
+        app = Flask(__name__)
+        register_json_error_handlers(app)
+        app.register_blueprint(V.calibration_bp, url_prefix="/backend")
+        self._client = app.test_client()
+
+    def post(self, path: str, **kwargs):
+        return self._client.post("/backend" + path, **kwargs)
+
+
+def _json_app_client() -> _BackendClient:
+    return _BackendClient()
+
+
+def test_an_unexpected_generate_error_is_a_server_error_with_its_message(
+    env, monkeypatch
+):
+    _client, _base, _params = env
+    assert _save_frame(_client).get_json()["success"]
+
+    def _fault(self, images, **kwargs):
+        raise RuntimeError("a fault in the solver")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _fault)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 500
+    assert r.get_json() == {
+        "success": False,
+        "error": "RuntimeError: a fault in the solver",
+    }
+
+
+def test_a_generate_the_solve_refuses_answers_its_sentence(env, monkeypatch):
+    _client, _base, _params = env
+    assert _save_frame(_client).get_json()["success"]
+
+    def _refuse(self, images, **kwargs):
+        raise ValueError("too few views")
+
+    monkeypatch.setattr(Calibrator, "run_mono", _refuse)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 200
+    assert r.get_json() == {"success": False, "error": "too few views"}
+
+
+def test_a_settings_file_the_generate_cannot_read_is_the_apps_config_error(
+    env, monkeypatch
+):
+    """A settings file not ready for the solve is answered as the app answers it
+    everywhere (400 with its sentence), not folded into the solve's refusals."""
+    sentence = "Calibration settings has image.image_format unset."
+
+    def _unready(get, source):
+        raise cs.CalibrationSettingsError(sentence)
+
+    monkeypatch.setattr(V, "_generate_dt", _unready)
+
+    r = _gen(_json_app_client(), camera=1)
+
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": sentence}
+
+
+def test_an_unexpected_scale_factor_error_is_a_server_error_with_its_message(
+    env, monkeypatch
+):
+    def _fault(**kwargs):
+        raise RuntimeError("a fault in the builder")
+
+    monkeypatch.setattr(V, "build_scale_factor_record", _fault)
+
+    r = _json_app_client().post(
+        "/calibration/scale_factor/generate",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "px_per_mm": 4.0,
+            "origin_px": [30.0, 40.0],
+            "x_dir": "right",
+            "y_dir": "up",
+            "dt": 0.5,
+            "use_image": False,
+        },
+    )
+
+    assert r.status_code == 500
+    assert r.get_json()["error"] == "RuntimeError: a fault in the builder"
+
+
+def test_a_scale_factor_request_without_px_per_mm_is_refused_by_name(env):
+    r = _json_app_client().post(
+        "/calibration/scale_factor/generate",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "origin_px": [30.0, 40.0],
+            "x_dir": "right",
+            "y_dir": "up",
+            "dt": 0.5,
+            "use_image": False,
+        },
+    )
+
+    assert r.status_code == 400
+    assert r.get_json() == {"success": False, "error": V.PX_PER_MM_REQUIRED}
+
+
+def test_detect_views_on_inputs_from_a_newer_pivtools_answers_its_sentence(env):
+    """The same answer a click save gives that file: its sentence, success false."""
+    _client, base, _params = env
+    INP.save_inputs(_mono_dir(base), path_type="mono", board_type="dotboard")
+    _rewrite_inputs_version(_mono_dir(base), INP.SCHEMA_VERSION + 1)
+
+    r = _json_app_client().post(
+        "/calibration/detect_views",
+        json={
+            "source_path_idx": 0,
+            "image_format": FMT,
+            "frame_total": N_VIEWS,
+            "camera": 1,
+        },
+    )
+
+    assert r.status_code == 200
+    body = r.get_json()
+    assert body["success"] is False
+    assert body["error"].endswith("please update PIVTOOLs")
+
+
+def _rewrite_inputs_version(model_dir, version: int) -> None:
+    from scipy.io import loadmat, savemat
+
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = version
+    savemat(str(path), mat, oned_as="row")
+
+
+class _UnlistedSourceConfig:
+    """A config that lists no calibration source at the index asked for."""
+
+    def get_calibration_source(self, idx):
+        raise CalibrationSourceError(
+            CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=1)
+        )
+
+
+def test_the_joint_sidecar_of_a_source_the_config_does_not_list_is_refused(
+    monkeypatch,
+):
+    """Locating the joint sidecar refuses a source the config does not list, as every
+    source read does; it is never read as "no sidecar", which would let a detect skip
+    its write or a ChArUco generate solve without storing its datum."""
+    monkeypatch.setattr(V, "get_config", lambda: _UnlistedSourceConfig())
+    with pytest.raises(CalibrationSourceError):
+        V._joint_inputs_dir(3, "dotboard")
+
+
+def test_a_fault_locating_the_joint_sidecar_is_raised_as_itself(tmp_path, monkeypatch):
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+
+    def _fault(source, board):
+        raise RuntimeError("a fault in the model folder")
+
+    monkeypatch.setattr(V.rec, "joint_model_dir_for_source", _fault)
+    with pytest.raises(RuntimeError, match="a fault in the model folder"):
+        V._joint_inputs_dir(0, "dotboard")

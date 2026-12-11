@@ -13,9 +13,9 @@ Key design choices:
   M -= PSI_k @ (PSI_k.T @ M), not sequential rank-1 deflation — identical
   in exact arithmetic, without N x n_pixels temporaries
 - No gc.collect() here: this code runs on Dask workers, where collection
-  is forbidden (see CLAUDE.md gotcha — GC only on the client)
+  is forbidden (GC only on the client)
 
-Precision validation (2026-07-28, real Cam4 data, 65 batches x 2 channels):
+Precision validation (real Cam4 data, 65 batches x 2 channels):
 float32 vs float64 selected identical mode counts on 130/130 batch-channels
 (K spanning 2-11); max pixel difference 3.7e-4 of full scale.
 """
@@ -109,7 +109,7 @@ def pod_filter_single_channel(
        no N x n_pixels temporaries.
 
     Precision: the float32 data GEMMs were validated against the float64
-    implementation on real Cam4 data (2026-07-28): identical mode counts on
+    implementation on real Cam4 data: identical mode counts on
     130/130 batch-channels, max pixel difference 3.7e-4 of full scale. The
     SVD itself stays float64.
 

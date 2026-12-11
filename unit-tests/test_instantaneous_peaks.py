@@ -372,8 +372,8 @@ class TestFitFailureSentinel:
     1. The pre-fit peak-search gate (flat plane, border peak, non-local-max)
        — always emitted NaN.
     2. The LM fit itself (Cholesky breakdown, max_iter without convergence,
-       stagnation with a large residual) — silently returned last-best params
-       until 2026-07-06; now emits the same NaN sentinel.
+       stagnation with a large residual) — once silently returned last-best
+       params; now emits the same NaN sentinel.
     Both directions are tested: pathological planes -> NaN, and clean/noisy
     Gaussians -> finite (guards against over-aggressive failure marking,
     especially the lambda-blowup path which also fires on perfect seeds).
@@ -431,14 +431,13 @@ class TestFitFailureSentinel:
 
     @pytest.mark.parametrize("fit_type", [4, 5, 6])
     def test_uniform_noise_spike(self, fit_type):
-        """Uniform noise with a spiked maximum — CONTRACT CHANGED 2026-07-13.
+        """Uniform noise with a spiked maximum.
 
         With the double-precision improvement statistic + max_iter 50 the LM
         genuinely converges on this patch: it stalls on a degenerate wide
         blob and honestly measures a sub-tolerance step (the old float32
         arithmetic rejected this case only by accident — its noise floor hid
-        the microscopic descent). Deliberate new contract (Westerweel-style,
-        wiki sessions/2026-07-13-code1-lm-convergence-race.md):
+        the microscopic descent). Deliberate new contract (Westerweel-style):
 
         - gauss4/5: the converged blob has its width pinned exactly ON the
           step clamp (sigma = 4.0) -> the degenerate-width guard rejects it
@@ -500,7 +499,7 @@ class TestFitFailureSentinel:
 
 
 # ═══════════════════════════════════════════════════════════════════════════
-# peak_detectability (PIVware peak1/peak2, 2026-07-13)
+# peak_detectability (PIVware peak1/peak2)
 # ═══════════════════════════════════════════════════════════════════════════
 
 

@@ -20,6 +20,7 @@ import sys
 from pathlib import Path
 
 import pytest
+from fixtures.calibration_boards import charuco_board
 from fixtures.configs import (
     Whole,
     make_refused_test_config,
@@ -31,10 +32,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import pivtools_core.calibration_settings as cs
 from pivtools_cli.calibration_cli import _generate_dt_cli
-from pivtools_core.config import Config
+from pivtools_core.config import (
+    CALIBRATION_SOURCE_OUT_OF_RANGE,
+    CalibrationSourceError,
+    Config,
+)
 from pivtools_core.config_schema import template_document
 from pivtools_gui.calibration.app.views import _generate_dt
-from pivtools_gui.calibration.record import StereoRecord
+from pivtools_gui.calibration.record import StereoRecord, WorldFrame
+from pivtools_gui.calibration.runio import DT_NOT_SET
 
 # The source and output folders the config points at; nothing here reads them.
 _PATHS = {"base_paths": ["/tmp/results"], "source_paths": ["/tmp/source"]}
@@ -73,7 +79,7 @@ def test_stale_calibration_keys_are_refused_at_read(tmp_path):
                 "calibration_sources": ["/data/calib_a", "/data/calib_b"],
                 "source": "",
                 "source_idx": 1,
-                "active": "dotboard",
+                "active": "planar",
             },
         },
         # Whole: a stale key whose value is a mapping (``dotboard``) is refused as
@@ -90,13 +96,13 @@ def test_stale_calibration_keys_are_refused_at_read(tmp_path):
 def test_calibration_source_path_is_stripped(tmp_path):
     """A pasted path with stray whitespace resolves to the clean path.
 
-    On 2026-08-28 a leading space in the GUI source field reached
+    A leading space in the GUI source field once reached
     ``save_settings`` as ``' C:\...\calibration'`` and ``mkdir`` raised
     WinError 123 (a name starting with a space) on every settings autosave.
     """
     yaml_path = _write_yaml(
         tmp_path,
-        {"calibration_sources": ["  /data/calib_a 	"], "active": "charuco"},
+        {"calibration_sources": ["  /data/calib_a 	"], "active": "planar"},
     )
     cfg = Config(path=str(yaml_path))
     assert cfg.calibration_sources == [Path("/data/calib_a")]
@@ -113,7 +119,7 @@ def test_blank_calibration_source_is_rejected(tmp_path, blank):
     """
     yaml_path = _write_yaml(
         tmp_path,
-        {"calibration_sources": ["/data/calib_a", blank], "active": "charuco"},
+        {"calibration_sources": ["/data/calib_a", blank], "active": "planar"},
     )
     cfg = Config(path=str(yaml_path))
     assert cfg.get_calibration_source(0) == Path("/data/calib_a")
@@ -201,29 +207,38 @@ def test_generate_dt_empty_string_is_unset(tmp_path):
 
 def test_generate_dt_raises_when_nowhere(tmp_path):
     unseeded = tmp_path / "no_sidecar"
-    with pytest.raises(ValueError, match="dt is required"):
+    with pytest.raises(ValueError) as refused:
         _generate_dt({}.get, unseeded)
+    assert str(refused.value) == DT_NOT_SET
 
     seeded_null = tmp_path / "seeded"
     # valid image block, template rig.dt stays null
     cs.save_settings(seeded_null, {"image": dict(_VALID_IMAGE)})
-    with pytest.raises(ValueError, match="dt is required"):
+    with pytest.raises(ValueError) as refused:
         _generate_dt({}.get, seeded_null)
+    assert str(refused.value) == DT_NOT_SET
 
 
 def test_generate_dt_cli_flag_wins_then_sidecar_then_exit(tmp_path):
     source = _source_with_dt(tmp_path, 0.25)
     assert _generate_dt_cli(argparse.Namespace(dt=2.0), source) == 2.0
     assert _generate_dt_cli(argparse.Namespace(dt=None), source) == 0.25
-    with pytest.raises(SystemExit, match="dt is required"):
+    with pytest.raises(SystemExit) as refused:
         _generate_dt_cli(argparse.Namespace(dt=None), tmp_path / "no_sidecar")
+    assert str(refused.value) == f"calibration: {DT_NOT_SET}"
+
+
+def test_a_missing_dt_is_one_sentence_naming_the_gui_field_and_the_cli_flag():
+    """The GUI and the command line answer a missing dt alike, naming where each sets it."""
+    assert "Δt (seconds)" in DT_NOT_SET and "--dt" in DT_NOT_SET
+    assert "\u2014" not in DT_NOT_SET and "request" not in DT_NOT_SET
 
 
 def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
     """Regression: detect-stereo built its board params from the pointer-only YAML
     block instead of the settings sidecar, so sidecar geometry never reached the
     detector. Drive the command up to the detector build and assert the sidecar
-    geometry arrived."""
+    board's geometry arrived."""
     import pivtools_cli.calibration_cli as cc
 
     source = tmp_path / "calib"
@@ -232,9 +247,7 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
         {
             "image": {**_VALID_IMAGE, "n_views": 3},
             "rig": {"dt": 1.0, "camera_pair": [1, 2]},
-            "methods": {
-                "charuco": {"squares_h": 12, "squares_v": 9, "square_size": 0.04}
-            },
+            "board": charuco_board(squares_h=12, squares_v=9, square_size=0.04),
         },
     )
 
@@ -247,13 +260,12 @@ def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):
         captured["board"], captured["params"] = board, params
         raise _Stop  # geometry resolved — stop before any image I/O
 
-    monkeypatch.setattr(cc, "_build_detector", _capture_build)
+    monkeypatch.setattr(cc, "build_detector", _capture_build)
     monkeypatch.setattr(
-        cc, "get_config", lambda: argparse.Namespace(calibration={"active": "charuco"})
+        cc, "get_config", lambda: argparse.Namespace(calibration={"active": "planar"})
     )
 
     args = argparse.Namespace(
-        board="charuco",
         source=str(source),
         camera_pair=None,
         image_format=None,
@@ -293,6 +305,8 @@ def test_settings_post_persists_seed_before_partial(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=13.65,
         dt=0.0057,
+        x_dir="right",
+        y_dir="up",
     )
     REC.save_mono(record, REC.mono_model_dir_for_source(source, 1, "scale_factor"))
 
@@ -322,9 +336,12 @@ def test_settings_post_persists_seed_before_partial(tmp_path):
     assert stored["methods"]["scale_factor"]["px_per_mm"] == pytest.approx(13.65)
 
 
-def test_stereo_record_self_cal_defaults_to_zero():
+def test_stereo_record_self_cal_is_zero_only_without_a_block():
+    """No self-calibration (an empty block) applies no correction; a block that lacks
+    part of the applied sheet is stale and refused, never read as zero."""
     # model/R/T payloads are irrelevant to the sc_* properties under test
     rec = StereoRecord(
+        world_frame=WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type="dotboard",
@@ -337,7 +354,25 @@ def test_stereo_record_self_cal_defaults_to_zero():
     assert rec.sc_tilt_x == 0.0
     assert rec.sc_tilt_y == 0.0
 
-    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01}
+    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01, "tilt_y": 0.0}
     assert rec.sc_z_offset == 1.5
     assert rec.sc_tilt_x == 0.01
-    assert rec.sc_tilt_y == 0.0  # absent key still defaults, not KeyError
+    assert rec.sc_tilt_y == 0.0
+
+    rec.self_cal = {"z_offset": 1.5, "tilt_x": 0.01}
+    with pytest.raises(ValueError, match="lacks tilt_y"):
+        rec.sc_tilt_y
+
+
+@pytest.mark.parametrize("idx", [2, 5, -1])
+def test_a_calibration_source_index_past_the_list_is_a_source_error(tmp_path, idx):
+    """An index the list does not hold is the user's configuration to fix, answered as
+    a calibration source error (a negative index never counts from the end)."""
+    yaml_path = _write_yaml(
+        tmp_path,
+        {"calibration_sources": ["/data/a", "/data/b"], "active": "planar"},
+    )
+    cfg = Config(path=str(yaml_path))
+    with pytest.raises(CalibrationSourceError) as exc:
+        cfg.get_calibration_source(idx)
+    assert str(exc.value) == CALIBRATION_SOURCE_OUT_OF_RANGE.format(index=idx, count=2)

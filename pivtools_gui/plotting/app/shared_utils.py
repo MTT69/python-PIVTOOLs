@@ -25,11 +25,20 @@ from pivtools_core.run_manifest import require_finished_run
 from pivtools_core.vector_loading import (
     PEAK_STACK_INDEX_VAR,
     PEAK_STACK_VAR,
+    ResultFileError,
     find_non_empty_run,
+    load_result_mat,
+)
+from pivtools_gui.request_fields import (
+    RequestFieldRefused,
+    query_camera,
+    query_camera_pair,
+    query_finite_number,
+    query_flag,
+    query_whole_number,
 )
 
-from ...utils import camera_number
-from ..plot_maker import make_scalar_settings
+from ..plot_maker import axis_labels, make_scalar_settings
 
 # Unit mapping for different PIV variables
 # Used to automatically select correct units when plotting
@@ -217,12 +226,11 @@ def apply_wall_units(var_arr, cy, var: str, plot_kwargs: Dict[str, Any]):
             extra["lower_limit"] = plot_kwargs["lower_limit"] / div
         if plot_kwargs.get("upper_limit") is not None:
             extra["upper_limit"] = plot_kwargs["upper_limit"] / div
-    if cy is not None:
-        cy = np.asarray(cy, dtype=float) / 1000.0 * u_tau / nu  # mm -> m -> y+
-        extra["ylabel"] = "y+"
-        extra["y_units"] = ""
-        # x stays mm while y is y+: equal aspect would collapse the plot
-        extra["aspect"] = "auto"
+    cy = np.asarray(cy, dtype=float) / 1000.0 * u_tau / nu  # mm -> m -> y+
+    extra["ylabel"] = "y+"
+    extra["y_units"] = ""
+    # x stays mm while y is y+: equal aspect would collapse the plot
+    extra["aspect"] = "auto"
     return var_arr, cy, extra
 
 
@@ -335,7 +343,6 @@ def create_and_return_plot(
     var_arr: np.ndarray,
     mask_arr: np.ndarray,
     settings,
-    raw: bool = False,
 ) -> Tuple[str, int, int, Dict]:
     """
     Create a plot and return base64 encoded PNG with metadata.
@@ -344,91 +351,19 @@ def create_and_return_plot(
         var_arr: Variable array to plot (H, W)
         mask_arr: Boolean mask array (H, W)
         settings: Plot settings object from make_scalar_settings
-        raw: If True, create marginless image (pixel grid == data grid)
 
     Returns:
-        Tuple of (base64_image, width, height, metadata_dict)
+        Tuple of (base64_image, width, height, metadata_dict). The metadata holds
+        ``axes_bbox``, where the axes sit in the PNG and their limits, and ``axes``,
+        each axis's ``label`` and ``units`` as the plot draws them.
     """
     from ..plot_maker import plot_scalar_field
 
     H, W = int(var_arr.shape[0]), int(var_arr.shape[1])
 
-    if raw:
-        dpi = 100
-        fig = plt.figure(figsize=(W / dpi, H / dpi), dpi=dpi)
-        ax = fig.add_axes([0, 0, 1, 1])
-        arr = np.asarray(var_arr).squeeze()
-
-        vmin = (
-            getattr(settings, "lower_limit", None)
-            if hasattr(settings, "lower_limit")
-            else None
-        )
-        vmax = (
-            getattr(settings, "upper_limit", None)
-            if hasattr(settings, "upper_limit")
-            else None
-        )
-
-        # Handle NaN/Inf in automatic limit calculation
-        if vmin is None or vmax is None:
-            valid_data = arr[~(np.isnan(arr) | np.isinf(arr))]
-            if len(valid_data) > 0:
-                if vmin is None:
-                    vmin = float(np.min(valid_data))
-                if vmax is None:
-                    vmax = float(np.max(valid_data))
-            else:
-                if vmin is None:
-                    vmin = 0.0
-                if vmax is None:
-                    vmax = 1.0
-
-        cmap_name = getattr(settings, "cmap", None) or "bwr"
-        cmap = plt.cm.get_cmap(cmap_name)
-        cmap.set_bad(color="gray")
-        masked = np.ma.masked_invalid(arr)
-        ax.imshow(
-            masked, cmap=cmap, vmin=vmin, vmax=vmax, aspect="auto", origin="upper"
-        )
-        ax.set_xlim(0, W)
-        ax.set_ylim(H, 0)
-        ax.axis("off")
-
-        buf = BytesIO()
-        fig.savefig(buf, format="png", dpi=dpi)
-        buf.seek(0)
-        b64_img = base64.b64encode(buf.read()).decode("utf-8")
-        plt.close(fig)
-
-        # For raw mode, axes_bbox covers the entire image
-        # Include data limits for cursor position mapping (raw mode uses pixel indices)
-        # Normalize ylim to [0, H] for consistent cursor mapping
-        axes_bbox = {
-            "left": 0,
-            "top": 0,
-            "width": W,
-            "height": H,
-            "png_width": W,
-            "png_height": H,
-            "xlim": [0, W],
-            "ylim": [0, H],
-        }
-        return (
-            b64_img,
-            W,
-            H,
-            {"axes_bbox": axes_bbox, "raw": True, "grid_dims": {"nx": W, "ny": H}},
-        )
-
     # Full plot with decorations
+    # plot_scalar_field applies settings.xlim/ylim itself, in the data's order.
     fig, ax, cf = plot_scalar_field(var_arr, mask_arr, settings)
-
-    # Apply axis limits if set
-    if hasattr(settings, "xlim") and settings.xlim is not None:
-        ax.set_xlim(settings.xlim)
-    if hasattr(settings, "ylim") and settings.ylim is not None:
-        ax.set_ylim(settings.ylim)
 
     # Capture visible axis limits for cursor position mapping
     # Use matplotlib's actual axis limits which reflect user-set xlim/ylim or auto-scaling
@@ -482,12 +417,76 @@ def create_and_return_plot(
         "xlim": [float(xlim_normalized[0]), float(xlim_normalized[1])],
         "ylim": [float(ylim_normalized[0]), float(ylim_normalized[1])],
     }
-    return b64_img, W, H, {"axes_bbox": axes_bbox}
+    (x_label, x_units), (y_label, y_units) = axis_labels(settings)
+    axes = {
+        "x": {"label": x_label, "units": x_units},
+        "y": {"label": y_label, "units": y_units},
+    }
+    return b64_img, W, H, {"axes_bbox": axes_bbox, "axes": axes}
+
+
+def base_path_at(cfg: Any, base_idx: int) -> str:
+    """The config's base path at 0-based ``base_idx``: the folder a request names by
+    position when it sends no ``base_path``.
+
+    Raises:
+        RequestFieldRefused: ``base_idx`` names no base path of the config (a negative
+            index included, never read from the end of the list); the message gives
+            the index and how many base paths the config lists.
+    """
+    count = len(cfg.base_paths)
+    if not 0 <= base_idx < count:
+        raise RequestFieldRefused(
+            f"base_path_idx {base_idx} is out of range: the config lists {count} "
+            "base path(s)"
+        )
+    return cfg.base_paths[base_idx]
+
+
+# The query fields of parse_plot_params that name the result tree a route reads.
+LOCATION_QUERY_FIELDS = frozenset(
+    {
+        "base_path",
+        "base_path_idx",
+        "camera",
+        "merged",
+        "is_uncalibrated",
+        "is_stereo",
+        "camera_pair",
+        "type_name",
+        "endpoint",
+    }
+)
+# The query fields of parse_plot_params that say how a field is drawn, the wall-units
+# view's u_tau and nu among them. ``frame`` is each route's own to read or not.
+DRAWING_QUERY_FIELDS = frozenset(
+    {
+        "var",
+        "run",
+        "lower_limit",
+        "upper_limit",
+        "cmap",
+        "xlim_min",
+        "xlim_max",
+        "ylim_min",
+        "ylim_max",
+        "title",
+        "u_tau",
+        "nu",
+    }
+)
+# The wall-units view's two scales, each meaningless without the other.
+WALL_UNITS_QUERY_FIELDS = ("u_tau", "nu")
 
 
 def parse_plot_params(req) -> Dict:
     """
     Parse plot parameters from request.
+
+    Every numeric field and flag is parsed explicitly: a value that does not parse is
+    refused by name, never read as the field's default. An absent field takes its
+    default (camera 1, frame 1, pass 1, flags false, no colour or axis limits, no
+    wall-units view).
 
     Args:
         req: Flask request object
@@ -496,62 +495,45 @@ def parse_plot_params(req) -> Dict:
         Dict with normalized parameter fields
 
     Raises:
-        ValueError: If required parameters are invalid
+        RequestFieldRefused: A field does not parse or is out of its range (frame and
+            run from 1, limits finite, u_tau and nu above 0 and sent together,
+            base_path_idx naming a base path, camera_pair two camera numbers on stereo
+            data).
+        ValueError: The frame is outside the config's frame pairs (calibrated
+            per-camera data).
     """
     base_path = req.args.get("base_path", default=None, type=str)
-    base_idx = req.args.get("base_path_idx", default=0, type=int)
+    base_idx = query_whole_number(req, "base_path_idx", 0)
     cfg = get_config()
 
     if not base_path:
-        try:
-            base_path = cfg.base_paths[base_idx]
-        except Exception as err:
-            raise ValueError(
-                "Invalid base_path and base_path_idx fallback failed"
-            ) from err
+        base_path = base_path_at(cfg, base_idx)
 
-    camera = camera_number(req.args.get("camera", default=1))
-    merged_raw = req.args.get("merged", default="0", type=str)
-    use_merged = merged_raw in ("1", "true", "True", "TRUE")
-    is_uncal_raw = req.args.get("is_uncalibrated", default="0", type=str)
-    use_uncalibrated = is_uncal_raw in ("1", "true", "True", "TRUE")
-    is_stereo_raw = req.args.get("is_stereo", default="0", type=str)
-    use_stereo = is_stereo_raw in ("1", "true", "True", "TRUE")
-    # Camera pair for stereo (comma-separated, e.g., "1,2")
-    camera_pair_raw = req.args.get("camera_pair", default=None, type=str)
+    camera = query_camera(req)
+    use_merged = query_flag(req, "merged")
+    use_uncalibrated = query_flag(req, "is_uncalibrated")
+    use_stereo = query_flag(req, "is_stereo")
+    # Stereo data names its camera pair; without one get_data_paths refuses the request.
     stereo_camera_pair = None
-    if camera_pair_raw and use_stereo:
-        try:
-            parts = camera_pair_raw.split(",")
-            stereo_camera_pair = (int(parts[0]), int(parts[1]))
-        except (ValueError, IndexError):
-            # Fall back to config stereo pairs
-            if cfg.is_stereo_setup and cfg.stereo_pairs:
-                stereo_camera_pair = cfg.stereo_pairs[0]
+    if use_stereo and req.args.get("camera_pair") is not None:
+        stereo_camera_pair = query_camera_pair(req, "camera_pair")
     type_name = req.args.get("type_name", default="instantaneous", type=str)
-    frame = req.args.get("frame", default=1, type=int)
-    run = req.args.get("run", default=1, type=int)
+    frame = query_whole_number(req, "frame", 1, minimum=1)
+    run = query_whole_number(req, "run", 1, minimum=1)
     endpoint = req.args.get("endpoint", default="", type=str)
     var = req.args.get("var", default="ux", type=str)
-    lower_limit = req.args.get("lower_limit", type=float)
-    upper_limit = req.args.get("upper_limit", type=float)
+    lower_limit = query_finite_number(req, "lower_limit", None)
+    upper_limit = query_finite_number(req, "upper_limit", None)
     cmap = req.args.get("cmap", default=None, type=str)
 
     if cmap and (cmap.strip() == "" or cmap.lower() == "default"):
         cmap = None
 
-    raw_mode = req.args.get("raw", default="0", type=str) in (
-        "1",
-        "true",
-        "True",
-        "TRUE",
-    )
-
     # Parse axis limits (optional)
-    xlim_min = req.args.get("xlim_min", type=float)
-    xlim_max = req.args.get("xlim_max", type=float)
-    ylim_min = req.args.get("ylim_min", type=float)
-    ylim_max = req.args.get("ylim_max", type=float)
+    xlim_min = query_finite_number(req, "xlim_min", None)
+    xlim_max = query_finite_number(req, "xlim_max", None)
+    ylim_min = query_finite_number(req, "ylim_min", None)
+    ylim_max = query_finite_number(req, "ylim_max", None)
 
     xlim = (
         (xlim_min, xlim_max) if xlim_min is not None and xlim_max is not None else None
@@ -565,17 +547,30 @@ def parse_plot_params(req) -> Dict:
     if custom_title and custom_title.strip() == "":
         custom_title = None
 
-    # Wall-units (viscous scaling) view: active only when a positive u_tau is
-    # supplied and the data is calibrated (uncalibrated px data cannot scale).
-    u_tau = req.args.get("u_tau", type=float)
-    nu = req.args.get("nu", default=1.5e-5, type=float)
-    wall_units = bool(
-        u_tau is not None and u_tau > 0 and nu and nu > 0 and not use_uncalibrated
-    )
+    # Wall-units (viscous scaling) view: active when u_tau and nu are supplied. One
+    # without the other is refused: y+ needs both, and no fluid is assumed. Uncalibrated
+    # data (pixel displacements on pixel axes) has no wall scaling, so the two are
+    # refused there rather than dropped under a view that says it is scaled.
+    sent = [name for name in WALL_UNITS_QUERY_FIELDS if req.args.get(name) is not None]
+    if len(sent) == 1:
+        (missing,) = set(WALL_UNITS_QUERY_FIELDS) - set(sent)
+        raise RequestFieldRefused(
+            f"the wall-units view needs '{missing}' with '{sent[0]}': u_tau is the "
+            "friction velocity (m/s) and nu the kinematic viscosity (m^2/s) of the flow"
+        )
+    if sent and use_uncalibrated:
+        raise RequestFieldRefused(
+            "the wall-units view scales calibrated data only: 'u_tau' and 'nu' were "
+            "sent on uncalibrated data, whose pixel displacements and axes have no "
+            "friction velocity or viscosity to divide by"
+        )
+    u_tau = query_finite_number(req, "u_tau", None, positive=True)
+    nu = query_finite_number(req, "nu", None, positive=True)
+    wall_units = u_tau is not None
 
     # Validate frame number for calibrated data
     if not use_uncalibrated and not use_merged and not use_stereo:
-        if frame < 1 or frame > cfg.num_frame_pairs:
+        if frame > cfg.num_frame_pairs:
             raise ValueError(
                 f"Frame {frame} out of range. Valid: 1-{cfg.num_frame_pairs}"
             )
@@ -595,7 +590,6 @@ def parse_plot_params(req) -> Dict:
         "upper_limit": upper_limit,
         "cmap": cmap,
         "type_name": type_name,
-        "raw": raw_mode,
         "xlim": xlim,
         "ylim": ylim,
         "custom_title": custom_title,
@@ -624,25 +618,24 @@ def validate_and_get_paths(
         Dict of resolved paths
 
     Raises:
-        ValueError: If path resolution fails
+        ValueError: The parameters name no folder (``get_data_paths``' refusal, e.g.
+            stereo data without a camera pair).
         UnfinishedRunError: The folder's run manifest says running or failed
             (a ValueError).
+        ConfigRefused: config.yaml is refused when it is read here; raised as it
+            is, for the app to answer.
     """
-    try:
-        paths = get_data_paths(
-            base_dir=params["base_path"],
-            num_frame_pairs=get_config().num_frame_pairs,
-            cam=params["camera"],
-            type_name=params["type_name"],
-            endpoint=params["endpoint"],
-            use_merged=params["use_merged"],
-            use_uncalibrated=params["use_uncalibrated"],
-            use_stereo=params.get("use_stereo", False),
-            stereo_camera_pair=params.get("stereo_camera_pair"),
-        )
-    except Exception as e:
-        logger.error(f"Path resolution failed: {e}")
-        raise ValueError(f"Failed to resolve paths: {e}") from e
+    paths = get_data_paths(
+        base_dir=params["base_path"],
+        num_frame_pairs=get_config().num_frame_pairs,
+        cam=params["camera"],
+        type_name=params["type_name"],
+        endpoint=params["endpoint"],
+        use_merged=params["use_merged"],
+        use_uncalibrated=params["use_uncalibrated"],
+        use_stereo=params.get("use_stereo", False),
+        stereo_camera_pair=params.get("stereo_camera_pair"),
+    )
     require_finished_run(paths["data_dir"], allow_running=live_run_preview)
     return paths
 
@@ -682,9 +675,54 @@ def peak_mag_as_drawn(pr: Any) -> np.ndarray:
     return drawn
 
 
+def run_coordinates(
+    coords_path: Path, run: int, shape: Tuple[int, ...]
+) -> Tuple[np.ndarray, np.ndarray]:
+    """The (x, y) grids of pass ``run`` (1-based) in ``coords_path``, a
+    ``coordinates.mat``, for a field of ``shape``.
+
+    The one reader of a run's coordinates for the image and its cursor, so both place
+    the field on the same grid. Every result folder holds one: a PIV run writes it
+    before its first vector, and calibration and merging write theirs with their
+    results.
+
+    Raises:
+        FileNotFoundError: The file is absent, so the result is damaged or
+            incomplete; the message names the file. Never drawn on array indices in
+            its place.
+        ResultFileError: The file exists but cannot be used: it cannot be read, holds
+            no ``coordinates`` struct, its struct lacks ``x`` or ``y``, it holds no pass
+            ``run``, or the pass's grids are not of ``shape``. The message names the
+            file. Never answered with other coordinates in its place.
+    """
+    if not coords_path.exists():
+        raise FileNotFoundError(
+            f"{coords_path} is missing. Every PIV result folder holds its "
+            "coordinates.mat (a PIV run writes it before its first vector), so this "
+            "result is damaged or incomplete; re-run the step that made it."
+        )
+    coords = load_result_mat(coords_path, "coordinates")
+    first = coords.flat[0] if isinstance(coords, np.ndarray) and coords.size else coords
+    for axis in ("x", "y"):
+        if axis not in getattr(first, "_fieldnames", ()):
+            raise ResultFileError(
+                f"{coords_path}: the 'coordinates' struct has no '{axis}' field"
+            )
+    try:
+        cx, cy = extract_coordinates(coords, run)
+    except ValueError as err:  # the run is not in the file: its message says so
+        raise ResultFileError(f"{coords_path}: {err}") from err
+    if cx.shape != tuple(shape) or cy.shape != tuple(shape):
+        raise ResultFileError(
+            f"{coords_path}: pass {run} has x {cx.shape} and y {cy.shape} grids, but "
+            f"the field is {tuple(shape)}"
+        )
+    return cx, cy
+
+
 def load_and_plot_data(
     mat_path: Path,
-    coords_path: Optional[Path],
+    coords_path: Path,
     var: str,
     run: int,
     save_basepath: Path,
@@ -695,7 +733,7 @@ def load_and_plot_data(
 
     Args:
         mat_path: Path to piv_result .mat file
-        coords_path: Optional path to coordinates.mat
+        coords_path: The result's coordinates.mat (:func:`run_coordinates`)
         var: Variable name to plot
         run: 1-based run number to start search from
         save_basepath: Base path for save operations
@@ -715,13 +753,7 @@ def load_and_plot_data(
     else:
         var_arr, mask_arr = extract_var_and_mask(pr, var, mat_path)
 
-    cx = cy = None
-    if coords_path and coords_path.exists():
-        mat = loadmat(str(coords_path), struct_as_record=False, squeeze_me=True)
-        if "coordinates" not in mat:
-            raise ValueError("Variable 'coordinates' not found in coords mat")
-        coords = mat["coordinates"]
-        cx, cy = extract_coordinates(coords, effective_run)
+    cx, cy = run_coordinates(coords_path, effective_run, var_arr.shape)
 
     var_arr, cy, wall_extra = apply_wall_units(var_arr, cy, var, plot_kwargs)
 
@@ -753,9 +785,7 @@ def load_and_plot_data(
         custom_title=plot_kwargs.get("custom_title"),
     )
 
-    b64_img, W, H, extra = create_and_return_plot(
-        var_arr, mask_arr, settings, raw=plot_kwargs.get("raw", False)
-    )
+    b64_img, W, H, extra = create_and_return_plot(var_arr, mask_arr, settings)
     if plot_kwargs.get("wall_units"):
         extra = dict(extra or {})
         extra.update(

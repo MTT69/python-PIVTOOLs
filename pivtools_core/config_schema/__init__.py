@@ -2,8 +2,10 @@
 
 Every key of the file is checked on every read, including sections the run does
 not use: an unknown key is an error with the nearest valid name as its hint, every
-template key is required, and each outlier, infill and filter entry carries every
-parameter of its method. All problems are reported at once.
+template key is required unless its spec marks it optional (``default=UNFILLED``:
+an older file lacks it and is held without it, its reader refusing what needs it),
+and each outlier, infill and filter entry carries every parameter of its method.
+All problems are reported at once.
 
 Public names:
 

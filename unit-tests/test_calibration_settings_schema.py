@@ -6,7 +6,7 @@ its type, allowed names and range. A refused file is refused at read and before 
 save; a refused save writes nothing. The refusal is a ``ConfigRefused`` naming the
 sidecar file, which the GUI answers as a CONFIG_REFUSED body and the CLI prints.
 
-The accepted and refused shapes below are the shapes found on disk on 27 Nov 2026:
+The accepted and refused shapes below are the shapes found on disk:
 the current writer's file, a file written before the start index was removed and
 the use-images toggle added, a stepped stereo file with its few-view k2 switch, and
 the blank file ``init-settings`` and the run import write.
@@ -25,6 +25,7 @@ import yaml
 
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config_schema import ConfigRefused
+from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
 
 
 def _source(tmp_path: Path) -> Path:
@@ -69,11 +70,20 @@ def test_current_writer_file_is_accepted(tmp_path):
     _write(src, _current_file())
     loaded = cs.load_settings(src)
     assert loaded["image"]["image_format"] == "calib%05d.tif"
-    assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
+    assert loaded["methods"]["charuco"]["min_corners"] == 6
+
+
+def test_the_dot_grid_walks_neighbour_count_is_not_a_setting(tmp_path):
+    """The dot detector labels from the board drawing: no grid walk, no neighbour count."""
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["dotboard"] = {"k_neighbors": 9}
+    _write(src, doc)
+    assert _paths(_refusal(src)) == ["methods.dotboard"]
 
 
 def test_file_from_before_the_start_index_removal_is_refused(tmp_path):
-    """Written before 18 Oct: carries image.start_index, lacks the use-images toggle."""
+    """An older writer's file: carries image.start_index, lacks the use-images toggle."""
     src = _source(tmp_path)
     doc = _current_file()
     doc["image"] = {
@@ -101,16 +111,32 @@ def test_file_from_before_the_start_index_removal_is_refused(tmp_path):
     assert str(path) in str(refusal)
 
 
-def test_stepped_stereo_few_view_switch_is_accepted(tmp_path):
+@pytest.mark.parametrize(
+    "key, value",
+    [
+        ("world_frame", "default"),
+        ("world_frame_cam2", None),
+        ("world_frame_grid", None),
+        ("world_frame_grid_cam2", None),
+    ],
+)
+def test_the_removed_headless_world_frame_keys_are_refused_naming_the_inputs_file(
+    tmp_path, key, value
+):
+    """The world-frame clicks live only in the model's inputs.mat, never in settings."""
     src = _source(tmp_path)
     doc = _current_file()
-    doc["methods"]["stepped_stereo"]["fix_k2"] = True
-    doc["methods"]["dotboard"]["fix_k2"] = False
-    doc["fit"]["use_release_object"] = True
+    doc["fit"][key] = value
     _write(src, doc)
-    loaded = cs.load_settings(src)
-    assert loaded["methods"]["stepped_stereo"]["fix_k2"] is True
-    assert cs.fit_knobs(loaded, "dotboard")["use_release_object"] is True
+    refusal = _refusal(src)
+    assert _paths(refusal) == [f"fit.{key}"]
+    (removed,) = refusal.issues
+    assert removed.message == "was removed"
+    assert "inputs.mat" in removed.hint
+
+
+def test_the_template_has_no_world_frame_keys():
+    assert not [k for k in cs.default_settings()["fit"] if k.startswith("world_frame")]
 
 
 def test_blank_file_is_stored_but_not_loadable(tmp_path):
@@ -171,24 +197,15 @@ def test_a_wrong_value_is_refused(tmp_path, block, key, value, message):
     assert message in issue.message
 
 
-@pytest.mark.parametrize(
-    "key, value, message",
-    [
-        ("marker_ratio", 1.0, "must be < 1"),
-        ("marker_ratio", 0.0, "must be > 0"),
-        ("squares_h", 1, "must be >= 2"),
-        ("aruco_dict", "DICT_4X4_100O", "is not one of"),
-        ("model_type", "polynomial3d", "is not one of pinhole, polynomial"),
-    ],
-)
-def test_a_charuco_board_opencv_cannot_build_is_refused(tmp_path, key, value, message):
+def test_the_planar_model_is_stored_by_family(tmp_path):
+    """The board picks a polynomial's dimension, so polynomial3d is never stored."""
     src = _source(tmp_path)
     doc = _current_file()
-    doc["methods"]["charuco"][key] = value
+    doc["methods"]["planar"]["model_type"] = "polynomial3d"
     _write(src, doc)
     (issue,) = _refusal(src).issues
-    assert issue.path == f"methods.charuco.{key}"
-    assert message in issue.message
+    assert issue.path == "methods.planar.model_type"
+    assert "is not one of pinhole, polynomial" in issue.message
 
 
 def test_a_pivraw_image_type_is_refused_with_the_tiff_folder_hint(tmp_path):
@@ -271,9 +288,9 @@ def test_a_refused_file_is_refused_again_after_a_cached_load(tmp_path):
     src = _source(tmp_path)
     path = _write(src, _current_file())
     cs.load_settings(src)
-    text = path.read_text(encoding="utf-8").replace("k_neighbors: 9", "k_neighbors: 0")
+    text = path.read_text(encoding="utf-8").replace("min_corners: 6", "min_corners: 0")
     path.write_text(text, encoding="utf-8")
-    assert _paths(_refusal(src)) == ["methods.dotboard.k_neighbors"]
+    assert _paths(_refusal(src)) == ["methods.charuco.min_corners"]
 
 
 # ---------------------------------------------------------------------------
@@ -353,15 +370,15 @@ def test_a_save_onto_a_refused_file_writes_nothing(tmp_path):
 def test_a_refused_first_save_creates_no_file(tmp_path):
     src = _source(tmp_path)
     with pytest.raises(cs.CalibrationSettingsRefused):
-        cs.save_settings(src, {"methods": {"dotboard": {"k_neighbors": "nine"}}})
+        cs.save_settings(src, {"methods": {"charuco": {"min_corners": "six"}}})
     assert not cs.settings_path(src).exists()
 
 
 def test_a_valid_partial_save_still_merges(tmp_path):
     src = _source(tmp_path)
     _write(src, _current_file())
-    merged = cs.save_settings(src, {"methods": {"charuco": {"squares_h": 11}}})
-    assert merged["methods"]["charuco"]["squares_h"] == 11
+    merged = cs.save_settings(src, {"methods": {"charuco": {"min_corners": 11}}})
+    assert merged["methods"]["charuco"]["min_corners"] == 11
     assert cs.load_settings(src)["image"]["image_format"] == "calib%05d.tif"
 
 
@@ -397,7 +414,7 @@ class _RouteConfig:
 
     def __init__(self, source: Path):
         self._source = source
-        self.calibration = {"active": "dotboard", "source_idx": 0}
+        self.calibration = {"active": "planar", "source_idx": 0}
         self.camera_count = 1
         self.camera_numbers = [1]
         self.time_resolved = False
@@ -462,13 +479,42 @@ def _assert_refused_file_body(response, path: Path) -> None:
     "url",
     [
         "/backend/calibration/settings?source_path_idx=0",
-        "/backend/calibration/figures?camera=1&board=dotboard",
-        "/backend/calibration/stepped/inputs?camera=1",
+        "/backend/calibration/figures?source_path_idx=0&camera=1",
+        "/backend/calibration/stepped/restore_sequence?source_path_idx=0&method=planar&camera=1",
     ],
 )
 def test_a_refused_file_answers_every_calibration_route(tmp_path, client_for, url):
     src, path = _refused_source(tmp_path)
     _assert_refused_file_body(client_for(src).get(url), path)
+
+
+@pytest.mark.parametrize(
+    "verb, url, body",
+    [
+        (
+            "GET",
+            "/backend/calibration/stepped/sequence_pose_detection"
+            "?sequence_id=gone&camera=1&frame_idx=1",
+            None,
+        ),
+        (
+            "POST",
+            "/backend/calibration/stepped/snap_fiducial",
+            {"sequence_id": "gone", "camera": 1, "click_x": 1.0, "click_y": 2.0},
+        ),
+    ],
+    ids=["pose", "snap"],
+)
+def test_a_stepped_route_reading_only_its_sequence_is_not_gated_on_an_unnamed_source(
+    tmp_path, client_for, verb, url, body
+):
+    """The pose fetch and the snap read the cached sequence alone and name no source:
+    a refused settings.yaml of some source does not stop them; the sequence answers."""
+    src, _path = _refused_source(tmp_path)
+    client = client_for(src)
+    r = client.get(url) if verb == "GET" else client.post(url, json=body)
+    assert r.status_code == 410, r.get_json()
+    assert "not found" in r.get_json()["error"]
 
 
 class _TwoSourceConfig(_RouteConfig):
@@ -482,13 +528,13 @@ class _TwoSourceConfig(_RouteConfig):
         return self._sources[idx]
 
 
-def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
+def test_a_live_sequence_of_another_source_is_refused_without_reading_that_source(
     tmp_path, monkeypatch, client_for
 ):
     """The request names a good source; the detected sequence belongs to another
-    source whose settings.yaml is refused. The route reads that file itself (the
-    gate checked the request's source), and its refusal reaches the client as the
-    refused-file answer, not the route's own error."""
+    source whose settings.yaml is refused. A generate acts on the request's source
+    alone, so the sequence is refused as another source's and that file is never
+    read."""
     import time
     from types import SimpleNamespace
 
@@ -498,7 +544,7 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
     good = tmp_path / "good"
     good.mkdir()
     _write(good, _current_file())
-    refused, path = _refused_source(tmp_path)
+    refused, _path = _refused_source(tmp_path)
     client = client_for(good)
     config = _TwoSourceConfig(good, refused)
     monkeypatch.setattr(views, "get_config", lambda: config)
@@ -512,7 +558,7 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
             "frame_indices": [1],
             "datum_frame_idx": 1,
             "params": SimpleNamespace(board=lambda: "stepped"),
-            "source_idx": 1,
+            "source": refused,
         },
     )
     response = client.post(
@@ -520,18 +566,22 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
         json={
             "source_path_idx": 0,
             "sequence_id": "seq",
-            "cameras": [1],
-            "model_type": "pinhole",
+            "method": "planar",
+            "camera": 1,
         },
     )
-    _assert_refused_file_body(response, path)
+    assert response.status_code == 409, response.get_json()
+    assert response.get_json() == {
+        "success": False,
+        "error": stepped_views.SEQUENCE_OF_ANOTHER_SOURCE,
+    }
 
 
 def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source):
-    """Generate from a restored sequence of ``own_source`` (index 1), whose frames
-    hold no pixels, so the route re-reads them for the figures. The request names a
-    good source (index 0) and carries dt and the clicks, so the sequence's own
-    settings.yaml is first read by that figure reload."""
+    """Generate, with figures, from a restored sequence of ``own_source`` (index 1),
+    whose frames hold no pixels. The request names that source and carries dt; its
+    settings.yaml is read (the gate's check, then the model type) before the frames
+    are re-read for the figures."""
     import time
     from types import SimpleNamespace
 
@@ -554,7 +604,7 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
             "frame_indices": [1],
             "datum_frame_idx": 1,
             "params": SimpleNamespace(board=lambda: "stepped"),
-            "source_idx": 1,
+            "source": own_source,
             "image_format": None,
             "image_type": None,
             "images": {},
@@ -563,29 +613,25 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
     monkeypatch.setattr(
         stepped_views.job_manager,
         "create_job",
-        lambda *a, **k: pytest.fail("the figure reload refusal must stop the route"),
+        lambda *a, **k: pytest.fail("the settings refusal must stop the route"),
     )
     return client.post(
         "/backend/calibration/stepped/generate_model",
         json={
-            "source_path_idx": 0,
+            "source_path_idx": 1,
             "sequence_id": "seq",
-            "cameras": [1],
-            "model_type": "pinhole",
+            "method": "planar",
+            "camera": 1,
             "dt": 1e-3,
-            "fiducials": {"origin": [0, 0], "x_axis": [1, 0], "y_axis": [0, 1]},
-            "clicked_level": "peak",
-            "pose_levels": {"1": "peak"},
         },
     )
 
 
-def test_a_refused_file_read_by_the_stepped_figure_reload_reaches_the_client(
+def test_a_refused_file_of_a_sequence_generated_with_figures_reaches_the_client(
     tmp_path, monkeypatch, client_for
 ):
-    """The figure reload re-reads the sequence's frames through its own source's
-    settings.yaml. A refused file there is answered as the refused file, not turned
-    into a placeholder figure and a log line."""
+    """The sequence's own source's settings.yaml is refused: it is answered as the
+    refused file, not turned into a placeholder figure and a log line."""
     refused, path = _refused_source(tmp_path)
     response = _stepped_generate_with_figures(
         monkeypatch, client_for, tmp_path, refused
@@ -593,14 +639,17 @@ def test_a_refused_file_read_by_the_stepped_figure_reload_reaches_the_client(
     _assert_refused_file_body(response, path)
 
 
-def test_a_missing_file_read_by_the_stepped_figure_reload_is_refused_naming_it(
+def test_a_missing_file_of_a_sequence_generated_with_figures_is_refused_naming_it(
     tmp_path, monkeypatch, client_for
 ):
     own = tmp_path / "no_settings"
     own.mkdir()
     response = _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own)
     assert response.status_code == 400
-    assert response.get_json() == {"error": cs.missing_settings_message(own)}
+    assert response.get_json() == {
+        "success": False,
+        "error": cs.missing_settings_message(own),
+    }
 
 
 def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
@@ -620,13 +669,12 @@ def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
     entry = {
         "cameras": [1],
         "frame_indices": [3],
-        "source_idx": 0,
         "image_format": "calib%05d.tif",
         "image_type": "standard",
         "images": {},
     }
     with caplog.at_level(logging.WARNING, logger=stepped_views.logger.name):
-        stepped_views._reread_images(entry)
+        stepped_views._reread_images(entry, 0)
     assert entry["images"] == {1: [None]}
     assert "cam1 frame3 failed" in caplog.text
 
@@ -634,7 +682,7 @@ def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
 def test_a_refused_file_answers_a_post_that_names_its_source(tmp_path, client_for):
     src, path = _refused_source(tmp_path)
     response = client_for(src).post(
-        "/backend/calibration/detect_frame", json={"source_path_idx": 0, "camera": 1}
+        "/backend/calibration/detect_datum", json={"source_path_idx": 0, "camera": 1}
     )
     _assert_refused_file_body(response, path)
 
@@ -853,7 +901,7 @@ def test_a_cli_calibration_command_prints_the_refusal_and_exits_1(
 
     src, path = _refused_source(tmp_path)
     config = _RouteConfig(src)
-    config.calibration["active"] = "charuco"
+    config.calibration["active"] = "planar"
     monkeypatch.setattr(calibration_cli, "get_config", lambda: config)
     monkeypatch.delenv("PIVTOOLS_DEBUG", raising=False)
     monkeypatch.setattr(sys, "argv", ["pivtools-cli", "detect-charuco"])
@@ -879,8 +927,20 @@ _STEPPED_GEOMETRY = {
 }
 
 
+_SEEDED_STEPPED_BOARD = {
+    "kind": "custom_dot",
+    "pitch_mm": 15.0,
+    "dot_diameter_mm": None,
+    "stepped": True,
+    "step_mm": 3.0,
+    "level_offset_mm": None,
+    "thickness_mm": 14.8,
+}
+
+
 def test_a_seed_from_a_stepped_stereo_record_saves(tmp_path):
-    """A stepped record stamps its model type; it belongs to the stepped stereo block."""
+    """A stepped stereo record seeds a custom stepped board; the Stereo tab stores
+    no model, so its stamped model type seeds nothing."""
     from test_calibration_self_cal import _stereo_record
 
     from pivtools_gui.calibration import record as REC
@@ -892,31 +952,78 @@ def test_a_seed_from_a_stepped_stereo_record_saves(tmp_path):
     record.board_meta = {"geometry": dict(_STEPPED_GEOMETRY)}
     REC.save_stereo(record, REC.stereo_model_dir_for_source(src, 1, 2, "stepped"))
     seeded = seed_settings(src)
-    assert "model_type" not in seeded["methods"]["stepped"]
-    assert seeded["methods"]["stepped"]["dot_spacing_mm"] == 15.0
-    assert seeded["methods"]["stepped_stereo"]["model_type"] == "polynomial3d"
+    assert seeded["board"] == _SEEDED_STEPPED_BOARD
+    assert seeded["methods"]["planar"]["model_type"] == "polynomial"
     cs.save_settings(src, seeded)
-    stored = cs.load_settings(src)["methods"]["stepped_stereo"]
-    assert stored["model_type"] == "polynomial3d"
+    assert cs.load_settings(src)["board"] == _SEEDED_STEPPED_BOARD
 
 
 def test_a_seed_from_a_stepped_mono_record_saves(tmp_path):
-    """A mono stepped record's model type has no settings key; its geometry is kept."""
+    """A mono stepped record seeds its board and the Planar polynomial."""
     from pivtools_gui.calibration import record as REC
     from pivtools_gui.calibration.pipeline import build_scale_factor_record
     from pivtools_gui.calibration.settings_seed import seed_settings
 
     src = _source(tmp_path)
     record = build_scale_factor_record(
-        camera=1, origin_px=(0.0, 0.0), px_per_mm=10.0, dt=1.0
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {"geometry": dict(_STEPPED_GEOMETRY)}
     REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "stepped"))
     seeded = seed_settings(src)
-    assert seeded["methods"]["stepped"]["step_height_mm"] == 3.0
+    assert seeded["board"] == _SEEDED_STEPPED_BOARD
+    assert seeded["methods"]["planar"]["model_type"] == "polynomial"
     cs.save_settings(src, seeded)
-    stored = cs.load_settings(src)["methods"]["stepped"]
-    assert stored["board_thickness_mm"] == 14.8
+    assert cs.planar_model_type(cs.load_settings(src)) == "polynomial3d"
+
+
+def test_a_custom_stepped_board_is_seeded_back_from_its_newest_record(tmp_path):
+    """A custom stepped board whose second level is not offset by half the pitch comes
+    back whole from the geometry its record stamps: pitch, dot diameter, step, level
+    offset and thickness."""
+    from pivtools_gui.calibration import record as REC
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardParams,
+        detector_board,
+    )
+    from pivtools_gui.calibration.pipeline import build_scale_factor_record
+    from pivtools_gui.calibration.settings_seed import seed_settings
+
+    block = {
+        "kind": "custom_dot",
+        "pitch_mm": 10.0,
+        "dot_diameter_mm": 2.5,
+        "stepped": True,
+        "step_mm": 2.0,
+        "level_offset_mm": 3.0,  # not pitch / 2
+        "thickness_mm": 12.0,
+    }
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
+    )
+    record.board_meta = {
+        "geometry": REC.geometry_meta(
+            "stepped",
+            DotBoardParams(detector_board(block)),
+            model_type="pinhole",
+        )
+    }
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "stepped"))
+    seeded = seed_settings(src)
+    assert seeded["board"] == block
+    cs.save_settings(src, seeded)
+    assert detector_board(cs.load_settings(src)["board"]) == detector_board(block)
 
 
 # ---------------------------------------------------------------------------
@@ -931,8 +1038,9 @@ def test_the_allowed_names_match_their_readers():
     from pivtools_gui.calibration.camera_model import DistortionModel
 
     assert sidecar.DISTORTION_MODELS == tuple(m.value for m in DistortionModel)
-    assert sidecar.STEPPED_STEREO_MODEL_TYPES == REC.STEREO_MODEL_TYPES
     assert set(sidecar.PLANAR_MODEL_TYPES) <= set(REC.KNOWN_MODEL_TYPES)
+    assert cs.STEREO_MODEL_TYPE in REC.STEREO_MODEL_TYPES
+    assert set(cs.BOARD_BACKENDS) == {"charuco", "dotboard", "stepped"}
     assert set(sidecar.CALIBRATION_IMAGE_TYPES) | {IMAGE_TYPE_PIVRAW} == set(
         IMAGE_TYPES
     )
@@ -1005,3 +1113,381 @@ def test_the_reset_route_leaves_a_file_that_reads(tmp_path, client_for):
     assert response.status_code == 409
     assert "nothing to reset" in response.get_json()["error"]
     assert path.read_bytes() == before
+
+
+# ---------------------------------------------------------------------------
+# Schema 2: a file from an older PIVTOOLs is refused with one sentence
+# ---------------------------------------------------------------------------
+
+# A schema-1 settings.yaml as its writer wrote it: board geometry in the
+# per-board method blocks, fix_k2 and use_release_object untemplated.
+_SCHEMA_1_FILE = {
+    "schema_version": 1,
+    "image": {
+        "image_format": "calib%05d.tif",
+        "image_type": "standard",
+        "n_views": None,
+        "zero_based_indexing": False,
+        "use_camera_subfolders": False,
+        "camera_subfolders": [],
+    },
+    "rig": {
+        "camera": 1,
+        "camera_pair": [1, 2],
+        "dt": 5e-6,
+        "datum_frame": 1,
+        "interpolator": "lanczos",
+        "piv_type": "instantaneous",
+    },
+    "fit": {
+        "distortion_model": "standard",
+        "fix_aspect_ratio": True,
+        "self_cal_n_images": 20,
+        "world_frame": "default",
+        "world_frame_cam2": None,
+        "world_frame_grid": None,
+        "world_frame_grid_cam2": None,
+    },
+    "global_coordinates": {
+        "enabled": False,
+        "datum_camera": 1,
+        "datum_pixel": None,
+        "datum_physical": [0.0, 0.0],
+        "datum_frame": 1,
+        "overlap_pairs": [],
+    },
+    "methods": {
+        "dotboard": {"dot_spacing_mm": 15.0, "k_neighbors": 9, "model_type": "pinhole"},
+        "charuco": {
+            "squares_h": None,
+            "squares_v": None,
+            "square_size": None,
+            "marker_ratio": 0.5,
+            "aruco_dict": "DICT_4X4_1000",
+            "min_corners": 6,
+            "model_type": "pinhole",
+        },
+        "stepped": {
+            "dot_spacing_mm": None,
+            "step_height_mm": None,
+            "board_thickness_mm": None,
+            "level_offset_mm": None,
+        },
+        "stepped_stereo": {"stereo_config": "auto", "model_type": "pinhole"},
+        "scale_factor": {"px_per_mm": None, "use_images": True},
+    },
+}
+
+OLDER_FILE_SENTENCE = "made by an older PIVTOOLs, please recalibrate"
+
+
+def test_a_file_from_an_older_pivtools_is_refused_with_one_sentence(tmp_path):
+    src = _source(tmp_path)
+    path = _write(src, _SCHEMA_1_FILE)
+    refusal = _refusal(src)
+    (issue,) = refusal.issues
+    assert issue.path == "schema_version"
+    assert OLDER_FILE_SENTENCE in issue.message
+    assert "Reset settings" in str(refusal)
+    assert refusal.path == path
+
+
+def test_a_file_from_a_newer_pivtools_is_refused_asking_for_an_update(tmp_path):
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["schema_version"] = cs.SCHEMA_VERSION + 1
+    _write(src, doc)
+    (issue,) = _refusal(src).issues
+    assert issue.path == "schema_version"
+    assert "newer PIVTOOLs" in issue.message
+
+
+def test_an_older_file_is_set_aside_and_the_source_reopens_from_its_records(tmp_path):
+    from pivtools_gui.calibration.settings_seed import seed_settings
+
+    src = _source(tmp_path)
+    path = _write(src, _SCHEMA_1_FILE)
+    kept = cs.set_aside_refused_settings(src)
+    assert not path.exists()
+    assert kept.exists()
+    cs.save_settings(src, seed_settings(src))
+    assert cs.read_stored_settings(src)["schema_version"] == cs.SCHEMA_VERSION
+
+
+# ---------------------------------------------------------------------------
+# Schema 2: the board block
+# ---------------------------------------------------------------------------
+
+
+def _with_board(board) -> dict:
+    doc = _current_file()
+    doc["board"] = board
+    return doc
+
+
+def _custom_dot(**values) -> dict:
+    board = cs.board_templates()["custom_dot"]
+    board.update(values)
+    return board
+
+
+def _charuco(**values) -> dict:
+    board = cs.board_templates()["charuco"]
+    board.update(values)
+    return board
+
+
+def test_a_new_file_has_no_board_and_a_reader_that_needs_one_says_so():
+    settings = _current_file()
+    assert settings["board"] is None
+    assert cs.validate_settings(settings) == []
+    with pytest.raises(ValueError, match="no calibration board"):
+        cs.board_backend(settings)
+
+
+def test_the_board_templates_are_valid_board_blocks():
+    templates = cs.board_templates()
+    assert sorted(templates) == ["charuco", "custom_dot"]
+    for kind, board in templates.items():
+        assert board["kind"] == kind
+        assert cs.validate_settings(_with_board(board)) == []
+
+
+@pytest.mark.parametrize(
+    "preset_id", ["lavision-309-15-3", "lavision-type-11", "lavision-qr7-560-21.2"]
+)
+def test_a_preset_board_round_trips_to_the_detector_drawing(tmp_path, preset_id):
+    """The stored geometry is the preset file exactly: the detector's board input."""
+    from pivtools_gui.calibration import boards
+
+    src = _source(tmp_path)
+    cs.save_settings(src, _with_board(boards.preset_board(preset_id)))
+    board = cs.load_settings(src)["board"]
+    assert board["kind"] == "preset"
+    assert board["preset"] == preset_id
+    assert board["geometry"] == boards.load_preset(preset_id)
+
+
+def test_a_custom_dot_board_and_a_charuco_board_are_stored(tmp_path):
+    src = _source(tmp_path)
+    dot = _custom_dot(pitch_mm=10.0, dot_diameter_mm=2.0, stepped=True, step_mm=2.0)
+    cs.save_settings(src, _with_board(dot))
+    assert cs.load_settings(src)["board"] == dot
+    charuco = _charuco(squares_h=10, squares_v=7, square_size=0.03)
+    cs.save_settings(src, {"board": charuco})
+    assert cs.load_settings(src)["board"] == charuco
+
+
+def test_a_board_save_replaces_the_whole_board(tmp_path):
+    """Switching board kind leaves no key of the old kind behind."""
+    from pivtools_gui.calibration import boards
+
+    src = _source(tmp_path)
+    cs.save_settings(src, _with_board(boards.preset_board("lavision-309-15-3")))
+    charuco = _charuco(squares_h=10, squares_v=7, square_size=0.03)
+    cs.save_settings(src, {"board": charuco})
+    assert cs.load_settings(src)["board"] == charuco
+
+
+def test_a_malformed_preset_geometry_is_refused_naming_the_key():
+    from pivtools_gui.calibration import boards
+
+    board = boards.preset_board("lavision-309-15-3")
+    del board["geometry"]["pitch_mm"]
+    issues = cs.validate_settings(_with_board(board))
+    assert [i.path for i in issues] == ["board.geometry.pitch_mm"]
+
+
+def test_a_preset_whose_id_disagrees_with_its_geometry_is_refused():
+    from pivtools_gui.calibration import boards
+
+    board = boards.preset_board("lavision-309-15-3")
+    board["preset"] = "lavision-type-11"
+    (issue,) = cs.validate_settings(_with_board(board))
+    assert issue.path == "board.preset"
+    assert "lavision-309-15-3" in issue.message
+
+
+@pytest.mark.parametrize("old", ["dotboard", "stepped"])
+def test_an_old_board_name_is_refused_naming_the_new_kinds(old):
+    (issue,) = cs.validate_settings(_with_board({"kind": old}))
+    assert issue.path == "board.kind"
+    assert "custom_dot" in issue.hint and "preset" in issue.hint
+
+
+@pytest.mark.parametrize(
+    "board, path, message",
+    [
+        (_custom_dot(pitch_mm=0.0), "board.pitch_mm", "must be > 0"),
+        (_custom_dot(stepped="yes"), "board.stepped", "must be true or false"),
+        (_custom_dot(step_mm=-1.0), "board.step_mm", "must be > 0"),
+        (_charuco(marker_ratio=1.0), "board.marker_ratio", "must be < 1"),
+        (_charuco(marker_ratio=0.0), "board.marker_ratio", "must be > 0"),
+        (_charuco(squares_h=1), "board.squares_h", "must be >= 2"),
+        (_charuco(aruco_dict="DICT_4X4_100O"), "board.aruco_dict", "is not one of"),
+    ],
+)
+def test_a_board_value_a_detector_cannot_use_is_refused(board, path, message):
+    (issue,) = cs.validate_settings(_with_board(board))
+    assert issue.path == path
+    assert message in issue.message
+
+
+def test_a_missing_board_key_names_its_template_value():
+    board = _custom_dot()
+    del board["stepped"]
+    (issue,) = cs.validate_settings(_with_board(board))
+    assert issue.path == "board.stepped"
+    assert issue.hint == "add 'stepped: false', the value a new settings.yaml has"
+
+
+@pytest.mark.parametrize(
+    "board, backend",
+    [
+        ("lavision-309-15-3", "stepped"),
+        ("lavision-type-11", "stepped"),
+        ("lavision-qr7-560-21.2", "dotboard"),
+        (_custom_dot(pitch_mm=5.0), "dotboard"),
+        (_custom_dot(pitch_mm=5.0, stepped=True), "stepped"),
+        (_charuco(squares_h=5), "charuco"),
+    ],
+)
+def test_the_board_picks_the_detection_backend(board, backend):
+    from pivtools_gui.calibration import boards
+
+    if isinstance(board, str):
+        board = boards.preset_board(board)
+    assert cs.board_backend(_with_board(board)) == backend
+
+
+# ---------------------------------------------------------------------------
+# Schema 2: models and fit knobs
+# ---------------------------------------------------------------------------
+
+
+def test_the_template_models_are_polynomial_planar_and_pinhole_stereo():
+    template = cs.default_settings()
+    assert template["methods"]["planar"] == {"model_type": "polynomial"}
+    assert "model_type" not in template["methods"]["stereo"]
+    assert cs.STEREO_MODEL_TYPE == "pinhole"
+
+
+@pytest.mark.parametrize(
+    "stored, board, resolved",
+    [
+        ("polynomial", _custom_dot(pitch_mm=5.0), "polynomial"),
+        ("polynomial", _custom_dot(pitch_mm=5.0, stepped=True), "polynomial3d"),
+        ("polynomial", "lavision-309-15-3", "polynomial3d"),
+        ("pinhole", "lavision-309-15-3", "pinhole"),
+        ("polynomial", _charuco(squares_h=5), "polynomial"),
+    ],
+)
+def test_a_planar_polynomial_is_three_dimensional_on_a_stepped_board(
+    stored, board, resolved
+):
+    from pivtools_gui.calibration import boards
+
+    if isinstance(board, str):
+        board = boards.preset_board(board)
+    settings = _with_board(board)
+    settings["methods"]["planar"]["model_type"] = stored
+    assert cs.planar_model_type(settings) == resolved
+
+
+@pytest.mark.parametrize("stored", ["pinhole", "polynomial"])
+@pytest.mark.parametrize(
+    "board",
+    ["lavision-309-15-3", _custom_dot(pitch_mm=5.0), _charuco(squares_h=5)],
+)
+def test_the_multi_camera_model_is_the_stored_planar_type_on_every_board(stored, board):
+    """The multi-camera polynomial is one 2D polynomial per camera on any board, so the
+    stored type is read as stored, never as the single-camera 3D polynomial."""
+    from pivtools_gui.calibration import boards
+
+    if isinstance(board, str):
+        board = boards.preset_board(board)
+    settings = _with_board(board)
+    settings["methods"]["planar"]["model_type"] = stored
+    assert cs.joint_model_type(settings) == stored
+
+
+def test_fix_k2_and_use_release_object_are_templated():
+    fit = cs.default_settings()["fit"]
+    assert fit["fix_k2"] is True
+    assert fit["use_release_object"] is False
+
+
+@pytest.mark.parametrize(
+    "stored, n_views, applied",
+    [(True, 1, True), (True, 2, True), (True, 3, False), (False, 1, False)],
+)
+def test_fix_k2_applies_only_below_three_fitted_views(stored, n_views, applied):
+    assert cs.fix_k2_applies(stored, n_views) is applied
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_fit_knobs_carry_the_stored_fix_k2_uncounted(stored):
+    settings = _current_file()
+    settings["fit"]["fix_k2"] = stored
+    assert cs.fit_knobs(settings)["few_view_fix_k2"] is stored
+
+
+def test_the_fit_knobs_are_read_from_the_fit_block():
+    settings = _current_file()
+    settings["fit"]["use_release_object"] = True
+    settings["fit"]["distortion_model"] = "rational"
+    settings["fit"]["fix_aspect_ratio"] = False
+    assert cs.fit_knobs(settings) == {
+        "distortion_model": "rational",
+        "fix_aspect_ratio": False,
+        "few_view_fix_k2": True,
+        "use_release_object": True,
+    }
+
+
+# ---------------------------------------------------------------------------
+# The scale-factor axis pair: templated, and one of the four right-handed pairs
+# ---------------------------------------------------------------------------
+
+
+def test_the_scale_factor_axes_are_templated_as_right_and_up():
+    block = cs.default_settings()["methods"]["scale_factor"]
+    assert (block["x_dir"], block["y_dir"]) == ("right", "up")
+
+
+@pytest.mark.parametrize("pair", SCALE_FACTOR_AXIS_PAIRS)
+def test_every_right_handed_scale_factor_pair_is_accepted(tmp_path, pair):
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["scale_factor"].update(x_dir=pair[0], y_dir=pair[1])
+    _write(src, doc)
+    loaded = cs.load_settings(src)
+    assert (
+        loaded["methods"]["scale_factor"]["x_dir"],
+        loaded["methods"]["scale_factor"]["y_dir"],
+    ) == pair
+
+
+@pytest.mark.parametrize(
+    "x_dir, y_dir, path",
+    [
+        ("left", "up", "methods.scale_factor"),  # mirrored
+        ("right", "left", "methods.scale_factor"),  # one image axis
+        ("across", "up", "methods.scale_factor.x_dir"),  # not a direction
+    ],
+)
+def test_a_scale_factor_pair_that_is_not_right_handed_is_refused(
+    tmp_path, x_dir, y_dir, path
+):
+    src = _source(tmp_path)
+    doc = _current_file()
+    doc["methods"]["scale_factor"].update(x_dir=x_dir, y_dir=y_dir)
+    _write(src, doc)
+    assert path in _paths(_refusal(src))
+
+
+def test_the_scale_factor_model_knows_every_direction_the_schema_allows():
+    from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_DIRECTIONS
+    from pivtools_gui.calibration.camera_model import IMAGE_DIRECTIONS
+
+    assert tuple(IMAGE_DIRECTIONS) == SCALE_FACTOR_DIRECTIONS

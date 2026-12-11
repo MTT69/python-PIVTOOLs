@@ -17,9 +17,12 @@ from __future__ import annotations
 import cv2
 import numpy as np
 import pytest
+from test_calibration_joint_charuco import (  # noqa: E402  (sibling-test reuse, as elsewhere)
+    charuco_grid,
+)
 
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.global_grid import resolve_global_grid
+from pivtools_gui.calibration.detection.charuco import CharucoParams
 from pivtools_gui.calibration.joint import (
     _compose,
     _factorise_rig_seed,
@@ -30,6 +33,7 @@ from pivtools_gui.calibration.joint import (
 
 SPACING = 20.0
 COLS, ROWS = 14, 9
+CHARUCO = CharucoParams(COLS + 1, ROWS + 1, SPACING / 1000.0, 0.5, "DICT_4X4_1000", 6)
 IMG_WH = (1280, 1024)
 CX, CY = 640.0, 512.0
 _FX = {1: 1300.0, 2: 1250.0, 3: 1350.0}
@@ -69,7 +73,7 @@ def _dataset(views_of, n_views, seed=0, noise_px=0.0, windows=None):
     """Rigid 3-camera rig; camera ``c`` detects only the views in ``views_of[c]``.
 
     ``windows`` gives each camera's global-column window (overlapping, so corner ids link the
-    cameras). Undetected views are ``success=False`` entries, which ``resolve_global_grid``
+    cameras). Undetected views are ``success=False`` entries, which ``resolve_joint_grid``
     skips, so the grid holds exactly the (camera, view) pairs in ``views_of``.
     """
     windows = windows or {1: range(6), 2: range(4, 10), 3: range(8, 14)}
@@ -114,7 +118,7 @@ def _dataset(views_of, n_views, seed=0, noise_px=0.0, windows=None):
 
 
 def _solve(detections, datum_camera=1, datum_view=0, board_release="full3d", **kw):
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections, CHARUCO)
     return run_joint(
         detections,
         grid,

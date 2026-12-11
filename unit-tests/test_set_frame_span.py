@@ -2,12 +2,11 @@
 
 DaVis 11.4 writes a double-frame camera's A and B exposures into one stream file:
 its StreamSet.xml FrameReader spans StartFrame..EndFrame, and index header word 2
-holds the span length. Frame f of buffer b is entry ``b * word2 + (f - StartFrame)``
-(container-unknowns REPORT §2 H1-H3; drive-survey REPORT §4 row 1).
+holds the span length. Frame f of buffer b is entry ``b * word2 + (f - StartFrame)``,
+as lvpyio 1.3.1 maps it.
 
-The expected entries below are lvpyio 1.3.1's buffers for the five synthetic
-layouts of container-unknowns REPORT §2 H1 (scripts/probe_frame_span.py), not a
-re-derivation of the reader's formula. Every entry carries its own value, so each
+The expected entries below are lvpyio 1.3.1's buffers for five synthetic layouts,
+not a re-derivation of the reader's formula. Every entry carries its own value, so each
 frame read is traced to the one entry it came from.
 """
 
@@ -101,12 +100,12 @@ def _buffers(set_file):
 
 
 # ---------------------------------------------------------------------------
-# CU §6 test 5: the five H1 layouts map exactly as lvpyio maps them
+# The five layouts map exactly as lvpyio maps them
 # ---------------------------------------------------------------------------
 
 
 def test_one_reader_spanning_two_frames(tmp_path, clean_set_cache):
-    """H1 row 1: frames 0..1, word2 = 2, 6 entries -> [0,1], [2,3], [4,5]."""
+    """Layout1: frames 0..1, word2 = 2, 6 entries -> [0,1], [2,3], [4,5]."""
     set_file = _write_streams(tmp_path, [("Camera1", 0, 1, 6, 2)])
     assert _buffers(set_file) == [
         [(0, 0), (0, 1)],
@@ -116,7 +115,7 @@ def test_one_reader_spanning_two_frames(tmp_path, clean_set_cache):
 
 
 def test_spanning_reader_then_single_frame_reader(tmp_path, clean_set_cache):
-    """H1 row 2: A frames 0..1 + B frame 2 -> [A0,A1,B0], [A2,A3,B1]."""
+    """Layout2: A frames 0..1 + B frame 2 -> [A0,A1,B0], [A2,A3,B1]."""
     set_file = _write_streams(tmp_path, [("A", 0, 1, 4, 2), ("B", 2, 2, 2, 1)])
     assert _buffers(set_file) == [
         [(0, 0), (0, 1), (1, 0)],
@@ -125,7 +124,7 @@ def test_spanning_reader_then_single_frame_reader(tmp_path, clean_set_cache):
 
 
 def test_frame_position_not_declaration_order(tmp_path, clean_set_cache):
-    """H1 row 3: B frame 0 declared after A frames 1..2 -> [B0,A0,A1], [B1,A2,A3]."""
+    """Layout3: B frame 0 declared after A frames 1..2 -> [B0,A0,A1], [B1,A2,A3]."""
     set_file = _write_streams(tmp_path, [("A", 1, 2, 4, 2), ("B", 0, 0, 2, 1)])
     assert _buffers(set_file) == [
         [(1, 0), (0, 0), (0, 1)],
@@ -134,7 +133,7 @@ def test_frame_position_not_declaration_order(tmp_path, clean_set_cache):
 
 
 def test_span_disagreeing_with_word2_is_refused(tmp_path, clean_set_cache):
-    """H1 row 4: frames 0..1 with word2 = 1. lvpyio refuses every buffer
+    """Layout4: frames 0..1 with word2 = 1. lvpyio refuses every buffer
     ("FrameReader-FrameCount=1 / ContentPurpose-FrameCount=2")."""
     set_file = _write_streams(tmp_path, [("Camera1", 0, 1, 4, 1)])
     with pytest.raises(ValueError) as err:
@@ -144,7 +143,7 @@ def test_span_disagreeing_with_word2_is_refused(tmp_path, clean_set_cache):
 
 
 def test_one_reader_spanning_three_frames(tmp_path, clean_set_cache):
-    """H1 row 5: frames 0..2, word2 = 3, 6 entries -> [0,1,2], [3,4,5]."""
+    """Layout5: frames 0..2, word2 = 3, 6 entries -> [0,1,2], [3,4,5]."""
     set_file = _write_streams(tmp_path, [("Camera1", 0, 2, 6, 3)])
     assert _buffers(set_file) == [
         [(0, 0), (0, 1), (0, 2)],
@@ -159,8 +158,8 @@ def test_one_reader_spanning_three_frames(tmp_path, clean_set_cache):
 
 def test_partial_last_buffer_is_refused(tmp_path, clean_set_cache):
     """5 entries at word2 = 2 leave buffer 2 with frame 0 only. lvpyio counts
-    3 buffers and fails reading the last ("Invalid argument: '!index'",
-    container-unknowns REPORT §2 A1); the recording is refused at parse."""
+    3 buffers and fails reading the last ("Invalid argument: '!index'"); the
+    recording is refused at parse."""
     set_file = _write_streams(tmp_path, [("Camera1", 0, 1, 5, 2)])
     with pytest.raises(ValueError) as err:
         read_set_info(set_file)
@@ -191,7 +190,7 @@ def test_overlapping_spans_are_refused(tmp_path, clean_set_cache):
 
 def test_each_frame_of_a_span_takes_its_own_scale_file(tmp_path, clean_set_cache):
     """145749's shape: one stream file spans A and B, CameraScale1 is bound to
-    frame 0 and CameraScale2 to frame 1 (container-unknowns REPORT §2 H3)."""
+    frame 0 and CameraScale2 to frame 1."""
     set_file = _write_streams(
         tmp_path,
         [("Camera1", 0, 1, 2, 2)],

@@ -1,4 +1,4 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import matplotlib as mpl
@@ -33,7 +33,6 @@ class Settings:
     title: str = ""
     levels: int | list = 500
     cmap: str | None = None
-    corners: tuple | None = None
     lower_limit: float | None = None
     upper_limit: float | None = None
     _xlabel: str = "x"
@@ -43,9 +42,10 @@ class Settings:
     save_name: str | None = None
     save_extension: str = ".png"
     save_pickle: bool = False
-    # New: optional coordinates and symmetric scaling control
-    coords_x: np.ndarray | None = None
-    coords_y: np.ndarray | None = None
+    # The coordinates the field is drawn on (field_grid), required: every result folder
+    # holds its coordinates.mat, and nothing stands in for them.
+    coords_x: np.ndarray = field(kw_only=True)
+    coords_y: np.ndarray = field(kw_only=True)
     symmetric_around_zero: bool = True
     # New: axis limits and custom title
     xlim: tuple[float, float] | None = None
@@ -75,9 +75,8 @@ def make_scalar_settings(
     levels: int | list = 100,
     lower_limit: float | None = None,
     upper_limit: float | None = None,
-    corners: tuple | None = None,
-    coords_x: np.ndarray | None = None,
-    coords_y: np.ndarray | None = None,
+    coords_x: np.ndarray,
+    coords_y: np.ndarray,
     symmetric_around_zero: bool = True,
     xlim: tuple[float, float] | None = None,
     ylim: tuple[float, float] | None = None,
@@ -95,7 +94,6 @@ def make_scalar_settings(
         title=title or f"{variable} pass {run_label}",
         levels=levels,
         cmap=cmap,
-        corners=corners,
         lower_limit=lower_limit,
         upper_limit=upper_limit,
         _xlabel="x",
@@ -119,6 +117,204 @@ def make_scalar_settings(
     )
 
 
+def _median_step(values: np.ndarray, axis: int, what: str) -> float:
+    """The median step of ``values`` along ``axis`` over neighbouring finite nodes.
+
+    Returns 0.0 for an axis with a single node (it has no direction to read).
+
+    Raises:
+        ValueError: the axis has two or more nodes but no two neighbours are both
+            finite, so the plot cannot tell which way it runs.
+    """
+    if values.shape[axis] < 2:
+        return 0.0
+    steps = np.diff(values, axis=axis)
+    steps = steps[np.isfinite(steps)]
+    if steps.size == 0:
+        raise ValueError(
+            f"the plotted grid has no two neighbouring finite nodes {what}, "
+            "so the plot cannot tell which way that axis runs"
+        )
+    return float(np.median(steps))
+
+
+def field_axis_order(X: np.ndarray, Y: np.ndarray) -> tuple[bool, bool]:
+    """Which way each plotted axis runs, read from a grid laid out like the array.
+
+    The plot puts column 0 at the left and row 0 at the top. ``x`` falls left to right
+    when x falls along the columns, and ``y`` rises from the top when y rises down the
+    rows. The median step over neighbouring finite nodes decides, so a turned or
+    distorted calibrated grid, or a few non-finite nodes (rays that miss the sheet, even
+    at a corner), do not.
+
+    Args:
+        X: 2-D x coordinates, row 0 drawn at the top and column 0 at the left.
+        Y: 2-D y coordinates, the same shape.
+
+    Returns:
+        ``(x_falls, y_rises_down)``: x decreases along the columns; y increases down
+        the rows.
+
+    Raises:
+        ValueError: an axis with two or more nodes has no two neighbouring finite nodes.
+    """
+    X = np.asarray(X, dtype=np.float64)
+    Y = np.asarray(Y, dtype=np.float64)
+    x_falls = _median_step(X, 1, "along a row") < 0.0
+    y_rises_down = _median_step(Y, 0, "down a column") > 0.0
+    return x_falls, y_rises_down
+
+
+def _finite_extent(values: np.ndarray, name: str) -> tuple[float, float]:
+    """``(min, max)`` over the finite entries of ``values``.
+
+    Raises:
+        ValueError: no entry is finite, so the field has no extent to draw.
+    """
+    finite = np.asarray(values, dtype=np.float64)
+    finite = finite[np.isfinite(finite)]
+    if finite.size == 0:
+        raise ValueError(f"the plotted grid has no finite {name} coordinate to draw")
+    return float(finite.min()), float(finite.max())
+
+
+def field_axis_limits(
+    X: np.ndarray, Y: np.ndarray
+) -> tuple[tuple[float, float], tuple[float, float]]:
+    """The drawn ``(xlim, ylim)`` of a field laid out like the array.
+
+    The extent covers every finite node, so a turned or distorted grid is not clipped to
+    its corners. The order puts column 0 at the left and row 0 at the top
+    (:func:`field_axis_order`), so the plot keeps the frame's handedness.
+
+    Returns:
+        ``((left, right), (bottom, top))``, as ``set_xlim``/``set_ylim`` take them.
+    """
+    x_falls, y_rises_down = field_axis_order(X, Y)
+    return (
+        _in_data_order(_finite_extent(X, "x"), x_falls),
+        _in_data_order(_finite_extent(Y, "y"), y_rises_down),
+    )
+
+
+def _in_data_order(lim, descending: bool) -> tuple[float, float]:
+    """A window ``lim`` (either order) as ``(start, end)``, high first if ``descending``.
+
+    The window chooses what is shown, never which way an axis runs: the data's own order
+    decides that, so a window cannot mirror the field. For x the start is the left edge;
+    for y it is the bottom edge, so y is descending when it rises down the rows.
+    """
+    lo, hi = sorted(float(v) for v in lim)
+    return (hi, lo) if descending else (lo, hi)
+
+
+def field_grid(
+    coords_x: np.ndarray, coords_y: np.ndarray, shape: tuple
+) -> tuple[np.ndarray, np.ndarray]:
+    """The 2-D ``(X, Y)`` grids a field of ``shape`` is drawn on.
+
+    From its coordinates: 2-D grids of the field's shape, or 1-D axes of its column and
+    row counts. The plot and its cursor both take the grid from here, so the cursor
+    reports the coordinates the axes show.
+
+    Raises:
+        ValueError: They fit neither layout; the message gives their shapes and the
+            field's. Never drawn on array indices in their place: the plot would place
+            the field on a grid it does not have.
+    """
+    cx, cy = np.asarray(coords_x), np.asarray(coords_y)
+    if cx.ndim == 2 and cx.shape == tuple(shape) and cy.shape == tuple(shape):
+        return cx, cy
+    ny, nx = shape
+    if cx.ndim == 1 and cy.ndim == 1 and cx.size == nx and cy.size == ny:
+        return tuple(np.meshgrid(cx, cy))
+    raise ValueError(
+        f"x coordinates {cx.shape} and y coordinates {cy.shape} do not fit the field "
+        f"{tuple(shape)}: 2-D grids of its shape or 1-D axes of {nx} columns and "
+        f"{ny} rows"
+    )
+
+
+def drawn_values(
+    variable: np.ndarray, mask: np.ndarray | None, name: str
+) -> np.ndarray:
+    """The values of a field that are drawn: those not masked and finite.
+
+    ``contourf`` leaves NaN and infinite values undrawn, as it does masked ones, so the
+    colour range is taken over these and nothing else.
+
+    Raises:
+        ValueError: No value is drawn; the message names the field and says whether
+            every value is NaN or every value is masked or not finite. Never drawn as
+            an empty field under an invented colour range.
+    """
+    values = np.ma.array(variable, mask=mask).compressed()
+    values = values[np.isfinite(values)]
+    if values.size == 0:
+        if np.all(np.isnan(variable)):
+            reason = "is NaN"
+        else:
+            reason = "is masked or not finite (NaN or infinite)"
+        raise ValueError(
+            f"every value of {name} {reason}, so the field has nothing to draw"
+        )
+    return values
+
+
+def colour_limits(
+    drawn: np.ndarray, lower: float | None, upper: float | None, name: str
+) -> tuple[float, float]:
+    """The ``(vmin, vmax)`` colour range of a field: each limit as given, the one not
+    given from the values drawn (:func:`drawn_values`).
+
+    Raises:
+        ValueError: The lower end is above the upper end; the message names the field,
+            gives both ends and says which was given and which came from the data.
+            Never swapped or replaced: the colour bar would not say what was asked.
+    """
+    vmin, vmin_from = (
+        (float(drawn.min()), "the smallest value drawn")
+        if lower is None
+        else (float(lower), "given")
+    )
+    vmax, vmax_from = (
+        (float(drawn.max()), "the largest value drawn")
+        if upper is None
+        else (float(upper), "given")
+    )
+    if vmin > vmax:
+        raise ValueError(
+            f"the colour range of {name} is upside down: its lower limit {vmin} "
+            f"({vmin_from}) is above its upper limit {vmax} ({vmax_from})"
+        )
+    return vmin, vmax
+
+
+def axis_labels(settings: Settings) -> tuple[tuple[str, str], tuple[str, str]]:
+    """``((x label, x units), (y label, y units))`` of the axes a field is drawn on.
+
+    ``xlabel``/``ylabel`` else ``x``/``y``, and ``x_units``/``y_units`` else
+    ``length_units`` (an empty string draws no units). The plot and its response both
+    take the labels from here, so the viewer's cursor readout names the axes the plot
+    draws.
+    """
+    return (
+        (
+            settings.xlabel or settings._xlabel,
+            settings.x_units if settings.x_units is not None else settings.length_units,
+        ),
+        (
+            settings.ylabel or settings._ylabel,
+            settings.y_units if settings.y_units is not None else settings.length_units,
+        ),
+    )
+
+
+def _axis_title(label: str, units: str) -> str:
+    """An axis title: the label, with its units in brackets when it has any."""
+    return label + (f" ({units})" if units else "")
+
+
 # Function to plot a scalar field with masking and customizable settings
 def plot_scalar_field(variable, mask, settings):  # efe
     # Extract plot settings
@@ -132,58 +328,20 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Mask the variable array where mask is True
     masked_var = np.ma.array(variable, mask=mask)
 
-    # Generate coordinate arrays: prefer provided coords_x/coords_y, else corners, else indices
-    X = Y = None
-    if settings.coords_x is not None and settings.coords_y is not None:
-        cx, cy = np.asarray(settings.coords_x), np.asarray(settings.coords_y)
-        # 2D grid case matching variable shape
-        if (
-            cx.ndim == 2
-            and cy.ndim == 2
-            and cx.shape == variable.shape
-            and cy.shape == variable.shape
-        ):
-            X, Y = cx, cy
-        # 1D axes case
-        elif cx.ndim == 1 and cy.ndim == 1:
-            ny, nx = variable.shape
-            if cx.size == nx and cy.size == ny:
-                X, Y = np.meshgrid(cx, cy)
-    if X is None or Y is None:
-        if settings.corners is not None and all(
-            c is not None for c in settings.corners
-        ):
-            x0, y0, x1, y1 = settings.corners
-            ny, nx = variable.shape
-            x = np.linspace(x0, x1, nx)
-            y = np.linspace(y0, y1, ny)
-        else:
-            ny, nx = variable.shape
-            x = np.arange(nx)
-            y = np.arange(ny - 1, -1, -1)
-        X, Y = np.meshgrid(x, y)
+    # The given coords_x/coords_y, which must fit the field.
+    X, Y = field_grid(settings.coords_x, settings.coords_y, np.shape(variable))
+    # Refused before any figure is made, so a refusal leaves no figure open.
+    drawn = drawn_values(variable, mask, settings.variableName)
+    x_axis, y_axis = axis_labels(settings)
+    # Colour limits: each as given, the one not given from the values drawn.
+    vmin, vmax = colour_limits(
+        drawn, settings.lower_limit, settings.upper_limit, settings.variableName
+    )
 
     # Create the plot (object-oriented API)
     fig, ax = plt.subplots(figsize=(13, 8))
     ax.set_facecolor("gray")  # <-- gray shows through masked holes
     ax.set_aspect(settings.aspect)
-
-    # Determine limits
-    if settings.lower_limit is not None and settings.upper_limit is not None:
-        vmin, vmax = settings.lower_limit, settings.upper_limit
-    else:
-        # Use nanmin/nanmax to handle NaN values properly
-        valid_data = masked_var.compressed()  # Get unmasked data
-        if len(valid_data) > 0:
-            vmin = float(np.nanmin(valid_data))
-            vmax = float(np.nanmax(valid_data))
-            # Check if min/max are still NaN (all valid data is NaN)
-            if np.isnan(vmin) or np.isnan(vmax) or np.isinf(vmin) or np.isinf(vmax):
-                # Fallback to sensible defaults
-                vmin, vmax = 0.0, 1.0
-        else:
-            # No valid data at all - use defaults
-            vmin, vmax = 0.0, 1.0
 
     # Enforce symmetric scale around zero if data spans negative and positive
     use_two_slope = False
@@ -237,11 +395,14 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Matplotlib's contourf doesn't update ax.dataLim, so autoscaling fails
     # and matplotlib falls back to default limits. This is essential for
     # stereo data where coordinates are in world space (mm).
-    ax.set_xlim(np.nanmin(X), np.nanmax(X))
-    # Orient the y-axis to the data's own row order: array row 0 at the TOP, last row at the
-    # bottom. The stored coordinates decide the labels (uncalibrated y-down -> 0 at top;
-    # calibrated y-up -> 0 at bottom). No detection, no per-source branch — just plot as given.
-    ax.set_ylim(float(Y[-1, 0]), float(Y[0, 0]))
+    # Lay the field out like the array, which is camera 1's image order: column 0 at the
+    # LEFT, row 0 at the TOP. Each axis runs the way the stored coordinates run along it
+    # (a +Y image-down frame has +X image-left, so x falls left to right), so the plot
+    # keeps the frame's handedness, and spans every finite node.
+    x_falls, y_rises_down = field_axis_order(X, Y)
+    full_xlim, full_ylim = field_axis_limits(X, Y)
+    ax.set_xlim(full_xlim)
+    ax.set_ylim(full_ylim)
 
     sm = ScalarMappable(norm=norm, cmap=cmap)
     sm.set_array([])  # required for some Matplotlib versions
@@ -271,17 +432,13 @@ def plot_scalar_field(variable, mask, settings):  # efe
     # Use custom_title if provided, otherwise use auto-generated title
     plot_title = settings.custom_title if settings.custom_title else settings.title
     ax.set_title(f"{plot_title}")
-    xl = settings.xlabel or settings._xlabel
-    yl = settings.ylabel or settings._ylabel
-    xu = settings.x_units if settings.x_units is not None else settings.length_units
-    yu = settings.y_units if settings.y_units is not None else settings.length_units
-    ax.set_xlabel(xl + (f" ({xu})" if xu else ""))
-    ax.set_ylabel(yl + (f" ({yu})" if yu else ""))
+    ax.set_xlabel(_axis_title(*x_axis))
+    ax.set_ylabel(_axis_title(*y_axis))
 
-    # Apply axis limits if explicitly set by user
+    # A user window, in the data's order (column 0 left, row 0 on top).
     if settings.xlim is not None:
-        ax.set_xlim(settings.xlim)
+        ax.set_xlim(_in_data_order(settings.xlim, x_falls))
     if settings.ylim is not None:
-        ax.set_ylim(settings.ylim)
+        ax.set_ylim(_in_data_order(settings.ylim, y_rises_down))
 
     return fig, ax, im

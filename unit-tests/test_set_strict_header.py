@@ -1,13 +1,10 @@
 """Strict .ims index header and StreamSet.xml manifest for the LaVision .set reader.
 
 Every field the reader does not decode must hold the value measured on real DaVis
-recordings, or the recording is refused with the field and value named. The
-measured values and lvpyio's behaviour for each other value are in
-wiki/plans/2026-11-14-overnight-research/01-lavision-readers/followup/
-container-unknowns/REPORT.md (§1 header table, §2 A, B, F, G). Each test below is
-one of that report's §6 acceptance tests 1, 2, 4 and 6, with Morgan's 17 Nov calls
-applied (word 1 must be 0, file number must be 1, foreign FrameReader names
-refused, the Frame{N} name-guessing fallback removed).
+recordings, or the recording is refused with the field and value named. The values
+were measured on DaVis recordings and lvpyio's behaviour checked for each other
+value. The tests cover: word 1 must be 0, the file number must be 1, foreign
+FrameReader names are refused, and no Frame{N} name is guessed.
 """
 
 # ruff: noqa: F811  (the imported clean_set_cache fixture is re-bound as a test argument)
@@ -71,7 +68,7 @@ def test_measured_header_reads(tmp_path, clean_set_cache):
 
 
 # ---------------------------------------------------------------------------
-# CU §6 test 1: word 1 (image count)
+# Word 1 (image count)
 # ---------------------------------------------------------------------------
 
 
@@ -89,7 +86,7 @@ def test_nonzero_image_count_is_refused_by_name(tmp_path, clean_set_cache, word1
 
 
 # ---------------------------------------------------------------------------
-# CU §6 test 4: header strictness
+# Header strictness
 # ---------------------------------------------------------------------------
 
 
@@ -109,7 +106,7 @@ def test_nonzero_image_count_is_refused_by_name(tmp_path, clean_set_cache, word1
 def test_unmeasured_header_word_is_refused_by_name(
     tmp_path, clean_set_cache, word, value, field
 ):
-    """Each of these reads differently in lvpyio or not at all (CU §2 C4, G)."""
+    """Each of these reads differently in lvpyio or not at all."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, words={word: value})
     with pytest.raises(ValueError) as exc:
@@ -120,8 +117,8 @@ def test_unmeasured_header_word_is_refused_by_name(
 
 
 def test_one_plane_per_frame_is_refused(tmp_path, clean_set_cache):
-    """Word 14 = 1 opens in lvpyio as 0 does (CU §2 C4, §4 item 1), but no
-    real file has it, so it is refused (Morgan 2026-11-17: 0 only)."""
+    """Word 14 = 1 opens in lvpyio as 0 does, but no
+    real file has it, so it is refused: only 0 is accepted."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, words={14: 1})
     with pytest.raises(ValueError) as exc:
@@ -136,7 +133,7 @@ def test_frames_per_image_must_match_the_frame_reader_span(
     tmp_path, clean_set_cache, word2
 ):
     """lvpyio refuses a word 2 that disagrees with the FrameReader's
-    EndFrame - StartFrame + 1 as a "frame count inconsistency" (CU §2 G, H1)."""
+    EndFrame - StartFrame + 1 as a "frame count inconsistency"."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, words={2: word2})
     with pytest.raises(ValueError) as exc:
@@ -169,7 +166,7 @@ def test_stray_bytes_after_the_last_entry_are_refused(tmp_path, clean_set_cache)
 
 @pytest.mark.parametrize("codec", [b"zlib", b"ZLIB", b"lz4", b"None", b"\xff\xfe"])
 def test_unknown_codec_name_is_refused(tmp_path, clean_set_cache, codec):
-    """Names are case-sensitive: lvpyio opens no stream for "zlib" (CU §2 C1)."""
+    """Names are case-sensitive: lvpyio opens no stream for "zlib"."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, codec=codec)
     with pytest.raises(ValueError) as exc:
@@ -197,7 +194,7 @@ def test_raw_bytes_under_a_compressed_codec_name_are_refused_by_codec(
     """The name is carried on the stream and selects the decompressor. Raw pixel
     bytes stored under it are refused naming the codec, where the old reader
     blamed a truncated container, or decoded them when the sizes happened to
-    fit (CU §2 C8). The codecs themselves are in test_set_codecs.py."""
+    fit. The codecs themselves are in test_set_codecs.py."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, codec=codec.encode())
     assert read_set_info(set_file).frames[0].codec == codec
@@ -206,7 +203,7 @@ def test_raw_bytes_under_a_compressed_codec_name_are_refused_by_codec(
 
 
 # ---------------------------------------------------------------------------
-# CU §6 test 2: file number
+# File number
 # ---------------------------------------------------------------------------
 
 
@@ -215,7 +212,7 @@ def test_entry_in_another_data_file_is_refused(
     tmp_path, clean_set_cache, file_no, named
 ):
     """Production read every entry from -1.ims, so a split stream returned the
-    wrong frames with no error in 6 of 11 layouts (CU §2 B2)."""
+    wrong frames with no error in 6 of 11 layouts."""
     set_file, set_dir = _one_stream_set(tmp_path)
     _rewrite_index(set_dir, file_numbers=[1, 1, file_no, 1])
     with pytest.raises(ValueError) as exc:
@@ -236,7 +233,7 @@ def test_file_number_zero_is_refused(tmp_path, clean_set_cache):
 
 
 # ---------------------------------------------------------------------------
-# CU §6 test 6: FrameReader Name and IsAssociatedToFrames
+# FrameReader Name and IsAssociatedToFrames
 # ---------------------------------------------------------------------------
 
 
@@ -264,7 +261,7 @@ def test_foreign_camera_reader_is_refused_by_vendor(
     "name", ["images_16bit_8bit", "Images_16bit", "ScaleReaderV1", "", "NotAReader"]
 )
 def test_frame_reader_name_must_be_images_16bit_8bit(tmp_path, clean_set_cache, name):
-    """lvpyio opens a stream only for this exact, case-sensitive Name (CU §2 F1)."""
+    """lvpyio opens a stream only for this exact, case-sensitive Name."""
     set_file, set_dir = _one_stream_set(tmp_path)
     write_manifest(set_dir, [("Frame0", 0)], reader_name=name)
     with pytest.raises(ValueError) as exc:
@@ -281,7 +278,7 @@ def test_frame_reader_not_associated_to_frames_is_refused(tmp_path, clean_set_ca
 
 
 # ---------------------------------------------------------------------------
-# A .set whose images are .im7 files (drive-survey §4 row 6)
+# A .set whose images are .im7 files (seen on one real recording)
 # ---------------------------------------------------------------------------
 
 

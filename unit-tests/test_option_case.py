@@ -46,7 +46,7 @@ MIXED_CASE_CONFIG = {
     },
     "processing": {"cluster_type": "Local", "backend": "CPU"},
     "masking": {"mode": "Rectangular", "predictor_fill": "Nearest"},
-    "calibration": {"active": "Stereo_Dotboard"},
+    "calibration": {"active": "Stereo"},
     "infilling": {
         "mid_pass": {"method": "Nearest"},
         "final_pass": {"method": "Harmonic"},
@@ -77,7 +77,7 @@ EXPECTED = {
     "backend": "cpu",
     "mask_mode": "rectangular",
     "masking_predictor_fill": "nearest",
-    "active_calibration_method": "stereo_dotboard",
+    "active_calibration_method": "stereo",
 }
 
 

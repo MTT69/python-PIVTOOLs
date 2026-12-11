@@ -1,6 +1,6 @@
 """calibration.stereo_model — stereo calibration + 3C reconstruction.
 
-This module serves TWO distinct stereo paths; do not conflate them (CLAUDE.md gotcha #7):
+This module serves TWO distinct stereo paths; do not conflate them:
 
 1. Flat same-side pairs — ``StereoCalibrator.run_stereo``. Each camera's intrinsics are
    fit independently, then the cross-camera relative pose comes from
@@ -36,7 +36,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import cv2
 import numpy as np
@@ -44,18 +44,22 @@ from loguru import logger
 from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
+from pivtools_core.calibration_settings import fix_k2_applies
 from pivtools_core.config_schema.calibration_sidecar import INTERPOLATORS
+from pivtools_core.coordinate_utils import grid_layout, layout_meshgrid
 
 from .apply import local_jacobians
-from .camera_model import CameraModel, DistortionModel, fit_intrinsics
-from .detection.base import BoardDetector, DetectionResult
-from .pipeline import Calibrator, view_diagnostics_summary
-from .record import StereoRecord, WorldFrame
-from .world_frame import (
-    apply_world_frame,
-    resolve_world_frame,
-    resolve_world_frame_from_grid,
+from .camera_model import (
+    CameraModel,
+    DistortionModel,
+    fit_intrinsics,
+    opencv_refusal,
 )
+from .click_records import StereoView, tie_stereo_labels
+from .detection.base import BoardDetector, DetectionResult
+from .pipeline import Calibrator, fit_views, not_detected, view_diagnostics_summary
+from .record import StereoRecord, WorldFrame
+from .world_frame import BoardParams, frame_axes_world, world_points
 
 # Cross-camera stereo-calibration thresholds (flat same-side dotboard/charuco). A genuine
 # same-side pair shares the whole board, so most views contribute corresponding points;
@@ -78,34 +82,20 @@ def compose_stereo(
     return R_stereo, T_stereo.reshape(3, 1)
 
 
-def camera_z_sign(model1, model2) -> float:
-    """Convention sign for the out-of-plane axis: +Z (and +w) points TOWARD the cameras.
-
-    The world frame's +Z = +X x +Y from the clicked axes; its physical direction is
-    not otherwise pinned (and a reflected/synthetic projection can recover it either
-    way). We define +w as toward the cameras and enforce it.
-
-    Pinhole: from the recovered geometry -- camera centre C = -R^T t; if the cameras
-    lie on the -Z side of the measurement plane the reconstructed w is negated.
-
-    Polynomial (``Polynomial3DModel``): there is no camera centre, so the sign is the
-    convention stored at fit time (``world_z_toward_camera``) -- for the stepped board
-    the dotted peak face (Z=0) is nearer the camera than the trough (Z=-step), so +Z
-    is toward the cameras (+1). Both models carry the same shared-frame convention.
-
-    Returns +1 (no change) or -1 (negate w). Leaves the in-plane u,v untouched.
-    """
-    if hasattr(model1, "world_z_toward_camera") or hasattr(
-        model2, "world_z_toward_camera"
-    ):
-        s1 = getattr(model1, "world_z_toward_camera", None)
-        s2 = getattr(model2, "world_z_toward_camera", None)
-        signs = [s for s in (s1, s2) if s is not None]
-        # Average the carried convention; agreement is expected in the shared frame.
-        return 1.0 if float(np.mean(signs)) >= 0.0 else -1.0
-    c1 = (-model1.R.T @ model1.t).ravel()
-    c2 = (-model2.R.T @ model2.t).ravel()
-    return 1.0 if (c1[2] + c2[2]) >= 0.0 else -1.0
+def _view_clicks(
+    records: Optional[Sequence[Optional[Mapping[str, Any]]]], n_views: int, camera: int
+) -> List[Optional[Mapping[str, Any]]]:
+    """A camera's click record of each view as a list (None for none), checked against its
+    view count."""
+    if records is None:
+        return [None] * n_views
+    out = list(records)
+    if len(out) != n_views:
+        raise ValueError(
+            f"camera {camera} has {n_views} views and {len(out)} click records; one "
+            "record (or None) per view"
+        )
+    return out
 
 
 def _views_share_object_points(objs: Sequence[np.ndarray]) -> bool:
@@ -126,40 +116,36 @@ def _views_share_object_points(objs: Sequence[np.ndarray]) -> bool:
 def _stereo_correspondence(
     det1: Sequence[DetectionResult],
     det2: Sequence[DetectionResult],
-    wf1: WorldFrame,
-    wf2: WorldFrame,
-    spacing: float,
+    wf: WorldFrame,
+    board_params: BoardParams,
 ) -> Tuple[list, list, list]:
     """Per-shared-view corresponding ``(object_world, image1, image2)`` point sets.
 
-    Matches the same physical feature in both cameras by its world coordinate under each
-    camera's resolved frame. For a same-side board those coordinates are exact integer
-    multiples of ``spacing`` (plus ``origin_mm``), so the rounded key is robust for both
-    dotboard (grid indices) and ChArUco (global corner ids). Returns three parallel lists
+    Matches the same physical feature in both cameras by its world coordinate under the
+    one world frame: both cameras' features are labelled on the board (drawing indices or
+    ChArUco corner ids), so a feature's board point, and so its world point, is the same
+    in both. The coordinates are sums of whole pitches, so the rounded key is exact.
+    Returns three parallel lists
     (one entry per usable view) of float32 arrays; views sharing fewer than
     ``MIN_SHARED_POINTS`` features are dropped. The object points are expressed in cam1's
-    world frame — the single 3D frame ``cv2.stereoCalibrate`` needs.
+    world frame — the single 3D frame ``cv2.stereoCalibrate`` needs. The two lists are
+    the same length (``StereoCalibrator.run_stereo`` checks it).
     """
-    if len(det1) != len(det2):
-        raise ValueError(
-            f"stereo correspondence pairs views by index, but camera 1 has {len(det1)} "
-            f"views and camera 2 has {len(det2)} -- the two view lists must match"
-        )
     obj_out: list = []
     img1_out: list = []
     img2_out: list = []
     for d1, d2 in zip(det1, det2, strict=True):
         if not (d1.success and d2.success):
             continue
-        w1 = apply_world_frame(d1.grid_indices, spacing, wf1)
-        w2 = apply_world_frame(d2.grid_indices, spacing, wf2)
+        w1 = world_points(wf, d1, board_params)
+        w2 = world_points(wf, d2, board_params)
         key2 = {
-            (round(float(x), 3), round(float(y), 3)): i
-            for i, (x, y, _z) in enumerate(w2)
+            (round(float(x), 3), round(float(y), 3), round(float(z), 3)): i
+            for i, (x, y, z) in enumerate(w2)
         }
         obj, i1, i2 = [], [], []
         for i, (x, y, z) in enumerate(w1):
-            j = key2.get((round(float(x), 3), round(float(y), 3)))
+            j = key2.get((round(float(x), 3), round(float(y), 3), round(float(z), 3)))
             if j is not None:
                 obj.append([float(x), float(y), float(z)])
                 i1.append(d1.image_points[i])
@@ -180,6 +166,9 @@ def _stereo_calibrate(
     K2: np.ndarray,
     dist2: np.ndarray,
     image_size: Tuple[int, int],
+    *,
+    cam1: int,
+    cam2: int,
 ) -> Tuple[np.ndarray, np.ndarray, float]:
     """Joint cam1->cam2 ``(R, T)`` over all shared views via ``cv2.stereoCalibrate``.
 
@@ -188,20 +177,27 @@ def _stereo_calibrate(
     reprojection across both cameras over every shared view — the gold-standard estimate,
     far better-conditioned than composing two single-view ``solvePnP`` poses. Returns
     ``(R (3,3), T (3,1), rms_px)``. Convention matches ``compose_stereo``: ``Xc2 = R·Xc1 + T``.
+    ``cam1`` / ``cam2`` are the pair, named if OpenCV refuses the solve (``ValueError``,
+    :func:`~.camera_model.opencv_refusal`).
     """
     criteria = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 100, 1e-6)
-    rms, _, _, _, _, R, T, _e, _f = cv2.stereoCalibrate(
-        obj,
-        img1,
-        img2,
-        np.asarray(K1, dtype=np.float64),
-        np.asarray(dist1, dtype=np.float64),
-        np.asarray(K2, dtype=np.float64),
-        np.asarray(dist2, dtype=np.float64),
-        (int(image_size[0]), int(image_size[1])),
-        flags=cv2.CALIB_FIX_INTRINSIC,
-        criteria=criteria,
-    )
+    try:
+        rms, _, _, _, _, R, T, _e, _f = cv2.stereoCalibrate(
+            obj,
+            img1,
+            img2,
+            np.asarray(K1, dtype=np.float64),
+            np.asarray(dist1, dtype=np.float64),
+            np.asarray(K2, dtype=np.float64),
+            np.asarray(dist2, dtype=np.float64),
+            (int(image_size[0]), int(image_size[1])),
+            flags=cv2.CALIB_FIX_INTRINSIC,
+            criteria=criteria,
+        )
+    except cv2.error as exc:
+        raise opencv_refusal(
+            exc, f"cameras {cam1} and {cam2} relative pose (stereoCalibrate)"
+        ) from exc
     return (
         np.asarray(R, dtype=np.float64),
         np.asarray(T, dtype=np.float64).reshape(3, 1),
@@ -218,7 +214,9 @@ class StereoCalibrator:
     distortion_model: DistortionModel = DistortionModel.STANDARD
     fix_aspect_ratio: bool = True
     fix_k3: bool = True
-    fix_k2: bool = False  # pin r⁴ radial term — set for few-view (<3) fits
+    # The stored fit.fix_k2, applied per camera when fewer than FEW_VIEW_LIMIT of its
+    # views enter its fit (fix_k2_applies).
+    few_view_fix_k2: bool = False
     # Flat same-side dot grids default to the DaVis-style release-object intrinsics fit
     # (Strobl-Hirzinger); ``run_stereo`` downgrades per camera if a board is partial.
     use_release_object: bool = True
@@ -230,7 +228,7 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            few_view_fix_k2=self.few_view_fix_k2,
             use_release_object=(
                 self.use_release_object
                 if use_release_object is None
@@ -245,29 +243,42 @@ class StereoCalibrator:
         cam1: int = 1,
         cam2: int = 2,
         clicks: Optional[Dict[str, object]] = None,
-        clicks2: Optional[Dict[str, object]] = None,
         datum_index: int = 0,
         spacing_mm: Optional[float] = None,
         board_meta: Optional[dict] = None,
         figure_dir: Optional[Path] = None,
-        frame_grid: Optional[Dict[str, object]] = None,
-        frame_grid2: Optional[Dict[str, object]] = None,
         origin_mm: Optional[Tuple[float, float]] = None,
         det1: Optional[Sequence[DetectionResult]] = None,
         det2: Optional[Sequence[DetectionResult]] = None,
+        view_clicks1: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        view_clicks2: Optional[Sequence[Optional[Mapping[str, Any]]]] = None,
+        figures_unwritten: Optional[Dict[str, str]] = None,
     ) -> StereoRecord:
         """Calibrate a flat same-side stereo pair into one shared world frame.
 
-        Camera 1 defines the world frame (its clicked datum). The cross-camera pose comes
-        from ``cv2.stereoCalibrate(CALIB_FIX_INTRINSIC)`` over ALL shared views (the
-        gold-standard joint estimate), and camera 2's world pose is composed onto camera
-        1's anchor. ``clicks2`` (dotboard) / inheritance (ChArUco global corner ids) only
-        LABELS camera 2's features so correspondence can match the same physical dot — it
-        no longer fits camera 2's pose. A dotboard pair REQUIRES camera 2's frame
-        (``clicks2`` or ``frame_grid2``) and raises without it, because dotboard grid
-        indices are re-zeroed per view. Raises if the pair shares no board features (not
+        Camera 1's datum view defines the world frame (``world_frame.resolve_frame``
+        with ``clicks`` / ``origin_mm``). Every view both cameras detect is matched dot
+        for dot by its labels, so the two cameras' labels are tied there first
+        (``click_records.tie_stereo_labels``, from ``view_clicks1`` / ``view_clicks2``,
+        each camera's saved click record of each view, None where it has none): a view
+        labelled by its clicks alone is relabelled into the other camera's board labels,
+        or the pair is refused before any solve. Without ``view_clicks1``, camera 1's
+        only record is ``clicks`` on its datum view; with it, ``clicks`` must be its datum
+        record (a relabelled datum's frame is read from the relabelled record). The
+        cross-camera pose comes from ``cv2.stereoCalibrate(CALIB_FIX_INTRINSIC)`` over
+        ALL shared views (the gold-standard joint estimate), and camera 2's world pose is
+        composed onto camera 1's anchor. Raises if the pair shares no board features (not
         same-side; transmission/opposite-face rigs belong to the stepped-board path).
+
+        ``figure_dir`` writes both cameras' proof figures and the stereo pair's. Each
+        figure that could not be written is added to ``figures_unwritten`` (required with
+        ``figure_dir``; ``figures.FIGURES_UNWRITABLE``), the others are written; any
+        other error from a figure propagates.
         """
+        if figure_dir is not None:
+            from . import figures
+
+            figures.require_figures_unwritten(figure_dir, figures_unwritten)
         mono = self._mono()
 
         # Detect both cameras up front: cam1's detections seed run_mono (no re-detect),
@@ -275,10 +286,47 @@ class StereoCalibrator:
         # Caller-supplied detections (the sidecar cache) are reused when given.
         det1 = mono.detect_views(images1) if det1 is None else list(det1)
         det2 = mono.detect_views(images2) if det2 is None else list(det2)
-        if not det1[datum_index].success:
-            raise RuntimeError("cam1 datum view failed detection")
-        if not det2[datum_index].success:
-            raise RuntimeError("cam2 datum view failed detection")
+        if len(det1) != len(det2):
+            raise ValueError(
+                f"stereo pairs views by index, but camera {cam1} has {len(det1)} views "
+                f"and camera {cam2} has {len(det2)} -- the two view lists must match"
+            )
+        # Every view both cameras detect is matched dot for dot by its labels, so the
+        # two cameras' labels are tied there before any solve.
+        clicks1 = _view_clicks(view_clicks1, len(det1), cam1)
+        clicks2 = _view_clicks(view_clicks2, len(det2), cam2)
+        if view_clicks1 is None:
+            clicks1[datum_index] = clicks
+        elif clicks != clicks1[datum_index]:
+            raise ValueError(
+                f"the world-frame clicks are not camera {cam1}'s click record of the "
+                f"datum view (view {datum_index + 1})"
+            )
+        paired = [
+            n
+            for n, (d1, d2) in enumerate(zip(det1, det2, strict=True))
+            if d1.success and d2.success
+        ]
+        tied = tie_stereo_labels(
+            [
+                StereoView(f"view {n + 1}", det1[n], clicks1[n], det2[n], clicks2[n])
+                for n in paired
+            ],
+            cam1,
+            cam2,
+            self.detector.params,
+        )
+        for n, view in zip(paired, tied, strict=True):
+            det1[n], det2[n], clicks1[n] = view.view1, view.view2, view.clicks1
+        clicks = clicks1[datum_index]
+        for cam, dets in ((cam1, det1), (cam2, det2)):
+            if not dets[datum_index].success:
+                raise ValueError(
+                    not_detected(
+                        f"camera {cam}'s datum view (view {datum_index + 1})",
+                        dets[datum_index],
+                    )
+                )
 
         # Release-object intrinsics need identical board points in every view; downgrade
         # per camera (visibly) to a plain fit when a board is partial, so RO-default never
@@ -308,13 +356,11 @@ class StereoCalibrator:
             board_meta=board_meta,
             figure_dir=figure_dir,
             figure_prefix=cam1_fig_prefix,
-            frame_grid=frame_grid,
             origin_mm=origin_mm,
             detections=det1,
+            figures_unwritten=figures_unwritten,
         )
-        wf = (
-            rec1.world_frame
-        )  # carries origin_mm; cam2 is labelled into this shared frame
+        wf = rec1.world_frame  # the one frame both cameras' features are placed in
         sp = spacing_mm if spacing_mm is not None else rec1.board_meta["spacing_mm"]
         K1, dist1 = rec1.camera_model.K, rec1.camera_model.dist
         R1, t1 = rec1.camera_model.R, rec1.camera_model.t
@@ -322,7 +368,7 @@ class StereoCalibrator:
         # Camera 2: independent intrinsics. Its datum pose is NOT solved here — for a flat
         # same-side pair the cross-camera pose comes from cv2.stereoCalibrate over all
         # shared views, then cam2's world pose is composed onto cam1's anchor.
-        used2 = [(i, d) for i, d in enumerate(det2) if d.success]
+        used2 = fit_views(det2)
         objs2 = [d.board_local_points for _, d in used2]
         imgs2 = [d.image_points for _, d in used2]
         h, w = np.asarray(images2[datum_index]).shape[:2]
@@ -334,36 +380,15 @@ class StereoCalibrator:
             distortion_model=self.distortion_model,
             fix_aspect_ratio=self.fix_aspect_ratio,
             fix_k3=self.fix_k3,
-            fix_k2=self.fix_k2,
+            fix_k2=fix_k2_applies(self.few_view_fix_k2, len(used2)),
             use_release_object=ro2,
+            camera=cam2,
         )
 
-        # Resolve cam2's world frame ONLY to LABEL its features in cam1's frame so
-        # correspondence can match the same physical dot — no pose is fit from it.
-        datum2 = det2[datum_index]
-        if frame_grid2 is not None:
-            wf2 = resolve_world_frame_from_grid(
-                frame_grid2["origin"], frame_grid2["x_axis"], frame_grid2["y_axis"]
-            )
-            wf2.origin_mm = wf.origin_mm
-        elif clicks2 is not None:
-            wf2 = resolve_world_frame(datum2.grid_indices, datum2.image_points, clicks2)
-            wf2.origin_mm = wf.origin_mm
-        elif self.board_type == "dotboard":
-            # Dotboard grid indices are re-zeroed per view from whatever dots each camera
-            # sees, so cam1's frame applied to cam2's indices labels a different physical
-            # dot whenever the two cameras see different extents of the board. Refuse
-            # rather than correspond the wrong dots.
-            raise ValueError(
-                f"stereo dotboard needs world-frame picks on camera {cam2}: dotboard grid "
-                f"indices are re-zeroed per view, so camera {cam2}'s origin/+X/+Y must mark "
-                f"the same physical dots as camera {cam1}'s"
-            )
-        else:
-            wf2 = wf  # ChArUco: globally-consistent corner ids share cam1's frame
-
         # Cross-camera correspondence over ALL shared views, then the joint relative pose.
-        obj_pts, img1_pts, img2_pts = _stereo_correspondence(det1, det2, wf, wf2, sp)
+        obj_pts, img1_pts, img2_pts = _stereo_correspondence(
+            det1, det2, wf, self.detector.params
+        )
         if len(obj_pts) < MIN_STEREO_VIEWS:
             raise ValueError(
                 "flat stereo expects a same-side pair sharing board features, but found "
@@ -378,7 +403,16 @@ class StereoCalibrator:
                 len(obj_pts),
             )
         R_stereo, T_stereo, stereo_rms = _stereo_calibrate(
-            obj_pts, img1_pts, img2_pts, K1, dist1, K2, dist2, image_size
+            obj_pts,
+            img1_pts,
+            img2_pts,
+            K1,
+            dist1,
+            K2,
+            dist2,
+            image_size,
+            cam1=cam1,
+            cam2=cam2,
         )
 
         # cam2 world pose composed onto cam1's anchor: world->cam2 = (cam1->cam2) o (world->cam1).
@@ -395,7 +429,6 @@ class StereoCalibrator:
         # self-describing too (both cameras share the one board).
         if rec1.board_meta.get("geometry"):
             meta.setdefault("geometry", rec1.board_meta["geometry"])
-        meta["z_sign_toward_cameras"] = camera_z_sign(rec1.camera_model, model2)
         meta["stereo_rms_px"] = float(stereo_rms)
         meta["stereo_method"] = "stereoCalibrate"
         # The number of shared views cv2.stereoCalibrate actually ran on — can be fewer
@@ -415,42 +448,48 @@ class StereoCalibrator:
             # while cam2's per-view poses are live; nothing here reaches the record.
             from . import figures
 
-            figures.write_mono_figures(
-                figure_dir,
-                images=images2,
-                detections=det2,
-                used=used2,
-                K=K2,
-                dist=dist2,
-                rvecs=rv2,
-                tvecs=tv2,
-                per_view=pv2,
-                rms=rms2,
-                cam=model2,
-                wf=wf2,
-                spacing=sp,
-                board_type=self.board_type,
-                datum_index=datum_index,
-                board_meta=meta,
-                prefix="cam2_",
+            figures_unwritten.update(
+                figures.write_mono_figures(
+                    figure_dir,
+                    images=images2,
+                    detections=det2,
+                    used=used2,
+                    K=K2,
+                    dist=dist2,
+                    rvecs=rv2,
+                    tvecs=tv2,
+                    per_view=pv2,
+                    rms=rms2,
+                    cam=model2,
+                    camera=cam2,
+                    wf=wf,
+                    spacing=sp,
+                    board_type=self.board_type,
+                    datum_index=datum_index,
+                    board_meta=meta,
+                    prefix="cam2_",
+                    frame_arrows_px=model2.project(frame_axes_world(wf, sp)),
+                )
             )
             # Reuse the datum detection the calibration ran on (may be cached) rather than
             # re-detecting, so the stereo figure's board overlay matches the solve exactly.
-            datum_board_world = apply_world_frame(
-                det1[datum_index].grid_indices, sp, wf
+            datum_board_world = world_points(
+                wf, det1[datum_index], self.detector.params
             )
-            figures.write_stereo_figures(
-                figure_dir,
-                model1=rec1.camera_model,
-                model2=model2,
-                R_stereo=R_stereo,
-                T_stereo=T_stereo,
-                img1=images1[datum_index],
-                img2=images2[datum_index],
-                datum_board_world=datum_board_world,
-                spacing=sp,
-                cam1_num=cam1,
-                cam2_num=cam2,
+            figures_unwritten.update(
+                figures.write_stereo_figures(
+                    figure_dir,
+                    model1=rec1.camera_model,
+                    model2=model2,
+                    R_stereo=R_stereo,
+                    T_stereo=T_stereo,
+                    img1=images1[datum_index],
+                    img2=images2[datum_index],
+                    datum_board_world=datum_board_world,
+                    spacing=sp,
+                    cam1_num=cam1,
+                    cam2_num=cam2,
+                )
             )
 
         return StereoRecord(
@@ -635,16 +674,19 @@ def regular_world_grid(
 
     ``coords1_px``/``coords2_px`` are the cameras' PIV grids, (H,W,2) image-down pixel
     meshgrids. Returns ``(X, Y, Z, spacing_mm)``: X/Y are axis-aligned world-mm meshgrids
-    (Hg, Wg) with constant spacing — x ascending along columns, y DESCENDING down the
-    rows (row 0 = y_max, image order, the convention every calibrated product shares
-    and the results viewer assumes) — ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
+    (Hg, Wg) with constant spacing, in the saved layout read from camera 1's PIV grid
+    (``coordinate_utils.grid_layout``): like camera 1's image (row 0 at its top, column
+    0 at its left) in any world frame within 45 degrees of it, else by the world axes (x
+    ascending along the columns, row 0 at the largest y) —
+    ``Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x)``
     (the same sheet plane ``back_project_to_plane`` uses), and ``spacing_mm`` is the
     spacing used.
 
     Domain: both PIV grids are back-projected to the plane; the grid spans the
     INTERSECTION of the two finite world bounding boxes, snapped to spacing multiples.
     Raises ``ValueError`` when a camera yields no finite world points, the boxes do not
-    overlap, or the snapped grid would be smaller than 2x2 — never a silent fallback.
+    overlap, the snapped grid would be smaller than 2x2, or camera 1's grid gives world
+    x or y no direction across its image — never a silent fallback.
 
     Spacing is the MEDIAN world-space vector pitch pooled over both cameras' in-overlap
     grid points and both axes. The local pitch is the PIV grid step (px) times the local
@@ -747,12 +789,16 @@ def regular_world_grid(
             f"too small for a regular grid at spacing {spacing:.4g} mm "
             f"({ny}x{nx} points)"
         )
-    xs = x0 + spacing * np.arange(nx)
-    # Row 0 = y_max (descending y down the rows): calibrated products store rows in
-    # image order (top of the physical view first), and the results viewer plots row 0
-    # at the top with no detection or flipping — an ascending-y grid renders mirrored.
-    ys = (y0 + spacing * np.arange(ny))[::-1]
-    X, Y = np.meshgrid(xs, ys)
+    # The saved layout is read from camera 1's own PIV grid (image-ordered) as it lands
+    # on the sheet.
+    w1 = np.where(worlds[0][1][:, None], worlds[0][0], np.nan).reshape(
+        grids[0].shape[:2] + (2,)
+    )
+    X, Y = layout_meshgrid(
+        x0 + spacing * np.arange(nx),
+        y0 + spacing * np.arange(ny),
+        grid_layout(w1[..., 0], w1[..., 1]),
+    )
     Z = z_world + X * np.tan(tilt_y) + Y * np.tan(tilt_x)
 
     logger.info(

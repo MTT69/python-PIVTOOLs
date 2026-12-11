@@ -12,17 +12,24 @@ loading and the detector mocked) with one view whose board is not found.
 from __future__ import annotations
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
+import numpy as np
 import pytest
 import test_calibration_detect_views_routes as DVR
+from fixtures.frames import corner_clicks
 from test_calibration_detect_views_routes import (
     FMT,
+    NO_BOARD,
     _FakeDetector,
     _tilt,
     env,  # noqa: F401  (pytest fixture)
 )
-from test_calibration_sidecar_resolve import _clicks_from_detection, _detection
+from test_calibration_sidecar_resolve import _detection
 
 import pivtools_gui.calibration.app.views as V
+from pivtools_core import calibration_settings as cs
+from pivtools_gui.calibration import inputs_store as INP
+from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.detection.base import DetectionResult
 
 # Four poses so the pinhole bundle still has the >= 3 successful views it needs after one
 # view fails detection. The failed frame is the last one, never the datum (frame 1).
@@ -32,16 +39,22 @@ FAILED_FRAME = 4
 
 
 class _MissLast(_FakeDetector):
-    """The fake detector, except camera ``miss_camera`` does not find the board on FAILED_FRAME."""
+    """The fake detector, except camera ``miss_camera`` refuses FAILED_FRAME: no board in view."""
 
     def __init__(self, miss_camera: int) -> None:
         self.miss_camera = miss_camera
 
     def detect(self, img):
-        d = super().detect(img)
         if int(img[0, 0]) == FAILED_FRAME and int(img[0, 1]) == self.miss_camera:
-            d.success = False
-        return d
+            return DetectionResult(
+                success=False,
+                board_type="dotboard",
+                image_points=np.empty((0, 2)),
+                board_local_points=np.empty((0, 3)),
+                status="refused",
+                reason=NO_BOARD,
+            )
+        return super().detect(img)
 
 
 @pytest.fixture
@@ -50,9 +63,7 @@ def one_view_fails(env, monkeypatch):
     client, base, params = env
     monkeypatch.setattr(DVR, "TILTS", TILTS_4)
     miss = _MissLast(miss_camera=1)
-    monkeypatch.setattr(
-        V, "_resolve_board", lambda get, overrides=None: ({}, "dotboard", params, miss)
-    )
+    monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
     # Detection runs through _detect_parallel (one detector per task), so the failing
     # detector is injected at that seam too.
     monkeypatch.setattr(
@@ -68,7 +79,6 @@ def one_view_fails(env, monkeypatch):
 def _gen(client, **extra):
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": FRAME_TOTAL,
         "datum_frame": 1,
@@ -80,18 +90,31 @@ def _gen(client, **extra):
 
 
 def _load(client, **query):
-    q = {"source_path_idx": 0, "board": "dotboard", **query}
+    q = {"source_path_idx": 0, **query}
     return client.get("/calibration/model", query_string=q).get_json()
 
 
-def _clicks(camera: int) -> dict:
-    return _clicks_from_detection(_detection(_tilt(1, camera))[0])
+def _save_datum_clicks(base, stereo: bool = False) -> None:
+    """Camera 1's datum clicks, saved in the sidecar as the click route stores them."""
+    mdir = (
+        rec.stereo_model_dir_for_source(base, 1, 2, "dotboard")
+        if stereo
+        else rec.mono_model_dir_for_source(base, 1, "dotboard")
+    )
+    record = corner_clicks(_detection(_tilt(1, 1))[0], [2.5, 5.0])
+    INP.save_inputs(
+        mdir,
+        path_type="stereo" if stereo else "mono",
+        board_type="dotboard",
+        clicks={1: {1: record}},
+    )
 
 
 def test_mono_pinhole_n_views_is_frame_total(one_view_fails):
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    _save_datum_clicks(base)
 
-    body = _gen(client, camera=1, clicks=_clicks(1), model_type="pinhole")
+    body = _gen(client, camera=1)
 
     assert body["success"] is True, body
     # The fit really did drop the failed view ...
@@ -104,9 +127,11 @@ def test_mono_pinhole_n_views_is_frame_total(one_view_fails):
 
 def test_mono_polynomial_n_views_is_frame_total(one_view_fails):
     """The planar polynomial fits the datum view only; n_views is still the image count."""
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    cs.save_settings(base, {"methods": {"planar": {"model_type": "polynomial"}}})
+    _save_datum_clicks(base)
 
-    body = _gen(client, camera=1, clicks=_clicks(1), model_type="polynomial")
+    body = _gen(client, camera=1)
 
     assert body["success"] is True, body
     loaded = _load(client, camera=1, model_type="polynomial")
@@ -115,18 +140,13 @@ def test_mono_polynomial_n_views_is_frame_total(one_view_fails):
 
 
 def test_stereo_n_views_is_frame_total(one_view_fails):
-    client, _base, _params = one_view_fails
+    client, base, _params = one_view_fails
+    _save_datum_clicks(base, stereo=True)
 
-    body = _gen(
-        client,
-        stereo=True,
-        camera_pair=[1, 2],
-        clicks=_clicks(1),
-        clicks2=_clicks(2),
-    )
+    body = _gen(client, method="stereo", camera_pair=[1, 2])
 
     assert body["success"] is True, body
     assert body["num_pairs_used"] == FRAME_TOTAL - 1
-    loaded = _load(client, stereo=1, camera_pair="1,2")
+    loaded = _load(client, method="stereo", camera_pair="1,2")
     assert loaded["exists"] is True
     assert loaded["n_views"] == FRAME_TOTAL

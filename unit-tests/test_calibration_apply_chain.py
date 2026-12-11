@@ -25,6 +25,7 @@ from typing import List
 import numpy as np
 import pytest
 import scipy.io
+from fixtures.calibration_boards import dot_board
 from fixtures.vector_sets import (
     BASE_UX_PX,
     BASE_UY_PX,
@@ -113,8 +114,8 @@ def chain(tmp_path, monkeypatch):
     yield app.test_client(), base, source, stamps
 
 
-# The image block of the stereo source's settings file: the frame check reads the
-# calibration images it names (none are on disk here).
+# The image block of the stereo source's settings file, as a calibration made
+# from images has it (none are on disk here: an apply reads no calibration image).
 CALIBRATION_IMAGES = {"image_format": "calib%05d.tif", "image_type": "standard"}
 
 
@@ -124,13 +125,18 @@ def save_stereo_source(source: Path) -> None:
     REC.save_stereo(
         _stereo_record(), REC.stereo_model_dir_for_source(source, 1, 2, "dotboard")
     )
-    cs.save_settings(source, {"image": CALIBRATION_IMAGES})
+    cs.save_settings(source, {"image": CALIBRATION_IMAGES, "board": dot_board()})
 
 
 def _save_scale_factor_models(source: Path) -> None:
     for cam, (ppm, dt) in SCALE_FACTOR_RIG.items():
         rec = build_scale_factor_record(
-            camera=cam, origin_px=(0.0, 0.0), px_per_mm=ppm, dt=dt
+            camera=cam,
+            origin_px=(0.0, 0.0),
+            px_per_mm=ppm,
+            dt=dt,
+            x_dir="right",
+            y_dir="up",
         )
         REC.save_mono(rec, REC.mono_model_dir_for_source(source, cam, "scale_factor"))
 
@@ -149,7 +155,8 @@ def test_scale_factor_apply_writes_calibrated_ms_for_every_camera(chain):
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "scale_factor",
+            "source_path_idx": 0,
+            "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
         },
@@ -207,7 +214,8 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "scale_factor",
+            "source_path_idx": 0,
+            "method": "scale_factor",
             "interpolator": "linear",
             "type_name": TYPE_NAME,
         },
@@ -225,10 +233,10 @@ def test_scale_factor_apply_stamps_every_unit_once(chain):
 # ---------------------------------------------------------------------------
 
 
-def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
-    """The stereo knobs are read from the file as stored, but the frame check needs
-    the calibration images it names: an unset image format is refused, naming the
-    file and the key, before any job starts."""
+def test_stereo_apply_with_the_image_unset_applies(chain):
+    """The stereo knobs are read from the file as stored, and an apply calibrates
+    vectors, never calibration images: a file whose image format and type are
+    unset applies to every frame."""
     client, base, source, _stamps = chain
     save_stereo_source(source)
     cs.save_settings(source, {"image": {"image_format": None, "image_type": None}})
@@ -237,13 +245,12 @@ def test_stereo_apply_with_the_image_unset_is_refused_by_the_frame_check(chain):
     )
     resp = client.post(
         "/calibration/apply",
-        json={"board": "dotboard", "stereo": True, "dt": 1e-3},
+        json={"source_path_idx": 0, "method": "stereo", "stereo": True, "dt": 1e-3},
     ).get_json()
-    assert resp == {
-        "success": False,
-        "error": f"Calibration settings {cs.settings_path(source)} has "
-        "image.image_format unset. Set it in the GUI Calibration tab or in the file.",
-    }
+    assert resp["success"] is True, resp
+    status = _wait(client, resp["job_id"])
+    assert status["status"] == "completed", status
+    assert status["n_frames"] == N_FRAMES
 
 
 # ---------------------------------------------------------------------------
@@ -283,7 +290,8 @@ def test_stereo_cancel_mid_run_leaves_exactly_the_written_files(chain, monkeypat
     resp = client.post(
         "/calibration/apply",
         json={
-            "board": "dotboard",
+            "source_path_idx": 0,
+            "method": "stereo",
             "stereo": True,
             "camera_pair": [1, 2],
             "interpolator": "linear",

@@ -122,8 +122,8 @@ statistics:
   type_name: instantaneous
   source_endpoint: regular
   # Run the diagnostic statistics (correlation_quality) against uncalibrated
-  # vectors, writing to statistics/uncalibrated/. The quality channels exist
-  # only in uncalibrated files, so this is the sole route to them.
+  # vectors, writing to statistics/uncalibrated/. A calibrated camera run with
+  # enabled_methods.correlation_quality computes them too; merged/stereo cannot.
   process_uncalibrated: false
 instantaneous_piv:
   window_size:
@@ -161,9 +161,9 @@ ensemble_piv:
   fit_method: kspace
   # gaussian | kx4 | ky4 | kx4+ky4 — quartic kurtosis terms
   kspace_shape: gaussian
-  # coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)
+  # coloured (analytic N0*P(k;f) pipeline floor) | flat (the constant floor of earlier versions)
   kspace_floor: coloured
-  # divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)
+  # divide AA/BB/AB by the pair-count envelope
   envelope_divide: false
   skip_background_subtraction: false
   # cubic | lanczos3 | lanczos4 (image warp kernel; the noise floor uses the same taps)
@@ -220,12 +220,11 @@ calibration:
   # `pivtools-cli init-settings` or via the GUI calibration tab.
   calibration_sources: []
   source_idx: 0              # which calibration_sources entry the calibration commands use
-  # Which saved model downstream code should use. Stored values are the GUI tab
-  # ids: charuco | dotboard | scale_factor | stereo_charuco | stereo_dotboard |
-  # stereo_stepped. The three stereo_* values make Config.is_stereo_setup true.
-  # Required: a missing or blank value raises. Calibration routes/commands reject
-  # an unknown id, and so does Config.is_stereo_setup.
-  active: charuco
+  # Which saved model downstream code should use, by GUI calibration tab:
+  # planar | stereo | scale_factor. stereo makes Config.is_stereo_setup true.
+  # The board comes from the calibration source's settings.yaml.
+  # Required: a missing or blank value raises.
+  active: planar
 filters: []
 preprocessing:
   # gain_normalisation: per-frame laser-gain divide (two-pass regression against
@@ -248,7 +247,21 @@ merging:
   type_name: instantaneous
   base_path_idx: 0
 transforms:
+  # Flips and rotations turn or mirror the whole calibrated field about the
+  # coordinate origin: positions, velocities and Reynolds stresses together,
+  # so a rotation keeps the vorticity and a flip reverses its sign.
+  # flip_ud (x,y)->(x,-y); flip_lr (x,y)->(-x,y); rotate_90_cw (x,y)->(y,-x);
+  # rotate_90_ccw (x,y)->(-y,x); rotate_180 (x,y)->(-x,-y) = flip_ud + flip_lr.
+  # swap_ux_uy, invert_ux_uy, invert_ux, invert_uy act on velocities only;
+  # scale_velocity:<k> and scale_coords:<k> scale. A run an older PIVTOOLs
+  # left mid-transform (a pending list or backups) is refused until it is
+  # cleared; one it transformed whole records nothing to tell it by and is
+  # taken as it is. Camera lists saved by an older PIVTOOLs (no rules_version)
+  # are refused: clear them and set the transforms again.
   base_path_idx: 0
   type_name: instantaneous
+  # The rules the camera lists were saved under; PIVTOOLs writes it
+  # with each list.
+  rules_version: 2
   cameras: {}
   source_endpoint: regular

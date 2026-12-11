@@ -5,9 +5,8 @@ conversion lives here (``project`` / ``back_project_to_plane`` / ``projection_ja
 ``frames`` handles only the integer pixel<->matlab offset. No implicit Y-flips:
 the sign of every axis is carried by ``R``, ``t`` and the projection math.
 
-Fit policy reproduces the DaVis gold standard for the FlowMaster Scheimpflug rig
-(see ``docs/calibration-v2/PRD.md`` sec 8.2): 4-coefficient distortion
-``[k1, k2, p1, p2, 0]`` (k3 fixed), ``fx == fy`` (fixed aspect ratio), principal
+Fit policy reproduces the DaVis gold standard for the FlowMaster Scheimpflug rig:
+4-coefficient distortion ``[k1, k2, p1, p2, 0]`` (k3 fixed), ``fx == fy`` (fixed aspect ratio), principal
 point free, bundled intrinsics across all views (two-stage: intrinsics from every
 view, then fix intrinsics and solve the measurement pose). RMS reported in pixels.
 
@@ -19,6 +18,7 @@ sheet plane; the projection Jacobian is six vectorised ``projectPoints`` calls
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from enum import Enum
@@ -27,8 +27,15 @@ from typing import List, Sequence, Tuple
 import cv2
 import numpy as np
 
+from pivtools_core.config_schema.calibration_sidecar import SCALE_FACTOR_AXIS_PAIRS
+
+log = logging.getLogger(__name__)
+
 # OpenCV LM termination: match the existing stereo calibration code.
 CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 1000, 1e-5)
+# The fewest points in one view OpenCV solves: its pose solvers and calibrateCamera
+# both refuse a view with fewer.
+MIN_VIEW_POINTS = 4
 
 
 class DistortionModel(str, Enum):
@@ -190,11 +197,8 @@ class Polynomial3DModel:
     not analytically invertible) by 2D Newton iteration on ``(X, Y)``; ``z_world`` /
     ``tilt_x`` / ``tilt_y`` define the sheet ``z = z_world + tan(tx)*X + tan(ty)*Y``.
 
-    ``world_z_toward_camera`` is the +-1 the stereo W convention needs in place of the
-    pinhole ``stereo_model.camera_z_sign`` -- a polynomial has no camera centre to test.
-    +1 means world +Z already points toward the cameras, which is the stepped
-    clicked-level convention (the dotted peak face Z=0 is nearer the camera than the
-    trough Z=-step).
+    A polynomial has no camera centre, so it carries no sign for the out-of-plane axis:
+    its +Z is the world frame's, the one it is fitted in.
     """
 
     coeffs_u: np.ndarray  # (20,) normalised-world basis -> image u (px)
@@ -208,7 +212,6 @@ class Polynomial3DModel:
     image_size: Tuple[int, int]
     rms_px: float = float("nan")
     plane_rms_px: Tuple[float, ...] = ()  # per-plane reprojection RMS (px), Z-ascending
-    world_z_toward_camera: float = 1.0
     model_type: str = "polynomial3d"
 
     def __post_init__(self) -> None:
@@ -218,7 +221,6 @@ class Polynomial3DModel:
             setattr(self, name, float(getattr(self, name)))
         self.image_size = (int(self.image_size[0]), int(self.image_size[1]))
         self.plane_rms_px = tuple(float(v) for v in self.plane_rms_px)
-        self.world_z_toward_camera = float(self.world_z_toward_camera)
 
     def _norm(self, world_pts: np.ndarray) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         wp = np.asarray(world_pts, dtype=np.float64).reshape(-1, 3)
@@ -308,43 +310,73 @@ class Polynomial3DModel:
         return np.column_stack([x, y, z])
 
 
+# Image-down unit vector of each direction a scale-factor axis can point on the image
+# (the directions and their right-handed pairs are the settings schema's).
+IMAGE_DIRECTIONS = {
+    "right": (1.0, 0.0),
+    "left": (-1.0, 0.0),
+    "up": (0.0, -1.0),
+    "down": (0.0, 1.0),
+}
+
+
+def scale_factor_axes(x_dir: str, y_dir: str) -> Tuple[np.ndarray, np.ndarray]:
+    """Image-down unit vectors of +X and +Y for a scale-factor direction pair.
+
+    Raises ``ValueError`` naming why a pair is refused: an unknown direction, two
+    directions along one image axis, or a mirrored pair (+X x +Y away from the camera).
+    """
+    for name, d in (("x_dir", x_dir), ("y_dir", y_dir)):
+        if d not in IMAGE_DIRECTIONS:
+            raise ValueError(
+                f"{name} must be one of {sorted(IMAGE_DIRECTIONS)}, got {d!r}"
+            )
+    ex = np.array(IMAGE_DIRECTIONS[x_dir])
+    ey = np.array(IMAGE_DIRECTIONS[y_dir])
+    if float(ex @ ey) != 0.0:
+        raise ValueError(
+            f"+X {x_dir} and +Y {y_dir} lie along one image axis; +Y must be "
+            "perpendicular to +X"
+        )
+    if (x_dir, y_dir) not in SCALE_FACTOR_AXIS_PAIRS:
+        raise ValueError(
+            f"+X {x_dir} with +Y {y_dir} is a mirrored frame (+X x +Y points away from "
+            f"the camera); the right-handed pairs are "
+            + ", ".join(f"({x}, {y})" for x, y in SCALE_FACTOR_AXIS_PAIRS)
+        )
+    return ex, ey
+
+
 @dataclass
 class ScaleFactorModel:
     """A uniform pixel->world scale (the simplest planar map, no board, no fit).
 
-    The world point of an image-down pixel is a single scale about a user-picked
-    origin, with axis-aligned signs the user chooses on the image:
+    The world point of an image-down pixel is a single scale about a picked origin,
+    along the +X and +Y image directions the user chose (one of ``SCALE_FACTOR_AXIS_PAIRS``):
 
-        du = px_x - origin_px[0],  dv = px_y - origin_px[1]
-        not swap:  X = col_sign*du*mm_per_pixel,  Y = row_sign*dv*mm_per_pixel
-            swap:  X = col_sign*dv*mm_per_pixel,  Y = row_sign*du*mm_per_pixel
+        d = px - origin_px,  X = (d . e_x) * mm_per_pixel,  Y = (d . e_y) * mm_per_pixel
 
-    This is the same sign algebra as ``world_frame.apply_world_frame`` (col_sign is
-    the +X sign, row_sign the +Y sign, swap selects which pixel delta feeds X), so
-    the convention matches the board path exactly. ``mm_per_pixel = 1/px_per_mm``;
-    fed through ``apply.calibrate_displacements`` it reproduces the v1 scale-factor
-    velocity ``disp_px/px_per_mm/dt/1000`` exactly.
-
-    Image-down y means the user's "+Y up" choice is ``row_sign = -1`` (world Y grows
-    as the pixel row decreases). It exposes the same ``back_project_to_plane``
-    signature as ``CameraModel`` so the mono apply / global-coords paths
-    are shared verbatim; ``z_world`` / ``tilt_*`` are accepted and ignored (the map
-    is a single flat plane). No ``project`` / ``jacobian`` — those are stereo only.
+    with ``e_x``, ``e_y`` the image-down unit vectors of ``x_dir``, ``y_dir``.
+    ``mm_per_pixel = 1/px_per_mm``; fed through ``apply.calibrate_displacements`` it
+    reproduces the scale-factor velocity ``disp_px/px_per_mm/dt/1000`` exactly. It
+    exposes the same ``back_project_to_plane`` signature as ``CameraModel`` so the mono
+    apply / global-coords paths are shared verbatim; ``z_world`` / ``tilt_*`` are
+    accepted and ignored (the map is a single flat plane). No ``project`` /
+    ``jacobian`` — those are stereo only.
     """
 
     origin_px: np.ndarray  # (2,) image-down pixel of world (0, 0)
     mm_per_pixel: float
-    swap_axes: int = 0
-    col_sign: int = 1
-    row_sign: int = 1
+    x_dir: str
+    y_dir: str
     model_type: str = "scale_factor"
 
     def __post_init__(self) -> None:
         self.origin_px = np.asarray(self.origin_px, dtype=np.float64).reshape(2)
         self.mm_per_pixel = float(self.mm_per_pixel)
-        self.swap_axes = int(self.swap_axes)
-        self.col_sign = int(self.col_sign)
-        self.row_sign = int(self.row_sign)
+        self.x_dir = str(self.x_dir)
+        self.y_dir = str(self.y_dir)
+        self._ex, self._ey = scale_factor_axes(self.x_dir, self.y_dir)
 
     def back_project_to_plane(
         self,
@@ -361,16 +393,14 @@ class ScaleFactorModel:
         pts = np.asarray(pts_px, dtype=np.float64).reshape(-1, 2)
         if pts.size == 0:
             return np.empty((0, 3), dtype=np.float64)
-        du = pts[:, 0] - self.origin_px[0]
-        dv = pts[:, 1] - self.origin_px[1]
-        mmpp = self.mm_per_pixel
-        if not self.swap_axes:
-            wx = self.col_sign * du * mmpp
-            wy = self.row_sign * dv * mmpp
-        else:
-            wx = self.col_sign * dv * mmpp
-            wy = self.row_sign * du * mmpp
-        return np.column_stack([wx, wy, np.zeros(len(pts))])
+        d = pts - self.origin_px
+        return np.column_stack(
+            [
+                (d @ self._ex) * self.mm_per_pixel,
+                (d @ self._ey) * self.mm_per_pixel,
+                np.zeros(len(pts)),
+            ]
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -405,7 +435,7 @@ def fit_polynomial(
     ----------
     image_points : (N,2) image-down pixels (detector convention, 0-based y-down).
     world_xy : (N,2) or (N,3) world mm in the resolved frame (only X, Y are used).
-        Comes from ``world_frame.apply_world_frame`` so the clicked origin / +X / +Y
+        Comes from ``world_frame.world_points`` so the resolved origin / +X / +Y
         / origin_mm is already encoded in the targets.
     image_size : (width, height); normalisation is centred (x0,y0 = w/2,h/2) and
         scaled by the half-dimensions, so s, t are ~[-1, 1].
@@ -418,7 +448,7 @@ def fit_polynomial(
     world = np.asarray(world_xy, dtype=np.float64).reshape(len(img), -1)[:, :2]
     n = img.shape[0]
     if n < 10:
-        raise RuntimeError(
+        raise ValueError(
             f"polynomial fit needs >=10 points (10 coeffs per axis), got {n}"
         )
     w, h = int(image_size[0]), int(image_size[1])
@@ -496,7 +526,6 @@ def fit_polynomial3d(
     world_pts: np.ndarray,
     image_points: np.ndarray,
     image_size: Tuple[int, int],
-    world_z_toward_camera: float = 1.0,
 ) -> "Polynomial3DModel":
     """Fit a single-view 3D cubic world(X,Y,Z) mm -> image(u,v) px by least squares.
 
@@ -508,7 +537,6 @@ def fit_polynomial3d(
     image_points : (N,2) image-down pixels (detector convention, 0-based y-down).
     image_size : (width, height); stored for the model, not used in the fit (the
         normalisation is on world coords, not pixels).
-    world_z_toward_camera : +-1 W-sign convention carried to stereo reconstruction.
 
     Returns
     -------
@@ -523,12 +551,12 @@ def fit_polynomial3d(
         )
     n = len(wp)
     if n < 20:
-        raise RuntimeError(
+        raise ValueError(
             f"3D polynomial fit needs >=20 points (20 coeffs per axis), got {n}"
         )
     zs = np.unique(np.round(wp[:, 2], 6))
     if zs.size < 2:
-        raise RuntimeError(
+        raise ValueError(
             f"3D polynomial fit needs >=2 distinct Z planes, got {zs.size}. The stepped "
             f"datum view must include both the peak and trough levels."
         )
@@ -564,7 +592,6 @@ def fit_polynomial3d(
         image_size=(w, h),
         rms_px=rms,
         plane_rms_px=plane_rms,
-        world_z_toward_camera=float(world_z_toward_camera),
     )
 
 
@@ -644,6 +671,92 @@ def reprojection_rms(
     return float(np.sqrt(np.mean(np.sum((proj - img) ** 2, axis=1))))
 
 
+class ImpossibleIntrinsicsError(ValueError):
+    """A pinhole solve returned intrinsics no camera can have, so no model is made."""
+
+
+class OpenCVRefusedError(ValueError):
+    """An OpenCV solve rejected the views it was given (:func:`opencv_refusal`).
+
+    A ``ValueError`` so the generate routes answer it as a refusal; its own type so a
+    caller that tries several solves can drop the one OpenCV refused without catching
+    every ``ValueError``.
+    """
+
+
+class PoseNotFoundError(ValueError):
+    """No solvePnP method found a pose of the board in a view (:func:`fit_pose`).
+
+    A ``ValueError`` so the generate routes answer it as a refusal; its own type so a
+    caller that poses many candidate intrinsics can drop the one whose views cannot be
+    posed without catching every ``ValueError``.
+    """
+
+
+def opencv_refusal(exc: cv2.error, solve: str) -> OpenCVRefusedError:
+    """The refusal for an OpenCV solve that rejected the views it was given.
+
+    ``cv2.error`` is not a ``ValueError``, so unconverted it reaches a generate route as
+    a server fault although the user's views caused it. Raise the result ``from exc``.
+
+    Call it inside the ``except`` block that caught ``exc``: the bindings keep ``err``
+    and ``code`` on the ``cv2.error`` class, so a later OpenCV error overwrites what a
+    kept exception reads back.
+
+    Args:
+        exc: OpenCV's exception. Its ``err`` is OpenCV's own description of the fault;
+            ``str(exc)`` adds the C++ source path and line.
+        solve: The solve and the camera(s) it was for, e.g.
+            ``"camera 2 intrinsics (calibrateCamera)"``.
+    """
+    return OpenCVRefusedError(f"{solve}: OpenCV could not solve it: {exc.err.strip()}")
+
+
+def require_physical_intrinsics(
+    K: np.ndarray, dist: np.ndarray, *, camera: int
+) -> None:
+    """Refuse a pinhole solve whose intrinsics no camera can have.
+
+    A focal length that is non-finite or not positive, a non-finite principal point, or
+    a non-finite distortion term is not a poorly constrained model but an impossible
+    one: it cannot be applied, so it must never be saved as a calibration. The principal
+    point is asked to be finite only, not inside the image: one off the image is
+    physically possible (a Scheimpflug stereo camera fitted without the tilt model, or a
+    shifted lens), so a sign or bounds test could refuse a real rig. This checks
+    finiteness and the focal lengths' sign only; it makes no judgement on how well the
+    views constrain the fit.
+
+    Args:
+        K: The 3x3 camera matrix the solve returned.
+        dist: Its distortion coefficients.
+        camera: The camera the solve was for, named in the refusal.
+
+    Raises:
+        ImpossibleIntrinsicsError: naming each impossible parameter and its value.
+    """
+    K = np.asarray(K, dtype=np.float64)
+    dist = np.asarray(dist, dtype=np.float64).ravel()
+    bad = [
+        f"{name}={value:g}"
+        for name, value in (("fx", K[0, 0]), ("fy", K[1, 1]))
+        if not (np.isfinite(value) and value > 0.0)
+    ]
+    bad += [
+        f"{name}={value:g}"
+        for name, value in (("cx", K[0, 2]), ("cy", K[1, 2]))
+        if not np.isfinite(value)
+    ]
+    if not np.all(np.isfinite(dist)):
+        bad.append(f"distortion={np.array2string(dist, precision=4)}")
+    if bad:
+        raise ImpossibleIntrinsicsError(
+            f"camera {camera} pinhole solve returned impossible intrinsics "
+            f"({', '.join(bad)}): focal lengths must be finite and positive in pixels, "
+            "and the principal point and distortion finite. No model was made; add "
+            "views with the board tilted and filling more of the image."
+        )
+
+
 def _release_gauge_index(object_points_one_view: np.ndarray) -> int:
     """Fixed reference-point index for ``cv2.calibrateCameraRO``, guaranteed in [1, N-2].
 
@@ -677,6 +790,8 @@ def fit_intrinsics(
     fix_k3: bool = True,
     fix_k2: bool = False,
     use_release_object: bool = False,
+    *,
+    camera: int,
 ):
     """Stage-1 bundled intrinsic fit across all views (DaVis-matching).
 
@@ -690,6 +805,16 @@ def fit_intrinsics(
     use_release_object : if True and >=3 views, use ``cv2.calibrateCameraRO``
         (Strobl-Hirzinger release-object, better for planar dot grids). Requires every view
         to share IDENTICAL object points (OpenCV's constraint); the caller guarantees that.
+    camera : the camera being fitted, named if the solve is refused
+
+    Raises
+    ------
+    ImpossibleIntrinsicsError
+        the solve returned non-finite or non-positive fx or fy, or a non-finite cx, cy
+        or distortion term (:func:`require_physical_intrinsics`).
+    ValueError
+        OpenCV rejected the views, naming the camera and OpenCV's description
+        (:func:`opencv_refusal`).
 
     Returns
     -------
@@ -726,29 +851,40 @@ def fit_intrinsics(
                 "board (e.g. from the global grid), not per-view subsets"
             )
         i_fixed = _release_gauge_index(objp[0])
-        rms, K, dist, rvecs, tvecs, new_obj = cv2.calibrateCameraRO(
-            objp,
-            imgp,
-            image_size,
-            i_fixed,
-            K0,
-            dist0,
-            flags=flags,
-            criteria=CRITERIA,
-        )
+        try:
+            rms, K, dist, rvecs, tvecs, new_obj = cv2.calibrateCameraRO(
+                objp,
+                imgp,
+                image_size,
+                i_fixed,
+                K0,
+                dist0,
+                flags=flags,
+                criteria=CRITERIA,
+            )
+        except cv2.error as exc:
+            raise opencv_refusal(
+                exc, f"camera {camera} intrinsics (calibrateCameraRO)"
+            ) from exc
         released = np.asarray(new_obj, dtype=np.float64).reshape(-1, 3)
     else:
-        rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
-            objp,
-            imgp,
-            image_size,
-            K0,
-            dist0,
-            flags=flags,
-            criteria=CRITERIA,
-        )
+        try:
+            rms, K, dist, rvecs, tvecs = cv2.calibrateCamera(
+                objp,
+                imgp,
+                image_size,
+                K0,
+                dist0,
+                flags=flags,
+                criteria=CRITERIA,
+            )
+        except cv2.error as exc:
+            raise opencv_refusal(
+                exc, f"camera {camera} intrinsics (calibrateCamera)"
+            ) from exc
 
     dist = np.asarray(dist, dtype=np.float64).reshape(-1)
+    require_physical_intrinsics(K, dist, camera=camera)
     rvecs = [np.asarray(r, dtype=np.float64).reshape(3) for r in rvecs]
     tvecs = [np.asarray(t, dtype=np.float64).reshape(3) for t in tvecs]
     pv = per_view_rms(objp, imgp, K, dist, rvecs, tvecs)
@@ -761,34 +897,71 @@ def fit_pose(
     K: np.ndarray,
     dist: np.ndarray,
     planar: bool = True,
+    *,
+    camera: int,
+    view: int,
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Stage-2 pose with intrinsics fixed (world -> camera R, t).
 
     ``planar=True`` uses ``SOLVEPNP_IPPE`` (board points coplanar in their own
-    frame); otherwise ``SOLVEPNP_SQPNP`` (general 3D, e.g. stepped). Refined with
-    Levenberg-Marquardt.
+    frame); otherwise ``SOLVEPNP_SQPNP`` (general 3D, e.g. stepped). When that method
+    finds no pose, or refuses the points' geometry with a failed assertion (SQPNP does
+    on points near one line), ``SOLVEPNP_ITERATIVE`` solves instead and a warning names
+    the view and OpenCV's reason. Refined with Levenberg-Marquardt. ``camera`` and
+    ``view`` (the image number, counted from 1) name the view posed in a warning or a
+    refusal.
+
+    Raises:
+        PoseNotFoundError: No solvePnP method found a pose.
+        OpenCVRefusedError: OpenCV rejected the points (:func:`opencv_refusal`).
     """
     obj = np.asarray(object_points, dtype=np.float64).reshape(-1, 1, 3)
     img = np.asarray(image_points, dtype=np.float64).reshape(-1, 1, 2)
     K = np.asarray(K, dtype=np.float64)
     dist = np.asarray(dist, dtype=np.float64)
+    posed = f"camera {camera} image {view} pose"
 
     # IPPE requires planar object points; if z varies, force SQPNP.
     if planar and not np.allclose(obj[:, 0, 2], obj[0, 0, 2], atol=1e-6):
         planar = False
 
-    flag = cv2.SOLVEPNP_IPPE if planar else cv2.SOLVEPNP_SQPNP
+    flag, method = (
+        (cv2.SOLVEPNP_IPPE, "SOLVEPNP_IPPE")
+        if planar
+        else (cv2.SOLVEPNP_SQPNP, "SOLVEPNP_SQPNP")
+    )
     try:
         ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=flag)
-    except cv2.error:
+    except cv2.error as exc:
+        # A failed assertion is the method refusing these points' geometry, which the
+        # iterative solve may still pose; any other OpenCV fault is the solve's answer.
+        if exc.code != cv2.Error.StsAssert:
+            raise opencv_refusal(exc, f"{posed} ({method})") from exc
+        log.warning(
+            "%s: %s refused the points (%s); solving with SOLVEPNP_ITERATIVE",
+            posed,
+            method,
+            exc.err.strip(),
+        )
         ok = False
-        rvec = tvec = None
-    if not ok:
-        ok, rvec, tvec = cv2.solvePnP(obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE)
-    if not ok:
-        raise RuntimeError("solvePnP failed for all methods")
-
-    rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, dist, rvec, tvec)
+    else:
+        if not ok:
+            log.warning(
+                "%s: %s found no pose; solving with SOLVEPNP_ITERATIVE", posed, method
+            )
+    try:
+        if not ok:
+            ok, rvec, tvec = cv2.solvePnP(
+                obj, img, K, dist, flags=cv2.SOLVEPNP_ITERATIVE
+            )
+        if not ok:
+            raise PoseNotFoundError(
+                f"{posed}: solvePnP found no pose of the board in the view "
+                f"({len(obj)} points) by any method"
+            )
+        rvec, tvec = cv2.solvePnPRefineLM(obj, img, K, dist, rvec, tvec)
+    except cv2.error as exc:
+        raise opencv_refusal(exc, f"{posed} (solvePnP, solvePnPRefineLM)") from exc
     R, _ = cv2.Rodrigues(rvec)
     return R, np.asarray(tvec, dtype=np.float64).reshape(3, 1)
 

@@ -1,6 +1,6 @@
 """The GUI's raw image cache key carries every setting that changes the image served.
 
-CLAUDE.md gotcha 6: a prefetch cache keyed without a render-relevant setting
+A prefetch cache keyed without a render-relevant setting
 serves a stale image. The pairing settings decide which recorded frames pair
 ``idx`` reads (time_resolved pair 2 is frames 2 and 3, skip_frames pair 2 is
 frames 3 and 4), so a key without them serves the old preset's frames.

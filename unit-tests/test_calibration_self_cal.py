@@ -10,6 +10,7 @@ needs the ``libbulkxcorr2d`` C extension) lives in
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pytest
@@ -98,7 +99,7 @@ def _stereo_record(self_cal=None) -> REC.StereoRecord:
         model2=m2,
         R_stereo=m2.R @ m1.R.T,
         T_stereo=m2.t - (m2.R @ m1.R.T) @ m1.t,
-        world_frame=REC.WorldFrame(),
+        world_frame=REC.WorldFrame(mode="image"),
         per_view_rms1=[0.1],
         per_view_rms2=[0.12],
         board_meta={"spacing_mm": 14.0},
@@ -142,7 +143,7 @@ def test_absent_self_cal_defaults_to_zero(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Rebake: world-frame redefinition baked into the extrinsics (plan item 17)
+# Rebake: world-frame redefinition baked into the extrinsics
 # ---------------------------------------------------------------------------
 
 
@@ -524,3 +525,356 @@ class _FakeResult:
         self.converged = conv
         self.final_rms_disparity = rms
         self.n_iterations = n
+
+
+# ---------------------------------------------------------------------------
+# Particle-image loader: every sampled frame is read, or the load stops
+# ---------------------------------------------------------------------------
+
+LOADER_FRAME_PAIRS = 4
+LOADER_SHAPE = (8, 10)
+
+
+class _LoaderConfig:
+    num_frame_pairs = LOADER_FRAME_PAIRS
+
+
+def _patch_reader(monkeypatch, unreadable: dict, shapes: Optional[dict] = None):
+    """``read_pair`` gives a (2, H, W) pair per frame, raises ``unreadable[idx]`` for a
+    frame listed there, and returns an array of ``shapes[(camera, idx)]`` for a
+    (camera, frame) listed there; the camera path is the camera's folder name."""
+    import pivtools_core.image_handling.load_images as LI
+    import pivtools_core.image_handling.path_utils as PU
+
+    shapes = shapes or {}
+
+    def read_pair(idx, camera_path, camera, config):
+        if idx in unreadable:
+            raise unreadable[idx]
+        shape = shapes.get((camera, idx), (2, *LOADER_SHAPE))
+        return np.full(shape, float(10 * camera + idx))
+
+    monkeypatch.setattr(LI, "read_pair", read_pair)
+    monkeypatch.setattr(
+        PU, "build_piv_camera_path", lambda cfg, idx, cam: Path(f"Cam{cam}")
+    )
+
+
+def test_the_loader_reads_frame_a_of_every_sampled_pair(monkeypatch):
+    _patch_reader(monkeypatch, {})
+
+    imgs1, imgs2 = SC.load_particle_pairs(
+        _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+    )
+
+    assert [float(im[0, 0]) for im in imgs1] == [11.0, 12.0, 13.0, 14.0]
+    assert [float(im[0, 0]) for im in imgs2] == [21.0, 22.0, 23.0, 24.0]
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        FileNotFoundError("Image file not found: Cam2/00003.tif"),
+        ValueError("OpenCV could not decode 00003.tif; the file is damaged."),
+    ],
+    ids=lambda e: type(e).__name__,
+)
+def test_a_frame_the_reader_cannot_read_stops_the_load_with_its_error(
+    monkeypatch, error
+):
+    """Never skipped: the sheet would be fitted to fewer frames than asked, chosen by
+    which files happened to read, with only a log line to say so. Main PIV refuses an
+    unreadable pair the same way."""
+    _patch_reader(monkeypatch, {3: error})
+
+    with pytest.raises(type(error)) as caught:
+        SC.load_particle_pairs(
+            _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+        )
+
+    assert caught.value is error
+
+
+def test_a_source_without_frame_pairs_is_refused_before_any_read(monkeypatch):
+    _patch_reader(monkeypatch, {})
+    config = _LoaderConfig()
+    config.num_frame_pairs = 0
+
+    with pytest.raises(ValueError, match="no frame pairs"):
+        SC.load_particle_pairs(config, 0, 1, 2, 1, apply_filters=False)
+
+
+# (what the reader returned, its shape) for a sampled frame of camera 2
+NOT_A_PAIR = {
+    "a single frame": LOADER_SHAPE,
+    "three frames": (3, *LOADER_SHAPE),
+    "one frame in a stack": (1, *LOADER_SHAPE),
+}
+
+
+@pytest.mark.parametrize("case", sorted(NOT_A_PAIR))
+def test_a_reader_result_that_is_not_a_frame_pair_is_refused_by_name(monkeypatch, case):
+    """A single frame was duplicated into a pair, so self-calibration correlated a frame
+    with itself as if it were frames A and B; any other shape passed through as a pair."""
+    shape = NOT_A_PAIR[case]
+    _patch_reader(monkeypatch, {}, shapes={(2, 3): shape})
+
+    with pytest.raises(ValueError) as caught:
+        SC.load_particle_pairs(
+            _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+        )
+
+    message = str(caught.value)
+    assert str(shape) in message
+    assert "camera 2" in message
+    assert "frame pair 3" in message
+
+
+def test_a_colour_pair_is_read_as_grey(monkeypatch):
+    """A colour source arrives as (2, H, W, 3) 8-bit frames; each is turned grey."""
+    import pivtools_core.image_handling.load_images as LI
+
+    _patch_reader(monkeypatch, {})
+    monkeypatch.setattr(
+        LI,
+        "read_pair",
+        lambda idx, path, camera, config: np.full(
+            (2, *LOADER_SHAPE, 3), 10 * camera + idx, np.uint8
+        ),
+    )
+
+    imgs1, imgs2 = SC.load_particle_pairs(
+        _LoaderConfig(), 0, 1, 2, LOADER_FRAME_PAIRS, apply_filters=False
+    )
+
+    assert imgs1[1].shape == LOADER_SHAPE
+    assert float(imgs2[1][0, 0]) == 22.0
+
+
+# ---------------------------------------------------------------------------
+# Self-calibration figures: a fault is never swallowed
+# ---------------------------------------------------------------------------
+
+WORLD_BOUNDS = (-10.0, 10.0, -8.0, 8.0)
+
+
+def _patch_self_cal(monkeypatch, write_figures) -> list:
+    """Stand in for the C extension, the correlation loop and the figure writer; the
+    returned list records each call of the correlation loop."""
+    import pivtools_gui.calibration.figures as FIGS
+
+    loops: list = []
+
+    def correlation_loop(*args, **kwargs):
+        loops.append(kwargs)
+        return _FakeResult(z=0.1, tx=0.0, ty=0.0, conv=True, rms=0.2, n=3)
+
+    monkeypatch.setattr(SC, "_load_xcorr_library", lambda: None)
+    monkeypatch.setattr(SC, "run_self_calibration", correlation_loop)
+    monkeypatch.setattr(SC, "estimate_pixel_scale", lambda *a: 0.05)
+    monkeypatch.setattr(FIGS, "write_self_cal_figures", write_figures)
+    return loops
+
+
+def _run(figure_dir, figures_unwritten=None):
+    image = np.zeros(LOADER_SHAPE, np.float32)
+    return SC.run(
+        _stereo_record(),
+        [image],
+        [image],
+        world_bounds=WORLD_BOUNDS,
+        figure_dir=figure_dir,
+        figures_unwritten={} if figures_unwritten is None else figures_unwritten,
+    )
+
+
+def test_the_figures_are_written_to_the_figure_folder(monkeypatch, tmp_path):
+    written = []
+
+    def write_figures(*args, **kwargs):
+        written.append(kwargs["figure_dir"])
+        return {}
+
+    _patch_self_cal(monkeypatch, write_figures)
+
+    result = _run(tmp_path / "figures")
+
+    assert written == [tmp_path / "figures"]
+    assert result.z_offset == 0.1
+
+
+def test_each_figure_the_writer_could_not_write_reaches_the_caller(
+    monkeypatch, tmp_path
+):
+    refused = {"fig1_convergence.png": "PermissionError: [Errno 13] denied"}
+    _patch_self_cal(monkeypatch, lambda *a, **k: dict(refused))
+    unwritten: dict = {}
+
+    _run(tmp_path / "figures", unwritten)
+
+    assert unwritten == refused
+
+
+def test_a_figure_folder_without_a_dict_to_name_unwritten_figures_is_refused(
+    monkeypatch, tmp_path
+):
+    loops = _patch_self_cal(monkeypatch, lambda *a, **k: {})
+    image = np.zeros(LOADER_SHAPE, np.float32)
+
+    with pytest.raises(ValueError, match="figure_dir is given without"):
+        SC.run(
+            _stereo_record(),
+            [image],
+            [image],
+            world_bounds=WORLD_BOUNDS,
+            figure_dir=tmp_path / "figures",
+        )
+
+    assert loops == []
+
+
+def test_a_fault_in_the_figure_writer_reaches_the_caller(monkeypatch, tmp_path):
+    """It was caught and logged as a warning ("figures are diagnostic"), so a broken
+    writer left the run with no figures and nothing in the result to say why."""
+    fault = TypeError("write_self_cal_figures() got an unexpected keyword argument")
+
+    def broken(*args, **kwargs):
+        raise fault
+
+    _patch_self_cal(monkeypatch, broken)
+
+    with pytest.raises(TypeError) as caught:
+        _run(tmp_path / "figures")
+
+    assert caught.value is fault
+
+
+def test_an_unwritable_figure_folder_is_refused_before_the_correlation_loop(
+    monkeypatch, tmp_path
+):
+    """Refused before the fit, so no fit is lost to a folder the figures cannot go in;
+    the operating system's error names the folder."""
+    blocker = tmp_path / "a_file"
+    blocker.write_text("not a folder")
+    loops = _patch_self_cal(monkeypatch, lambda *a, **k: None)
+
+    with pytest.raises(OSError) as caught:
+        _run(blocker / "figures")
+
+    assert "a_file" in str(caught.value)
+    assert loops == []
+
+
+def test_the_self_cal_job_names_each_figure_it_could_not_write(monkeypatch, tmp_path):
+    """The job's result carries the figures the writer could not write, as every other
+    calibration job's does, so the GUI can name them."""
+    import types
+
+    from fixtures.backend_app import backend_client
+    from test_calibration_stereo_pair_order import (
+        _FakeConfig,
+        _save_reversed,
+        _SyncThread,
+    )
+
+    import pivtools_gui.calibration.app.views as V
+
+    refused = {"fig1_convergence.png": "PermissionError: [Errno 13] denied"}
+
+    def correlate_and_draw(*args, figures_unwritten, **kwargs):
+        figures_unwritten.update(refused)
+        result = _FakeResult(z=0.0, tx=0.0, ty=0.0, conv=True, rms=0.2, n=3)
+        result.history = []
+        return result
+
+    _save_reversed(tmp_path)
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(V.c2sc, "load_particle_pairs", lambda *a: ([], []))
+    monkeypatch.setattr(V.c2sc, "run", correlate_and_draw)
+    monkeypatch.setattr(V.c2sc, "rebake_record", lambda *a: None)
+    monkeypatch.setattr(V.c2sc, "baked_block", lambda result, prev, **k: prev)
+    monkeypatch.setattr(V, "threading", types.SimpleNamespace(Thread=_SyncThread))
+    client = backend_client(V.calibration_bp)
+
+    start = client.post(
+        "/calibration/self_cal/run",
+        json={"source_path_idx": 0, "method": "stereo", "camera_pair": [1, 2]},
+    ).get_json()
+    status = client.get(f"/calibration/self_cal/status/{start['job_id']}").get_json()
+
+    assert status["status"] == "completed", status
+    assert status["figures_unwritten"] == refused
+
+
+# ---------------------------------------------------------------------------
+# A stored block missing a field this code writes is stale, never read as zero
+# ---------------------------------------------------------------------------
+
+_APPLIED = ("z_offset", "tilt_x", "tilt_y")
+
+
+def _written_block() -> dict:
+    """A block as this code writes it (one bake)."""
+    return SC.baked_block(
+        _FakeResult(z=0.4, tx=0.01, ty=-0.02, conv=True, rms=0.1, n=3),
+        {},
+        n_images=20,
+        window_size=64,
+        overlap=50.0,
+    )
+
+
+def test_an_empty_block_applies_no_correction():
+    record = _stereo_record(self_cal={})
+    assert (record.sc_z_offset, record.sc_tilt_x, record.sc_tilt_y) == (0.0, 0.0, 0.0)
+    R, t, n = SC.prev_cumulative({})
+    assert np.array_equal(R, np.eye(3)) and np.array_equal(t, np.zeros(3)) and n == 0
+
+
+@pytest.mark.parametrize("field", _APPLIED)
+def test_a_block_missing_an_applied_field_is_refused_as_stale_on_every_read(field):
+    """A non-empty block without the applied sheet is not read as zero: each of the
+    three reads names the missing field."""
+    block = _written_block()
+    del block[field]
+    record = _stereo_record(self_cal=block)
+
+    for read in ("sc_z_offset", "sc_tilt_x", "sc_tilt_y"):
+        with pytest.raises(ValueError) as stale:
+            getattr(record, read)
+        assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(fields=field)
+
+
+def test_the_applied_sheet_of_a_written_block_is_read_unchanged():
+    block = {**_written_block(), "z_offset": 1.5, "tilt_x": 0.01, "tilt_y": -0.02}
+    record = _stereo_record(self_cal=block)
+    assert (record.sc_z_offset, record.sc_tilt_x, record.sc_tilt_y) == (
+        1.5,
+        0.01,
+        -0.02,
+    )
+
+
+def test_a_block_without_baked_is_refused_not_read_as_unbaked():
+    """A non-empty block without ``baked`` is stale: it is never composed as if its
+    extrinsics held no bake."""
+    block = _written_block()
+    del block["baked"]
+
+    with pytest.raises(ValueError) as stale:
+        SC.prev_cumulative(block)
+
+    assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(fields="baked")
+
+
+def test_a_baked_block_without_its_cumulative_map_is_refused_in_the_same_sentence():
+    block = _written_block()
+    del block["cum_t_x"]
+    del block["n_bakes"]
+
+    with pytest.raises(ValueError) as stale:
+        SC.prev_cumulative(block)
+
+    assert str(stale.value) == REC.SELF_CAL_BLOCK_STALE.format(
+        fields="cum_t_x, n_bakes"
+    )

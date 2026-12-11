@@ -2,13 +2,13 @@
 
 ChArUco's defining feature: corner ids are globally consistent across cameras and views, so the
 global grid — and all cross-camera linking — is built automatically from the detections, with NO
-manual anchors/bridges (``spec=None``). This locks in what
+manual anchors/bridges and no clicks. This locks in what
 ``manual_tools/validate_joint_charuco.py`` proved on the rendered 3-cam rig, but fully in memory
 (synthetic detections projected through known intrinsics — no image fixtures, no /Volumes).
 
 The solver itself is board-agnostic (the same r0 bundle the dotboard uses); what these tests
-exercise is that ``resolve_global_grid(..., spec=None)`` short-circuits to
-``global_grid_from_charuco`` and the downstream solve recovers the rig.
+exercise is that ``resolve_joint_grid`` builds the grid from the corner ids under the datum
+image's frame (no clicks) and the downstream solve recovers the rig.
 """
 
 from __future__ import annotations
@@ -18,9 +18,10 @@ import numpy as np
 import pytest
 
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.global_grid import resolve_global_grid
+from pivtools_gui.calibration.detection.charuco import CharucoParams
+from pivtools_gui.calibration.global_grid import resolve_joint_grid
 from pivtools_gui.calibration.joint import _kabsch, run_joint, run_joint_polynomial
-from pivtools_gui.calibration.joint_driver import run_joint_from_spec
+from pivtools_gui.calibration.joint_driver import JointInputs, run_joint_from_inputs
 
 SPACING = 20.0
 COLS, ROWS = 14, 9  # interior corner grid (a 15x10-square board)
@@ -36,6 +37,24 @@ _CAM_RVEC = {
 # Overlapping global-index windows: adjacent cameras share corner ids (the charuco hallmark).
 _WINDOWS = {1: range(6), 2: range(4, 10), 3: range(8, 14)}
 _N_VIEWS = 6
+# The board: COLS x ROWS interior corners. Its world frame is the datum view's image frame
+# (camera 1 sees columns right and rows down), so corner (gx, gy) is global
+# (gx, ROWS - 1 - gy): +Y up the board, origin at its bottom-left corner.
+CHARUCO = CharucoParams(COLS + 1, ROWS + 1, SPACING / 1000.0, 0.5, "DICT_4X4_1000", 6)
+
+
+def charuco_grid(detections, params: CharucoParams = CHARUCO) -> dict:
+    """The global index of every detected view: the corner ids under camera 1's first image's frame, no clicks."""
+    return resolve_joint_grid(
+        detections,
+        params,
+        datum_frame=1,
+        datum_clicks=None,
+        origin_mm=None,
+        pairings=[],
+        skipped=[],
+        placements=[],
+    ).index
 
 
 def _K(cam):
@@ -56,8 +75,8 @@ def _dataset(
 ):
     """Synthetic charuco detections for a fixed 3-camera rig over several board poses.
 
-    Each detection carries global ``grid_indices`` AND ``point_ids`` (corner ids) — so
-    ``resolve_global_grid`` classifies it charuco and builds the grid with no spec.
+    Each detection carries the board's ``grid_indices`` AND ``point_ids`` (corner ids), so
+    ``resolve_joint_grid`` builds the grid with no clicks.
 
     The rig is RIGID by construction: ``Rc``/``tc`` are fixed per camera and the board poses
     are shared across cameras, so ``pose(cam, view) = rig_cam ∘ board_view`` exactly. That
@@ -177,10 +196,10 @@ def test_charuco_joint_recovers_camera_positions(
     along its optical axis. The rigid rig cannot beat that floor: measured 20-view, 0.3 px
     baseline error is 0.6-1.2 mm (free per-view poses: 8.9-9.1 mm). On the real 3-camera
     pattern (204 corners per view, 20 views) the same change took the 8-seed cam2-cam3 scatter
-    from sd 6.7 mm to sd 0.018 mm -- see ``Downloads/gtcalib-joint/validation/pre_change``.
+    from sd 6.7 mm to sd 0.018 mm.
     """
     detections = _dataset(seed=1, flat=False, noise_px=noise_px, n_views=n_views)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -225,8 +244,8 @@ def test_charuco_joint_model_world_frame_is_the_board_plane():
     """CHARACTERISATION: ``models[c]`` must map BOARD-frame world mm -> pixels.
 
     ``apply.py`` back-projects pixels onto the sheet plane with ``z_world`` defaulting to
-    0.0, documented and implemented as the calibration-board plane. That only holds if the
-    model's world frame IS the board frame. The solve's internal gauge is free -- many
+    0.0, the world Z = 0 plane, which for a ChArUco board is the board plane. That only
+    holds if the model's world frame IS the board frame. The solve's internal gauge is free -- many
     parameterisations fit the corners identically -- but the OUTPUT frame is not, and
     nothing else in the suite pins it.
 
@@ -235,7 +254,7 @@ def test_charuco_joint_model_world_frame_is_the_board_plane():
     calibrated vector field. This test is how that failure becomes visible.
     """
     detections = _dataset(seed=1, flat=False)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -278,10 +297,12 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
     and only shows once a ray is intersected OFF the datum plane -- which is what
     ``apply.py`` does for any non-zero ``z_world`` / sheet tilt.
 
-    Truth: ``_dataset`` places the rig at ``Rc, tc`` in the board frame with no distortion,
-    and view 0 is the identity board pose, so the board frame IS the datum world frame.
-    Points on ``z = +/-20 mm`` are projected through the truth model, then back-projected
-    through the solved model at the same ``z_world``; the in-plane miss is the error.
+    Truth: ``_dataset`` places the rig at ``Rc, tc`` in OpenCV's board frame (x along the
+    columns, y down the rows, z into the board) with no distortion, and view 0 is the
+    identity board pose. The world frame is that board frame seen from camera 1: x along
+    the columns, y up from the bottom row, z toward the camera. Points at ``+/-20 mm`` off
+    the board are projected through the truth model, then back-projected through the solved
+    model at their world z; the in-plane miss is the error.
 
     What this metric can and cannot see: it is the consumer-side quantity, so it folds in
     the solved intrinsics too, and on this rig the ``fx`` uncertainty (~1% at 0.3 px, 6
@@ -291,7 +312,7 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
     solved pose co-adapts with the solved ``fx`` and the mixed model is off by >10 mm.
     """
     detections = _dataset(seed=1, flat=False, noise_px=noise_px)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -317,8 +338,11 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
             ].reshape(-1, 2)
             on = (px[:, 0] >= 0) & (px[:, 0] < W) & (px[:, 1] >= 0) & (px[:, 1] < H)
             assert on.sum() >= 10, f"cam{cam} z={z}: only {on.sum()} points on sensor"
-            back = model.back_project_to_plane(px[on], z_world=z)[:, :2]
-            err = np.linalg.norm(back - pts[on][:, :2], axis=1)
+            world = np.column_stack(
+                [pts[:, 0], (ROWS - 1) * SPACING - pts[:, 1], -pts[:, 2]]
+            )
+            back = model.back_project_to_plane(px[on], z_world=-z)[:, :2]
+            err = np.linalg.norm(back - world[on][:, :2], axis=1)
             worst[(cam, z)] = float(err.max())
     detail = "  ".join(
         f"cam{c} z={z:+.0f}: {e:.3f}" for (c, z), e in sorted(worst.items())
@@ -330,19 +354,21 @@ def test_charuco_joint_back_projects_off_plane(noise_px, tol_mm):
 
 
 def test_charuco_resolve_grid_is_automatic():
-    """resolve_global_grid with spec=None builds the global grid straight from corner ids."""
+    """With no clicks the global grid follows from the corner ids in the datum's image frame."""
     detections = _dataset(seed=0)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
-    # one entry per (cam, view), each equal to that detection's own (global) grid indices.
+    grid = charuco_grid(detections)
+    # one entry per (cam, view): the corners' board indices with +Y up the board.
     assert set(grid) == {(c, v) for c in (1, 2, 3) for v in range(_N_VIEWS)}
     for (cam, v), gi in grid.items():
-        np.testing.assert_array_equal(gi, detections[cam][v].grid_indices)
+        board = detections[cam][v].grid_indices
+        np.testing.assert_array_equal(gi[:, 0], board[:, 0])
+        np.testing.assert_array_equal(gi[:, 1], ROWS - 1 - board[:, 1])
 
 
 def test_charuco_joint_pinhole_recovers_intrinsics():
     """The r0 (full3d) solve over the auto grid recovers each camera's intrinsics."""
     detections = _dataset(seed=1, flat=False)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     res = run_joint(
         detections,
         grid,
@@ -372,7 +398,7 @@ def test_charuco_joint_pinhole_recovers_intrinsics():
 def test_charuco_joint_polynomial_shares_one_frame():
     """Per-camera polynomials fitted in the shared corner-id frame agree on a shared corner."""
     detections = _dataset(seed=2, flat=True)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     polys = run_joint_polynomial(
         detections,
         grid,
@@ -408,7 +434,7 @@ def test_charuco_joint_drops_failed_view(tmp_path):
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
     )
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
+    grid = charuco_grid(detections)
     assert (2, 3) not in grid  # the bad view is gone
     assert (2, 0) in grid and (1, 0) in grid  # the rest remain
     res = run_joint(
@@ -424,25 +450,19 @@ def test_charuco_joint_drops_failed_view(tmp_path):
     for cam in (1, 2, 3):
         assert abs(res.models[cam].K[0, 0] - _FX[cam]) / _FX[cam] < 0.02
 
-    driven = run_joint_from_spec(
+    driven = run_joint_from_inputs(
         detections,
         _IMG_SIZES,
+        inputs=JointInputs(),
+        datum_frame=1,
+        detect_clicked=None,
         source=tmp_path,
         board="charuco",
         model_type="pinhole",
         spacing_mm=SPACING,
         dt=1.0,
-        datum_camera=1,
-        datum_view=0,
         cameras=[1, 2, 3],
         n_views=_N_VIEWS,
+        board_params=CHARUCO,
     )
     assert driven.excluded_views == [(2, 4)]
-
-
-def test_charuco_mixed_with_dotboard_raises():
-    """A detection set mixing id-bearing (charuco) and id-less (dotboard) views is rejected."""
-    detections = _dataset(seed=4)
-    detections[3][0].point_ids = None  # one view now looks like a dotboard
-    with pytest.raises(ValueError, match="mixed detections"):
-        resolve_global_grid(detections, spec=None, spacing_mm=SPACING)

@@ -23,10 +23,13 @@ model can never be silently misread.
 
 from __future__ import annotations
 
+import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
+import cv2
 import numpy as np
 from scipy.io import loadmat, savemat
 from scipy.io.matlab import MatReadError
@@ -34,6 +37,7 @@ from scipy.io.matlab import MatReadError
 # Canonical home is pivtools_core (the settings sidecar and image loaders need
 # it without importing pivtools_gui); re-exported here for existing callers.
 from pivtools_core.calibration_settings import root_for_source  # noqa: F401
+from pivtools_core.config_schema.board_preset import FRONT_SIDE
 
 from .camera_model import (
     CameraModel,
@@ -42,6 +46,7 @@ from .camera_model import (
     PolynomialModel,
     ScaleFactorModel,
 )
+from .detection.charuco import CHARUCO_MIN_OPENCV, opencv_major_minor
 from .frames import CONTRACT_VERSION
 
 # A mono model is a 3D pinhole, a single-plane polynomial, a single-view 3D
@@ -49,6 +54,15 @@ from .frames import CONTRACT_VERSION
 # apply path treats them identically; the pinhole and 3D polynomial additionally
 # expose ``project`` / ``jacobian`` for stereo reconstruction.
 MonoModel = Union[CameraModel, PolynomialModel, Polynomial3DModel, ScaleFactorModel]
+
+
+class OutdatedRecordError(ValueError):
+    """A calibration record made by an older PIVTOOLs that this build will not read.
+
+    Its message is the one sentence the user acts on (the file was made by an older
+    PIVTOOLs, please recalibrate), so a route shows it verbatim. A ``ValueError`` so
+    every caller that already refuses a bad record refuses this one too.
+    """
 
 
 # ---------------------------------------------------------------------------
@@ -64,8 +78,8 @@ def stereo_model_dir_for_source(source: Path, cam1: int, cam2: int, board: str) 
     """Rig-level dir for a stereo pair calibrated with ``board``.
 
     The pair is canonicalised (ascending) so ``(2, 1)`` and ``(1, 2)`` resolve to ONE
-    record rather than silently forking two calibrations of the same physical pair
-    (review 2026-08-26). The record itself still stores ``cam1``/``cam2`` in the order
+    record rather than silently forking two calibrations of the same physical pair.
+    The record itself still stores ``cam1``/``cam2`` in the order
     the solve used.
 
     The board is part of the path, as for mono (``Cam{N}/{board}_planar``) and joint
@@ -124,33 +138,43 @@ def stereo_model_dir(
 
 @dataclass
 class WorldFrame:
-    """How the world frame was defined (provenance, stored in the record).
+    """The world frame of a calibration, stored once in its record.
 
-    ``mode`` is ``"clicks"`` (origin/+X/+Y picked on camera 1 and snapped to dots)
-    or ``"default"`` (board-local min-corner origin, +X along the longer grid axis,
-    +Y completing right-handed in the image-down sense). The clicks are stored for
-    provenance; the resulting transform is baked into the camera ``R, t``.
+    Made by ``world_frame.resolve_frame`` (or, for the scale factor, from its direction
+    pair). The world point of a board-frame point ``p`` (mm) is
+
+        world = rotation @ (p - origin_board_mm) + (origin_mm[0], origin_mm[1], 0)
+
+    ``rotation`` is a proper signed permutation (det +1) taking the board frame's axes to
+    the world's, so the world frame is right-handed. Its +Z = +X x +Y is the board's own
+    +Z: on a dot board it leaves the front face, as in DaVis, so it points toward camera 1
+    when camera 1 sees the front face and away from it when camera 1 sees the back; on a
+    ChArUco board it leaves the printed face, toward camera 1. The board frame is the board
+    drawing's own (DaVis's world frame for a LaVision plate; for ChArUco x along the corner
+    columns, y up the printed board).
+
+    ``mode`` names the source: ``clicks`` (origin, +X, +Y clicked on camera 1's datum
+    view), ``fiducials`` (the drawing's frame, read from a preset's fiducials), ``image``
+    (the image-anchored default: +X the board axis nearest image-right, +Y the one nearest
+    image-up) or ``scale_factor``. ``origin_px`` / ``x_axis_px`` / ``y_axis_px`` are, on
+    camera 1's datum view, the origin and one point along each of +X and +Y: the clicked
+    dots in ``clicks`` mode, otherwise the frame's origin and one pitch along each axis
+    mapped into the image (for drawing the frame's arrows). They are for drawing only:
+    when the datum view cannot map them (too few points on the origin's plane, or points
+    in line) they are None and ``arrows_note`` says why; ``arrows_note`` is "" otherwise.
     """
 
-    mode: str = "default"
+    mode: str
+    rotation: np.ndarray = field(default_factory=lambda: np.eye(3))
+    origin_board_mm: np.ndarray = field(default_factory=lambda: np.zeros(3))
+    # World (X, Y) mm of the origin. A non-zero value translates every world point
+    # before the pose fit, so the baked R, t (and the calibrated PIV coordinates) read
+    # in the user's frame.
+    origin_mm: np.ndarray = field(default_factory=lambda: np.zeros(2))
     origin_px: Optional[np.ndarray] = None
     x_axis_px: Optional[np.ndarray] = None
     y_axis_px: Optional[np.ndarray] = None
-    # Resolved board-grid orientation. The world point for a feature at grid
-    # (col, row) is, with du=col-origin_col, dv=row-origin_row:
-    #   not swap_axes:  X = col_sign*du*spacing,  Y = row_sign*dv*spacing
-    #       swap_axes:  X = col_sign*dv*spacing,  Y = row_sign*du*spacing
-    # so col_sign is the +X sign, row_sign the +Y sign, swap selects which grid
-    # delta feeds X. origin_grid is the (col,row) of the clicked origin dot,
-    # letting the same frame be re-applied to other views/cameras by grid index.
-    swap_axes: bool = False
-    col_sign: int = 1
-    row_sign: int = 1
-    origin_grid: Optional[np.ndarray] = None
-    # World (X, Y) mm assigned to the origin dot. None / absent == (0, 0). A non-zero
-    # value translates every world point by this offset before the pose fit, so the
-    # baked R, t (and hence the calibrated PIV coordinates) read in the user's frame.
-    origin_mm: Optional[np.ndarray] = None
+    arrows_note: str = ""
     # Per-camera (X, Y) mm placement into the SHARED multi-camera rig frame, computed
     # post-fit by the global-coordinate chain (datum + overlap pairs) and added to
     # every calibrated coordinate at apply time. None / absent == (0, 0) == this camera
@@ -158,6 +182,13 @@ class WorldFrame:
     # world_offset_mm is applied AFTER back-projection. Regenerating the model builds a
     # fresh WorldFrame, so a stale global placement can never bleed into the next run.
     world_offset_mm: Optional[np.ndarray] = None
+
+    def __post_init__(self) -> None:
+        self.rotation = np.asarray(self.rotation, dtype=np.float64).reshape(3, 3)
+        self.origin_board_mm = np.asarray(
+            self.origin_board_mm, dtype=np.float64
+        ).reshape(3)
+        self.origin_mm = np.asarray(self.origin_mm, dtype=np.float64).reshape(2)
 
 
 # ---------------------------------------------------------------------------
@@ -170,7 +201,7 @@ class MonoRecord:
     camera: int
     board_type: str  # 'dotboard' | 'charuco'
     camera_model: MonoModel  # CameraModel (pinhole) or PolynomialModel
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    world_frame: WorldFrame
     per_view_rms: List[float] = field(default_factory=list)
     board_meta: Dict[str, Any] = field(default_factory=dict)
     contract_version: int = CONTRACT_VERSION
@@ -187,10 +218,13 @@ class JointRecord:
     """
 
     cameras: List[int]
-    board_type: str  # 'dotboard' | 'charuco'
+    board_type: str  # joint_driver.JOINT_BOARDS: 'dotboard' | 'stepped' | 'charuco'
     models: Dict[int, CameraModel]  # per-camera pinhole (datum-view pose)
-    board: Dict[Tuple[int, int], np.ndarray]  # global index -> released (x,y,z) mm
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    # Each dot's key -> its released (x, y, z) mm. A flat board's key is its (X, Y)
+    # world-grid index, a stepped board's its drawing label (i, j, level, lattice
+    # number; world_frame.stepped_board_keys).
+    board: Dict[Tuple[int, ...], np.ndarray]
+    world_frame: WorldFrame
     spacing_mm: float = 0.0
     board_release: str = "full3d"
     per_camera_rms: Dict[int, float] = field(default_factory=dict)
@@ -199,11 +233,31 @@ class JointRecord:
     # Pose-diversity diagnostic as the flat parallel-array dict from
     # ``joint.pose_diversity_to_meta`` (inflate with ``joint.pose_diversity_from_meta``).
     # A solve output, so a typed field rather than ``board_meta`` (which leaks into every
-    # per-camera MonoRecord). Always written; a record without the variable is stale and
-    # ``load_joint`` raises. Never default a missing field inside a present block.
+    # per-camera MonoRecord). Always written with every field of
+    # :data:`POSE_DIVERSITY_KEYS` (``save_joint`` refuses one without); a record without
+    # the variable, or missing a field of it, is stale and ``load_joint`` raises naming
+    # it. Never default a missing field inside a present block.
     pose_diversity: Dict[str, Any] = field(default_factory=dict)
+    # Cameras whose k2 the solve held at 0 (few labelled images and fit.fix_k2 set).
+    # Always written; a record without the variable is stale and ``load_joint`` raises.
+    k2_fixed_cameras: List[int] = field(default_factory=list)
     model_type: str = "pinhole"
     contract_version: int = CONTRACT_VERSION
+
+
+# A non-empty self_cal block without a field every self-calibration writes
+# (``self_cal.baked_block``) was not written by this PIVTOOLs: its extrinsics may hold
+# a bake it does not describe, so it is never read with a stand-in and the remedy is a
+# new model. Every reader of the block refuses it with this sentence, naming the fields.
+SELF_CAL_BLOCK_STALE = (
+    "the stored self-calibration lacks {fields}, which this PIVTOOLs writes with every "
+    "self-calibration: it is stale; regenerate the stereo model and re-run "
+    "self-calibration"
+)
+
+# The applied laser-sheet correction of a self_cal block: zero on a baked block, whose
+# correction lives in the extrinsics.
+SELF_CAL_APPLIED_FIELDS = ("z_offset", "tilt_x", "tilt_y")
 
 
 @dataclass
@@ -217,32 +271,55 @@ class StereoRecord:
     model2: Union[CameraModel, Polynomial3DModel]
     R_stereo: Optional[np.ndarray]  # cam1 -> cam2; None for a polynomial pair
     T_stereo: Optional[np.ndarray]  # cam1 -> cam2 (3,1); None for a polynomial pair
-    world_frame: WorldFrame = field(default_factory=WorldFrame)
+    world_frame: WorldFrame
     per_view_rms1: List[float] = field(default_factory=list)
     per_view_rms2: List[float] = field(default_factory=list)
     board_meta: Dict[str, Any] = field(default_factory=dict)
     # Stereo self-calibration result (Wieneke disparity minimisation), written by a
-    # post-model self-cal run. Empty == no self-cal == sheet at the datum plane.
-    # Keys: z_offset (mm), tilt_x/tilt_y (rad), converged, final_rms_disparity,
-    # n_iterations, n_images, window_size, overlap, source ("auto"|"manual").
-    # A baked block (baked=1, applied sheet zero) adds fitted_* (total sheet in the
-    # clicked frame), last_fitted_* (latest increment), n_bakes and the cumulative
-    # map cum_rvec_*/cum_t_* — see self_cal.baked_block. Regenerating the stereo model builds a fresh record with this empty, so a stale
-    # offset can never bleed into the next run.
+    # post-model self-cal run (self_cal.baked_block, its only writer). Empty == no
+    # self-cal == sheet at the datum plane. Every written block carries:
+    # - the applied sheet z_offset (mm), tilt_x/tilt_y (rad): zero, as the correction
+    #   is baked into the extrinsics, and baked=1;
+    # - fitted_z_offset/fitted_tilt_x/fitted_tilt_y: the total sheet over all bakes,
+    #   in the clicked frame; last_fitted_*: this run's increment; n_bakes;
+    # - the cumulative map cum_rvec_x/y/z and cum_t_x/y/z;
+    # - the run: converged, final_rms_disparity (px), n_iterations, n_images,
+    #   window_size (px), overlap (%);
+    # - source: always "auto", recording that the sheet was fitted from the particle
+    #   images' disparity; nothing reads it but the result payload, which echoes it.
+    # A non-empty block missing a field is stale (SELF_CAL_BLOCK_STALE). Regenerating
+    # the stereo model builds a fresh record with this empty, so a stale offset can
+    # never bleed into the next run.
     self_cal: Dict[str, Any] = field(default_factory=dict)
     contract_version: int = CONTRACT_VERSION
 
+    def _applied_sheet(self, field_name: str) -> float:
+        """One field of the applied sheet correction: 0.0 with no self-calibration
+        (an empty block), else the stored value.
+
+        Raises:
+            ValueError: The block is not empty and lacks a field of
+                :data:`SELF_CAL_APPLIED_FIELDS` (:data:`SELF_CAL_BLOCK_STALE`, naming
+                each missing one).
+        """
+        if not self.self_cal:
+            return 0.0
+        missing = [k for k in SELF_CAL_APPLIED_FIELDS if k not in self.self_cal]
+        if missing:
+            raise ValueError(SELF_CAL_BLOCK_STALE.format(fields=", ".join(missing)))
+        return float(self.self_cal[field_name])
+
     @property
     def sc_z_offset(self) -> float:
-        return float(self.self_cal.get("z_offset", 0.0))
+        return self._applied_sheet("z_offset")
 
     @property
     def sc_tilt_x(self) -> float:
-        return float(self.self_cal.get("tilt_x", 0.0))
+        return self._applied_sheet("tilt_x")
 
     @property
     def sc_tilt_y(self) -> float:
-        return float(self.self_cal.get("tilt_y", 0.0))
+        return self._applied_sheet("tilt_y")
 
 
 # ---------------------------------------------------------------------------
@@ -260,11 +337,10 @@ def _world_frame_to_dict(wf: WorldFrame) -> Dict[str, Any]:
         "origin_px": _empty_if_none(wf.origin_px),
         "x_axis_px": _empty_if_none(wf.x_axis_px),
         "y_axis_px": _empty_if_none(wf.y_axis_px),
-        "swap_axes": int(bool(wf.swap_axes)),
-        "col_sign": int(wf.col_sign),
-        "row_sign": int(wf.row_sign),
-        "origin_grid": _empty_if_none(wf.origin_grid),
-        "origin_mm": _empty_if_none(wf.origin_mm),
+        "arrows_note": str(wf.arrows_note),
+        "rotation": np.asarray(wf.rotation, dtype=np.float64),
+        "origin_board_mm": np.asarray(wf.origin_board_mm, dtype=np.float64),
+        "origin_mm": np.asarray(wf.origin_mm, dtype=np.float64),
         "world_offset_mm": _empty_if_none(wf.world_offset_mm),
     }
 
@@ -280,16 +356,19 @@ def _world_frame_from(obj, path: Path) -> WorldFrame:
     def req(name):
         return _require_attr(obj, name, path, "world_frame")
 
+    def text(v) -> str:
+        # loadmat reads an empty string back as an empty char array.
+        return "" if np.asarray(v).size == 0 else str(_scalar(v))
+
     return WorldFrame(
         mode=str(_scalar(req("mode"))),
         origin_px=arr_or_none(req("origin_px")),
         x_axis_px=arr_or_none(req("x_axis_px")),
         y_axis_px=arr_or_none(req("y_axis_px")),
-        swap_axes=bool(int(_scalar(req("swap_axes")))),
-        col_sign=int(_scalar(req("col_sign"))),
-        row_sign=int(_scalar(req("row_sign"))),
-        origin_grid=arr_or_none(req("origin_grid")),
-        origin_mm=arr_or_none(req("origin_mm")),
+        arrows_note=text(req("arrows_note")),
+        rotation=np.asarray(req("rotation"), dtype=np.float64),
+        origin_board_mm=np.asarray(req("origin_board_mm"), dtype=np.float64),
+        origin_mm=np.asarray(req("origin_mm"), dtype=np.float64),
         world_offset_mm=arr_or_none(req("world_offset_mm")),
     )
 
@@ -363,7 +442,6 @@ def _polynomial3d_to_dict(pm: Polynomial3DModel) -> Dict[str, Any]:
         "image_height": int(pm.image_size[1]),
         "rms_px": float(pm.rms_px),
         "plane_rms_px": np.asarray(pm.plane_rms_px, dtype=np.float64).reshape(1, -1),
-        "world_z_toward_camera": float(pm.world_z_toward_camera),
     }
 
 
@@ -380,7 +458,6 @@ def _polynomial3d_from(obj) -> Polynomial3DModel:
         image_size=(int(_scalar(obj.image_width)), int(_scalar(obj.image_height))),
         rms_px=float(_scalar(obj.rms_px)),
         plane_rms_px=tuple(np.asarray(obj.plane_rms_px, dtype=np.float64).reshape(-1)),
-        world_z_toward_camera=float(_scalar(obj.world_z_toward_camera)),
     )
 
 
@@ -388,38 +465,71 @@ def _scale_factor_to_dict(sf: ScaleFactorModel) -> Dict[str, Any]:
     return {
         "origin_px": np.asarray(sf.origin_px, dtype=np.float64).reshape(1, 2),
         "mm_per_pixel": float(sf.mm_per_pixel),
-        "swap_axes": int(sf.swap_axes),
-        "col_sign": int(sf.col_sign),
-        "row_sign": int(sf.row_sign),
+        "x_dir": str(sf.x_dir),
+        "y_dir": str(sf.y_dir),
     }
 
 
-def _scale_factor_from(obj) -> ScaleFactorModel:
+def _scale_factor_from(obj, path: Path) -> ScaleFactorModel:
+    def req(name):
+        return _require_attr(obj, name, path, "scale_factor_model")
+
     return ScaleFactorModel(
         origin_px=np.asarray(obj.origin_px, dtype=np.float64).reshape(2),
         mm_per_pixel=float(_scalar(obj.mm_per_pixel)),
-        swap_axes=int(_scalar(obj.swap_axes)),
-        col_sign=int(_scalar(obj.col_sign)),
-        row_sign=int(_scalar(obj.row_sign)),
+        x_dir=str(_scalar(req("x_dir"))),
+        y_dir=str(_scalar(req("y_dir"))),
     )
 
 
 def _check_contract(mat: dict, path: Path) -> int:
     """Compare a record's stamped ``contract_version`` with ``CONTRACT_VERSION``.
 
-    Until 2026-08-26 the stamp was written and read but never compared, so the
-    module's promise that a stale model can never be silently misread was not
-    implemented. A missing stamp or a different version raises: re-solve the model.
+    The comparison keeps the module's promise that a stale model is never silently
+    misread. A missing stamp or an older version is an ``OutdatedRecordError``
+    (recalibrate); a newer version was written by a newer PIVTOOLs and says so.
     """
     if "contract_version" not in mat:
-        raise ValueError(f"{path} has no contract_version stamp -- re-solve the model")
+        raise _outdated(path)
     v = int(_scalar(mat["contract_version"]))
-    if v != CONTRACT_VERSION:
+    if v < CONTRACT_VERSION:
+        raise _outdated(path)
+    if v > CONTRACT_VERSION:
         raise ValueError(
-            f"{path} was written with contract_version {v}; this build reads "
-            f"{CONTRACT_VERSION} -- re-solve the model"
+            f"{path} was made by a newer PIVTOOLs (contract_version {v}; this build "
+            f"reads {CONTRACT_VERSION}), please update PIVTOOLs"
         )
     return v
+
+
+def _outdated(path: Path) -> OutdatedRecordError:
+    """The one refusal for a record made by an older PIVTOOLs."""
+    return OutdatedRecordError(
+        f"{path} was made by an older PIVTOOLs, please recalibrate"
+    )
+
+
+def _opencv_stamp(board_type: str) -> Dict[str, str]:
+    """The ``opencv_version`` variable a ChArUco record is written with (empty otherwise)."""
+    return {"opencv_version": cv2.__version__} if board_type == "charuco" else {}
+
+
+def _check_opencv_stamp(mat: dict, board_type: str, path: Path) -> None:
+    """Refuse a ChArUco record written with OpenCV older than ``CHARUCO_MIN_OPENCV``.
+
+    A record with no stamp predates the stamp, so it was made with the older OpenCV too.
+    Other board types carry no stamp and pass.
+    """
+    if board_type != "charuco":
+        return
+    if "opencv_version" not in mat:
+        raise _outdated(path)
+    stamp = str(_scalar(mat["opencv_version"]))
+    written_with = opencv_major_minor(stamp)
+    if written_with is None:
+        raise ValueError(f"{path}: unreadable opencv_version stamp {stamp!r}")
+    if written_with < CHARUCO_MIN_OPENCV:
+        raise _outdated(path)
 
 
 def _scalar(v):
@@ -435,7 +545,7 @@ def _scalar(v):
 def _missing_field(path: Path, key: str) -> ValueError:
     """The error every forward-only reader raises for an always-written field that is absent."""
     return ValueError(
-        f"{path}: missing field {key!r} — written by an older build; regenerate it"
+        f"{path}: missing field {key!r}: it was written by an older build; regenerate it"
     )
 
 
@@ -495,6 +605,92 @@ def format_excluded_views(excluded: Sequence[Tuple[int, int]]) -> str:
     return ",".join(f"{int(c)}:{int(f)}" for c, f in excluded)
 
 
+# One row per image of a multi-camera calibration, stored in its record's
+# ``board_meta["image_rows"]`` (:func:`format_image_rows`): how the image was labelled, its
+# dot count, its solve residual in px (pinhole) or mm (polynomial), and why it is left out.
+IMAGE_ROW_KEYS = (
+    "camera",
+    "frame",
+    "labelled_by",
+    "partner",
+    "moved_board",
+    "n",
+    "rms_px",
+    "rms_mm",
+    "reason",
+)
+IMAGE_ROWS_MISSING = (
+    "{path} holds no per-image rows, so it was made by an older PIVTOOLs: generate the "
+    "multi-camera model again"
+)
+IMAGE_ROWS_MALFORMED = "{path} holds malformed per-image rows: {why}"
+IMAGE_ROW_RESIDUAL_NOT_FINITE = (
+    "camera {camera} image {frame}'s solve residual is {value} {units}, not a number"
+)
+
+
+def require_finite_residual(row: Dict[str, Any]) -> None:
+    """``ValueError`` (:data:`IMAGE_ROW_RESIDUAL_NOT_FINITE`, naming the image) when a
+    per-image row's residual (``rms_px`` or ``rms_mm``) is present and not finite: a
+    residual is a number or absent (None), never NaN or infinite."""
+    for units in ("px", "mm"):
+        value = row[f"rms_{units}"]
+        if value is not None and not math.isfinite(value):
+            raise ValueError(
+                IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+                    camera=row["camera"], frame=row["frame"], value=value, units=units
+                )
+            )
+
+
+def format_image_rows(rows: Sequence[Dict[str, Any]]) -> str:
+    """The per-image rows as the one JSON string ``board_meta["image_rows"]`` holds.
+
+    A string, as ``excluded_views`` is one: ``squeeze_me`` would reshape a struct array of
+    one row, and JSON keeps each row's nulls. A residual that is not finite is refused
+    (:func:`require_finite_residual`), never saved as a JSON ``NaN``."""
+    for row in rows:
+        require_finite_residual(row)
+    return json.dumps(
+        [{k: row[k] for k in IMAGE_ROW_KEYS} for row in rows], allow_nan=False
+    )
+
+
+def parse_image_rows(board_meta: Dict[str, Any], path: Any) -> List[Dict[str, Any]]:
+    """The per-image rows of a multi-camera record (:func:`format_image_rows`).
+
+    Raises:
+        ValueError: The record holds none (:data:`IMAGE_ROWS_MISSING`), or they are not a
+            list of rows with exactly :data:`IMAGE_ROW_KEYS`, each residual finite or
+            absent (:func:`require_finite_residual`).
+    """
+    if "image_rows" not in board_meta:
+        raise ValueError(IMAGE_ROWS_MISSING.format(path=path))
+    value = board_meta["image_rows"]
+    if not isinstance(value, str):
+        raise ValueError(
+            IMAGE_ROWS_MALFORMED.format(path=path, why=f"not text: {value!r}")
+        )
+    try:
+        rows = json.loads(value)
+    except json.JSONDecodeError as exc:
+        raise ValueError(IMAGE_ROWS_MALFORMED.format(path=path, why=exc)) from exc
+    if not isinstance(rows, list) or not all(
+        isinstance(r, dict) and tuple(r) == IMAGE_ROW_KEYS for r in rows
+    ):
+        raise ValueError(
+            IMAGE_ROWS_MALFORMED.format(
+                path=path, why=f"each row must hold {', '.join(IMAGE_ROW_KEYS)}"
+            )
+        )
+    for row in rows:
+        try:
+            require_finite_residual(row)
+        except ValueError as exc:
+            raise ValueError(IMAGE_ROWS_MALFORMED.format(path=path, why=exc)) from exc
+    return rows
+
+
 def parse_excluded_views(value: Any) -> List[Tuple[int, int]]:
     """Inverse of :func:`format_excluded_views`, from a value as ``_meta_from`` returns it.
 
@@ -519,6 +715,41 @@ def parse_excluded_views(value: Any) -> List[Tuple[int, int]]:
     return out
 
 
+# The side whose two levels give a stepped drawing's level offset: every drawing has a
+# front side (a custom stepped board has only that one), and a preset's back side holds
+# the same two lattices.
+_LEVEL_OFFSET_SIDE = FRONT_SIDE
+
+
+def _level_offset_mm(drawing: Dict[str, Any]) -> float:
+    """The in-plane offset of a stepped drawing's second level from its first, mm.
+
+    A custom stepped board offsets its second lattice by one ``level_offset_mm`` along
+    both axes; this is that value read back from any stepped drawing.
+
+    Raises:
+        ValueError: The front side does not have two levels, or its second level is
+            offset by different amounts along x and y, which one ``level_offset_mm``
+            cannot describe.
+    """
+    levels = drawing["sides"][_LEVEL_OFFSET_SIDE]["levels"]
+    if len(levels) != 2:
+        raise ValueError(
+            f"a stepped drawing's {_LEVEL_OFFSET_SIDE} side has {len(levels)} levels, "
+            "not 2"
+        )
+    first, second = (
+        np.asarray(lv.get("offset_mm") or (0.0, 0.0), dtype=np.float64) for lv in levels
+    )
+    dx, dy = (float(v) for v in second - first)
+    if dx != dy:
+        raise ValueError(
+            f"the stepped drawing's second level is offset by ({dx}, {dy}) mm from its "
+            "first; a record's level_offset_mm describes an equal offset along x and y"
+        )
+    return dx
+
+
 def geometry_meta(
     board: str,
     params: Any,
@@ -531,15 +762,27 @@ def geometry_meta(
 
     Makes a saved model self-describing: the geometry that produced it travels with the
     record, so neither config nor the GUI panel is needed to interpret a model. Duck-typed
-    on ``params`` (DotboardParams / CharucoParams / SteppedParams) to avoid importing the
+    on ``params`` (DotBoardParams / CharucoParams) to avoid importing the
     detection layer into the storage layer. Every key is a valid MATLAB identifier (no
     leading ``_`` or digit) so ``_meta_to_dict`` round-trips it as a nested struct.
+
+    A dot board (flat or stepped) stamps its pitch (``dot_spacing_mm``) and, when the
+    drawing gives one, its dot diameter; a stepped board adds its step, the second
+    level's offset and the plate thickness. These are the keys
+    ``settings_seed`` rebuilds a custom dot board from.
+
+    Raises:
+        ValueError: A stepped drawing whose level offset one value cannot describe
+            (see :func:`_level_offset_mm`).
     """
     g: Dict[str, Any] = {"board_type": str(board)}
-    if board == "dotboard":
+    if board in ("dotboard", "stepped"):
+        drawing = params.board
         g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-        g["k_neighbors"] = int(getattr(params, "k_neighbors", 9))
-    elif board == "charuco":
+        diameter = (drawing.get("mark") or {}).get("diameter_mm")
+        if diameter is not None:
+            g["dot_diameter_mm"] = float(diameter)
+    if board == "charuco":
         g["squares_h"] = int(params.squares_h)
         g["squares_v"] = int(params.squares_v)
         g["square_size_m"] = float(params.square_size_m)
@@ -547,11 +790,11 @@ def geometry_meta(
         g["aruco_dict"] = str(params.aruco_dict)
         g["min_corners"] = int(params.min_corners)
     elif board == "stepped":
-        g["dot_spacing_mm"] = float(params.dot_spacing_mm)
-        g["step_height_mm"] = float(params.step_height_mm)
-        g["board_thickness_mm"] = float(params.board_thickness_mm)
-        if getattr(params, "level_offset_mm", None) is not None:
-            g["level_offset_mm"] = float(params.level_offset_mm)
+        g["step_height_mm"] = float(drawing["step_mm"])
+        g["level_offset_mm"] = _level_offset_mm(drawing)
+        thickness = (drawing.get("plate") or {}).get("thickness_mm")
+        if thickness is not None:
+            g["board_thickness_mm"] = float(thickness)
     if model_type is not None:
         g["model_type"] = str(model_type)
     if datum_frame is not None:
@@ -559,6 +802,56 @@ def geometry_meta(
     if datum_camera is not None:
         g["datum_camera"] = int(datum_camera)
     return g
+
+
+# A model summary names the view its world frame was set on; a record without it predates
+# the stamp (``stamp_datum_view``).
+DATUM_VIEW_NOT_RECORDED = (
+    "{path}: the model does not record the view its world frame was set on: it was made "
+    "by an older PIVTOOLs, please regenerate it"
+)
+
+
+# A scale-factor record stamps the time between frames it was generated with
+# (``pipeline.build_scale_factor_record``); a record without it predates the stamp.
+DT_NOT_RECORDED = (
+    "{path}: the model does not record its dt (the time between the two frames of a "
+    "pair): it was made by an older PIVTOOLs, please regenerate it"
+)
+
+
+# A model fitted to a board stores the board's geometry (``geometry_meta``); a record
+# without it predates the stamp.
+GEOMETRY_NOT_RECORDED = (
+    "{path}: the model does not record the board geometry it was fitted with: it was "
+    "made by an older PIVTOOLs, please regenerate it"
+)
+
+
+def stamp_datum_view(
+    board_meta: Dict[str, Any], *, datum_frame: int, datum_camera: int
+) -> None:
+    """Stamp the view a record's world frame was set on (its datum) into the record's
+    geometry block, so the GUI draws the frame on that image whatever the form's datum is
+    now. ``datum_frame`` is the view's frame number as the GUI numbers it (from 1);
+    ``datum_camera`` is camera 1 of a stereo pair. Every record generate stamps it,
+    after the solve has stamped the geometry block (``geometry_meta``)."""
+    geometry = board_meta["geometry"]
+    geometry["datum_frame"] = int(datum_frame)
+    geometry["datum_camera"] = int(datum_camera)
+
+
+def datum_view(board_meta: Dict[str, Any], path: Path) -> Tuple[int, int]:
+    """``(datum_frame, datum_camera)`` a record's geometry block names
+    (:func:`stamp_datum_view`).
+
+    Raises:
+        ValueError: The record names no datum view (``DATUM_VIEW_NOT_RECORDED``).
+    """
+    geometry = board_meta.get("geometry") or {}
+    if geometry.get("datum_frame") is None or geometry.get("datum_camera") is None:
+        raise ValueError(DATUM_VIEW_NOT_RECORDED.format(path=path))
+    return int(geometry["datum_frame"]), int(geometry["datum_camera"])
 
 
 # ---------------------------------------------------------------------------
@@ -652,6 +945,62 @@ def resolve_stereo_path(model_dir: Path, model_type: Optional[str] = None) -> Pa
 
 # Joint records currently hold a pinhole rig (the DaVis-matching solve).
 JOINT_MODEL_TYPES = ("pinhole",)
+# A joint board's dot key widths: a flat board's (X, Y) world-grid index, a stepped board's
+# drawing label (i, j, level, lattice number).
+JOINT_BOARD_KEY_WIDTHS = (2, 4)
+# A joint solve gives every camera, and the rig, a finite reprojection RMS; a record
+# without one is not written, so no reader meets a camera with no residual.
+JOINT_CAMERA_RMS_MISSING = (
+    "the joint model holds no reprojection RMS for camera {camera}, so it is not saved"
+)
+JOINT_CAMERA_RMS_NOT_FINITE = (
+    "the joint model holds camera {camera}'s reprojection RMS as {value}, not a number, "
+    "so it is not saved"
+)
+JOINT_RMS_NOT_FINITE = (
+    "the joint model holds its reprojection RMS as {value}, not a number, so it is not "
+    "saved"
+)
+# Every joint solve measures how varied its board poses were (joint.pose_diversity).
+JOINT_POSE_DIVERSITY_MISSING = (
+    "the joint model holds no pose-diversity diagnostic, so it is not saved"
+)
+JOINT_POSE_DIVERSITY_INCOMPLETE = (
+    "the joint model's pose-diversity diagnostic has no {field}, so it is not saved"
+)
+# The pose-diversity block's per-camera fields (``joint.pose_diversity_to_meta`` writes
+# each as a (1, C) array ordered by the block's ``cameras``).
+POSE_DIVERSITY_CAMERA_FIELDS = (
+    "n_views",
+    "n_views_tilt_above_floor",
+    "tilt_deg_min",
+    "tilt_deg_median",
+    "tilt_deg_max",
+    "tilt_azimuth_spread_deg",
+    "tilt_anisotropy",
+    "standoff_mm_min",
+    "standoff_mm_median",
+    "standoff_mm_max",
+    "standoff_range_fraction",
+    "depth_ratio_max",
+    "flag_low_tilt",
+    "flag_single_azimuth",
+    "flag_constant_standoff",
+    "view_rms_median_px",
+)
+# Every field of the pose-diversity block: the rig's, each camera's, and the per-view
+# rows (``view_cam``/``view_index`` key the view each row is).
+POSE_DIVERSITY_KEYS = (
+    "cameras",
+    "tilt_floor_deg",
+    "board_planarity_rms_mm",
+    "degenerate",
+    *POSE_DIVERSITY_CAMERA_FIELDS,
+    "view_cam",
+    "view_index",
+    "view_rms_px",
+    "view_flagged",
+)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -661,7 +1010,7 @@ def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Pat
     )
 
 
-def _model_from(mat, model_type: str) -> MonoModel:
+def _model_from(mat, model_type: str, path: Path) -> MonoModel:
     """Reconstruct a model from a loaded ``.mat`` given its ``model_type`` tag.
 
     Unknown tags raise rather than silently loading as pinhole — a corrupted or
@@ -669,13 +1018,13 @@ def _model_from(mat, model_type: str) -> MonoModel:
     sites (``load_mono`` / ``load_stereo``); there is no legacy pinhole default.
     """
     if model_type == "scale_factor":
-        return _scale_factor_from(mat["scale_factor_model"])
+        return _scale_factor_from(_require(mat, "scale_factor_model", path), path)
     if model_type == "polynomial3d":
-        return _polynomial3d_from(mat["polynomial3d_model"])
+        return _polynomial3d_from(_require(mat, "polynomial3d_model", path))
     if model_type == "polynomial":
-        return _polynomial_from(mat["polynomial_model"])
+        return _polynomial_from(_require(mat, "polynomial_model", path))
     if model_type == "pinhole":
-        return _camera_from(mat["camera_model"])
+        return _camera_from(_require(mat, "camera_model", path))
     raise ValueError(
         f"unknown calibration model_type tag {model_type!r} "
         f"(known: {', '.join(KNOWN_MODEL_TYPES)})"
@@ -698,6 +1047,7 @@ def save_mono(record: MonoRecord, model_dir: Path) -> Path:
             1, -1
         ),
         "board_meta": _meta_to_dict(record.board_meta),
+        **_opencv_stamp(record.board_type),
     }
     _model_to_dict(cm, data)
     savemat(str(path), data, oned_as="row")
@@ -725,6 +1075,9 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type record"
@@ -732,17 +1085,20 @@ def load_mono(path: Path, model_type: Optional[str] = None) -> MonoRecord:
     tag = str(_scalar(mat["model_type"]))
     if model_type is not None and tag != model_type:
         raise ValueError(f"requested {model_type!r} model but {path} stores {tag!r}")
-    model: MonoModel = _model_from(mat, tag)
+    model: MonoModel = _model_from(mat, tag, path)
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     return MonoRecord(
-        camera=int(_scalar(mat["camera"])),
-        board_type=str(_scalar(mat["board_type"])),
+        camera=int(_scalar(_require(mat, "camera", path))),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         camera_model=model,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
         per_view_rms=list(
-            np.asarray(mat["per_view_rms"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -787,6 +1143,7 @@ def save_stereo(record: StereoRecord, model_dir: Path) -> Path:
         ),
         "board_meta": _meta_to_dict(record.board_meta),
         "self_cal": _meta_to_dict(record.self_cal),
+        **_opencv_stamp(record.board_type),
     }
     savemat(str(path), data, oned_as="row")
     return path
@@ -802,6 +1159,9 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration stereo model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(
             f"{path} has no model_type tag — not a PIVTOOLs per-type stereo record"
@@ -813,16 +1173,17 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         )
     model_type = tag
     if model_type == "polynomial3d":
-        model1 = _polynomial3d_from(mat["model1"])
-        model2 = _polynomial3d_from(mat["model2"])
+        model1 = _polynomial3d_from(_require(mat, "model1", path))
+        model2 = _polynomial3d_from(_require(mat, "model2", path))
     elif model_type == "pinhole":
-        model1 = _camera_from(mat["model1"])
-        model2 = _camera_from(mat["model2"])
+        model1 = _camera_from(_require(mat, "model1", path))
+        model2 = _camera_from(_require(mat, "model2", path))
     else:
         raise ValueError(
             f"unknown stereo model_type tag {model_type!r} "
             f"(known for stereo: {', '.join(STEREO_MODEL_TYPES)})"
         )
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
     R_raw = np.asarray(_require(mat, "R_stereo", path), dtype=np.float64).reshape(-1)
     T_raw = np.asarray(_require(mat, "T_stereo", path), dtype=np.float64).reshape(-1)
     if model_type == "polynomial3d":
@@ -844,24 +1205,28 @@ def load_stereo(path: Path, model_type: Optional[str] = None) -> StereoRecord:
         R_stereo = R_raw.reshape(3, 3)
         T_stereo = T_raw.reshape(3, 1)
     return StereoRecord(
-        cam1=int(_scalar(mat["cam1"])),
-        cam2=int(_scalar(mat["cam2"])),
-        board_type=str(_scalar(mat["board_type"])),
+        cam1=int(_scalar(_require(mat, "cam1", path))),
+        cam2=int(_scalar(_require(mat, "cam2", path))),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         model1=model1,
         model2=model2,
         R_stereo=R_stereo,
         T_stereo=T_stereo,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
         per_view_rms1=list(
-            np.asarray(mat["per_view_rms1"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms1", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         per_view_rms2=list(
-            np.asarray(mat["per_view_rms2"], dtype=np.float64).reshape(-1)
+            np.asarray(_require(mat, "per_view_rms2", path), dtype=np.float64).reshape(
+                -1
+            )
         ),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         # Always written; an empty block means no self-calibration was run.
         self_cal=_meta_from(_require(mat, "self_cal", path)),
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 
@@ -887,16 +1252,37 @@ def record_pair(record: StereoRecord, requested: Sequence[int]) -> Tuple[int, in
 
 
 def save_joint(record: JointRecord, model_dir: Path) -> Path:
-    """Write a unified joint multi-camera record to ``<model_dir>/joint_model_{type}.mat``."""
+    """Write a unified joint multi-camera record to ``<model_dir>/joint_model_{type}.mat``.
+
+    Refuses (``ValueError``, nothing written) a camera with no reprojection RMS
+    (:data:`JOINT_CAMERA_RMS_MISSING`), or one that is not finite
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite
+    (:data:`JOINT_RMS_NOT_FINITE`), and a record with no pose-diversity diagnostic
+    (:data:`JOINT_POSE_DIVERSITY_MISSING`) or one missing a field of
+    :data:`POSE_DIVERSITY_KEYS` (:data:`JOINT_POSE_DIVERSITY_INCOMPLETE`).
+    """
+    cams = [int(c) for c in record.cameras]
+    for c in cams:
+        if c not in record.per_camera_rms:
+            raise ValueError(JOINT_CAMERA_RMS_MISSING.format(camera=c))
+        rms = float(record.per_camera_rms[c])
+        if not math.isfinite(rms):
+            raise ValueError(JOINT_CAMERA_RMS_NOT_FINITE.format(camera=c, value=rms))
+    if not math.isfinite(float(record.rms_px)):
+        raise ValueError(JOINT_RMS_NOT_FINITE.format(value=float(record.rms_px)))
+    if not record.pose_diversity:
+        raise ValueError(JOINT_POSE_DIVERSITY_MISSING)
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in record.pose_diversity:
+            raise ValueError(JOINT_POSE_DIVERSITY_INCOMPLETE.format(field=key))
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     path = model_dir / f"joint_model_{record.model_type}.mat"
-    cams = [int(c) for c in record.cameras]
     cam_models = []
     for c in cams:
         d = _camera_to_dict(record.models[c])
         d["camera"] = int(c)
-        d["cam_rms"] = float(record.per_camera_rms.get(c, record.models[c].rms))
+        d["cam_rms"] = float(record.per_camera_rms[c])
         cam_models.append(d)
     keys = sorted(record.board)
     data = {
@@ -905,19 +1291,20 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "board_type": str(record.board_type),
         "cameras": np.asarray(cams, dtype=np.int64).reshape(1, -1),
         "camera_models": cam_models,  # -> struct array (one per camera)
-        "board_index": np.asarray(keys, dtype=np.int64).reshape(-1, 2),
+        "board_index": np.asarray(keys, dtype=np.int64).reshape(len(keys), -1),
         "board_xyz": np.asarray(
             [record.board[k] for k in keys], dtype=np.float64
         ).reshape(-1, 3),
         "world_frame": _world_frame_to_dict(record.world_frame),
         "spacing_mm": float(record.spacing_mm),
         "board_release": str(record.board_release),
-        "per_camera_rms": np.asarray(
-            [record.per_camera_rms.get(c, np.nan) for c in cams], dtype=np.float64
-        ).reshape(1, -1),
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),
         "pose_diversity": _meta_to_dict(record.pose_diversity),
+        "k2_fixed_cameras": np.asarray(
+            [int(c) for c in record.k2_fixed_cameras], dtype=np.int64
+        ).reshape(1, -1),
+        **_opencv_stamp(record.board_type),
     }
     savemat(str(path), data, oned_as="row")
     return path
@@ -931,6 +1318,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
     if not path.exists():
         raise FileNotFoundError(f"calibration joint model not found: {path}")
     mat = _loadmat_record(path)
+    # The contract first: an older record's layout differs, so parsing it would raise a
+    # missing-field or attribute error instead of the one recalibrate sentence.
+    contract_version = _check_contract(mat, path)
     if "model_type" not in mat:
         raise ValueError(f"{path} has no model_type tag — not a PIVTOOLs joint record")
     tag = str(_scalar(mat["model_type"]))
@@ -938,33 +1328,54 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         raise ValueError(
             f"requested {model_type!r} joint model but {path} stores {tag!r}"
         )
-    cams = [int(c) for c in np.asarray(mat["cameras"], dtype=np.int64).reshape(-1)]
-    cm_raw = mat["camera_models"]
+    _check_opencv_stamp(mat, str(_scalar(_require(mat, "board_type", path))), path)
+    cams = [
+        int(c)
+        for c in np.asarray(_require(mat, "cameras", path), dtype=np.int64).reshape(-1)
+    ]
+    cm_raw = _require(mat, "camera_models", path)
     cm_list = list(np.atleast_1d(cm_raw))  # struct array -> list of mat_structs
     models, per_cam_rms = {}, {}
     for obj in cm_list:
-        c = int(_scalar(obj.camera))
+        c = int(_scalar(_require_attr(obj, "camera", path, "camera_models")))
         models[c] = _camera_from(obj)
         per_cam_rms[c] = float(
             _scalar(_require_attr(obj, "cam_rms", path, "camera_models"))
         )
-    idx = np.asarray(mat["board_index"], dtype=np.int64).reshape(-1, 2)
-    xyz = np.asarray(mat["board_xyz"], dtype=np.float64).reshape(-1, 3)
-    board = {(int(i[0]), int(i[1])): xyz[n] for n, i in enumerate(idx)}
+    idx = np.atleast_2d(np.asarray(_require(mat, "board_index", path), dtype=np.int64))
+    xyz = np.asarray(_require(mat, "board_xyz", path), dtype=np.float64).reshape(-1, 3)
+    if idx.shape[1] not in JOINT_BOARD_KEY_WIDTHS or len(idx) != len(xyz):
+        raise ValueError(
+            f"{path}: board_index is {idx.shape[0]} x {idx.shape[1]} for "
+            f"{len(xyz)} board points; the file is damaged, please recalibrate"
+        )
+    board = {tuple(int(v) for v in i): xyz[n] for n, i in enumerate(idx)}
+    pose_diversity = _meta_from(_require(mat, "pose_diversity", path))
+    if not pose_diversity:
+        raise _missing_field(path, "pose_diversity")
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in pose_diversity:
+            raise _missing_field(path, f"pose_diversity.{key}")
     return JointRecord(
         cameras=cams,
-        board_type=str(_scalar(mat["board_type"])),
+        board_type=str(_scalar(_require(mat, "board_type", path))),
         models=models,
         board=board,
         world_frame=_world_frame_from(_require(mat, "world_frame", path), path),
-        spacing_mm=float(_scalar(mat["spacing_mm"])),
-        board_release=str(_scalar(mat["board_release"])),
+        spacing_mm=float(_scalar(_require(mat, "spacing_mm", path))),
+        board_release=str(_scalar(_require(mat, "board_release", path))),
         per_camera_rms=per_cam_rms,
-        rms_px=float(_scalar(mat["rms_px"])),
+        rms_px=float(_scalar(_require(mat, "rms_px", path))),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
-        pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
+        pose_diversity=pose_diversity,
+        k2_fixed_cameras=[
+            int(c)
+            for c in np.asarray(
+                _require(mat, "k2_fixed_cameras", path), dtype=np.int64
+            ).reshape(-1)
+        ],
         model_type=tag,
-        contract_version=_check_contract(mat, path),
+        contract_version=contract_version,
     )
 
 

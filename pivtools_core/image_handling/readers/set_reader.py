@@ -15,8 +15,7 @@ Frame span: a FrameReader may cover several frame positions of each image
 (``StartFrame..EndFrame``). DaVis 11.4 writes a double-frame camera's A and B
 into one stream file this way, with index header word 2 equal to the span. Each
 covered position becomes its own frame stream over the shared files: frame f of
-image b is entry ``b * span + (f - StartFrame)`` (container-unknowns REPORT §2
-H1-H3).
+image b is entry ``b * span + (f - StartFrame)``, as lvpyio 1.3.1 maps it.
 
 Strictness: every .ims index header field and FrameReader attribute the reader
 does not decode must hold the value measured on real DaVis recordings, otherwise
@@ -170,7 +169,7 @@ class IMSFrameInfo:
 
         (W, H) of :attr:`stored_shape` when its geometry turns the frame by 90
         degrees. A refused id is taken to keep the shape: all three are intensity
-        corrections by their DaVis label (HYPOTHESIS, rotation-shape REPORT §5).
+        corrections by their DaVis label (a hypothesis: no oracle shows their effect).
 
         Raises:
             ValueError: If the stream carries a transformer id PIVTOOLs does not
@@ -202,7 +201,7 @@ class _StreamSource:
     per frame, all naming the same files. ``frames_per_image`` is the span
     ``EndFrame - StartFrame + 1``, which the index header's word 2 must equal;
     frame ``index`` of buffer ``b`` is entry ``b * frames_per_image +
-    span_offset`` of the file (container-unknowns REPORT §2 H1).
+    span_offset`` of the file, as lvpyio 1.3.1 maps it.
     """
 
     index: int
@@ -243,8 +242,7 @@ class SetInfo:
 
 
 # The {prefix}-0.ims index, as measured on 20 real stream files over four drives
-# and against lvpyio 1.3.1 (container-unknowns REPORT, §1 and §2 A, B, C, G). A
-# 1024-byte header of int32 words, then one 20-byte entry per stored frame.
+# and against lvpyio 1.3.1. A 1024-byte header of int32 words, then one 20-byte entry per stored frame.
 _IMS_HEADER_BYTES = 1024
 # File number, offset inside that file, stored size. The file number is unsigned:
 # lvpyio names the data file with it as an unsigned decimal (-1 opens
@@ -279,7 +277,7 @@ _IMS_REQUIRED_WORDS: Dict[int, Tuple[str, Tuple[int, ...], str]] = {
         "At 8 lvpyio keeps only the low byte of each decoded pixel, and it opens "
         "no other value",
     ),
-    # Only the measured 0 (Morgan, 17 Nov 2026). lvpyio reads 1 as it reads 0
+    # Only 0, the one value measured on real files. lvpyio reads 1 as it reads 0
     # and fails or crashes on 2 or more, but no real file has 1 or more
     # (HYPOTHESIS: planes per frame).
     14: (
@@ -297,8 +295,7 @@ _IMS_REQUIRED_WORDS: Dict[int, Tuple[str, Tuple[int, ...], str]] = {
 
 # Bytes 24..55 name the compression, NUL-terminated and case-sensitive. These
 # are the names lvpyio opens a stream for; it opens none for "zlib", "ZLIB",
-# "lz4" or "None" (container-unknowns REPORT §2 C1). Real files carry "" or
-# "IMX".
+# "lz4" or "None". Real files carry "" or "IMX".
 _IMS_CODEC_FIELD = slice(24, 56)
 _IMS_CODECS = ("", "Uncompressed", "Zlib", "LZ4", "IMX")
 _IMS_UNCOMPRESSED_CODECS = ("", "Uncompressed")
@@ -388,7 +385,7 @@ def _parse_ims_index(
     partial = len(entries) % frames_per_image
     if partial:
         # lvpyio counts ceil(entries / word2) images and fails reading the last
-        # one (container-unknowns REPORT §2 A1); no real file has a partial image.
+        # one; no real file has a partial image.
         raise ValueError(
             f"{where} holds {len(entries)} entries at {frames_per_image} frames per "
             f"image (header word {_IMS_WORD_FRAMES_PER_IMAGE}), so its last image "
@@ -454,22 +451,20 @@ def _read_decoder(decoder_path: Path) -> str:
 # StreamSet.xml binds post-decode transformers to a stream; DaVis (and lvpyio)
 # apply them on read, so skipping one silently returns different pixels from
 # what DaVis shows for the same recording. The 13 ids are LaVision's list, read
-# from lvpyio 1.3.1's Core.DataObjects.dll string table (01-lavision-readers
-# REPORT B3). The effect of the 10 below was measured against lvpyio on
-# synthetic non-square recordings (y down, row 0 at top; rotation-shape REPORT
-# A1, A3); dark-image-subtraction, rotate-180 and intensity-correction-1 also on
+# from lvpyio 1.3.1's Core.DataObjects.dll string table. The effect of the 10
+# below was measured against lvpyio on synthetic non-square recordings (y down,
+# row 0 at top); dark-image-subtraction, rotate-180 and intensity-correction-1 also on
 # real recordings. Every transformer declares a FilePrefix, but only the three
 # corrections own a file.
 #
-# Order (transformer-order REPORT R1, 324 of 324 synthetic cases and two real
-# recordings): lvpyio applies the corrections in the order of _CORRECTIONS, in
+# Order (measured on 324 of 324 synthetic cases and two real recordings): lvpyio applies the corrections in the order of _CORRECTIONS, in
 # sensor coordinates, each clipped to its own range, then one geometry, whatever
 # order the manifest lists them in and whatever their FilePrefixes. Dark and
 # background commute (both orders are max(x - D - B, 0)).
 
 # lvpyio adds this pedestal inside intensity-correction-1. Measured constant:
 # lvpyio - raw + T == 300 on 44 M real NTNU pixels, and still 300 with T constant
-# 1000, so it is not derived from T (01-lavision-readers REPORT B1).
+# 1000, so it is not derived from T.
 _SCMOS1_PEDESTAL = 300
 _UINT16_MAX = np.iinfo(np.uint16).max
 
@@ -494,7 +489,7 @@ def _scmos_correction_1(img: np.ndarray, corr: np.ndarray) -> np.ndarray:
 
     int32 holds every intermediate: -65535 + 300 at the low end, 65535 + 300 at
     the high end. Both clips are observable: a raw pixel near saturation with
-    corr below 300 exceeds 65535 (transformer-order REPORT Q3).
+    corr below 300 exceeds 65535.
     """
     out = img.astype(np.int32)
     out -= corr
@@ -525,7 +520,7 @@ class _Geometry:
     every caller performs exactly one widening copy into float32 (``result[i] =
     img``, ``np.copyto``, ``astype``), which absorbs any source strides, and none
     of them mutates the returned array. On a 90 degree view that copy costs about
-    68 ms more per 5120 x 5120 frame (rotation-shape REPORT C6), accepted for now.
+    68 ms more per 5120 x 5120 frame (measured), accepted for now.
     """
 
     label: str
@@ -576,27 +571,12 @@ _GEOMETRIES: Dict[str, _Geometry] = {
 
 # Known DaVis ids that are refused when their stream is read: lvpyio opens no
 # synthetic recording carrying any of them, so there is no oracle for their
-# effect (01-lavision-readers REPORT B3). id: DaVis label.
+# effect. id: DaVis label.
 _REFUSED_TRANSFORMERS: Dict[str, str] = {
     "white-image-correction": "White image subtraction",
     "add-offset": "Add fixed pixel offset",
     "image-intensity-correction-2": "Intensity correction 2",
 }
-
-
-def stream_geometry(frame: "IMSFrameInfo") -> Optional[str]:
-    """The id of the geometry transformer a stream carries, None when it has none.
-
-    A stream carries at most one (parse refuses two). Used to prove that two
-    recordings were turned the same way, e.g. a calibration and its PIV source.
-
-    Raises:
-        ValueError: The stream carries a transformer id PIVTOOLs does not know,
-            so its geometry is unknown (the message is :attr:`IMSFrameInfo.blocked`).
-    """
-    if frame.has_unknown_transformer:
-        raise ValueError(frame.blocked)
-    return next((tf.id for tf in frame.transformers if tf.id in _GEOMETRIES), None)
 
 
 # Position of each id in a stream's transformer tuple. A refused id never runs
@@ -619,7 +599,7 @@ _ATTRIBUTE_READER_NAME = "AttributeReaderV1"
 
 # The FrameReader Name of a LaVision image stream. lvpyio opens a stream only
 # for this exact, case-sensitive Name, and one foreign Name makes it open no
-# image of the whole recording (container-unknowns REPORT §2 F1, F2). It is the
+# image of the whole recording. It is the
 # only Name on the 24 FrameReaders of the surveyed drives.
 _FRAME_READER_NAME = "Images_16bit_8Bit"
 
@@ -658,7 +638,7 @@ def _bound_frame_span(node: ET.Element, what: str, stream_xml: Path) -> Tuple[in
     """The frame positions ``(StartFrame, EndFrame)`` a manifest node is bound to.
 
     ``ContentPurpose StartFrame``/``EndFrame`` are frame positions within one
-    image buffer, inclusive (container-unknowns REPORT §2 H1). Every failure
+    image buffer, inclusive, as lvpyio 1.3.1 reads them. Every failure
     names the node and what is wrong: a bare ``int()`` traceback or a KeyError
     would be the only unnamed failure in this module.
 
@@ -758,7 +738,7 @@ def _streams_from_manifest(
     A FrameReader spanning ``StartFrame..EndFrame`` is expanded into one stream
     per frame it covers. The order is the frame position, not the declaration
     order: lvpyio returns a reader declared second but bound to frame 0 as the
-    buffer's first frame (container-unknowns REPORT §2 H1).
+    buffer's first frame.
 
     Callers locate a camera's stream positionally (``(camera-1) * fpc``), so the
     covered positions must be exactly 0..N-1. DaVis can write a sparse manifest
@@ -849,7 +829,7 @@ def _attribute_bindings(set_dir: Path, root: Optional[ET.Element]) -> List[AttrB
     Each binds ``{FilePrefix}.attr`` to one frame stream (``IsAssociatedToFrames
     ="true"``, ``StartFrame == EndFrame``) or to the whole image buffer
     (``IsAssociatedToFrames="false" IsAssociatedToEntireImage="true"``), the
-    only two forms on the surveyed drives (attr-decode REPORT A4).
+    only two forms on the surveyed drives.
 
     Raises:
         AttrFormatError: If a reader has no FilePrefix, a Name other than
@@ -899,7 +879,7 @@ def _attribute_bindings(set_dir: Path, root: Optional[ET.Element]) -> List[AttrB
 
 # ``SetIsSuspicious = 1;`` in the .set file's "#GROUP Sets" block. DaVis 11.4
 # wrote it on both recordings whose camera keys stop partway through, one of
-# which holds blank images 501..899 (attr-decode REPORT C3, D5 ledger note).
+# which holds blank images 501..899.
 _SUSPICIOUS_LINE = re.compile(rb"^SetIsSuspicious\s*=\s*([^;\r\n]*);", re.MULTILINE)
 
 
@@ -1032,7 +1012,7 @@ def _block_unknown_transformers(
 
     With camera labels, the camera owning such a stream is blocked: every one of
     its streams carries the reason in ``blocked`` and refuses to read, while the
-    other cameras read (decided 17 Nov). Without labels, cameras are mapped to
+    other cameras read. Without labels, cameras are mapped to
     streams by shape and this stream's is unknown, so the recording is refused.
 
     Raises:
@@ -1208,7 +1188,7 @@ def _decode_mono10p(raw: bytes, width: int, height: int) -> np.ndarray:
     by its bit offset and masked to 10 bits -- the same memory-access trick as
     :func:`decode_mono12p`, four overlapping windows at stride 5 instead of two
     at stride 3. Verified bit-exact against lvpyio 1.3.1 on the 1984x1264
-    MiniShaker streams of a real five-camera recording (2026-08-24).
+    MiniShaker streams of a real five-camera recording.
 
     Raises:
         ValueError: If the pixel count is not a multiple of 4. Guarded here
@@ -1259,8 +1239,7 @@ def _decode_mono10pmsb(raw: bytes, width: int, height: int) -> np.ndarray:
     :func:`_decode_mono10p`, same four windows at stride 5. ``>u2`` pins the byte
     order whatever the host. This is the encoding of the NTNU Imager MX PIV
     cameras. Verified bit-exact against lvpyio 1.3.1 on 16 real 5120x5120 NTNU
-    frames and on every single-bit and every pixel-pair input (2026-11-14 and
-    2026-11-16 research).
+    frames and on every single-bit and every pixel-pair input.
 
     Raises:
         ValueError: If the pixel count is not a multiple of 4, for the reason
@@ -1379,7 +1358,7 @@ def _decode_mono12pmsb(raw: bytes, width: int, height: int) -> np.ndarray:
 
     Layout settled against lvpyio 1.3.1, which decodes a synthetic recording
     carrying this id equal to this rule on all 2^24 three-byte groups, and to no
-    other candidate layout (01-lavision-readers REPORT A3). No real recording in
+    other candidate layout. No real recording in
     this encoding has been seen.
 
     Raises:
@@ -1409,7 +1388,7 @@ def _decode_mono12packed(raw: bytes, width: int, height: int) -> np.ndarray:
     This is not a PFNC packed style, and not PFNC Mono12g, which puts the nibble
     byte last. Layout settled against lvpyio 1.3.1, which decodes a synthetic
     recording carrying this id equal to this rule on all 2^24 three-byte groups,
-    and to no other candidate layout (01-lavision-readers REPORT A3). No real
+    and to no other candidate layout. No real
     recording in this encoding has been seen.
 
     Two windows give it without byte gathers:
@@ -1457,17 +1436,16 @@ def _decode_raw8(raw: bytes, width: int, height: int) -> np.ndarray:
 # count, as do the 12-bit ones, and differ only in bit order, so size alone never
 # picks a layout: each layout here was settled against lvpyio, not from its name.
 # mono-10pmsb on real NTNU frames, the two 12-bit ids on all 2^24 three-byte groups
-# of a synthetic recording lvpyio decodes (01-lavision-readers REPORT A1-A3).
+# of a synthetic recording lvpyio decodes.
 # rgb-24 alone is refused: lvpyio 1.3.1 opens no synthetic rgb-24 recording, so
-# there is no oracle for its channel order (REPORT A5).
+# there is no oracle for its channel order.
 #
 # The cross-check against lvpyio IS a plain equality assertion, with two
 # adjustments: lvpyio pads the frame height up to a multiple of 16 with zero rows
 # (3528 -> 3536), and in a multi-camera buffer it pads every frame to the LARGEST
 # frame's shape, unmasked (a 1984x1264 stream comes back as 2160x2560 with zeros
 # outside the top-left block). Compare against its top-left `height` x `width`
-# block. Everything else agrees bit for bit, declared corrections included. See
-# [[piv-data-formats]].
+# block. Everything else agrees bit for bit, declared corrections included.
 _IMPLEMENTED_DECODERS: dict[str, Callable[[bytes, int, int], np.ndarray]] = {
     "mono-10p": _decode_mono10p,
     "mono-10pmsb": _decode_mono10pmsb,
@@ -1554,8 +1532,7 @@ def _decompress_entry(
 ) -> Union[bytes, np.ndarray]:
     """Turn one entry's stored bytes into the packed payload the pixel decoder reads.
 
-    The layouts are the ones lvpyio 1.3.1 opens (container-unknowns REPORT §2
-    C1, C2, C5): Zlib is one bare RFC 1950 stream, LZ4 one bare block with no
+    The layouts are the ones lvpyio 1.3.1 opens: Zlib is one bare RFC 1950 stream, LZ4 one bare block with no
     size prefix, and IMX the DaVis token grammar over the payload's
     little-endian uint16 words. An uncompressed entry is returned as stored, and
     :func:`_decode_pixels` checks its size.
@@ -1637,7 +1614,7 @@ def _decompress_imx(stored: bytes, expected: int, where: str) -> np.ndarray:
     """Decode one IMX entry to its ``expected`` packed payload bytes.
 
     The tokens code the payload's little-endian uint16 words, so a payload with
-    an odd byte count has no measured layout (CU §2 C5: three layouts tried on
+    an odd byte count has no measured layout (three layouts tried on
     mono-10p, all failed in lvpyio) and is refused.
 
     The token kernel takes only a writable uint8 array (one compiled
@@ -1709,7 +1686,7 @@ def _parse_set(set_path: Union[str, Path]) -> SetInfo:
     root = _load_stream_manifest(set_dir)
 
     # DaVis can leave a StreamSet.xml declaring .ims streams beside images it
-    # stored as .im7 files (seen on one real recording, drive-survey C7). Why is
+    # stored as .im7 files (seen on one real recording). Why is
     # unknown; the fix is the same either way, so it is named before the
     # manifest's streams are looked for and reported missing.
     im7_files = _im7_image_files(set_dir)
@@ -1921,9 +1898,21 @@ def _read_single_image(
     -------
     np.ndarray
         Image array (H, W) uint16.
+
+    Raises
+    ------
+    ValueError
+        If the stream holds no entry ``entry_idx``, the stream is blocked, or its
+        encoding or a declared transformer is refused.
+    OSError
+        If the entry is truncated or does not decompress.
     """
     if entry_idx < 0 or entry_idx >= frame_info.n_entries:
-        raise IndexError(f"Entry {entry_idx} out of range [0, {frame_info.n_entries})")
+        raise ValueError(
+            f"Frame stream {frame_info.frame_idx} of "
+            f"{frame_info.data_path.parent.name} holds entries "
+            f"1..{frame_info.n_entries}; entry_no {entry_idx + 1} is not one of them."
+        )
     if frame_info.blocked is not None:
         raise ValueError(frame_info.blocked)
 
@@ -1974,8 +1963,8 @@ def _apply_transformers(img: np.ndarray, frame_info: IMSFrameInfo) -> np.ndarray
     Raises:
         ValueError: If a correction image is not the stream's stored (sensor)
             shape. lvpyio checks only the pixel count and reads a transposed
-            image in the sensor raster; DaVis stores corrections in sensor shape
-            (transformer-order REPORT Q1b), so any other shape is refused.
+            image in the sensor raster; DaVis stores corrections in sensor
+            shape, so any other shape is refused.
     """
     for tf in frame_info.transformers:
         correction = _CORRECTIONS.get(tf.id)
@@ -2357,7 +2346,8 @@ def read_set_pair(
     ------
     ValueError
         If ``streams`` does not hold exactly two indices, an index is outside the
-        container, or the two streams differ in shape.
+        container, the two streams differ in shape, or a stream holds no entry
+        ``im_no``.
     """
     # read_set_info, not _parse_set: callers that do not thread set_info through
     # (the pre-paired PIV path and the calibration loader) would otherwise re-parse
@@ -2450,8 +2440,9 @@ def read_set_frame(
     Raises
     ------
     ValueError
-        If ``frame_idx`` is out of range, or ``out`` does not match the frame
-        stream's shape or is not float32.
+        If ``frame_idx`` is out of range, the stream holds no entry
+        ``entry_no``, or ``out`` does not match the frame stream's shape or is
+        not float32.
     """
     # read_set_info, not _parse_set: callers that do not thread set_info through
     # (the pre-paired PIV path and the calibration loader) would otherwise re-parse

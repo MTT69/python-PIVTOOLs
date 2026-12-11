@@ -1,18 +1,20 @@
-"""Calibration CLI parity with the GUI routes (Calibration P4 brief 1c, items 7-9).
+"""Calibration CLI parity with the GUI routes.
 
-- 8(a) the CLI never reuses an existing model: every detect re-solves, as the GUI does.
-- 8(b) the fit knobs come from ONE reader, ``calibration_settings.fit_knobs``, with
+- (a) the CLI never reuses an existing model: every detect re-solves, as the GUI does.
+- (b) the fit knobs come from ONE reader, ``calibration_settings.fit_knobs``, with
   ``use_release_object`` defaulting False for mono and stereo alike (GUI parity).
-- 8(c) ``apply-calibration`` with a stereo ``calibration.active`` runs the stereo apply.
-- 8(d) ``calibration.source`` is not read: ``calibration_sources[source_idx]`` only.
-- 8(e) ``_load_clicks`` keeps ``origin_mm``.
-- 8(f) the joint detections sidecar: OSError warns (persist skipped), ValueError raises.
-- 8(g) zero planned apply units exit with "no datasets/cameras configured".
-- 8(h) ``--camera`` with ``--all-paths`` is refused.
-- 8(i) ``detect-stereo --model-type`` other than pinhole is refused.
-- 8(j) dead helpers are gone.
+- (c) ``apply-calibration`` with the stereo method runs the stereo apply.
+- (d) ``calibration.source`` is not read: ``calibration_sources[source_idx]`` only.
+- (e) ``_load_clicks`` keeps ``origin_mm``.
+- (f) the joint detections sidecar: OSError warns (persist skipped), ValueError raises.
+- (g) zero planned apply units exit with "no datasets/cameras configured".
+- (h) ``--camera`` with ``--all-paths`` is refused.
+- (i) ``detect-stereo --model-type`` other than pinhole is refused.
+- (j) dead helpers are gone.
 - 9   ``main`` reports ValueError / FileNotFoundError / InputsCorrupt as one line and
   exit 1; the traceback only under ``--debug`` / ``PIVTOOLS_DEBUG=1``.
+- ``main`` writes UTF-8 to a pipe or redirect, so a refusal holding Δt reaches a
+  log file as Δt whatever the console's code page.
 
 Usage:
     pytest unit-tests/test_calibration_cli_parity.py -v
@@ -20,6 +22,8 @@ Usage:
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -27,6 +31,7 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import yaml
+from fixtures.calibration_boards import charuco_board, dot_board
 
 import pivtools_cli.calibration_cli as cli
 from pivtools_cli import cli as top_cli
@@ -41,7 +46,7 @@ class _Stop(Exception):
 class _FakeConfig:
     """The Config surface the calibration CLI commands read."""
 
-    def __init__(self, source: Path, active: str = "charuco", camera_count: int = 2):
+    def __init__(self, source: Path, active: str = "planar", camera_count: int = 2):
         self._source = source
         self.calibration = {
             "calibration_sources": [str(source)],
@@ -69,9 +74,7 @@ def _charuco_source(tmp_path: Path) -> Path:
                 "n_views": 2,
             },
             "rig": {"dt": 1e-3},
-            "methods": {
-                "charuco": {"squares_h": 5, "squares_v": 4, "square_size": 0.01}
-            },
+            "board": charuco_board(),
         },
     )
     return src
@@ -86,7 +89,6 @@ def source(tmp_path, monkeypatch):
 
 def _detect_args(**over) -> SimpleNamespace:
     base = dict(
-        board="charuco",
         source=None,
         camera=None,
         camera_pair=None,
@@ -94,7 +96,6 @@ def _detect_args(**over) -> SimpleNamespace:
         n_views=None,
         distortion=None,
         model_type=None,
-        world_frame=None,
         no_figures=True,
         force=False,
         dt=None,
@@ -113,11 +114,11 @@ def _stub_loading(monkeypatch):
         def detect(self, _img):
             return SimpleNamespace(success=False)
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
 
 
 # ---------------------------------------------------------------------------
-# 8(a) always re-solve
+# (a) always re-solve
 # ---------------------------------------------------------------------------
 
 
@@ -157,34 +158,31 @@ def test_reuse_helpers_removed():
 
 
 # ---------------------------------------------------------------------------
-# 8(b) one fit-knob reader, use_release_object False by default
+# (b) one fit-knob reader, use_release_object False by default
 # ---------------------------------------------------------------------------
 
 
 def test_fit_knobs_defaults():
-    knobs = cs.fit_knobs(cs.default_settings(), "charuco")
+    knobs = cs.fit_knobs(cs.default_settings())
     assert knobs == {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
-        "fix_k2": False,
+        "few_view_fix_k2": True,
         "use_release_object": False,
     }
 
 
-def test_fit_knobs_reads_fit_and_board_blocks():
+def test_fit_knobs_reads_the_fit_block():
     settings = cs.default_settings()
     settings["fit"].update(
         distortion_model="rational", fix_aspect_ratio=False, use_release_object=True
     )
-    settings["methods"]["dotboard"]["fix_k2"] = True
-    assert cs.fit_knobs(settings, "dotboard") == {
+    assert cs.fit_knobs(settings) == {
         "distortion_model": "rational",
         "fix_aspect_ratio": False,
-        "fix_k2": True,
+        "few_view_fix_k2": True,
         "use_release_object": True,
     }
-    # fix_k2 is per board: another board's flag does not leak.
-    assert cs.fit_knobs(settings, "charuco")["fix_k2"] is False
 
 
 @pytest.mark.parametrize(
@@ -208,7 +206,8 @@ def test_cli_use_release_object_defaults_false(source, monkeypatch, command, cal
     with pytest.raises(_Stop):
         getattr(cli, command)(_detect_args(camera=1))
     assert seen["use_release_object"] is False
-    assert seen["fix_k2"] is False
+    # The stored fix_k2 goes to the fit uncounted; the fit applies it to its views.
+    assert seen["few_view_fix_k2"] is True
     assert seen["fix_aspect_ratio"] is True
     assert seen["distortion_model"].value == "standard"
 
@@ -229,13 +228,13 @@ def test_cli_distortion_flag_overrides_sidecar(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(c) apply-calibration honours a stereo active method
+# (c) apply-calibration honours the stereo method
 # ---------------------------------------------------------------------------
 
 
 def _apply_args(**over) -> SimpleNamespace:
     base = dict(
-        board=None,
+        method=None,
         source=None,
         camera=None,
         dt=None,
@@ -254,9 +253,7 @@ def _apply_args(**over) -> SimpleNamespace:
 
 def test_apply_calibration_dispatches_stereo_active(tmp_path, monkeypatch):
     src = _charuco_source(tmp_path)
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     seen = {}
 
     def _stereo(args, *, command):
@@ -268,7 +265,7 @@ def test_apply_calibration_dispatches_stereo_active(tmp_path, monkeypatch):
     assert cli.apply_calibration_command(_apply_args()) == 7
     assert seen["command"] == "apply-calibration"
     stereo_args = seen["args"]
-    assert stereo_args.board == "charuco"
+    assert not hasattr(stereo_args, "board")
     assert stereo_args.all_paths is True
     assert stereo_args.camera_pair is None
     assert stereo_args.interpolator is None
@@ -278,17 +275,17 @@ def test_apply_calibration_stereo_active_refuses_explicit_mono_dirs(
     tmp_path, monkeypatch
 ):
     src = _charuco_source(tmp_path)
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     with pytest.raises(SystemExit, match="apply-stereo"):
         cli.apply_calibration_command(
             _apply_args(all_paths=False, uncalibrated_dir="u", calibrated_dir="c")
         )
 
 
-def test_apply_calibration_explicit_board_stays_mono(source, monkeypatch):
-    """An explicit --board names a mono apply, as an explicit GUI board does."""
+def test_apply_calibration_explicit_method_stays_mono(tmp_path, monkeypatch):
+    """--method planar names a mono apply while calibration.active is stereo."""
+    src = _charuco_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     monkeypatch.setattr(
         cli, "apply_stereo_command", lambda a: pytest.fail("dispatched to stereo")
     )
@@ -299,11 +296,11 @@ def test_apply_calibration_explicit_board_stays_mono(source, monkeypatch):
 
     monkeypatch.setattr(cli.runio, "plan_apply_units", _plan)
     with pytest.raises(_Stop):
-        cli.apply_calibration_command(_apply_args(board="charuco"))
+        cli.apply_calibration_command(_apply_args(method="planar"))
 
 
 # ---------------------------------------------------------------------------
-# 8(d) calibration.source is not read
+# (d) calibration.source is not read
 # ---------------------------------------------------------------------------
 
 
@@ -316,38 +313,7 @@ def test_source_ignores_calibration_source_key(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(e) origin_mm survives _load_clicks
-# ---------------------------------------------------------------------------
-
-
-def test_load_clicks_keeps_origin_mm(tmp_path):
-    import json
-
-    path = tmp_path / "clicks.json"
-    path.write_text(
-        json.dumps(
-            {
-                "origin": [10, 20],
-                "x_axis": [30, 20],
-                "y_axis": [10, 5],
-                "origin_mm": [15.0, -7.5],
-            }
-        )
-    )
-    clicks = cli._load_clicks(str(path))
-    np.testing.assert_allclose(clicks["origin_mm"], [15.0, -7.5])
-
-
-def test_load_clicks_without_origin_mm(tmp_path):
-    import json
-
-    path = tmp_path / "clicks.json"
-    path.write_text(json.dumps({"origin": [1, 2], "x_axis": [3, 2], "y_axis": [1, 0]}))
-    assert "origin_mm" not in cli._load_clicks(str(path))
-
-
-# ---------------------------------------------------------------------------
-# 8(f) joint detections sidecar persistence
+# (f) joint detections sidecar persistence
 # ---------------------------------------------------------------------------
 
 
@@ -363,6 +329,7 @@ def _persist(monkeypatch, exc):
         image_size_by_cam={},
         det_key="k",
         board_params={},
+        replace_unreadable=False,
     )
 
 
@@ -387,26 +354,26 @@ def test_joint_persist_success_returns_none(monkeypatch):
             image_size_by_cam={},
             det_key="k",
             board_params={},
+            replace_unreadable=False,
         )
         is None
     )
 
 
 # ---------------------------------------------------------------------------
-# 8(g) zero planned units, 8(h) --camera with --all-paths
+# (g) zero planned units, (h) --camera with --all-paths
 # ---------------------------------------------------------------------------
 
 
 def test_apply_calibration_zero_units_exits(source, monkeypatch):
     monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [])
     with pytest.raises(SystemExit, match="no datasets/cameras configured"):
-        cli.apply_calibration_command(_apply_args(board="charuco"))
+        cli.apply_calibration_command(_apply_args())
 
 
 def test_apply_stereo_zero_units_exits(source, monkeypatch):
     monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [])
     args = _apply_args(
-        board="charuco",
         camera_pair=None,
         interpolator=None,
         uncalibrated_dir_cam1=None,
@@ -416,11 +383,139 @@ def test_apply_stereo_zero_units_exits(source, monkeypatch):
         cli.apply_stereo_command(args)
 
 
+def _units_the_second_without_dt(monkeypatch, **paths) -> list:
+    """Two planned units: the first's model records dt, the second's (made by an older
+    PIVTOOLs) does not."""
+    units = [
+        {
+            "record": SimpleNamespace(
+                sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta=meta
+            ),
+            "out": Path(f"out{i}"),
+            "label": f"run{i}",
+            **paths,
+        }
+        for i, meta in enumerate(({"dt": 1e-3}, {}))
+    ]
+    monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: units)
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+    return units
+
+
+def test_apply_calibration_refuses_a_model_without_dt_before_applying_any(
+    source, monkeypatch
+):
+    """Every unit's dt is resolved before the first is applied, as the GUI's apply does,
+    so a model without one never leaves the other cameras applied and this one not."""
+    _units_the_second_without_dt(monkeypatch, uncal=Path("u"))
+    applied = []
+    monkeypatch.setattr(
+        cli.runio,
+        "calibrate_mono_run",
+        lambda record, *a, **k: applied.append(record) or [],
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        cli.apply_calibration_command(_apply_args(type_name="instantaneous"))
+
+    assert str(refused.value) == f"apply-calibration: {cli.runio.DT_NOT_RESOLVED}"
+    assert applied == []
+
+
+def test_apply_stereo_refuses_a_model_without_dt_before_applying_any(
+    source, monkeypatch
+):
+    _units_the_second_without_dt(monkeypatch, uncal1=Path("u1"), uncal2=Path("u2"))
+    applied = []
+    monkeypatch.setattr(
+        cli.runio,
+        "reconstruct_stereo_run",
+        lambda record, *a, **k: applied.append(record) or ([], 0),
+    )
+    args = _apply_args(
+        camera_pair=None,
+        interpolator=None,
+        uncalibrated_dir_cam1=None,
+        uncalibrated_dir_cam2=None,
+        type_name="instantaneous",
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        cli.apply_stereo_command(args)
+
+    assert str(refused.value) == f"apply-stereo: {cli.runio.DT_NOT_RESOLVED}"
+    assert applied == []
+
+
+_UNIT_TESTS = Path(__file__).resolve().parent
+_REPO = _UNIT_TESTS.parent
+# Seconds allowed for a fresh interpreter to import the CLI and refuse.
+_SUBPROCESS_TIMEOUT_S = 120
+
+# Runs the real ``pivtools-cli apply-calibration --all-paths`` through ``cli.main`` on a
+# source whose one planned model records no dt; only the config and the apply planner
+# are stood in.
+_DT_REFUSAL_THROUGH_MAIN = """\
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pivtools_cli.calibration_cli as cal_cli
+from pivtools_cli import cli
+from test_calibration_cli_parity import _charuco_source, _FakeConfig
+
+source = _charuco_source(Path(sys.argv[1]))
+cal_cli.get_config = lambda: _FakeConfig(source)
+record = SimpleNamespace(sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={})
+cal_cli.runio.plan_apply_units = lambda *a, **k: [
+    {"record": record, "uncal": Path("u"), "out": Path("out"), "label": "camera 1"}
+]
+sys.argv = [
+    "pivtools-cli", "apply-calibration", "--all-paths", "--type-name", "instantaneous"
+]
+cli.main()
+"""
+
+
+@pytest.mark.parametrize(
+    "console_encoding",
+    [None, "cp1252"],
+    ids=["this-machines-pipe", "cp1252-console"],
+)
+def test_a_refusal_holding_dt_reaches_a_pipe_as_utf8(tmp_path, console_encoding):
+    """A pipe or redirect on Windows encodes with the ANSI code page, cp1252, which has
+    no Δ, so Python writes it as the six characters \\u0394. ``main`` writes UTF-8
+    whatever the code page, so the refusal reaches a log file as Δt. The cp1252 case
+    sets the code page explicitly, so the check holds on every OS."""
+    driver = tmp_path / "drive_main.py"
+    driver.write_text(_DT_REFUSAL_THROUGH_MAIN, encoding="utf-8")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONIOENCODING", "PYTHONUTF8")
+    }
+    env["PYTHONPATH"] = os.pathsep.join([str(_REPO), str(_UNIT_TESTS)])
+    if console_encoding is not None:
+        env["PYTHONIOENCODING"] = console_encoding
+
+    done = subprocess.run(
+        [sys.executable, str(driver), str(tmp_path)],
+        cwd=_REPO,
+        env=env,
+        capture_output=True,
+        timeout=_SUBPROCESS_TIMEOUT_S,
+    )
+
+    assert done.returncode == 1
+    printed = done.stderr.decode("utf-8").rstrip()
+    assert printed == f"apply-calibration: {cli.runio.DT_NOT_RESOLVED}"
+    assert "Δt" in printed
+
+
 def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
     """What apply-stereo plans and reconstructs with, for one unit: the planner's
     ``camera_pair`` and ``model_type`` and the reconstruction's ``interpolator``."""
     unit = {
-        "frame_warnings": [],
         "record": SimpleNamespace(
             sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
         ),
@@ -447,7 +542,6 @@ def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
 
     monkeypatch.setattr(cli.runio, "reconstruct_stereo_run", reconstruct)
     fields = dict(
-        board="charuco",
         camera_pair=None,
         interpolator=interpolator_flag,
         uncalibrated_dir_cam1=None,
@@ -467,6 +561,91 @@ def _stereo_apply_kernel(monkeypatch, interpolator_flag):
 def test_apply_stereo_resamples_with_the_sidecar_interpolator(source, monkeypatch):
     cs.save_settings(source, {"rig": {"interpolator": "linear"}})
     assert _stereo_apply_kernel(monkeypatch, None) == "linear"
+
+
+@pytest.mark.parametrize(
+    "command, name",
+    [
+        ("detect_mono_command", "detect-charuco"),
+        ("detect_stereo_command", "detect-stereo"),
+    ],
+)
+def test_detect_refuses_a_datum_frame_past_the_views_before_reading_an_image(
+    source, monkeypatch, command, name
+):
+    """The settings' Datum view lies past the views the command detects: it is refused
+    with the GUI generate's sentence before any image is read, never an IndexError
+    after every view is detected."""
+    cs.save_settings(source, {"rig": {"datum_frame": 5}})
+    monkeypatch.setattr(
+        cli, "_load_views", lambda *a, **k: pytest.fail("an image was read")
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        getattr(cli, command)(_detect_args(camera=1))
+
+    sentence = cs.DATUM_FRAME_OUTSIDE_VIEWS.format(datum_frame=5, n_views=2)
+    assert str(refused.value) == f"{name}: {sentence}"
+
+
+STAMP_FAULT = "disk full"
+
+
+def _unstamped_unit(tmp_path: Path) -> dict:
+    """One planned apply unit of a run whose config snapshot cannot be stamped."""
+    return {
+        "record": SimpleNamespace(
+            sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
+        ),
+        "base": tmp_path / "run",
+        "uncal": Path("u"),
+        "uncal1": Path("u1"),
+        "uncal2": Path("u2"),
+        "out": Path("out"),
+        "label": "run",
+    }
+
+
+def _stamp_fails(monkeypatch, unit: dict) -> None:
+    monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [unit])
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+
+    def _fail(base, pointer):
+        raise OSError(STAMP_FAULT)
+
+    monkeypatch.setattr(cli.runio, "stamp_applied_calibration", _fail)
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_apply_prints_that_the_calibration_used_was_not_recorded(
+    source, tmp_path, monkeypatch, capsys, stereo
+):
+    """The vectors are written but the run's config snapshot could not be stamped: the
+    CLI prints the warning the GUI shows in its apply job, rather than dropping it."""
+    unit = _unstamped_unit(tmp_path)
+    _stamp_fails(monkeypatch, unit)
+    if stereo:
+        cs.save_settings(source, {"rig": {"interpolator": "linear"}})
+        monkeypatch.setattr(
+            cli.runio, "reconstruct_stereo_run", lambda *a, **k: ([], 0)
+        )
+        cli.apply_stereo_command(
+            _apply_args(
+                camera_pair=None,
+                interpolator=None,
+                uncalibrated_dir_cam1=None,
+                uncalibrated_dir_cam2=None,
+            )
+        )
+    else:
+        monkeypatch.setattr(cli.runio, "calibrate_mono_run", lambda *a, **k: [])
+        cli.apply_calibration_command(_apply_args(method="planar"))
+
+    warning = (
+        f"run: vectors written, but the calibration used was not recorded in the "
+        f"run's config snapshot under {unit['base']} ({STAMP_FAULT})"
+    )
+    assert f"[calibration] warning: {warning}" in capsys.readouterr().out.splitlines()
 
 
 def test_apply_stereo_interpolator_flag_wins_over_the_sidecar(source, monkeypatch):
@@ -515,7 +694,6 @@ def test_apply_stereo_without_settings_refuses_whatever_the_flags(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     fields = dict(
-        board="charuco",
         camera_pair=None,
         interpolator=None,
         uncalibrated_dir_cam1=None,
@@ -536,9 +714,7 @@ def test_apply_calibration_stereo_without_settings_refuses_naming_the_file(
     settings.yaml in its own name."""
     src = tmp_path / "bare"
     src.mkdir()
-    monkeypatch.setattr(
-        cli, "get_config", lambda: _FakeConfig(src, active="stereo_charuco")
-    )
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src, active="stereo"))
     monkeypatch.setattr(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
@@ -562,20 +738,19 @@ def _mono_apply_plan(monkeypatch, **over) -> dict:
     return seen
 
 
-@pytest.mark.parametrize("board", ["charuco", "dotboard", "stepped"])
 @pytest.mark.parametrize("flags", [{}, {"model_type": "pinhole"}])
 def test_apply_calibration_mono_without_settings_refuses_whatever_the_flags(
-    tmp_path, monkeypatch, board, flags
+    tmp_path, monkeypatch, flags
 ):
-    """No settings.yaml: a mono apply of a board fitted from calibration images is
-    refused naming the file, even with --model-type given. With no file the model
-    type would come from the defaults template."""
+    """No settings.yaml: a planar apply is refused naming the file, even with
+    --model-type given. With no file the board and model type would come from the
+    defaults template."""
     src = _bare_source(tmp_path, monkeypatch)
     monkeypatch.setattr(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     with pytest.raises(SystemExit) as info:
-        cli.apply_calibration_command(_apply_args(board=board, **flags))
+        cli.apply_calibration_command(_apply_args(**flags))
     assert str(info.value) == f"apply-calibration: {cs.missing_settings_message(src)}"
     assert not cs.settings_path(src).exists()
 
@@ -586,15 +761,18 @@ def test_apply_calibration_mono_reads_the_model_type_from_a_file_with_the_image_
     """The mono apply calibrates vectors, not images: a settings file whose image
     format and type are unset (as init-settings writes it) gives the model type."""
     src = _bare_source(tmp_path, monkeypatch)
-    cs.save_settings(src, {"methods": {"charuco": {"model_type": "polynomial"}}})
+    cs.save_settings(
+        src,
+        {"board": charuco_board(), "methods": {"planar": {"model_type": "polynomial"}}},
+    )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
-    seen = _mono_apply_plan(monkeypatch, board="charuco")
+    seen = _mono_apply_plan(monkeypatch)
     assert seen["model_type"] == "polynomial"
 
 
 def test_apply_calibration_mono_model_type_flag_wins_over_the_file(source, monkeypatch):
-    cs.save_settings(source, {"methods": {"charuco": {"model_type": "polynomial"}}})
-    seen = _mono_apply_plan(monkeypatch, board="charuco", model_type="pinhole")
+    cs.save_settings(source, {"methods": {"planar": {"model_type": "polynomial"}}})
+    seen = _mono_apply_plan(monkeypatch, model_type="pinhole")
     assert seen["model_type"] == "pinhole"
 
 
@@ -602,7 +780,6 @@ def test_apply_calibration_explicit_dirs_take_the_files_camera(source, monkeypat
     cs.save_settings(source, {"rig": {"camera": 2}})
     seen = _mono_apply_plan(
         monkeypatch,
-        board="charuco",
         all_paths=False,
         uncalibrated_dir="u",
         calibrated_dir="c",
@@ -629,12 +806,11 @@ EXPLICIT_DIRS = {"all_paths": False, "uncalibrated_dir": "u", "calibrated_dir": 
 def test_apply_calibration_scale_factor_without_settings_plans_image_less(
     tmp_path, monkeypatch, flags, planned
 ):
-    """A scale factor typed in without calibration images has no settings.yaml,
-    which is how the calibration frame check tells it apart: its apply plans with
-    no value from the defaults template, only what the flags name (the single
-    record present; an explicit run reads no result type)."""
+    """A scale factor typed in without calibration images has no settings.yaml:
+    its apply plans with no value from the defaults template, only what the flags
+    name (the single record present; an explicit run reads no result type)."""
     src = _bare_source(tmp_path, monkeypatch)
-    seen = _mono_apply_plan(monkeypatch, board="scale_factor", **flags)
+    seen = _mono_apply_plan(monkeypatch, method="scale_factor", **flags)
     assert seen == planned
     assert not cs.settings_path(src).exists()
 
@@ -643,12 +819,12 @@ def test_apply_calibration_takes_the_result_type_from_the_file(source, monkeypat
     """With no --type-name, --all-paths calibrates the result type the GUI's apply
     selector saved (rig.piv_type), not a fixed 'instantaneous'."""
     cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
-    assert _mono_apply_plan(monkeypatch, board="charuco")["type_name"] == "ensemble"
+    assert _mono_apply_plan(monkeypatch)["type_name"] == "ensemble"
 
 
 def test_apply_calibration_type_name_flag_wins_over_the_file(source, monkeypatch):
     cs.save_settings(source, {"rig": {"piv_type": "ensemble"}})
-    seen = _mono_apply_plan(monkeypatch, board="charuco", type_name="instantaneous")
+    seen = _mono_apply_plan(monkeypatch, type_name="instantaneous")
     assert seen["type_name"] == "instantaneous"
 
 
@@ -665,7 +841,7 @@ def test_apply_calibration_scale_factor_without_settings_needs_a_type_name(
         cli.runio, "plan_apply_units", lambda *a, **k: pytest.fail("planned")
     )
     with pytest.raises(SystemExit) as info:
-        cli.apply_calibration_command(_apply_args(board="scale_factor"))
+        cli.apply_calibration_command(_apply_args(method="scale_factor"))
     assert str(info.value) == (
         "apply-calibration: --all-paths needs the PIV result type to calibrate: "
         "pass --type-name instantaneous or --type-name ensemble (the source has no "
@@ -684,12 +860,32 @@ def test_apply_calibration_scale_factor_without_settings_needs_a_camera(
     )
     with pytest.raises(SystemExit) as info:
         cli.apply_calibration_command(
-            _apply_args(board="scale_factor", **EXPLICIT_DIRS)
+            _apply_args(method="scale_factor", **EXPLICIT_DIRS)
         )
     assert str(info.value) == (
         "apply-calibration: --uncalibrated-dir applies one camera's model: pass "
         "--camera (the source has no settings.yaml to give rig.camera)"
     )
+
+
+@pytest.mark.parametrize(
+    "command, flag",
+    [
+        ("detect-charuco", "--world-frame"),
+        ("detect-stereo", "--world-frame"),
+        ("detect-stereo", "--world-frame-cam2"),
+    ],
+)
+def test_the_cli_takes_no_world_frame_clicks(command, flag, capsys):
+    """Clicks live only in the model's inputs.mat: the CLI has no click inputs of its own."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args([command, flag, "clicks.json"])
+    assert f"unrecognized arguments: {flag}" in capsys.readouterr().err
+    assert not hasattr(cli, "_load_clicks") and not hasattr(cli, "_load_grid")
 
 
 def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
@@ -713,8 +909,60 @@ def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
     )
 
 
+def _command_helps(command: str) -> dict:
+    """``{flag: help}`` of one calibration command, as ``--help`` prints it."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    subparsers = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    return {
+        flag: a.help
+        for a in subparsers.choices[command]._actions
+        for flag in a.option_strings
+    }
+
+
+def test_global_frame_method_help_lists_only_the_methods_it_takes():
+    """global-frame chains planar or scale-factor cameras: its --method help names
+    those, not the stereo method argparse refuses."""
+    helps = _command_helps("global-frame")
+
+    assert "stereo" not in helps["--method"]
+    assert "planar | scale_factor" in helps["--method"]
+
+
+def test_apply_stereo_interpolator_help_names_only_what_the_settings_give():
+    """The stereo model type is --model-type, else pinhole; the settings file gives the
+    pair and the kernel, so the help says only that."""
+    help_text = _command_helps("apply-stereo")["--interpolator"]
+
+    assert "model type" not in help_text
+    assert "camera pair" in help_text
+
+
+def test_every_scale_factor_flag_has_its_own_help():
+    """Each flag says what it does, so --frame's help does not read as --no-image's."""
+    helps = _command_helps("scale-factor")
+
+    assert all(helps[flag] for flag in helps), {
+        flag: text for flag, text in helps.items() if not text
+    }
+    assert "--no-image" in helps["--frame"]
+
+
+def test_detect_joint_docstring_names_the_settings_model_type_as_the_default():
+    """--model-type defaults to the source's methods.planar.model_type, not pinhole."""
+    doc = cli.detect_joint_command.__doc__
+
+    assert "(default)" not in doc
+    assert "methods.planar.model_type" in doc
+
+
 def _global_frame_args(**over) -> SimpleNamespace:
-    base = dict(source=None, board="charuco", model_type=None)
+    base = dict(source=None, method=None, model_type=None)
     base.update(over)
     return SimpleNamespace(**base)
 
@@ -741,7 +989,8 @@ def test_global_frame_reads_a_settings_file_whose_image_is_unset(tmp_path, monke
         src,
         {
             "global_coordinates": {"datum_camera": 2, "datum_pixel": [10.0, 20.0]},
-            "methods": {"charuco": {"model_type": "polynomial"}},
+            "board": charuco_board(),
+            "methods": {"planar": {"model_type": "polynomial"}},
         },
     )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
@@ -766,7 +1015,7 @@ def test_apply_stereo_reads_a_settings_file_whose_image_is_unset(tmp_path, monke
         src,
         {
             "rig": {"interpolator": "cubic", "camera_pair": [2, 3]},
-            "methods": {"charuco": {"model_type": "pinhole"}},
+            "board": charuco_board(),
         },
     )
     assert cs.read_stored_settings(src)["image"]["image_format"] is None
@@ -822,7 +1071,7 @@ def test_the_interpolator_flag_takes_every_kernel_the_settings_file_takes():
     assert action.help == (
         "stereo cam2 resample kernel (default: rig.interpolator in the source's "
         "settings.yaml, which apply-stereo always needs: it also gives the camera "
-        "pair and the model type)"
+        "pair)"
     )
 
 
@@ -833,11 +1082,11 @@ def test_camera_with_all_paths_refused(source, monkeypatch):
     with pytest.raises(
         SystemExit, match="--camera needs an explicit --uncalibrated-dir"
     ):
-        cli.apply_calibration_command(_apply_args(board="charuco", camera=2))
+        cli.apply_calibration_command(_apply_args(camera=2))
 
 
 # ---------------------------------------------------------------------------
-# 8(i) detect-stereo is pinhole-only
+# (i) detect-stereo is pinhole-only
 # ---------------------------------------------------------------------------
 
 
@@ -848,7 +1097,7 @@ def test_detect_stereo_refuses_polynomial(source, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# 8(j) dead helpers
+# (j) dead helpers
 # ---------------------------------------------------------------------------
 
 
@@ -905,7 +1154,7 @@ def test_main_debug_keeps_traceback(monkeypatch, how):
 
 
 # ---------------------------------------------------------------------------
-# Stereo sidecar coords: the per-camera shape the GUI reads
+# Stereo: the frame inputs the GUI saved
 # ---------------------------------------------------------------------------
 
 
@@ -921,52 +1170,65 @@ def _dotboard_stereo_source(tmp_path: Path) -> Path:
                 "n_views": 2,
             },
             "rig": {"dt": 1e-3, "camera_pair": [1, 2]},
-            "methods": {"dotboard": {"dot_spacing_mm": 5.0}},
+            "board": dot_board(pitch_mm=5.0),
         },
     )
     return src
 
 
-def _clicks_file(tmp_path: Path, name: str, origin, origin_mm=None) -> str:
-    import json
-
-    data = {
+def _picks(origin) -> dict:
+    """One camera's world-frame picks as the GUI sends them."""
+    return {
         "origin": list(origin),
         "x_axis": [origin[0] + 40.0, origin[1]],
         "y_axis": [origin[0], origin[1] - 40.0],
     }
-    if origin_mm is not None:
-        data["origin_mm"] = list(origin_mm)
-    path = tmp_path / name
-    path.write_text(json.dumps(data))
-    return str(path)
+
+
+# The stub detection: a dot every STUB_DOT_PX pixels, so every pick in these tests lands on
+# a dot (the click files' origins and their 40 px +X / +Y offsets are multiples of it).
+STUB_DOT_PX = 10.0
+
+
+def _stub_dots():
+    """A flat dot board seen square-on: columns right, rows down the image, 5 mm pitch."""
+    from fixtures.frames import drawing_points, front_labels
+
+    from pivtools_gui.calibration.detection.base import DetectionResult
+
+    cols, rows = np.meshgrid(np.arange(41), np.arange(31))
+    grid = np.column_stack([cols.ravel(), rows.ravel()])
+    lattice, level = front_labels(len(grid))
+    return DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=grid * STUB_DOT_PX + np.array([0.0, 50.0]),
+        board_local_points=drawing_points(grid, 5.0),
+        grid_indices=grid,
+        spacing_mm=5.0,
+        lattice=lattice,
+        level=level,
+    )
 
 
 def _stub_stereo_solve(monkeypatch, seen: list):
     """Real detections and a real inputs.mat; only the solve and record save are stubbed."""
-    from pivtools_gui.calibration.detection.base import DetectionResult
-
     monkeypatch.setattr(
         cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 2
     )
 
     class _Det:
         def detect(self, _img):
-            return DetectionResult(
-                success=False,
-                board_type="dotboard",
-                image_points=np.zeros((0, 2)),
-                board_local_points=np.zeros((0, 3)),
-            )
+            return _stub_dots()
 
-    monkeypatch.setattr(cli, "_build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
     model = SimpleNamespace(image_size=(8, 8), rms=0.1)
     record = SimpleNamespace(
         model1=model,
         model2=model,
         R_stereo=np.eye(3),
         T_stereo=np.zeros(3),
-        board_meta={},
+        board_meta={"geometry": {"board_type": "dotboard"}},
     )
 
     class _Cal:
@@ -981,52 +1243,155 @@ def _stub_stereo_solve(monkeypatch, seen: list):
     monkeypatch.setattr(cli.rec, "save_stereo", lambda r, d: Path(d) / "stub.mat")
 
 
-def test_cli_stereo_sidecar_round_trips_through_gui(tmp_path, monkeypatch):
-    import pivtools_gui.calibration.app.views as V
-
-    src = _dotboard_stereo_source(tmp_path)
-    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
-    seen: list = []
-    _stub_stereo_solve(monkeypatch, seen)
-    args = _detect_args(
-        board="dotboard",
-        world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (15.0, -5.0)),
-        world_frame_cam2=_clicks_file(tmp_path, "c2.json", (300, 210)),
-    )
-    cli.detect_stereo_command(args)
+def _saved_frame(src: Path, **fields) -> None:
+    """Store frame inputs in the stereo sidecar, as the GUI's click route does."""
+    from pivtools_gui.calibration.inputs_store import save_inputs
 
     mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
-    cam2 = V._inputs_world_frame(mdir, camera=2)
-    assert cam2["origin"] == [300.0, 210.0]
-    assert cam2["origin_mm"] == [15.0, -5.0]  # the shared frame's, from camera 1
-    cam1 = V._inputs_world_frame(mdir, camera=1)
-    assert cam1["origin"] == [100.0, 200.0]
-
-    kw = seen[0]
-    np.testing.assert_allclose(kw["clicks"]["origin"], [100, 200])
-    np.testing.assert_allclose(kw["clicks2"]["origin"], [300, 210])
-    assert kw["origin_mm"] == (15.0, -5.0)
-
-    # A re-run with no click files reads both cameras' picks back from the sidecar.
-    cli.detect_stereo_command(_detect_args(board="dotboard"))
-    kw2 = seen[1]
-    np.testing.assert_allclose(kw2["clicks"]["origin"], [100, 200])
-    np.testing.assert_allclose(kw2["clicks2"]["origin"], [300, 210])
-    assert kw2["origin_mm"] == (15.0, -5.0)
+    save_inputs(mdir, path_type="stereo", board_type="dotboard", **fields)
 
 
-def test_cli_dotboard_stereo_requires_cam2_picks(tmp_path, monkeypatch):
+def test_cli_stereo_reads_camera_1s_saved_datum_clicks(tmp_path, monkeypatch):
+    from pivtools_gui.calibration.world_frame import label_clicks
+
     src = _dotboard_stereo_source(tmp_path)
     monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
     seen: list = []
     _stub_stereo_solve(monkeypatch, seen)
-    args = _detect_args(
-        board="dotboard",
-        world_frame=_clicks_file(tmp_path, "c1.json", (100, 200), (0.0, 0.0)),
+    record = label_clicks(_stub_dots(), _picks((100, 200)), [15.0, -5.0])
+    other = label_clicks(_stub_dots(), _picks((300, 210)), None)
+    _saved_frame(src, clicks={1: {1: record, 2: other}, 2: {1: other}})
+
+    cli.detect_stereo_command(_detect_args())
+    cli.detect_stereo_command(_detect_args())
+
+    # Camera 1's datum record is the frame, on a re-run too; no other record is read as it.
+    assert [kw["clicks"] for kw in seen] == [record, record]
+    assert [kw["origin_mm"] for kw in seen] == [None, None]
+    assert record["origin"]["index"] == [10, 15]
+
+
+def test_cli_stereo_reads_the_typed_origin_mm_of_a_datum_without_clicks(
+    tmp_path, monkeypatch
+):
+    src = _dotboard_stereo_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    seen: list = []
+    _stub_stereo_solve(monkeypatch, seen)
+    _saved_frame(src, origin_mm=[7.0, -2.0])
+
+    cli.detect_stereo_command(_detect_args())
+
+    assert (seen[0]["clicks"], seen[0]["origin_mm"]) == (None, [7.0, -2.0])
+
+
+def _stub_mono_solve(monkeypatch, saved: list):
+    """Real detections and a real inputs.mat; only the solve and record save are stubbed."""
+    monkeypatch.setattr(
+        cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 3
     )
-    with pytest.raises(SystemExit, match="--world-frame-cam2"):
-        cli.detect_stereo_command(args)
-    assert seen == []
+
+    class _Det:
+        def detect(self, _img):
+            return _stub_dots()
+
+    monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
+    record = SimpleNamespace(
+        camera_model=SimpleNamespace(image_size=(8, 8), rms=0.1),
+        board_meta={"geometry": {"board_type": "dotboard"}},
+    )
+
+    class _Cal:
+        def __init__(self, **kwargs):
+            pass
+
+        def run_mono(self, *a, **kwargs):
+            return record
+
+    monkeypatch.setattr(cli, "Calibrator", _Cal)
+
+    def _save(r, d):
+        saved.append(r)
+        return Path(d) / "stub.mat"
+
+    monkeypatch.setattr(cli.rec, "save_mono", _save)
+    monkeypatch.setattr(cli, "_model_rms_str", lambda _model: "rms stub")
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_the_cli_record_names_the_view_its_world_frame_was_set_on(
+    tmp_path, monkeypatch, stereo
+):
+    """The settings' datum frame 2 (the second view) and camera 1 are stamped into the
+    record's geometry, as the GUI's generate stamps them."""
+    src = _dotboard_stereo_source(tmp_path)
+    settings = cs.load_settings(src)
+    settings["image"]["n_views"] = 3
+    settings["rig"]["datum_frame"] = 2
+    cs.save_settings(src, settings)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    if stereo:
+        seen: list = []
+        _stub_stereo_solve(monkeypatch, seen)
+        monkeypatch.setattr(
+            cli, "_load_views", lambda *a, **k: [np.zeros((8, 8), np.uint8)] * 3
+        )
+        saved: list = []
+        monkeypatch.setattr(
+            cli.rec,
+            "save_stereo",
+            lambda r, d: saved.append(r) or Path(d) / "stub.mat",
+        )
+        cli.detect_stereo_command(_detect_args())
+    else:
+        saved = []
+        _stub_mono_solve(monkeypatch, saved)
+        cli.detect_mono_command(_detect_args(camera=1))
+
+    geometry = saved[0].board_meta["geometry"]
+    assert (geometry["datum_frame"], geometry["datum_camera"]) == (2, 1)
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_a_frame_saved_while_the_cli_solves_refuses_before_the_model_is_written(
+    tmp_path, monkeypatch, stereo
+):
+    """The GUI saves a typed origin while the CLI solves: the CLI writes its detections
+    first, as the GUI generate does, and that write refuses, so no model carries a
+    world frame the saved inputs no longer hold."""
+    from pivtools_gui.calibration.inputs_store import save_inputs
+
+    src = _dotboard_stereo_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    saved: list = []
+    if stereo:
+        _stub_stereo_solve(monkeypatch, [])
+        mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
+        monkeypatch.setattr(
+            cli.rec, "save_stereo", lambda r, d: saved.append(r) or Path(d) / "s.mat"
+        )
+        solver, method = "StereoCalibrator", "run_stereo"
+    else:
+        _stub_mono_solve(monkeypatch, saved)
+        mdir = cli.rec.mono_model_dir_for_source(src, 1, "dotboard")
+        solver, method = "Calibrator", "run_mono"
+    stub = getattr(cli, solver)
+
+    class _GuiSavesMeanwhile(stub):
+        def solve(self, *a, **kwargs):
+            save_inputs(
+                mdir, path_type="mono", board_type="dotboard", origin_mm=[3.0, 4.0]
+            )
+            return getattr(stub, method)(self, *a, **kwargs)
+
+    setattr(_GuiSavesMeanwhile, method, _GuiSavesMeanwhile.solve)
+    monkeypatch.setattr(cli, solver, _GuiSavesMeanwhile)
+    command = cli.detect_stereo_command if stereo else cli.detect_mono_command
+
+    with pytest.raises(ValueError, match="changed while this model was being solved"):
+        command(_detect_args(camera=1))
+
+    assert saved == []
 
 
 def test_main_reports_inputs_read_error(monkeypatch, capsys):

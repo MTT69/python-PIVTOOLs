@@ -29,13 +29,14 @@ Contract
   ``load_settings``, which every image read goes through, raises
   :class:`CalibrationSettingsError` until both are set. Board geometry and
   ``rig.dt`` are required at *generate* time and enforced there.
-- Detector-tuning knob defaults (``k_neighbors``, ``marker_ratio``,
-  ``min_corners``, ``interpolator``, ``zero_based_indexing``, ...) live in
-  :func:`default_settings` and nowhere else: every new file is written from it,
-  so every stored file holds each knob. This replaces the old three-layer (CLI
-  template / Config property / frontend fallback) default system.
+- Knob defaults (``min_corners``, ``interpolator``,
+  ``zero_based_indexing``, ``fix_k2``, the Planar model, ...) live in
+  :func:`default_settings` and nowhere else, and a custom board's in
+  :func:`board_templates`: every new file is written from them, so every stored
+  file holds each knob. The GUI fetches both and keeps no defaults of its own.
 - Writes are partial deep-merges: callers send only the block they own and
-  the rest of the file is preserved. Lists replace wholesale.
+  the rest of the file is preserved. Lists, and the ``board`` block (one board
+  kind or another, never a mix), replace wholesale.
 - Atomic write (``pivtools_core.atomic_write``: a temp file unique per writer,
   then ``os.replace`` retried on a transient lock) — sources routinely live on
   OneDrive/network shares.
@@ -62,8 +63,12 @@ from pivtools_core.config_schema import (
     Issue,
     yaml_syntax_issue,
 )
+from pivtools_core.config_schema.board_preset import STEPPED_BOARD
 from pivtools_core.config_schema.calibration_sidecar import (
+    CHARUCO_BOARD_KIND,
+    CUSTOM_DOT_BOARD_KIND,
     NON_CALIBRATION_IMAGE_TYPES,
+    PRESET_BOARD_KIND,
     SCHEMA_VERSION,
 )
 from pivtools_core.config_schema.calibration_sidecar import check as _check
@@ -92,10 +97,11 @@ IMAGE_KEYS_SET_BEFORE_A_READ = ("image_format", "image_type")
 
 
 class CalibrationSettingsError(ValueError):
-    """A valid ``settings.yaml`` whose image format or type is not set yet.
+    """A valid ``settings.yaml`` missing a value its reader needs.
 
-    ``init-settings`` and the run import write both unset for the user to fill;
-    images cannot be read until they are. The message names the file and the key.
+    ``init-settings`` and the run import write the image format and type unset
+    for the user to fill; images cannot be read until they are. A new file has no
+    board; nothing is detected until one is chosen. The message names the key.
     A ``ValueError``, so callers that report bad input catch it with the rest.
     """
 
@@ -254,20 +260,16 @@ _DEFAULTS: Dict[str, Any] = {
         "interpolator": "lanczos",
         "piv_type": "instantaneous",
     },
-    # use_release_object is deliberately NOT templated: an absent key reads
-    # False for mono and stereo alike (fit_knobs below, shared by the GUI
-    # routes and the CLI). It is honoured when a user sets it explicitly.
+    # The pinhole fit knobs, shared by every Planar and Stereo pinhole fit (read by
+    # fit_knobs below, which the GUI routes and the CLI share).
     "fit": {
         "distortion_model": "standard",
         "fix_aspect_ratio": True,
+        # Pin the r^4 radial term: one stored choice for mono and stereo, applied
+        # only to fits with fewer than FEW_VIEW_LIMIT views (fix_k2_applies).
+        "fix_k2": True,
+        "use_release_object": False,
         "self_cal_n_images": 20,
-        "world_frame": "default",
-        # Headless world-frame inputs for the CLI detect commands: a clicks-JSON
-        # path for cam2, and grid-index specs ({origin,x_axis,y_axis} by dot
-        # [col,row], or a path to such JSON). None = absent (GUI clicks flow).
-        "world_frame_cam2": None,
-        "world_frame_grid": None,
-        "world_frame_grid_cam2": None,
     },
     "global_coordinates": {
         "enabled": False,
@@ -277,40 +279,20 @@ _DEFAULTS: Dict[str, Any] = {
         "datum_frame": 1,
         "overlap_pairs": [],
     },
-    # One block per physical BOARD, shared by the mono and stereo flows of that
-    # board (the same physical target has one geometry) — the same sharing the
-    # per-method config blocks had. The stereo/mono distinction lives in
-    # ``calibration.active`` (the YAML pointer), not here.
-    #
-    # fix_k2 is deliberately NOT templated (like use_release_object): its GUI
-    # default is context-dependent (stereo few-view True, mono/CLI False) and a
-    # stored value would override both. Readers default it False when absent;
-    # it is honoured when a user sets it explicitly.
+    # The calibration board, shared by the Planar and Stereo tabs (one physical
+    # target, one geometry): a preset, a custom dot board or a ChArUco board
+    # (board_templates below). None until the user picks one; board_backend
+    # refuses it then.
+    "board": None,
+    # The non-geometry knobs of each tab and detector. The Planar/Stereo choice
+    # lives in ``calibration.active`` (the YAML pointer), not here.
     "methods": {
-        "dotboard": {
-            "dot_spacing_mm": None,  # board geometry — required at generate
-            "k_neighbors": 9,
-            "model_type": "pinhole",
-        },
-        "charuco": {
-            "squares_h": None,
-            "squares_v": None,
-            "square_size": None,  # metres (ChArUco native unit)
-            "marker_ratio": 0.5,
-            "aruco_dict": "DICT_4X4_1000",
-            "min_corners": 6,
-            "model_type": "pinhole",
-        },
-        "stepped": {
-            "dot_spacing_mm": None,
-            "step_height_mm": None,
-            "board_thickness_mm": None,
-            "level_offset_mm": None,  # None => derive dot_spacing_mm / 2
-        },
-        "stepped_stereo": {
-            "stereo_config": "auto",
-            "model_type": "pinhole",
-        },
+        # Polynomial is 2D on a flat board and 3D on a stepped one (planar_model_type).
+        "planar": {"model_type": "polynomial"},
+        # The Stereo tab fits pinhole only, so it stores no model. stereo_config
+        # says which faces of a stepped board the two cameras see.
+        "stereo": {"stereo_config": "auto"},
+        "charuco": {"min_corners": 6},
         "scale_factor": {
             "px_per_mm": None,
             # GUI "Use calibration images" toggle. False = image-less mode: the
@@ -318,9 +300,58 @@ _DEFAULTS: Dict[str, Any] = {
             # and generate skips the proof figure. A form knob, never read by
             # generate/apply (the request carries ``use_image`` explicitly).
             "use_images": True,
+            # The image directions of world +X and +Y: one of the right-handed
+            # pairs (calibration_sidecar.SCALE_FACTOR_AXIS_PAIRS). The default frame
+            # reads like the image: +X right, +Y up.
+            "x_dir": "right",
+            "y_dir": "up",
         },
     },
 }
+
+
+# The board block of each custom kind as a new one starts: geometry unset (required
+# at detection), knobs at their defaults. A preset's block is its file, copied
+# (pivtools_gui.calibration.boards.preset_board).
+_BOARD_TEMPLATES: Dict[str, Dict[str, Any]] = {
+    CUSTOM_DOT_BOARD_KIND: {
+        "kind": CUSTOM_DOT_BOARD_KIND,
+        "pitch_mm": None,
+        "dot_diameter_mm": None,
+        "stepped": False,
+        "step_mm": None,
+        "level_offset_mm": None,  # stepped only, required: no half-pitch guess
+        "thickness_mm": None,
+    },
+    CHARUCO_BOARD_KIND: {
+        "kind": CHARUCO_BOARD_KIND,
+        "squares_h": None,
+        "squares_v": None,
+        "square_size": None,  # metres (ChArUco native unit)
+        "marker_ratio": 0.5,
+        "aruco_dict": "DICT_4X4_1000",
+    },
+}
+
+FEW_VIEW_LIMIT = 3
+"""``fit.fix_k2`` reaches a pinhole fit only when it has fewer views than this: with
+one or two views of a plane the r^4 radial term is unconstrained and runs away
+(camera_model.distortion_flags), and from three views on it is fitted."""
+
+STEREO_MODEL_TYPE = "pinhole"
+"""The one model the Stereo tab fits; the sidecar stores no stereo model."""
+
+DATUM_FRAME_OUTSIDE_VIEWS = "datum frame {datum_frame} is outside 1..{n_views}"
+"""The refusal of a generate whose ``rig.datum_frame`` names no view of the
+``n_views`` it calibrates, the GUI's and the CLI's alike."""
+
+BOARD_BACKENDS = ("charuco", "dotboard", "stepped")
+"""The detection backends a board picks, which also name the model folders."""
+
+NO_BOARD_MESSAGE = (
+    "no calibration board is chosen in this source's settings.yaml: pick a board "
+    "preset or describe a custom board in the Calibration tab"
+)
 
 
 def default_settings() -> Dict[str, Any]:
@@ -328,28 +359,110 @@ def default_settings() -> Dict[str, Any]:
     return copy.deepcopy(_DEFAULTS)
 
 
-def fit_knobs(settings: Dict[str, Any], board: str) -> Dict[str, Any]:
-    """The calibrator fit knobs for ``board``, read from a settings dict.
+def board_templates() -> Dict[str, Dict[str, Any]]:
+    """The ``board`` block a new custom dot board and a new ChArUco board start from.
+
+    Keyed by board kind (``custom_dot``, ``charuco``); a fresh deep copy.
+    """
+    return copy.deepcopy(_BOARD_TEMPLATES)
+
+
+def _board(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The settings' board block.
+
+    Raises:
+        CalibrationSettingsError: No board is chosen yet.
+    """
+    board = settings["board"]
+    if board is None:
+        raise CalibrationSettingsError(NO_BOARD_MESSAGE)
+    return board
+
+
+def board_is_stepped(settings: Dict[str, Any]) -> bool:
+    """Whether the settings' board has two levels (a stepped preset or custom board).
+
+    Raises:
+        CalibrationSettingsError: No board is chosen yet.
+    """
+    board = _board(settings)
+    if board["kind"] == PRESET_BOARD_KIND:
+        return board["geometry"]["kind"] == STEPPED_BOARD
+    if board["kind"] == CUSTOM_DOT_BOARD_KIND:
+        return bool(board["stepped"])
+    return False
+
+
+def board_backend(settings: Dict[str, Any]) -> str:
+    """The detection backend the settings' board picks, one of :data:`BOARD_BACKENDS`.
+
+    ``charuco`` for a ChArUco board, ``stepped`` for a two-level dot board and
+    ``dotboard`` for a flat one, preset or custom alike.
+
+    Raises:
+        CalibrationSettingsError: No board is chosen yet.
+    """
+    board = _board(settings)
+    if board["kind"] == CHARUCO_BOARD_KIND:
+        return "charuco"
+    return "stepped" if board_is_stepped(settings) else "dotboard"
+
+
+def planar_model_type(settings: Dict[str, Any]) -> str:
+    """The mono model the Planar tab fits: ``methods.planar.model_type`` on this board.
+
+    ``pinhole`` as stored; ``polynomial`` is the 2D polynomial on a flat board and
+    ``polynomial3d`` on a stepped board, whose two levels the 3D polynomial needs.
+
+    Raises:
+        CalibrationSettingsError: The stored model is polynomial and no board is
+            chosen yet.
+    """
+    stored = settings["methods"]["planar"]["model_type"]
+    if stored == "polynomial" and board_is_stepped(settings):
+        return "polynomial3d"
+    return stored
+
+
+def joint_model_type(settings: Dict[str, Any]) -> str:
+    """The model the Planar tab fits on a rig of two or more cameras:
+    ``methods.planar.model_type`` as stored, ``pinhole`` or ``polynomial``, on any board.
+
+    Unlike :func:`planar_model_type`, never the 3D polynomial: the multi-camera
+    polynomial is one 2D polynomial per camera, so a stepped board takes the pinhole
+    only and the multi-camera solve refuses the polynomial there by name.
+    """
+    return settings["methods"]["planar"]["model_type"]
+
+
+def fit_knobs(settings: Dict[str, Any]) -> Dict[str, Any]:
+    """The pinhole fit knobs, read from a settings dict.
 
     The single reader shared by the GUI generate routes and the calibration CLI,
-    so a sidecar calibrates identically through either. ``distortion_model``,
-    ``fix_aspect_ratio`` and ``use_release_object`` come from the ``fit`` block,
-    ``fix_k2`` from ``methods.<board>``. The two untemplated knobs
-    (``use_release_object``, ``fix_k2``) read False when absent, for mono and
-    stereo alike.
+    so a sidecar calibrates identically through either. Every knob comes from the
+    ``fit`` block. ``few_view_fix_k2`` is the stored ``fix_k2``: the fit applies it
+    (:func:`fix_k2_applies`) once it knows how many views enter it, so a refused or
+    skipped view counts as absent.
 
     Returns plain values (``distortion_model`` is the string id); callers wrap
-    it in their ``DistortionModel`` and apply per-call overrides (a CLI flag, a
-    request field) on top.
+    it in their ``DistortionModel`` and apply a CLI flag on top.
     """
-    fit = settings.get("fit") or {}
-    method = (settings.get("methods") or {}).get(board) or {}
+    fit = settings["fit"]
     return {
-        "distortion_model": str(fit.get("distortion_model", "standard")),
-        "fix_aspect_ratio": bool(fit.get("fix_aspect_ratio", True)),
-        "fix_k2": bool(method.get("fix_k2", False)),
-        "use_release_object": bool(fit.get("use_release_object", False)),
+        "distortion_model": str(fit["distortion_model"]),
+        "fix_aspect_ratio": bool(fit["fix_aspect_ratio"]),
+        "few_view_fix_k2": bool(fit["fix_k2"]),
+        "use_release_object": bool(fit["use_release_object"]),
     }
+
+
+def fix_k2_applies(few_view_fix_k2: bool, n_fitted_views: int) -> bool:
+    """Whether a pinhole fit pins k2: the stored ``fix_k2``, below :data:`FEW_VIEW_LIMIT`.
+
+    ``n_fitted_views`` counts the views that enter the fit, after refused, failed and
+    skipped views are removed, never the frames the run was given.
+    """
+    return bool(few_view_fix_k2) and int(n_fitted_views) < FEW_VIEW_LIMIT
 
 
 # ---------------------------------------------------------------------------
@@ -363,8 +476,19 @@ _LOCK = threading.Lock()
 _CACHE: Dict[Path, tuple] = {}
 
 
+REPLACED_WHOLE = ("board",)
+"""Top-level blocks a save replaces instead of merging into: a board block of one
+kind merged into another would hold both kinds' keys."""
+
+
 def merge_settings(base: Dict[str, Any], partial: Dict[str, Any]) -> Dict[str, Any]:
-    """Merge ``partial`` into ``base`` in place, recursively; lists and scalars replace."""
+    """Merge ``partial`` into ``base`` in place, recursively; lists and scalars replace.
+
+    A top-level block in :data:`REPLACED_WHOLE` replaces the stored one whole.
+    """
+    for key in REPLACED_WHOLE:
+        if key in partial:
+            base[key] = None
     for key, value in partial.items():
         if isinstance(value, dict) and isinstance(base.get(key), dict):
             merge_settings(base[key], value)
@@ -379,7 +503,7 @@ def validate_settings(doc: Any) -> List[Issue]:
     ``doc`` is a settings document as ``yaml.safe_load`` reads it, and is not
     modified.
     """
-    return _check(doc, _DEFAULTS)[1]
+    return _check(doc, _DEFAULTS, _BOARD_TEMPLATES)[1]
 
 
 def missing_settings_message(source: Path) -> str:
@@ -440,7 +564,7 @@ def _checked(path: Path, raw: bytes) -> Dict[str, Any]:
         raise CalibrationSettingsRefused(
             path, [yaml_syntax_issue(ROOT_PATH, exc)]
         ) from exc
-    normalised, issues = _check(doc, _DEFAULTS)
+    normalised, issues = _check(doc, _DEFAULTS, _BOARD_TEMPLATES)
     if issues:
         raise CalibrationSettingsRefused(path, issues)
     return normalised
@@ -618,7 +742,7 @@ def save_settings(
             first_save = True
         merged = merge_settings(current, copy.deepcopy(partial))
         merged["schema_version"] = SCHEMA_VERSION
-        normalised, issues = _check(merged, _DEFAULTS)
+        normalised, issues = _check(merged, _DEFAULTS, _BOARD_TEMPLATES)
         if issues:
             raise CalibrationSettingsRefused(
                 path, issues, unsaved_change=True, first_save=first_save

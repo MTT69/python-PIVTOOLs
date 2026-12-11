@@ -1,16 +1,14 @@
 """
 Batched Levenberg-Marquardt k-space fitter: one-stage 7-parameter joint fit.
 
-PRODUCTION ensemble fitter. Promoted 2026-07-14, replacing the two-stage GSL-replica
-design (stage-1 LM noise-floor fit + stage-2 transfer-function fit) this module
-carried since 2026-07-08: the stage-1 flat-weight floor over-fit N0 by ~2.4x on
+PRODUCTION ensemble fitter. It replaces the two-stage GSL-replica design (stage-1
+LM noise-floor fit + stage-2 transfer-function fit) this module carried before:
+the stage-1 flat-weight floor over-fit N0 by ~2.4x on
 experimental planes; over-subtraction flattened the ln|T| slope and collapsed the
 k_max trust ellipse, under-reading Reynolds stresses (uu -20%, vv -50%, uv ~0 on the
-Ashley Cam4 validation run vs hot wire). Root cause + the 8-variant offline lab that
-selected this model: wiki/sessions/2026-07-14-noise-floor-overfit-v6-one-stage.md.
-The two-stage predecessor's own lineage (GSL C port minus beta, DC-free anchoring +
-gain g): wiki/sessions/2026-07-07-lm-gsl-replica-fitter.md and
-2026-07-13-window-mean-dc-zero-lm-divergence.md; recover the code from git history.
+Ashley Cam4 validation run vs hot wire). An offline comparison of eight model
+variants on those planes selected this model. The two-stage predecessor (a GSL C port
+minus beta, with DC-free anchoring and the gain g) is recoverable from git history.
 
 Model, fitted per window to the RAW complex ratio T(k) = F_AB / sqrt(|F_AA| |F_BB|)
 on every bin except DC — no noise-floor subtraction, no pre-fit stage, no trust
@@ -18,7 +16,7 @@ ellipse:
 
     T_hat(k) = g * exp(-2 pi^2 k^T Sigma k) * exp(-2 pi i k.mu) * (1 - N0/F_ref(k))
 
-Coloured noise floor (``ensemble_piv.kspace_floor``, added 2026-07-24, default
+Coloured noise floor (``ensemble_piv.kspace_floor``, default
 ``coloured``): the attenuation generalises to (1 - N0 * P(k;fx,fy)/F_ref) with P
 the ANALYTIC pipeline colour of a white sensor floor (warp-kernel tap
 autocorrelation x window-mean DC hole x envelope divide — ``kspace_floor_psd``),
@@ -28,10 +26,8 @@ the last wrong one in the chain: the floor of F_ref is jagged in ky at ALL f
 1.02x with the coloured floor; centre uu 1.77x -> 0.99x). P carries SHAPE only
 (normalized to unit mean at f=0); the per-window fitted N0 remains the level.
 ``flat`` preserves the pre-promotion behaviour on a byte-identical code path.
-Derivation + validation: wiki/pipelines/ensemble-piv-fitting.md and
-wiki/sessions/2026-07-22-noise-floor-colouring-psim.md.
 
-Optional quartic shape terms (``ensemble_piv.kspace_shape``, added 2026-07-17): the
+Optional quartic shape terms (``ensemble_piv.kspace_shape``): the
 Gaussian exponent may be extended with free-signed per-axis quartic terms,
 
     exponent = -2 pi^2 k^T Sigma k - b4x*kx^4 - b4y*ky^4
@@ -45,16 +41,15 @@ biases Sigma by approximately gamma_2 * band_depth / 6 (+15-20 % streamwise belo
 y+ 400 on the channel benchmarks). The quartic term absorbs the curvature and
 self-extinguishes (b4 -> 0) where the data has none, so no gating is applied. No
 cross kx^2*ky^2 term (tested and rejected: streamwise curvature leaks into the
-near-Gaussian transverse axis). Selection evidence — 10-fitter bake-off + full
-profiles on clean/noisy synthetic and Cam4:
-wiki/sessions/2026-07-17-fitter-bakeoff-e-debug.md.
+near-Gaussian transverse axis). Selection evidence: a ten-fitter comparison with full
+profiles on clean and noisy synthetic planes and on Cam4.
 
 7 base parameters (mu_x, mu_y, Sxx, Syy, Sxy, g, N0):
   * mu    — mean displacement (phase ramp).
   * Sigma — displacement covariance = Reynolds stresses in px^2 (Gaussian decay).
   * g     — real peak gain (loss-of-correlation): the low-k amplitude plateau of
             experimental planes that a forced T(0)=1 books as fake Sigma (4-10x
-            inflation measured 2026-07-13).
+            inflation measured on those planes).
   * N0    — additive auto-spectrum noise floor, in-model as the coherence
             attenuation (1 - N0/F_ref): if the autos carry an additive floor that
             the complex-averaged cross does not, then T = physics * S/(S+N0)
@@ -88,7 +83,7 @@ g and N0 are reported only in the diagnostics dict ('gain', 'N0'), never in the
 centre offsets in 14-15, particle-size slots 6:9 NaN), same as the dormant
 ``fit_windows_kspace_linear``.
 
-Validation trail (full numbers in the 2026-07-14 wiki session page): full validation
+Validation trail: full validation
 pass-4 grid 5457/5457 data-bearing windows converged, median 5-8 LM iterations;
 calibrated vs hot wire uu+ -22% -> -8%, vv+ 0.50 -> 0.80 (instantaneous upper bound
 1.15), uv unchanged and smooth (the two-stage Sxy=0 spikes vanish); mu shift vs the
@@ -99,9 +94,9 @@ threadpools pinned to 1 (the accumulator submits one window block per Dask worke
 Windows do not chunk by fractional predictor shift: the coloured floor arrives as
 the precomputed per-window ``P_win`` regressor (built by the accumulator from the
 analytic grid + the pass predictor), so the fitter itself stays predictor-free.
-The 2026-07-14 note that "the floor's shape is irrelevant, only its level
-matters" was measured on the old subtractive design's k-band; the 2026-07-22
-white-noise null through the exact pipeline showed the ky ring-1 colour is real
+The earlier finding that "the floor's shape is irrelevant, only its level
+matters" was measured on the old subtractive design's k-band; a white-noise null
+through the exact pipeline showed the ky ring-1 colour is real
 and vv-critical — hence ``kspace_floor``.
 """
 
@@ -132,7 +127,7 @@ MAIN_LO = np.array([-np.inf, -np.inf, 0.0, 0.0, -np.inf, 1e-3, 0.0])
 MAIN_HI = np.array([np.inf, np.inf, np.inf, np.inf, np.inf, 1e3, np.inf])
 
 # Coloured floor (kspace_floor='coloured'): the offline free-arm configuration
-# (refit_coloured_floor.py --arm free, validated 2026-07-22/23). N0 is bounded
+# (validated with refit_coloured_floor.py --arm free). N0 is bounded
 # [0, 10] in normalized F_ref units and seeded from the tail median of Fr/P
 # over |k| >= 0.35, where the floor dominates. The flat branch keeps seed 0 /
 # [0, inf) untouched (bit-identity).
@@ -826,7 +821,7 @@ def fit_windows_kspace_lm(
     coefficients (8/8/9 parameters) that absorb displacement-PDF kurtosis.
 
     ``config.ensemble_kspace_floor`` selects the floor model: ``flat`` is the
-    pre-2026-07 behaviour (scalar N0 on 1/F_ref); ``coloured`` switches to
+    constant floor of earlier versions (scalar N0 on 1/F_ref); ``coloured`` switches to
     att = 1 - N0*P(k;fx,fy)/F_ref and REQUIRES ``P_win`` — the per-window
     analytic floor shape (n_windows, h*w) from ``kspace_floor_psd`` (built and
     interpolated by the caller, which holds the envelope/weights/predictor).
@@ -979,8 +974,8 @@ def fit_windows_kspace_lm_numpy(
     NOT on any production path — ``fit_windows_kspace_lm`` dispatches to C. This
     is retained because it is the oracle every C parity gate scores against, and
     because it is the readable statement of the algorithm. Same precedent as
-    ``kspace_linear_fitting`` (retired from production selection 2026-07-21,
-    module and tests kept).
+    ``kspace_linear_fitting`` (retired from production selection, module and tests
+    kept).
 
     Identical signature and return contract. Differences from the C are limited
     to floating-point last-ulp effects: libm exp/cos/sin differ from NumPy's in

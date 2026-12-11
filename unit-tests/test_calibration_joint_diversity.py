@@ -1,19 +1,26 @@
 """Pose-diversity diagnostic (joint.py): metrics, detectors, storage round-trip, failures.
 
-The headline test drives the production solve on a fronto-parallel synthetic and asserts, in
-one place, that the reprojection rms is low AND the pose set is flagged degenerate -- the
-exact situation the diagnostic exists for (figures/debug/
-synth3cam_fx-error_fronto-vs-tilted-standoff.png: ~1000 % fx error at 0.4 px rms).
+The diagnostic exists for fits whose reprojection rms looks healthy while the poses cannot
+fix the intrinsics (figures/debug/synth3cam_fx-error_fronto-vs-tilted-standoff.png: ~1000 %
+fx error at 0.4 px rms). The last test drives the production solve on such a
+fronto-parallel synthetic and checks that the failure is visible.
 """
 
 from __future__ import annotations
 
+import re
+
 import cv2
 import numpy as np
 import pytest
-from test_calibration_joint_charuco import _IMG_SIZES, SPACING, _dataset
+from test_calibration_joint_charuco import (
+    _IMG_SIZES,
+    SPACING,
+    _dataset,
+    charuco_grid,
+)
 
-from pivtools_gui.calibration.global_grid import resolve_global_grid
+from pivtools_gui.calibration.camera_model import ImpossibleIntrinsicsError
 from pivtools_gui.calibration.joint import (
     PoseDiversity,
     _board_plane_normal,
@@ -24,6 +31,12 @@ from pivtools_gui.calibration.joint import (
     pose_diversity_to_meta,
     run_joint,
 )
+
+# Reprojection rms (px) below which a fit looks healthy on the fronto-parallel rig, whose
+# detections carry 0.3 px noise.
+_HEALTHY_RMS_PX = 0.5
+# The pose-diversity refusal of a view whose solved pose puts the board behind the camera.
+_BEHIND_CAMERA = r"view \(\d+, \d+\) places the board behind the camera"
 
 _BOARD = np.array(
     [[x * 20.0, y * 20.0, 0.0] for x in range(8) for y in range(6)], dtype=np.float64
@@ -228,30 +241,44 @@ def test_meta_short_view_field_raises_not_truncates():
         pose_diversity_from_meta(meta)
 
 
-def test_fronto_parallel_solve_has_low_rms_and_is_degenerate():
-    """The headline: a fit the rms would call healthy, flagged in the same assertion."""
+def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
+    """A fronto-parallel rig cannot fix the focal length, and the solve must not hide it.
+
+    The danger is a fit whose rms looks healthy while its intrinsics are wrong and no flag
+    says so. Older OpenCV returned exactly such a self-consistent wrong fit (seed 3: fx
+    145 % off at 0.3 px rms) that only the degenerate flag exposed.
+
+    OpenCV >= 4.14 lands this rig differently from run to run, because its parallel solve
+    is not bit-reproducible (true fx 1300): mostly a view with the
+    board behind the camera, which the pose-diversity check refuses naming the view; on
+    some runs a fit returned at 3.6 to 109 px rms with fx from -51 to 100513, sometimes
+    flagged degenerate and sometimes not. A fit with a non-positive focal length is now
+    refused naming the camera (the principal point is asked to be finite only: a fit
+    with cx at -220 px is returned, bad or flagged). Every outcome is one of the
+    two refusals or a fit that is visibly bad or flagged, and that is what this pins. That the flag fires on
+    fronto-parallel poses is pinned on hand-built poses by
+    ``test_fronto_parallel_fires_low_tilt_and_azimuth_is_nan`` and
+    ``test_degenerate_is_rig_level``.
+    """
     detections = _dataset(seed=3, fronto=True, noise_px=0.3)
-    grid = resolve_global_grid(detections, spec=None, spacing_mm=SPACING)
-    res = run_joint(
-        detections,
-        grid,
-        SPACING,
-        datum_camera=1,
-        datum_view=0,
-        board_release="full3d",
-        image_size_by_cam=_IMG_SIZES,
-    )
+    grid = charuco_grid(detections)
+    try:
+        res = run_joint(
+            detections,
+            grid,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            board_release="full3d",
+            image_size_by_cam=_IMG_SIZES,
+        )
+    except ImpossibleIntrinsicsError as exc:
+        assert re.search(
+            r"camera \d pinhole solve returned impossible intrinsics", str(exc)
+        )
+        return
+    except ValueError as exc:
+        assert re.search(_BEHIND_CAMERA, str(exc)), exc
+        return
     pd = res.pose_diversity
-    assert res.rms_px < 0.5 and pd.degenerate is True, (res.rms_px, pd)
-    # The solved geometry is self-consistent and wrong (measured 2026-08-26, seed 3: fx
-    # 145 % off, standoff 1700 mm for a 700 mm truth, cam2 tilt 25 deg for a 14 deg truth,
-    # board bowed to 24 mm planarity rms), so the solved poses are NOT compared with truth.
-    # The diagnostic must fire on them as they are.
-    assert pd.flag_low_tilt[1] and pd.tilt_deg_median[1] < 5.0
-    assert not pd.flag_constant_standoff[1]
-    assert (
-        pd.board_planarity_rms_mm > 5.0
-    )  # a flat board absorbing the missing constraint
-    assert set(pd.view_rms_px) == set(res.view_poses)
-    text = format_pose_diversity(pd)
-    assert "DEGENERATE" in text and "cam1" in text
+    assert res.rms_px >= _HEALTHY_RMS_PX or pd.degenerate, (res.rms_px, pd)

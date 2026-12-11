@@ -1,0 +1,19 @@
+schema_version: 1
+id: ntnu-unknown-flat
+name: NTNU flat dot board (no drawing supplied)
+kind: flat
+source: No plate file came with the NTNU images. Everything below marked null is unknown.
+mark: {form: dot, diameter_mm: null, polarity: null}
+polarity_observed: bright dots on a dark board (seen in the images; a detector should find this itself)
+pitch_mm: null
+step_mm: 0.0
+plate: {width_mm: null, height_mm: null, thickness_mm: null}
+sides:
+  front:
+    levels:
+    - lattice: A
+      nx: null
+      ny: null
+      offset_mm: [0.0, 0.0]
+      n_marks: null
+      fiducials: []

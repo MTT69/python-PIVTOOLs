@@ -21,6 +21,11 @@ import scipy.io
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
+    IDENTITY_PERMUTATION,
+    grid_permutation_record,
+)
 from pivtools_gui.vector_statistics.instantaneous_statistics import (
     VectorStatisticsProcessor,
     gamma1,
@@ -756,12 +761,23 @@ class TestCorrelationQualityProcessor:
         shape = (4, 3)
         base_dir = tmp_path
 
-        # Calibrated data dir (ux/uy/b_mask only, as production writes it)
+        # Calibrated data dir (ux/uy/b_mask only, as production writes it), laid out
+        # like the camera's image: the apply records the identity reordering.
         cal_dir = base_dir / "calibrated_piv" / str(n_frames) / "Cam1" / "instantaneous"
         coords_x, coords_y = _make_coords(shape)
         ux = np.ones((n_frames,) + shape)
         uy = np.ones((n_frames,) + shape)
         _write_mat_files(cal_dir, ux, uy, coords_x, coords_y)
+        coords_file = cal_dir / "coordinates.mat"
+        scipy.io.savemat(
+            str(coords_file),
+            {
+                "coordinates": scipy.io.loadmat(str(coords_file))["coordinates"],
+                GRID_PERMUTATION_VARIABLE: grid_permutation_record(
+                    {0: IDENTITY_PERMUTATION}, 1
+                ),
+            },
+        )
 
         # Uncalibrated data dir with the quality channels
         uncal_dir = (
@@ -829,16 +845,26 @@ class TestCorrelationQualityProcessor:
         with pytest.raises(ValueError, match="available runs"):
             load_timeseries_mat(ts_file, run=5)
 
-    def test_merged_target_skips_visibly(self, tmp_path, caplog):
-        """Merged targets have no uncalibrated source: skip, don't fail."""
-        import logging as _logging
-
+    @pytest.mark.parametrize(
+        "target, folder, kwargs",
+        [
+            ("merged", Path("Merged"), {"use_merged": True}),
+            (
+                "stereo",
+                Path("Cam1_Cam2"),
+                {"use_stereo": True, "stereo_camera_pair": (1, 2)},
+            ),
+        ],
+    )
+    def test_multi_camera_target_is_refused(self, tmp_path, target, folder, kwargs):
+        """A merged or stereo grid is resampled from several cameras, so no camera's
+        window is one of its nodes: correlation quality is refused by name before
+        anything is computed."""
         n_frames = 2
         shape = (3, 3)
         base_dir = tmp_path
-        cal_dir = (
-            base_dir / "calibrated_piv" / str(n_frames) / "Merged" / "instantaneous"
-        )
+        root = "stereo_calibrated" if target == "stereo" else "calibrated_piv"
+        cal_dir = base_dir / root / str(n_frames) / folder / "instantaneous"
         coords_x, coords_y = _make_coords(shape)
         _write_mat_files(
             cal_dir,
@@ -853,19 +879,17 @@ class TestCorrelationQualityProcessor:
             num_frame_pairs=n_frames,
             vector_format="B%05d.mat",
             type_name="instantaneous",
-            use_merged=True,
             camera=1,
+            **kwargs,
         )
-        with caplog.at_level(_logging.WARNING):
-            result = proc.process(
-                requested_statistics=["mean_velocity", "correlation_quality"],
-                save_figures=False,
-            )
-        assert result["success"], result.get("error")
-        assert any(
-            "correlation quality skipped" in r.getMessage() for r in caplog.records
+        result = proc.process(
+            requested_statistics=["mean_velocity", "correlation_quality"],
+            save_figures=False,
         )
-        assert not (proc.mean_stats_dir / "corr_quality_timeseries.mat").exists()
+        assert not result["success"]
+        assert f"the {target} data" in result["error"]
+        assert "each camera's" in result["error"]
+        assert not (proc.mean_stats_dir / "mean_stats.mat").exists()
 
 
 class TestUncalibratedDiagnosticsTarget:

@@ -51,6 +51,7 @@ _RECORD_FIELDS = [
     ("stereo_poly", "T_stereo"),
     ("joint", "board_meta"),
     ("joint", "pose_diversity"),
+    *[("joint", ("pose_diversity", key)) for key in REC.POSE_DIVERSITY_KEYS],
     ("joint", ("camera_models", "cam_rms")),
 ] + [
     (kind, ("world_frame", name))
@@ -119,6 +120,7 @@ def test_polynomial_stereo_with_a_pose_raises(tmp_path):
 # ---------------------------------------------------------------------------
 
 _SIDECAR_FIELDS = [
+    "origin_mm_json",
     "coords_json",
     "board_params_json",
     "det_count",

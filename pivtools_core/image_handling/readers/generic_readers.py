@@ -90,14 +90,29 @@ def read_tiff(file_path: str) -> np.ndarray:
         np.ndarray: Image as float32 for consistent processing.
 
     Raises:
-        ValueError: The file holds more than one page. PIVTOOLs reads one
-            image per TIFF file and does not treat pages as frames. Or the
-            page has an axis other than Y, X and S (a volumetric page).
+        ValueError: The file is not a readable TIFF (damaged), holds no page or
+            more than one page (PIVTOOLs reads one image per TIFF file and does
+            not treat pages as frames), or the page has an axis other than Y, X
+            and S (a volumetric page).
     """
     import tifffile
 
-    with tifffile.TiffFile(file_path) as tif:
+    try:
+        tif = tifffile.TiffFile(file_path)
+    except tifffile.TiffFileError as exc:
+        # tifffile's structural refusal. At the pinned tifffile it is not a
+        # ValueError, so it is raised as the reader's documented ValueError.
+        raise ValueError(
+            f"{Path(file_path).name} is not a readable TIFF file ({exc}); the "
+            "file is damaged."
+        ) from exc
+    with tif:
         n_pages = len(tif.pages)
+        if n_pages == 0:
+            raise ValueError(
+                f"{Path(file_path).name} holds no readable TIFF page; the file is "
+                "damaged."
+            )
         if n_pages != 1:
             raise ValueError(
                 f"{Path(file_path).name} is a multi-page TIFF with {n_pages} "

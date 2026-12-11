@@ -1,6 +1,6 @@
 """Each camera keeps its own image shape through the pipeline.
 
-Decision (Morgan, 17 Nov 2026, RS report decision 1(a)): a rig whose cameras
+A rig whose cameras
 differ in sensor size, or that has one camera rotated by 90 degrees, is
 processed with every camera selected in one run. ``Config.image_shape_for``
 replaces the single shape detected from the first camera, and every reader of

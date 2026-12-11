@@ -1,14 +1,14 @@
 # PIVTOOLs — Iridis benchmark config (planar, 4 MP, three-pass 64->16).
 # Reproduces the SoftwareX strong-scaling / per-pair-budget benchmark.
 # (4-pass 128->16 variant preserved in git history if needed.)
-# Dataset: /scratch/mtt1e23/planar_images (4000 pairs, 2048x2048 uint8, B%05d_A/_B.tif).
+# Dataset: /scratch/your_username/planar_images (4000 pairs, 2048x2048 uint8, B%05d_A/_B.tif).
 # The bench CLI overrides only the dataset path, image count, and sweep axes;
 # every PIV setting below is pinned for reproducibility (paper supplement).
 paths:
   base_paths:
-  - /scratch/mtt1e23/piv_iridis/output
+  - /scratch/your_username/piv_iridis/output
   source_paths:
-  - /scratch/mtt1e23/planar_images
+  - /scratch/your_username/planar_images
   active_paths:
   - 0
   camera_numbers:
@@ -186,7 +186,7 @@ calibration:
   # Pointer only. The bench does not read it, but Config.active_calibration_method requires `active` for the GUI code paths.
   calibration_sources: []
   source_idx: 0
-  active: charuco
+  active: planar
 filters:
 - type: time
 preprocessing:
