@@ -1263,20 +1263,40 @@ def stepped_inputs_save():
     if stale is not None:
         return jsonify(_not_saved(ClickSave(None, stale, stale=True)))
     seq = (side.coords or {}).get("sequence") or {}
+    if not seq.get("frame_indices") or "datum_frame_idx" not in seq:
+        return jsonify(
+            _not_saved(ClickSave(None, SEQUENCE_DESCRIPTOR_MISSING, stale=True))
+        )
     try:
         if "clicks" not in data and not typed_given:
             raise ValueError("the request names neither clicks nor origin_mm to save")
-        params = board_params(_settings(data), "stepped")
+        settings = _settings(data)
+        params = board_params(settings, "stepped")
         detector = build_detector("stepped", params)
         requests = _click_requests(
             data.get("clicks", {}),
             cameras,
-            [int(f) for f in seq.get("frame_indices", [])],
+            [int(f) for f in seq["frame_indices"]],
         )
     except _config_faults():
         raise  # the config's or its settings' to fix: see the module docstring
     except ValueError as exc:
         return jsonify({"success": False, "error": str(exc)}), 400
+    # Saved detections the current board or numbering did not make: the clicks would be
+    # labelled on the current drawing over dots detected on the old one, and a cleared
+    # pose detected again under the current settings spliced into the old set.
+    stale = _stale_reason(
+        side.det_key,
+        cameras,
+        [int(f) for f in seq["frame_indices"]],
+        int(seq["datum_frame_idx"]),
+        seq["image_format"],
+        seq["image_type"],
+        params,
+        zero_based=bool(settings["image"]["zero_based_indexing"]),
+    )
+    if stale is not None:
+        return jsonify(_not_saved(ClickSave(None, stale, stale=True)))
 
     views: Dict[str, Dict[str, dict]] = {}
     labelled: Dict[int, Dict[int, Optional[dict]]] = {}
@@ -1292,8 +1312,8 @@ def stepped_inputs_save():
                         camera,
                         frame,
                         source_idx,
-                        seq.get("image_format"),
-                        seq.get("image_type"),
+                        seq["image_format"],
+                        seq["image_type"],
                     )
                 except _config_faults():
                     raise  # the config's to fix, answered by the app: not the frame

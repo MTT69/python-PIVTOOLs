@@ -1628,6 +1628,31 @@ def test_inputs_save_refuses_stale_stamp_after_redetect(client, scene, tmp_path)
     assert load_inputs(_stereo_model_dir(tmp_path)).clicks == {}
 
 
+@pytest.mark.parametrize(
+    "change, reason",
+    [
+        ({"image": {"zero_based_indexing": True}}, sv._STALE_NUMBERING),
+        ({"board": boards.preset_board("lavision-type-11")}, sv._STALE_BOARD),
+    ],
+)
+def test_inputs_save_refuses_detections_the_current_settings_did_not_make(
+    client, scene, tmp_path, change, reason
+):
+    """After the numbering or the board changes without a new detection, clicks are
+    never labelled on the new drawing over dots detected on the old one: the save is
+    refused as stale, naming why, and nothing is written."""
+    from pivtools_gui.calibration.inputs_store import load_inputs
+
+    _sid, done = _detect(client, [1, 2])
+    cs.save_settings(tmp_path, change)
+
+    body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+
+    assert body == {"success": False, "stale": True, "error": reason}
+    after = load_inputs(_stereo_model_dir(tmp_path))
+    assert after.clicks == {} and after.detection_stamp == done["detection_stamp"]
+
+
 def test_inputs_save_refuses_missing_request_stamp(client, scene):
     _detect(client, [1, 2])
     body = _save_clicks(client, scene, None).get_json()
@@ -2449,3 +2474,33 @@ def test_a_saved_sequence_without_its_datum_frame_is_refused_not_defaulted(
 
     assert r.status_code == 410, r.get_json()
     assert r.get_json()["error"] == sv.SEQUENCE_DESCRIPTOR_MISSING
+
+
+def test_clicks_over_a_saved_sequence_without_its_datum_frame_are_refused(
+    client, scene, tmp_path
+):
+    """A click save checks the saved detections against the current settings through
+    the saved sequence, so a sequence without its datum frame is refused by name and
+    nothing is written."""
+    from pivtools_gui.calibration import inputs_store as INP
+
+    _sid, done = _detect(client, [1, 2])
+    model_dir = _stereo_model_dir(tmp_path)
+
+    def _drop_datum(prev):
+        coords = dict(prev.coords)
+        coords["sequence"] = {
+            k: v for k, v in coords["sequence"].items() if k != "datum_frame_idx"
+        }
+        return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
+
+    INP.update_inputs(model_dir, _drop_datum)
+
+    body = _save_clicks(client, scene, done["detection_stamp"]).get_json()
+
+    assert body == {
+        "success": False,
+        "stale": True,
+        "error": sv.SEQUENCE_DESCRIPTOR_MISSING,
+    }
+    assert INP.load_inputs(model_dir).clicks == {}
