@@ -34,6 +34,7 @@ from pivtools_gui.calibration.world_frame import (
     FRAME_CLICKS,
     FRAME_FIDUCIALS,
     FRAME_IMAGE,
+    IMAGE_FRAME_MIRRORED,
     FrameError,
     apply_frame,
     board_points,
@@ -235,6 +236,27 @@ def test_charuco_default_frame_points_x_right_and_y_up_the_image(angle):
     # origin at the board's bottom-left corner: every corner sits at X >= 0, Y >= 0, and the origin is one of them
     np.testing.assert_allclose(world[:, :2].min(axis=0), [0.0, 0.0], atol=WORLD_TOL_MM)
     np.testing.assert_allclose(world[:, 2], 0.0, atol=WORLD_TOL_MM)
+
+
+# Front views at and either side of 45 degrees, where the axis nearest image-right changes.
+NEAR_DIAGONAL_DEG = (45.0, 46.0, 135.0, 225.0, 315.0)
+
+
+@pytest.mark.parametrize("angle", NEAR_DIAGONAL_DEG)
+def test_charuco_default_frame_resolves_a_front_view_near_45_degrees(angle):
+    frame = resolve_frame(_charuco_view(angle), CHARUCO)
+    assert frame.mode == FRAME_IMAGE
+    assert np.isclose(np.linalg.det(frame.rotation), 1.0)
+
+
+def test_charuco_default_frame_refuses_a_view_seen_from_behind():
+    det = _charuco_view(30.0)
+    # The same corners mirrored left to right: the printed board seen through its back.
+    det.image_points[:, 0] = IMAGE_SIZE[0] - det.image_points[:, 0]
+    with pytest.raises(FrameError) as err:
+        resolve_frame(det, CHARUCO)
+    assert err.value.status == REFUSED
+    assert err.value.reason == IMAGE_FRAME_MIRRORED
 
 
 def test_charuco_default_origin_is_the_bottom_left_corner_of_the_board():
