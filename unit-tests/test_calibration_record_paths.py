@@ -1,4 +1,4 @@
-"""Per-type model record filenames (triage item 8).
+"""Per-type model record filenames.
 
 Records are saved as ``model_{model_type}.mat`` / ``stereo_model_{model_type}.mat``
 so fitting a second model type never clobbers the first. Resolution rules under
@@ -13,7 +13,7 @@ Stereo model dirs embed the board (``stereo_{board}_cam{A}_cam{B}``), like mono
 pair with different boards never share a record, ``inputs.mat`` or figures folder.
 
 The CLI no longer reuses an existing model at all (it always re-solves, as the GUI
-does), so the former A7 reuse-guard tests went with ``_reusable_stereo``; see
+does), so the former reuse-guard tests went with ``_reusable_stereo``; see
 ``test_calibration_cli_parity.py``.
 """
 
@@ -61,12 +61,17 @@ def _polynomial() -> PolynomialModel:
 
 def _mono_record(model, board="dotboard") -> rec.MonoRecord:
     return rec.MonoRecord(
-        camera=1, board_type=board, camera_model=model, per_view_rms=[0.1]
+        world_frame=rec.WorldFrame(mode="image"),
+        camera=1,
+        board_type=board,
+        camera_model=model,
+        per_view_rms=[0.1],
     )
 
 
 def _stereo_record(board="dotboard") -> rec.StereoRecord:
     return rec.StereoRecord(
+        world_frame=rec.WorldFrame(mode="image"),
         cam1=1,
         cam2=2,
         board_type=board,

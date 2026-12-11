@@ -17,6 +17,7 @@ import math
 from typing import Any, List, Mapping, Optional, Tuple
 
 from ..features import acquisition_runs_offered
+from ..transform_rules import TRANSFORM_RULES_VERSION, TRANSFORMS_RULES_VERSION_KEY
 from .engine import (
     UNFILLED,
     Block,
@@ -185,15 +186,34 @@ MASK_MODES = ("file", "rectangular")
 MASK_RECTANGULAR_SIDES = ("top", "bottom", "left", "right")
 
 # Every calibration.active id: the GUI calibration tab ids its "Set as Active"
-# buttons write. The three stereo ids make a setup stereo.
+# buttons write. The board (and so the model folder) comes from the calibration
+# source's settings.yaml, not from this id.
+PLANAR_CALIBRATION_METHOD = "planar"
+STEREO_CALIBRATION_METHOD = "stereo"
+SCALE_FACTOR_CALIBRATION_METHOD = "scale_factor"
 CALIBRATION_ACTIVE_METHODS = (
-    "charuco",
-    "dotboard",
-    "scale_factor",
-    "stereo_charuco",
-    "stereo_dotboard",
-    "stereo_stepped",
+    PLANAR_CALIBRATION_METHOD,
+    STEREO_CALIBRATION_METHOD,
+    SCALE_FACTOR_CALIBRATION_METHOD,
 )
+
+
+def _old_active_hint(method: str) -> str:
+    return (
+        f"use '{method}': the active id now names the method only, and the board "
+        "is set in the calibration source's settings.yaml"
+    )
+
+
+OLD_CALIBRATION_ACTIVE_IDS = {
+    "charuco": _old_active_hint(PLANAR_CALIBRATION_METHOD),
+    "dotboard": _old_active_hint(PLANAR_CALIBRATION_METHOD),
+    "stereo_charuco": _old_active_hint(STEREO_CALIBRATION_METHOD),
+    "stereo_dotboard": _old_active_hint(STEREO_CALIBRATION_METHOD),
+    "stereo_stepped": _old_active_hint(STEREO_CALIBRATION_METHOD),
+}
+"""The ids calibration.active held before the board moved to the settings sidecar,
+each with the hint naming its replacement."""
 
 SOURCE_ENDPOINTS = ("regular", "merged", "stereo")
 MERGING_SOURCE_ENDPOINTS = ("regular",)  # only per-camera data can be merged
@@ -792,12 +812,12 @@ ENSEMBLE_PIV = Block(
         "kspace_floor": _name(
             KSPACE_FLOORS,
             "coloured",
-            doc="coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)",
+            doc="coloured (analytic N0*P(k;f) pipeline floor) | flat (the constant floor of earlier versions)",
         ),
         "envelope_divide": Field(
             "bool",
             template=False,
-            doc="divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)",
+            doc="divide AA/BB/AB by the pair-count envelope",
         ),
         "skip_background_subtraction": Field("bool", template=False),
         "image_warp_interpolation": _warp(
@@ -1062,8 +1082,8 @@ SCHEMA = Block(
                     template=False,
                     doc=(
                         "Run the diagnostic statistics (correlation_quality) against uncalibrated\n"
-                        "vectors, writing to statistics/uncalibrated/. The quality channels exist\n"
-                        "only in uncalibrated files, so this is the sole route to them."
+                        "vectors, writing to statistics/uncalibrated/. A calibrated camera run with\n"
+                        "enabled_methods.correlation_quality computes them too; merged/stereo cannot."
                     ),
                 ),
                 "workflow": Field(
@@ -1090,13 +1110,13 @@ SCHEMA = Block(
                 ),
                 "active": _name(
                     CALIBRATION_ACTIVE_METHODS,
-                    "charuco",
+                    PLANAR_CALIBRATION_METHOD,
+                    removed=OLD_CALIBRATION_ACTIVE_IDS,
                     doc=(
-                        "Which saved model downstream code should use. Stored values are the GUI tab\n"
-                        "ids: charuco | dotboard | scale_factor | stereo_charuco | stereo_dotboard |\n"
-                        "stereo_stepped. The three stereo_* values make Config.is_stereo_setup true.\n"
-                        "Required: a missing or blank value raises. Calibration routes/commands reject\n"
-                        "an unknown id, and so does Config.is_stereo_setup."
+                        "Which saved model downstream code should use, by GUI calibration tab:\n"
+                        "planar | stereo | scale_factor. stereo makes Config.is_stereo_setup true.\n"
+                        "The board comes from the calibration source's settings.yaml.\n"
+                        "Required: a missing or blank value raises."
                     ),
                 ),
                 "source": Field(
@@ -1173,6 +1193,19 @@ SCHEMA = Block(
             {
                 "base_path_idx": Field("int", template=0, lo=0),
                 "type_name": Field("str", template="instantaneous", choices=TYPE_NAMES),
+                # Absent in a config.yaml an older PIVTOOLs wrote; a camera list
+                # saved without it, or under an older version, is refused where it
+                # is read (Config.transforms_cameras).
+                TRANSFORMS_RULES_VERSION_KEY: Field(
+                    "int",
+                    template=TRANSFORM_RULES_VERSION,
+                    default=UNFILLED,
+                    lo=1,
+                    doc=(
+                        "The rules the camera lists were saved under; PIVTOOLs writes it\n"
+                        "with each list."
+                    ),
+                ),
                 "cameras": Block(
                     keys=Field("int", lo=1),
                     values=Block(
@@ -1186,7 +1219,20 @@ SCHEMA = Block(
                 "source_endpoint": Field(
                     "str", template="regular", choices=SOURCE_ENDPOINTS
                 ),
-            }
+            },
+            doc=(
+                "Flips and rotations turn or mirror the whole calibrated field about the\n"
+                "coordinate origin: positions, velocities and Reynolds stresses together,\n"
+                "so a rotation keeps the vorticity and a flip reverses its sign.\n"
+                "flip_ud (x,y)->(x,-y); flip_lr (x,y)->(-x,y); rotate_90_cw (x,y)->(y,-x);\n"
+                "rotate_90_ccw (x,y)->(-y,x); rotate_180 (x,y)->(-x,-y) = flip_ud + flip_lr.\n"
+                "swap_ux_uy, invert_ux_uy, invert_ux, invert_uy act on velocities only;\n"
+                "scale_velocity:<k> and scale_coords:<k> scale. A run an older PIVTOOLs\n"
+                "left mid-transform (a pending list or backups) is refused until it is\n"
+                "cleared; one it transformed whole records nothing to tell it by and is\n"
+                "taken as it is. Camera lists saved by an older PIVTOOLs (no rules_version)\n"
+                "are refused: clear them and set the transforms again."
+            ),
         ),
         # Optional top-level lists the GUI keeps; no processing step reads them.
         "post_processing": Field(

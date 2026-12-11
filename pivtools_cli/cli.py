@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 from typing import Callable
 
+from pivtools_core.console import write_console_as_utf8
+
 # =============================================================================
 # HELPER FUNCTIONS
 # =============================================================================
@@ -110,6 +112,12 @@ def transform_command(args):
         sys.exit(1)
 
     use_merged = source_endpoint == "merged"
+    if use_merged and args.camera:
+        print(
+            "Error: --camera does not apply to the Merged tree, which is one tree for "
+            "all cameras; omit it to transform the Merged tree."
+        )
+        sys.exit(1)
 
     # Update config if CLI specified source_endpoint
     if args.source_endpoint or args.merged:
@@ -143,16 +151,28 @@ def transform_command(args):
                 use_merged=use_merged,
                 config=config,
             )
-            result = processor.process_all_cameras()
+            result = processor.process_trees()
             result["path_idx"] = path_idx
             results.append(result)
 
-            if result.get("success"):
-                for cam, res in result.get("camera_results", {}).items():
-                    print(f"  Camera {cam}: {res.get('transformed_files', 0)} files")
-            else:
-                print("  FAILED")
-        except Exception as e:
+            for tree, res in result["tree_results"].items():
+                # A tree left alone says why (message); one transformed has its counts;
+                # one refused, its error.
+                if not res["success"]:
+                    print(f"  {tree}: FAILED - {res['error']}")
+                elif "message" in res:
+                    print(f"  {tree}: {res['message']}")
+                else:
+                    print(f"  {tree}: {res['transformed_files']} files")
+                    already = res["already_transformed_files"]
+                    if already:
+                        print(
+                            f"  {tree}: {already} files already transformed with "
+                            f"{', '.join(res['transforms'])}, left as they were"
+                        )
+        except ValueError as e:
+            # The processor's refusals: a list it cannot read, a path it cannot
+            # place. Any other exception is a fault and is raised with its traceback.
             print(f"  FAILED - {e}")
             results.append({"success": False, "error": str(e), "path_idx": path_idx})
 
@@ -695,6 +715,7 @@ DEBUG_ENV_VAR = "PIVTOOLS_DEBUG"
 
 
 def main():
+    write_console_as_utf8()
     parser = argparse.ArgumentParser(
         description="PIVTOOLs - Particle Image Velocimetry Tools", prog="pivtools-cli"
     )

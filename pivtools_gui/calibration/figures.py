@@ -2,41 +2,47 @@
 
 Generated at fit-time inside ``run_mono`` / ``run_stereo`` while the per-view poses,
 the per-view detections, and the world frame are still in scope (the record stays
-lean — per-view arrays are drawn here and never persisted). Every figure is wrapped
-so a drawing failure is logged (visible, per CLAUDE.md "no silent fallbacks") but
-never aborts the calibration.
+lean — per-view arrays are drawn here and never persisted).
 
 All figures are static matplotlib PNGs (Agg) — no interactive HTML, no extra deps.
 Ported from ``pivtools_gui/calibration/calibration_figures.py`` and re-bound to the
 v2 dataclasses (``DetectionResult``, ``CameraModel``, ``WorldFrame``); v2 does not
-import v1. Public entry points are the two orchestrators ``write_mono_figures`` /
-``write_stereo_figures``; the per-figure functions are individually safe to call too.
+import v1.
+
+The public entry points are the figure-set writers a calibration calls
+(``write_mono_figures``, ``write_stepped_figures``, ``write_stepped_poly3d_figures``,
+``write_polynomial_figures``, ``write_stereo_figures``, ``write_joint_figures``,
+``write_joint_polynomial_figures``, ``write_scale_factor_figure``,
+``write_self_cal_figures``). Each first removes from its folder every figure of its own
+families that an earlier run left there (``_figure_folder``), so the folder holds this
+run's figures and those of any other writer sharing it. Each returns
+``{"<figure>": "<Type>: <message>"}`` for every figure it could not write
+(:data:`FIGURES_UNWRITABLE`, keyed by file name, or by the folder's path when the folder
+itself cannot be made) and for every earlier figure it could not remove
+(:data:`STALE_NOT_REMOVED`), and writes the others, so the calibration's job can name
+them. Any other error from a figure is a fault of the code and propagates. The
+per-figure functions raise whatever their drawing or saving raises.
 """
 
 from __future__ import annotations
 
 import itertools
 import math
-import traceback
+import re
+from contextlib import contextmanager
 from pathlib import Path
-from typing import TYPE_CHECKING, Sequence
+from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import cv2
 import matplotlib
 import numpy as np
+from loguru import logger
 
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt  # noqa: E402
 from matplotlib.gridspec import GridSpec  # noqa: E402
 
-try:  # loguru is the project logger; fall back to stdlib if unavailable
-    from loguru import logger
-except Exception:  # pragma: no cover
-    import logging
-
-    logger = logging.getLogger(__name__)
-
-from scipy.spatial import cKDTree  # noqa: E402
+from .camera_model import scale_factor_axes  # noqa: E402
 
 if TYPE_CHECKING:  # annotations only — avoids a runtime import cycle
     from .camera_model import CameraModel, PolynomialModel
@@ -62,10 +68,151 @@ CAM_COLORS = (
 # ---------------------------------------------------------------------------
 
 
+# What writing a proof figure raises when its output cannot be written: no permission, a
+# full disk, a folder (or a file) where the figure or its folder goes. The calibration does
+# not depend on its figures, so the figure is named with this reason and the others are
+# still written; any other error is a fault of the code and propagates.
+FIGURES_UNWRITABLE = (OSError,)
+
+
+# How a figure left in the folder by an earlier run, which this run would have removed, is
+# reported when it cannot be removed (it would otherwise read as this run's figure).
+STALE_NOT_REMOVED = "left by an earlier run and not removed"
+
+
+# The figure families each figure-set writer owns in its folder: regular expressions over
+# a file name, after the writer's prefix. The folder outlives a run and the GUI lists every
+# PNG in it, so a writer first removes every file of its families (a figure of an image or
+# a camera this run does not use would otherwise read as this run's). Several writers share
+# a folder (the pinhole and polynomial fits of one board, the two cameras and the rig of a
+# stereo run, the joint pinhole and joint polynomial fits), so a family matches only the
+# names its own writer writes and the other writers' figures stay.
+_DETECTION_FIGURES = r"detection_\d+\.png"
+_MONO_FAMILIES = (_DETECTION_FIGURES, r"world_frame\.png", r"reprojection\.png")
+# Drawn only by a single-camera run (no prefix); a stereo run draws its rig figures instead.
+_MONO_UNPREFIXED_FAMILIES = (r"boards_3d\.png", r"dewarp\.png")
+_STEPPED_UNPREFIXED_FAMILIES = (r"boards_3d\.png",)
+_POLY3D_FAMILIES = (r"poly3d_reprojection\.png",)
+_POLYNOMIAL_FAMILIES = (
+    r"detection_datum\.png",
+    r"world_frame\.png",
+    r"polynomial_fit\.png",
+    r"dewarp\.png",
+)
+_SCALE_FACTOR_FAMILIES = (r"scale_factor\.png",)
+_STEREO_FAMILIES = (r"cameras_3d\.png", r"dewarp_pair\.png")
+_JOINT_DETECTION_FIGURES = r"detection_cam\d+_\d+\.png"
+_JOINT_FAMILIES = (
+    _JOINT_DETECTION_FIGURES,
+    r"reprojection_cam\d+\.png",
+    r"boards_3d\.png",
+    r"dewarp\.png",
+    r"dewarp_overlay\.png",
+    r"dewarp_cam\d+\.png",
+    r"dewarp_dots\.png",
+)
+_JOINT_POLYNOMIAL_FAMILIES = (
+    _JOINT_DETECTION_FIGURES,
+    r"polynomial_fit_cam\d+\.png",
+    r"dewarp_cam\d+\.png",
+    r"dewarp_dots\.png",
+)
+_SELF_CAL_FAMILIES = (
+    r"fig1_convergence\.png",
+    r"fig2_disparity_before_after\.png",
+    r"fig3_disparity_histograms\.png",
+    r"fig4_overlay_before_after\.png",
+    r"fig5_correlation_probes\.png",
+    r"fig6_forward_model\.png",
+    r"fig7_zoom_before_after\.png",
+)
+
+
+def _unwritable_reason(exc: OSError) -> str:
+    """``"<Type>: <message>"`` of an output that could not be written."""
+    return f"{type(exc).__name__}: {exc}"
+
+
+@contextmanager
+def _named_if_unwritable(unwritten: Dict[str, str], name: str) -> Iterator[None]:
+    """Run one figure's writer; an output it cannot write is recorded as ``name``.
+
+    Only :data:`FIGURES_UNWRITABLE` is caught, logged and recorded in ``unwritten``
+    (``name`` -> ``"<Type>: <message>"``); the caller carries on with the next figure.
+    """
+    try:
+        yield
+    except FIGURES_UNWRITABLE as exc:
+        reason = _unwritable_reason(exc)
+        logger.warning("calibration figure {} not written: {}", name, reason)
+        unwritten[name] = reason
+
+
+def require_figures_unwritten(
+    figure_dir, figures_unwritten: Optional[Dict[str, str]]
+) -> None:
+    """Refuse a figure folder given without a dict to name unwritable figures in.
+
+    A calibration that writes proof figures reports each one it could not write to its
+    caller through ``figures_unwritten``; without it the report would be lost, so the
+    call is refused before any fitting.
+    """
+    if figure_dir is not None and figures_unwritten is None:
+        raise ValueError(
+            "figure_dir is given without figures_unwritten: pass a dict to receive "
+            "each proof figure that could not be written"
+        )
+
+
+def _figure_folder(
+    figure_dir, unwritten: Dict[str, str], families: Sequence[str], prefix: str = ""
+) -> Optional[Path]:
+    """Make the figure folder and remove the figures an earlier run left of ``families``.
+
+    ``families`` are the writer's own figure families (regular expressions over a file
+    name), each taken after ``prefix``; every file in the folder whose whole name matches
+    one is removed, and nothing else is touched. A file that cannot be removed is recorded
+    in ``unwritten`` (:data:`STALE_NOT_REMOVED`), since it would read as this run's.
+
+    Returns None, recorded under the folder's path, when the folder cannot be made or
+    read: every figure would fail the same way, so the folder is named once instead of
+    each figure in it.
+    """
+    figd = Path(figure_dir)
+    owned = re.compile("|".join(f"{re.escape(prefix)}(?:{f})" for f in families))
+    with _named_if_unwritable(unwritten, str(figd)):
+        figd.mkdir(parents=True, exist_ok=True)
+        earlier = sorted(p for p in figd.iterdir() if owned.fullmatch(p.name))
+        for path in earlier:
+            try:
+                path.unlink()
+            except FIGURES_UNWRITABLE as exc:
+                reason = f"{STALE_NOT_REMOVED}: {_unwritable_reason(exc)}"
+                logger.warning("calibration figure {} {}", path.name, reason)
+                unwritten[path.name] = reason
+        return figd
+    return None
+
+
 def _save(fig, output_path, dpi: int = 150) -> None:
-    Path(output_path).parent.mkdir(parents=True, exist_ok=True)
-    fig.savefig(str(output_path), dpi=dpi, bbox_inches="tight")
-    plt.close(fig)
+    """Save ``fig`` to ``output_path`` and close it, also when the save raises."""
+    try:
+        Path(output_path).parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(str(output_path), dpi=dpi, bbox_inches="tight")
+    finally:
+        plt.close(fig)
+
+
+def _image_name(cam: int, view: int) -> str:
+    """A calibration image as the Calibration tab names it: its camera and its number
+    counted from 1. ``view`` is the image's 0-based position in the list the fit read."""
+    return f"camera {cam} image {view + 1}"
+
+
+def _datum_name(cam: int, view: int) -> str:
+    """The datum image of a single-plane polynomial fit, the one image it fits, named as
+    :func:`_image_name` names it and marked as the datum."""
+    return f"{_image_name(cam, view)} (datum)"
 
 
 def _is_2d_image(img) -> bool:
@@ -122,64 +269,51 @@ def _draw_grid_network(
                 )
 
 
-def _dot_at_grid(grid_indices: np.ndarray, image_points: np.ndarray, col, row):
-    """Pixel of the detected dot nearest grid cell (col,row), or None."""
-    gi = np.asarray(grid_indices, np.float64).reshape(-1, 2)
-    d = np.abs(gi[:, 0] - col) + np.abs(gi[:, 1] - row)
-    k = int(np.argmin(d))
-    return (
-        None if d[k] > 0.5 else np.asarray(image_points, np.float64).reshape(-1, 2)[k]
-    )
-
-
 # GUI overlay convention (StereoSteppedCalibration.tsx): peak face blue, trough face red.
 _STEPPED_PEAK_COLOR = (80 / 255, 140 / 255, 1.0)  # GUI rgba(80,140,255)
 _STEPPED_TROUGH_COLOR = (1.0, 120 / 255, 120 / 255)  # GUI rgba(255,120,120)
 
 
-def _draw_stepped_grid_networks(ax, level_data, level_a_face) -> bool:
-    """Draw one grid network per stepped face (peak=blue, trough=red), like the GUI.
+# Each level of a two-level dot board: its face, as the stepped clicks name it, and colour.
+_LEVEL_FACES = {
+    0: ("near level (peak)", _STEPPED_PEAK_COLOR),
+    1: ("far level (trough)", _STEPPED_TROUGH_COLOR),
+}
 
-    A stepped board carries two interleaved grids; a single network across both bridges
-    peak<->trough dots with spurious diagonals (the artefact this fixes). Each level's own
-    ``centers`` + ``grid_indices`` give a clean within-face network. ``level_a_face``
-    ('peak'|'trough') labels which face level 'a' is for this pose (from ``pose_levels``);
-    None defaults to 'peak' (matching the GUI's no-pose-level default). Returns False when
-    there is no usable two-level data so the caller falls back to the single network.
+
+def _draw_level_networks(ax, detection: "DetectionResult") -> bool:
+    """Draw one grid network per level of a two-level dot board, like the GUI.
+
+    A stepped board carries two interleaved lattices, one per level; a single network
+    across both bridges near and far dots with spurious diagonals. Each (level, lattice)
+    group is drawn as its own network from the detection's ``level`` and ``lattice``
+    labels and drawing indices: the near level (level 0, raised toward the camera) blue,
+    the far level red. Returns False, drawing nothing, when the detection does not carry
+    two levels (a flat board, or a detector without level labels), so the caller draws
+    the single network.
     """
-    if not level_data:
+    if detection.level is None or detection.lattice is None:
         return False
-    a_is_peak = level_a_face != "trough"
-    colors = {"a": _STEPPED_PEAK_COLOR, "b": _STEPPED_TROUGH_COLOR}
-    faces = {"a": "peak", "b": "trough"}
-    if not a_is_peak:  # level 'a' is the trough face -> swap, so peak stays blue
-        colors = {"a": _STEPPED_TROUGH_COLOR, "b": _STEPPED_PEAK_COLOR}
-        faces = {"a": "trough", "b": "peak"}
-    drew = False
-    for key in ("a", "b"):
-        lv = level_data.get(key)
-        if not lv:
-            continue
-        centers, gidx = lv.get("centers"), lv.get("grid_indices")
-        if centers is None or gidx is None:
-            continue
-        c = np.asarray(centers, np.float64).reshape(-1, 2)
-        g = np.asarray(gidx).reshape(-1, 2)
-        if len(c) == 0 or len(c) != len(g):
-            continue
-        _draw_grid_network(ax, c, g, color=colors[key])
+    level = np.asarray(detection.level).reshape(-1)
+    if len(set(level.tolist())) < 2:
+        return False
+    lattice = np.asarray(detection.lattice).reshape(-1)
+    pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
+    gi = np.asarray(detection.grid_indices).reshape(-1, 2)
+    for lv, name in sorted(set(zip(level.tolist(), lattice.tolist(), strict=True))):
+        keep = (level == lv) & (lattice == name)
+        face, colour = _LEVEL_FACES[lv]
+        _draw_grid_network(ax, pts[keep], gi[keep], color=colour)
         ax.scatter(
-            c[:, 0],
-            c[:, 1],
-            color=[colors[key]],
+            pts[keep, 0],
+            pts[keep, 1],
+            color=[colour],
             s=12,
             zorder=5,
-            label=f"{faces[key]} ({len(c)})",
+            label=f"{face}, lattice {name} ({int(keep.sum())})",
         )
-        drew = True
-    if drew:
-        ax.legend(fontsize=8, loc="upper right")
-    return drew
+    ax.legend(fontsize=8, loc="upper right")
+    return True
 
 
 # ---------------------------------------------------------------------------
@@ -188,124 +322,116 @@ def _draw_stepped_grid_networks(ax, level_data, level_a_face) -> bool:
 
 
 def write_detection_figure(
-    image, detection: "DetectionResult", output_path, title=None, level_a_face=None
+    image, detection: "DetectionResult", output_path, title=None
 ) -> None:
     """Detected features + grid-index labels on the image, plus the grid network.
 
-    ``level_a_face`` ('peak'|'trough'|None): for a stepped board, the face of level 'a'
-    in this pose, so the grid network is drawn as two separate per-face networks
-    (peak=blue, trough=red) instead of one network bridging both faces.
+    A two-level dot board's network is drawn per level (near blue, far red) from the
+    detection's level labels instead of one network bridging both levels.
     """
-    try:
-        gray = _to_uint8_gray(image)
-        pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
-        gi = (
-            None
-            if detection.grid_indices is None
-            else np.asarray(detection.grid_indices).reshape(-1, 2)
-        )
-        ids = (
-            None
-            if detection.point_ids is None
-            else np.asarray(detection.point_ids).reshape(-1)
-        )
-        h, w = gray.shape[:2]
-        scale = max(1, w // 1400)
+    gray = _to_uint8_gray(image)
+    pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
+    gi = (
+        None
+        if detection.grid_indices is None
+        else np.asarray(detection.grid_indices).reshape(-1, 2)
+    )
+    ids = (
+        None
+        if detection.point_ids is None
+        else np.asarray(detection.point_ids).reshape(-1)
+    )
+    h, w = gray.shape[:2]
+    scale = max(1, w // 1400)
 
-        # Show only genuinely-detected, accepted dots. Synthetic (template-rescued) points are
-        # dropped from the FIGURE (they are still stored in the record/sidecar); points the RANSAC
-        # or the radial-aware outlier gate rejected are already absent from the detection result.
-        # dotboard-only — charuco has no mask.
-        synth = detection.synthetic_mask
-        if synth is not None:
-            synth = np.asarray(synth, dtype=bool).reshape(-1)
-            if len(synth) == len(pts) and synth.any():
-                keep = ~synth
-                pts = pts[keep]
-                if gi is not None:
-                    gi = gi[keep]
-                if ids is not None:
-                    ids = ids[keep]
-        n = len(pts)
+    # Show only genuinely-detected, accepted dots. Synthetic (template-rescued) points are
+    # dropped from the FIGURE (they are still stored in the record/sidecar); points the RANSAC
+    # or the radial-aware outlier gate rejected are already absent from the detection result.
+    # dotboard-only — charuco has no mask.
+    synth = detection.synthetic_mask
+    if synth is not None:
+        synth = np.asarray(synth, dtype=bool).reshape(-1)
+        if len(synth) == len(pts) and synth.any():
+            keep = ~synth
+            pts = pts[keep]
+            if gi is not None:
+                gi = gi[keep]
+            if ids is not None:
+                ids = ids[keep]
+    n = len(pts)
 
-        if gi is not None and n:
-            ncols = int(gi[:, 0].max() - gi[:, 0].min() + 1)
-            nrows = int(gi[:, 1].max() - gi[:, 1].min() + 1)
-            grid_txt = f"grid {ncols}x{nrows}"
-        else:
-            grid_txt = "no grid"
-        status = f"{n} features, {grid_txt}" if detection.success else "FAILED"
+    if gi is not None and n:
+        ncols = int(gi[:, 0].max() - gi[:, 0].min() + 1)
+        nrows = int(gi[:, 1].max() - gi[:, 1].min() + 1)
+        grid_txt = f"grid {ncols}x{nrows}"
+    else:
+        grid_txt = "no grid"
+    status = f"{n} features, {grid_txt}" if detection.success else "FAILED"
 
-        # Only the detector warning is surfaced. The synthetic / RANSAC-rejected counts are kept in
-        # the record/sidecar diagnostics but intentionally NOT drawn here (the figure shows the
-        # genuine accepted dots, nothing else).
-        diag = detection.diagnostics or {}
-        extras = []
-        if diag.get("warning"):
-            extras.append(str(diag["warning"]))
-        subtitle = ("\n" + " | ".join(extras)) if extras else ""
+    # Only the detector warning is surfaced. The synthetic / RANSAC-rejected counts are kept in
+    # the record/sidecar diagnostics but intentionally NOT drawn here (the figure shows the
+    # genuine accepted dots, nothing else).
+    diag = detection.diagnostics or {}
+    extras = []
+    if diag.get("warning"):
+        extras.append(str(diag["warning"]))
+    subtitle = ("\n" + " | ".join(extras)) if extras else ""
 
-        fig = plt.figure(figsize=(18, 8))
-        fig.suptitle(
-            f"{title or 'Detection'} — {status}{subtitle}",
-            fontsize=13,
-            color="darkgreen" if detection.success else "darkred",
-        )
-        gs = GridSpec(1, 2, figure=fig, wspace=0.08)
+    fig = plt.figure(figsize=(18, 8))
+    fig.suptitle(
+        f"{title or 'Detection'}: {status}{subtitle}",
+        fontsize=13,
+        color="darkgreen" if detection.success else "darkred",
+    )
+    gs = GridSpec(1, 2, figure=fig, wspace=0.08)
 
-        ax1 = fig.add_subplot(gs[0, 0])
-        ax1.imshow(gray[::scale, ::scale], cmap="gray")
-        ax1.scatter(
-            pts[:, 0] / scale,
-            pts[:, 1] / scale,
-            s=10,
-            facecolors="none",
-            edgecolors="lime",
-            linewidths=0.6,
-        )
-        if gi is not None:
-            label_all = n <= 130
-            for k in range(n):
-                if label_all or (int(gi[k, 0]) % 2 == 0 and int(gi[k, 1]) % 2 == 0):
-                    ax1.text(
-                        pts[k, 0] / scale + 3,
-                        pts[k, 1] / scale - 3,
-                        f"{int(gi[k, 0])},{int(gi[k, 1])}",
-                        color="yellow",
-                        fontsize=5,
-                    )
-        ax1.set_title("Features + grid indices (col,row)", fontsize=10)
-        ax1.set_xticks([])
-        ax1.set_yticks([])
-
-        ax2 = fig.add_subplot(gs[0, 1])
-        # Stepped board -> two per-face networks (peak=blue, trough=red); else one network.
-        drew_stepped = (
-            _draw_stepped_grid_networks(ax2, detection.level_data, level_a_face)
-            if n
-            else False
-        )
-        if not drew_stepped:
-            if gi is not None and n:
-                _draw_grid_network(ax2, pts, gi)
-            if detection.board_type == "charuco" and ids is not None and n:
-                ax2.scatter(
-                    pts[:, 0],
-                    pts[:, 1],
-                    c=plt.cm.hsv(ids / max(int(ids.max()), 1)),
-                    s=16,
-                    zorder=5,
+    ax1 = fig.add_subplot(gs[0, 0])
+    ax1.imshow(gray[::scale, ::scale], cmap="gray")
+    ax1.scatter(
+        pts[:, 0] / scale,
+        pts[:, 1] / scale,
+        s=10,
+        facecolors="none",
+        edgecolors="lime",
+        linewidths=0.6,
+    )
+    if gi is not None:
+        label_all = n <= 130
+        for k in range(n):
+            if label_all or (int(gi[k, 0]) % 2 == 0 and int(gi[k, 1]) % 2 == 0):
+                ax1.text(
+                    pts[k, 0] / scale + 3,
+                    pts[k, 1] / scale - 3,
+                    f"{int(gi[k, 0])},{int(gi[k, 1])}",
+                    color="yellow",
+                    fontsize=5,
                 )
-            elif n:
-                ax2.scatter(pts[:, 0], pts[:, 1], c="limegreen", s=12, zorder=5)
-        ax2.invert_yaxis()
-        ax2.set_aspect("equal", adjustable="datalim")
-        ax2.set_title("Grid network", fontsize=10)
-        ax2.set_xlabel("x (px)")
-        ax2.set_ylabel("y (px, image-down)")
-        _save(fig, output_path)
-    except Exception:
-        logger.warning(f"detection figure failed: {traceback.format_exc()}")
+    ax1.set_title("Features + grid indices (col,row)", fontsize=10)
+    ax1.set_xticks([])
+    ax1.set_yticks([])
+
+    ax2 = fig.add_subplot(gs[0, 1])
+    # Two-level board -> one network per level (near blue, far red); else one network.
+    drew_stepped = _draw_level_networks(ax2, detection) if n else False
+    if not drew_stepped:
+        if gi is not None and n:
+            _draw_grid_network(ax2, pts, gi)
+        if detection.board_type == "charuco" and ids is not None and n:
+            ax2.scatter(
+                pts[:, 0],
+                pts[:, 1],
+                c=plt.cm.hsv(ids / max(int(ids.max()), 1)),
+                s=16,
+                zorder=5,
+            )
+        elif n:
+            ax2.scatter(pts[:, 0], pts[:, 1], c="limegreen", s=12, zorder=5)
+    ax2.invert_yaxis()
+    ax2.set_aspect("equal", adjustable="datalim")
+    ax2.set_title("Grid network", fontsize=10)
+    ax2.set_xlabel("x (px)")
+    ax2.set_ylabel("y (px, image-down)")
+    _save(fig, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -320,148 +446,105 @@ def write_world_frame_figure(
     spacing,
     output_path,
     title=None,
+    arrows_px=None,
 ) -> None:
-    """Datum view: snapped origin ● + +X/+Y arrows to the neighbour dots.
+    """Datum view: the frame's origin and its +X / +Y arrows.
 
-    For ``clicks`` mode the raw clicks are drawn faint and the snapped dots get the
-    arrows; for ``grid`` / ``default`` mode the origin + axis-neighbour dots are
-    located directly from the grid indices.
+    The arrows are the frame's own on camera 1 (the clicked pixels in ``clicks`` mode,
+    otherwise the image of the origin and of one pitch along +X and +Y); ``arrows_px``
+    ((3, 2): origin, +X, +Y pixels) draws them on another camera's view instead. A frame
+    whose arrows could not be mapped (``wf.arrows_note``) is drawn without them, and the
+    title says why.
     """
-    try:
-        gray = _to_uint8_gray(image)
-        h, w = gray.shape[:2]
-        scale = max(1, w // 1400)
-        pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
-        gi = np.asarray(detection.grid_indices).reshape(-1, 2)
+    gray = _to_uint8_gray(image)
+    h, w = gray.shape[:2]
+    scale = max(1, w // 1400)
+    pts = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
 
-        fig, ax = plt.subplots(figsize=(12, 10))
-        ax.imshow(gray[::scale, ::scale], cmap="gray")
+    fig, ax = plt.subplots(figsize=(12, 10))
+    ax.imshow(gray[::scale, ::scale], cmap="gray")
+    ax.scatter(
+        pts[:, 0] / scale,
+        pts[:, 1] / scale,
+        s=6,
+        facecolors="none",
+        edgecolors="deepskyblue",
+        linewidths=0.4,
+        alpha=0.6,
+    )
+
+    def arrows(o, xa, ya):
+        ax.annotate(
+            "",
+            xy=xa / scale,
+            xytext=o / scale,
+            arrowprops=dict(arrowstyle="-|>", color="yellow", lw=2.4),
+        )
+        ax.annotate(
+            "",
+            xy=ya / scale,
+            xytext=o / scale,
+            arrowprops=dict(arrowstyle="-|>", color="magenta", lw=2.4),
+        )
         ax.scatter(
-            pts[:, 0] / scale,
-            pts[:, 1] / scale,
-            s=6,
+            [o[0] / scale],
+            [o[1] / scale],
+            s=180,
             facecolors="none",
-            edgecolors="deepskyblue",
-            linewidths=0.4,
-            alpha=0.6,
+            edgecolors="lime",
+            linewidths=2.4,
+            zorder=10,
+        )
+        ax.scatter(
+            [o[0] / scale],
+            [o[1] / scale],
+            s=45,
+            color="lime",
+            marker="+",
+            zorder=11,
+        )
+        ax.text(
+            o[0] / scale + 7,
+            o[1] / scale - 7,
+            "O",
+            color="lime",
+            fontsize=13,
+            fontweight="bold",
+        )
+        ax.text(
+            xa[0] / scale + 7,
+            xa[1] / scale - 7,
+            "+X",
+            color="yellow",
+            fontsize=13,
+            fontweight="bold",
+        )
+        ax.text(
+            ya[0] / scale + 7,
+            ya[1] / scale - 7,
+            "+Y",
+            color="magenta",
+            fontsize=13,
+            fontweight="bold",
         )
 
-        def arrows(o, xa, ya):
-            ax.annotate(
-                "",
-                xy=xa / scale,
-                xytext=o / scale,
-                arrowprops=dict(arrowstyle="-|>", color="yellow", lw=2.4),
-            )
-            ax.annotate(
-                "",
-                xy=ya / scale,
-                xytext=o / scale,
-                arrowprops=dict(arrowstyle="-|>", color="magenta", lw=2.4),
-            )
-            ax.scatter(
-                [o[0] / scale],
-                [o[1] / scale],
-                s=180,
-                facecolors="none",
-                edgecolors="lime",
-                linewidths=2.4,
-                zorder=10,
-            )
-            ax.scatter(
-                [o[0] / scale],
-                [o[1] / scale],
-                s=45,
-                color="lime",
-                marker="+",
-                zorder=11,
-            )
-            ax.text(
-                o[0] / scale + 7,
-                o[1] / scale - 7,
-                "O",
-                color="lime",
-                fontsize=13,
-                fontweight="bold",
-            )
-            ax.text(
-                xa[0] / scale + 7,
-                xa[1] / scale - 7,
-                "+X",
-                color="yellow",
-                fontsize=13,
-                fontweight="bold",
-            )
-            ax.text(
-                ya[0] / scale + 7,
-                ya[1] / scale - 7,
-                "+Y",
-                color="magenta",
-                fontsize=13,
-                fontweight="bold",
-            )
+    if arrows_px is None and wf.origin_px is not None:
+        arrows_px = (wf.origin_px, wf.x_axis_px, wf.y_axis_px)
+    if arrows_px is not None:
+        o_px, x_px, y_px = (np.asarray(a, np.float64).reshape(2) for a in arrows_px)
+        arrows(o_px, x_px, y_px)
+    om = np.asarray(wf.origin_mm, np.float64).reshape(2)
+    sub = (
+        f"{wf.mode} frame, origin at ({om[0]:g}, {om[1]:g}) mm, "
+        f"spacing={float(spacing):g} mm, +Z = +X x +Y"
+    )
+    if arrows_px is None:
+        sub += f"\nframe arrows not drawn: {wf.arrows_note}"
 
-        sub = f"{wf.mode} frame"
-        if wf.mode == "clicks" and wf.origin_px is not None:
-            tree = cKDTree(pts)
-
-            def snap(click):
-                _, i = tree.query(np.asarray(click, np.float64).reshape(2))
-                return pts[int(i)]
-
-            o, xa, ya = snap(wf.origin_px), snap(wf.x_axis_px), snap(wf.y_axis_px)
-            for c, col in (
-                (wf.origin_px, "white"),
-                (wf.x_axis_px, "yellow"),
-                (wf.y_axis_px, "magenta"),
-            ):
-                c = np.asarray(c, np.float64).reshape(2)
-                ax.plot(c[0] / scale, c[1] / scale, "x", color=col, ms=7, alpha=0.45)
-            arrows(o, xa, ya)
-            if wf.origin_grid is not None:
-                sub = (
-                    f"clicks — origin dot grid (col,row)=("
-                    f"{int(wf.origin_grid[0])},{int(wf.origin_grid[1])}), spacing={float(spacing):g} mm"
-                )
-        elif wf.origin_grid is not None:
-            og = np.asarray(wf.origin_grid, np.float64).reshape(2)
-            # +X / +Y grid steps under the resolved frame.
-            xstep = (wf.col_sign, 0) if not wf.swap_axes else (0, wf.col_sign)
-            ystep = (0, wf.row_sign) if not wf.swap_axes else (wf.row_sign, 0)
-            o = _dot_at_grid(gi, pts, og[0], og[1])
-            xa = _dot_at_grid(gi, pts, og[0] + xstep[0], og[1] + xstep[1])
-            ya = _dot_at_grid(gi, pts, og[0] + ystep[0], og[1] + ystep[1])
-            if o is not None and xa is not None and ya is not None:
-                arrows(o, xa, ya)
-            elif o is not None:
-                ax.scatter(
-                    [o[0] / scale],
-                    [o[1] / scale],
-                    s=180,
-                    facecolors="none",
-                    edgecolors="lime",
-                    linewidths=2.4,
-                    zorder=10,
-                )
-                ax.text(
-                    o[0] / scale + 7,
-                    o[1] / scale - 7,
-                    "O",
-                    color="lime",
-                    fontsize=13,
-                    fontweight="bold",
-                )
-            sub = (
-                f"{wf.mode} — origin dot grid (col,row)=({int(og[0])},{int(og[1])}), "
-                f"spacing={float(spacing):g} mm"
-            )
-
-        ax.set_title(f"{title or 'World frame'}\n{sub}", fontsize=11)
-        ax.set_xticks([])
-        ax.set_yticks([])
-        _save(fig, output_path)
-    except Exception:
-        logger.warning(f"world-frame figure failed: {traceback.format_exc()}")
+    ax.set_title(f"{title or 'World frame'}\n{sub}", fontsize=11)
+    ax.set_xticks([])
+    ax.set_yticks([])
+    _save(fig, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -476,28 +559,30 @@ def write_reprojection_figure(
     pose_indices=None,
     title=None,
 ) -> None:
-    """Per-view RMS reprojection-error bar chart with the overall RMS line."""
-    try:
-        n_views = len(per_view)
-        colors = plt.cm.tab10(np.linspace(0, 1, max(n_views, 1)))
-        fig, ax = plt.subplots(figsize=(8, 6))
-        fig.suptitle(
-            f"{title or 'Reprojection'} — {n_views} views, overall RMS={rms:.4f} px",
-            fontsize=13,
-        )
-        labels = [
-            str(p)
-            for p in (pose_indices if pose_indices is not None else range(n_views))
-        ]
-        ax.bar(labels, per_view, color=colors[: len(per_view)])
-        ax.axhline(rms, color="red", ls="--", lw=1, label=f"overall {rms:.3f}")
-        ax.set_xlabel("view (pose index)")
-        ax.set_ylabel("RMS (px)")
-        ax.set_title("Per-view RMS", fontsize=10)
-        ax.legend(fontsize=8)
-        _save(fig, output_path)
-    except Exception:
-        logger.warning(f"reprojection figure failed: {traceback.format_exc()}")
+    """Per-view RMS reprojection-error bar chart with the overall RMS line.
+
+    ``pose_indices`` are the views' 0-based positions in the list the fit read (default
+    ``0..n-1``); each bar is labelled with its image number counted from 1, as the
+    Calibration tab numbers images.
+    """
+    n_views = len(per_view)
+    colors = plt.cm.tab10(np.linspace(0, 1, max(n_views, 1)))
+    fig, ax = plt.subplots(figsize=(8, 6))
+    fig.suptitle(
+        f"{title or 'Reprojection'}: {n_views} views, overall RMS={rms:.4f} px",
+        fontsize=13,
+    )
+    labels = [
+        str(p + 1)
+        for p in (pose_indices if pose_indices is not None else range(n_views))
+    ]
+    ax.bar(labels, per_view, color=colors[: len(per_view)])
+    ax.axhline(rms, color="red", ls="--", lw=1, label=f"overall {rms:.3f}")
+    ax.set_xlabel("image")
+    ax.set_ylabel("RMS (px)")
+    ax.set_title("Per-view RMS", fontsize=10)
+    ax.legend(fontsize=8)
+    _save(fig, output_path)
 
 
 # ---------------------------------------------------------------------------
@@ -548,70 +633,66 @@ def write_boards_planes_3d(
     is bold/orange, the others faint. The view auto-bounds to the plate cluster (the
     camera sits ~metres away at PIV magnification) and a ray annotates its direction.
     """
-    try:
-        from mpl_toolkits.mplot3d.art3d import Poly3DCollection
+    from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-        planes = []
-        for rv, tv, pl in zip(rvecs, tvecs, board_local_points, strict=True):
-            R, _ = cv2.Rodrigues(np.asarray(rv, np.float64).reshape(3))
-            planes.append(_board_corners_cam(R, tv, pl))
-        if not planes:
-            return
-        allc = np.vstack(planes)
+    planes = []
+    for rv, tv, pl in zip(rvecs, tvecs, board_local_points, strict=True):
+        R, _ = cv2.Rodrigues(np.asarray(rv, np.float64).reshape(3))
+        planes.append(_board_corners_cam(R, tv, pl))
+    if not planes:
+        return
+    allc = np.vstack(planes)
 
-        fig = plt.figure(figsize=(12, 10))
-        ax = fig.add_subplot(111, projection="3d")
-        for k, c in enumerate(planes):
-            datum = k == datum_pos
-            ax.add_collection3d(
-                Poly3DCollection(
-                    [c],
-                    alpha=0.6 if datum else 0.15,
-                    facecolor="#ff7f0e" if datum else "#4a78b0",
-                    edgecolor="#c25e00" if datum else "#3b6ea5",
-                    linewidths=2.2 if datum else 0.7,
-                )
+    fig = plt.figure(figsize=(12, 10))
+    ax = fig.add_subplot(111, projection="3d")
+    for k, c in enumerate(planes):
+        datum = k == datum_pos
+        ax.add_collection3d(
+            Poly3DCollection(
+                [c],
+                alpha=0.6 if datum else 0.15,
+                facecolor="#ff7f0e" if datum else "#4a78b0",
+                edgecolor="#c25e00" if datum else "#3b6ea5",
+                linewidths=2.2 if datum else 0.7,
             )
-        ax.plot([], [], color="#ff7f0e", lw=3, label="datum plane")
-        ax.plot([], [], color="#3b6ea5", lw=1.5, label="other poses")
+        )
+    ax.plot([], [], color="#ff7f0e", lw=3, label="datum plane")
+    ax.plot([], [], color="#3b6ea5", lw=1.5, label="other poses")
 
-        # Camera direction: planes sit ~|t| away; draw a short ray toward the origin.
-        ctr = allc.mean(0)
-        dist_mm = float(np.linalg.norm(ctr))
-        span = float(np.max(allc.max(0) - allc.min(0))) or 1.0
-        tip = ctr - (ctr / (dist_mm + 1e-9)) * 0.35 * span
-        ax.plot(
-            [ctr[0], tip[0]],
-            [ctr[1], tip[1]],
-            [ctr[2], tip[2]],
-            color="crimson",
-            lw=1.5,
-        )
-        ax.text(
-            tip[0],
-            tip[1],
-            tip[2],
-            f"→ camera (~{dist_mm:.0f} mm)",
-            color="crimson",
-            fontsize=10,
-        )
+    # Camera direction: planes sit ~|t| away; draw a short ray toward the origin.
+    ctr = allc.mean(0)
+    dist_mm = float(np.linalg.norm(ctr))
+    span = float(np.max(allc.max(0) - allc.min(0))) or 1.0
+    tip = ctr - (ctr / (dist_mm + 1e-9)) * 0.35 * span
+    ax.plot(
+        [ctr[0], tip[0]],
+        [ctr[1], tip[1]],
+        [ctr[2], tip[2]],
+        color="crimson",
+        lw=1.5,
+    )
+    ax.text(
+        tip[0],
+        tip[1],
+        tip[2],
+        f"→ camera (~{dist_mm:.0f} mm)",
+        color="crimson",
+        fontsize=10,
+    )
 
-        ax.set_xlim(allc[:, 0].min(), allc[:, 0].max())
-        ax.set_ylim(allc[:, 1].min(), allc[:, 1].max())
-        ax.set_zlim(allc[:, 2].min(), allc[:, 2].max())
-        ax.set_xlabel("X cam (mm)")
-        ax.set_ylabel("Y cam (mm)")
-        ax.set_zlabel("Z cam (mm)")
-        ax.set_title(
-            title
-            or f"Boards in physical space — {len(planes)} poses (datum highlighted)",
-            fontsize=12,
-        )
-        ax.legend(fontsize=9, loc="upper left")
-        ax.view_init(elev=18, azim=-60)
-        _save(fig, output_path, dpi=150)
-    except Exception:
-        logger.warning(f"boards-planes figure failed: {traceback.format_exc()}")
+    ax.set_xlim(allc[:, 0].min(), allc[:, 0].max())
+    ax.set_ylim(allc[:, 1].min(), allc[:, 1].max())
+    ax.set_zlim(allc[:, 2].min(), allc[:, 2].max())
+    ax.set_xlabel("X cam (mm)")
+    ax.set_ylabel("Y cam (mm)")
+    ax.set_zlabel("Z cam (mm)")
+    ax.set_title(
+        title or f"Boards in physical space: {len(planes)} poses (datum highlighted)",
+        fontsize=12,
+    )
+    ax.legend(fontsize=9, loc="upper left")
+    ax.view_init(elev=18, azim=-60)
+    _save(fig, output_path, dpi=150)
 
 
 # ---------------------------------------------------------------------------
@@ -731,32 +812,29 @@ def write_cameras_3d(
     output_path,
 ) -> None:
     """World origin triad + datum board plane + both camera frusta/axes (PNG)."""
-    try:
-        bw = np.asarray(board_world, np.float64).reshape(-1, 3)
-        recs = _camera_records([model1, model2], ["Cam1", "Cam2"], bw)
-        ang = float(
-            np.degrees(
-                np.arccos(
-                    np.clip((np.trace(np.asarray(R_stereo, np.float64)) - 1) / 2, -1, 1)
-                )
+    bw = np.asarray(board_world, np.float64).reshape(-1, 3)
+    recs = _camera_records([model1, model2], ["Cam1", "Cam2"], bw)
+    ang = float(
+        np.degrees(
+            np.arccos(
+                np.clip((np.trace(np.asarray(R_stereo, np.float64)) - 1) / 2, -1, 1)
             )
         )
-        Tn = float(np.linalg.norm(np.asarray(T_stereo, np.float64)))
+    )
+    Tn = float(np.linalg.norm(np.asarray(T_stereo, np.float64)))
 
-        fig = plt.figure(figsize=(13, 10))
-        ax = fig.add_subplot(111, projection="3d")
-        _draw_cameras_scene(
-            ax, recs, bw, board_alpha=0.45, scatter_alpha=0.7, board_label="datum board"
-        )
-        ax.set_title(
-            f"Cameras relative to board — baseline |T|={Tn:.1f} mm, "
-            f"stereo angle={ang:.2f} deg",
-            fontsize=12,
-        )
-        ax.legend(fontsize=9, loc="upper left")
-        _save(fig, output_path, dpi=150)
-    except Exception:
-        logger.warning(f"cameras-3d figure failed: {traceback.format_exc()}")
+    fig = plt.figure(figsize=(13, 10))
+    ax = fig.add_subplot(111, projection="3d")
+    _draw_cameras_scene(
+        ax, recs, bw, board_alpha=0.45, scatter_alpha=0.7, board_label="datum board"
+    )
+    ax.set_title(
+        f"Cameras relative to board: baseline |T|={Tn:.1f} mm, "
+        f"stereo angle={ang:.2f} deg",
+        fontsize=12,
+    )
+    ax.legend(fontsize=9, loc="upper left")
+    _save(fig, output_path, dpi=150)
 
 
 def write_cameras_planes_3d(
@@ -769,28 +847,25 @@ def write_cameras_planes_3d(
     translucent world-frame plane. Shows the rig geometry — every camera pointing at the
     one released board — which is request "orientation of the boards in space" for a joint solve.
     """
-    try:
-        cams = list(models_by_cam.keys())
-        labels = labels or {c: f"Cam{c}" for c in cams}
-        bw = np.asarray(board_world, np.float64).reshape(-1, 3)
-        recs = _camera_records(
-            [models_by_cam[c] for c in cams], [labels[c] for c in cams], bw
-        )
-        fig = plt.figure(figsize=(13, 10))
-        ax = fig.add_subplot(111, projection="3d")
-        _draw_cameras_scene(
-            ax,
-            recs,
-            bw,
-            board_alpha=0.4,
-            scatter_alpha=0.6,
-            board_label="released board",
-        )
-        ax.set_title(f"Cameras relative to board — {len(cams)} cameras", fontsize=12)
-        ax.legend(fontsize=9, loc="upper left")
-        _save(fig, output_path, dpi=150)
-    except Exception:
-        logger.warning(f"cameras-planes-3d figure failed: {traceback.format_exc()}")
+    cams = list(models_by_cam.keys())
+    labels = labels or {c: f"Cam{c}" for c in cams}
+    bw = np.asarray(board_world, np.float64).reshape(-1, 3)
+    recs = _camera_records(
+        [models_by_cam[c] for c in cams], [labels[c] for c in cams], bw
+    )
+    fig = plt.figure(figsize=(13, 10))
+    ax = fig.add_subplot(111, projection="3d")
+    _draw_cameras_scene(
+        ax,
+        recs,
+        bw,
+        board_alpha=0.4,
+        scatter_alpha=0.6,
+        board_label="released board",
+    )
+    ax.set_title(f"Cameras relative to board: {len(cams)} cameras", fontsize=12)
+    ax.legend(fontsize=9, loc="upper left")
+    _save(fig, output_path, dpi=150)
 
 
 # ---------------------------------------------------------------------------
@@ -972,48 +1047,45 @@ def write_dewarp_overlay(
     mm_per_px=None,
 ) -> None:
     """Remap both images to the world Z=0 plane, overlay as red(cam1)/cyan(cam2)."""
-    try:
-        x_min, x_max, y_min, y_max = _world_extent(board_world)
-        # Resolve once so both cameras dewarp onto the same raster (the red/cyan stack
-        # below requires identical shapes).
-        res = _resolve_mm_per_px(model1, x_min, x_max, y_min, y_max, mm_per_px)
-        # A missing datum frame reaches here as None/0-D; dewarp what is available and
-        # leave the other channel black rather than crashing the whole figure.
-        if not _is_2d_image(img1):
-            s1 = None if img1 is None else np.asarray(img1).shape
-            logger.warning(f"dewarp overlay: cam1 image unavailable (shape={s1})")
-        if not _is_2d_image(img2):
-            s2 = None if img2 is None else np.asarray(img2).shape
-            logger.warning(f"dewarp overlay: cam2 image unavailable (shape={s2})")
-        r = (
-            _dewarp_image_to_world(model1, img1, x_min, x_max, y_min, y_max, res)
-            if _is_2d_image(img1)
-            else None
-        )
-        c = (
-            _dewarp_image_to_world(model2, img2, x_min, x_max, y_min, y_max, res)
-            if _is_2d_image(img2)
-            else None
-        )
-        shape = r if r is not None else c
-        if shape is None:
-            raise ValueError("both cam images unavailable")
-        if r is None:
-            r = np.zeros_like(shape)
-        if c is None:
-            c = np.zeros_like(shape)
-        overlay = np.stack([r, c, c], axis=-1)
-        fig, ax = plt.subplots(figsize=(15, 12))
-        ax.imshow(overlay, extent=[x_min, x_max, y_min, y_max], origin="lower")
-        _dewarp_axes(ax, board_world, spacing, x_min, x_max, y_min, y_max)
-        ax.set_title(
-            title or "Dewarp overlay (Cam1=red, Cam2=cyan; sharp = agreement)",
-            fontsize=12,
-        )
-        ax.legend(fontsize=8, loc="upper right")
-        _save(fig, output_path, dpi=160)
-    except Exception:
-        logger.warning(f"dewarp overlay figure failed: {traceback.format_exc()}")
+    x_min, x_max, y_min, y_max = _world_extent(board_world)
+    # Resolve once so both cameras dewarp onto the same raster (the red/cyan stack
+    # below requires identical shapes).
+    res = _resolve_mm_per_px(model1, x_min, x_max, y_min, y_max, mm_per_px)
+    # A missing datum frame reaches here as None/0-D; dewarp what is available and
+    # leave the other channel black rather than crashing the whole figure.
+    if not _is_2d_image(img1):
+        s1 = None if img1 is None else np.asarray(img1).shape
+        logger.warning(f"dewarp overlay: cam1 image unavailable (shape={s1})")
+    if not _is_2d_image(img2):
+        s2 = None if img2 is None else np.asarray(img2).shape
+        logger.warning(f"dewarp overlay: cam2 image unavailable (shape={s2})")
+    r = (
+        _dewarp_image_to_world(model1, img1, x_min, x_max, y_min, y_max, res)
+        if _is_2d_image(img1)
+        else None
+    )
+    c = (
+        _dewarp_image_to_world(model2, img2, x_min, x_max, y_min, y_max, res)
+        if _is_2d_image(img2)
+        else None
+    )
+    shape = r if r is not None else c
+    if shape is None:
+        raise ValueError("both cam images unavailable")
+    if r is None:
+        r = np.zeros_like(shape)
+    if c is None:
+        c = np.zeros_like(shape)
+    overlay = np.stack([r, c, c], axis=-1)
+    fig, ax = plt.subplots(figsize=(15, 12))
+    ax.imshow(overlay, extent=[x_min, x_max, y_min, y_max], origin="lower")
+    _dewarp_axes(ax, board_world, spacing, x_min, x_max, y_min, y_max)
+    ax.set_title(
+        title or "Dewarp overlay (Cam1=red, Cam2=cyan; sharp = agreement)",
+        fontsize=12,
+    )
+    ax.legend(fontsize=8, loc="upper right")
+    _save(fig, output_path, dpi=160)
 
 
 def _dewarp_panel(
@@ -1066,40 +1138,37 @@ def write_dewarp_pair(
     independently. Each panel resolves its own resolution (separate axes, so the rasters
     need not match — unlike the red/cyan overlay).
     """
-    try:
-        x_min, x_max, y_min, y_max = _world_extent(board_world)
-        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 9))
-        if title:
-            fig.suptitle(title, fontsize=13)
-        _dewarp_panel(
-            ax1,
-            model1,
-            img1,
-            board_world,
-            spacing,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            cam1_num,
-            mm_per_px,
-        )
-        _dewarp_panel(
-            ax2,
-            model2,
-            img2,
-            board_world,
-            spacing,
-            x_min,
-            x_max,
-            y_min,
-            y_max,
-            cam2_num,
-            mm_per_px,
-        )
-        _save(fig, output_path, dpi=160)
-    except Exception:
-        logger.warning(f"dewarp pair figure failed: {traceback.format_exc()}")
+    x_min, x_max, y_min, y_max = _world_extent(board_world)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(20, 9))
+    if title:
+        fig.suptitle(title, fontsize=13)
+    _dewarp_panel(
+        ax1,
+        model1,
+        img1,
+        board_world,
+        spacing,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        cam1_num,
+        mm_per_px,
+    )
+    _dewarp_panel(
+        ax2,
+        model2,
+        img2,
+        board_world,
+        spacing,
+        x_min,
+        x_max,
+        y_min,
+        y_max,
+        cam2_num,
+        mm_per_px,
+    )
+    _save(fig, output_path, dpi=160)
 
 
 def _write_dewarp_single(
@@ -1112,21 +1181,17 @@ def _write_dewarp_single(
     title,
     default_title,
     mm_per_px,
-    log_label,
 ) -> None:
     """Shared body for the pinhole/polynomial single-image dewarp figures — they differ only in
-    the image-remap function (``dewarp_fn``), the default title, and the log label."""
-    try:
-        x_min, x_max, y_min, y_max = _world_extent(board_world)
-        dw = dewarp_fn(model, img, x_min, x_max, y_min, y_max, mm_per_px)
-        fig, ax = plt.subplots(figsize=(14, 11))
-        ax.imshow(dw, extent=[x_min, x_max, y_min, y_max], origin="lower", cmap="gray")
-        _dewarp_axes(ax, board_world, spacing, x_min, x_max, y_min, y_max)
-        ax.set_title(title or default_title, fontsize=12)
-        ax.legend(fontsize=8, loc="upper right")
-        _save(fig, output_path, dpi=160)
-    except Exception:
-        logger.warning(f"{log_label} figure failed: {traceback.format_exc()}")
+    the image-remap function (``dewarp_fn``) and the default title."""
+    x_min, x_max, y_min, y_max = _world_extent(board_world)
+    dw = dewarp_fn(model, img, x_min, x_max, y_min, y_max, mm_per_px)
+    fig, ax = plt.subplots(figsize=(14, 11))
+    ax.imshow(dw, extent=[x_min, x_max, y_min, y_max], origin="lower", cmap="gray")
+    _dewarp_axes(ax, board_world, spacing, x_min, x_max, y_min, y_max)
+    ax.set_title(title or default_title, fontsize=12)
+    ax.legend(fontsize=8, loc="upper right")
+    _save(fig, output_path, dpi=160)
 
 
 def write_dewarp_single(
@@ -1149,7 +1214,6 @@ def write_dewarp_single(
         title,
         "Dewarped board (model -> world plane; dots on the grid = good model)",
         mm_per_px,
-        "dewarp single",
     )
 
 
@@ -1187,49 +1251,45 @@ def _write_dewarp_dots(
     title,
     default_title,
     board_label,
-    log_label,
 ) -> None:
     """Shared body for the pinhole/polynomial dewarp-dots figures — they differ only in how each
-    camera's pixels map to world XY (``backproject_fn``), the released-board legend label, the
-    default title, and the log label."""
-    try:
-        bw = np.asarray(board_world, np.float64).reshape(-1, 3)
-        cams = list(models_by_cam.keys())
-        labels = labels or {c: f"Cam{c}" for c in cams}
-        fig, ax = plt.subplots(figsize=(13, 11))
+    camera's pixels map to world XY (``backproject_fn``), the released-board legend label and
+    the default title."""
+    bw = np.asarray(board_world, np.float64).reshape(-1, 3)
+    cams = list(models_by_cam.keys())
+    labels = labels or {c: f"Cam{c}" for c in cams}
+    fig, ax = plt.subplots(figsize=(13, 11))
+    ax.scatter(
+        bw[:, 0],
+        bw[:, 1],
+        s=60,
+        facecolors="none",
+        edgecolors="0.6",
+        linewidths=0.8,
+        marker="s",
+        label=board_label,
+    )
+    for i, c in enumerate(cams):
+        px = detect_pixels_by_cam.get(c)
+        if px is None or not len(px):
+            continue
+        w = backproject_fn(models_by_cam[c], px)
         ax.scatter(
-            bw[:, 0],
-            bw[:, 1],
-            s=60,
-            facecolors="none",
-            edgecolors="0.6",
-            linewidths=0.8,
-            marker="s",
-            label=board_label,
+            w[:, 0],
+            w[:, 1],
+            s=18,
+            color=CAM_COLORS[i % len(CAM_COLORS)],
+            alpha=0.7,
+            label=labels[c],
         )
-        for i, c in enumerate(cams):
-            px = detect_pixels_by_cam.get(c)
-            if px is None or not len(px):
-                continue
-            w = backproject_fn(models_by_cam[c], px)
-            ax.scatter(
-                w[:, 0],
-                w[:, 1],
-                s=18,
-                color=CAM_COLORS[i % len(CAM_COLORS)],
-                alpha=0.7,
-                label=labels[c],
-            )
-        ax.axhline(0, color="gray", lw=0.6)
-        ax.axvline(0, color="gray", lw=0.6)
-        ax.set_aspect("equal", adjustable="datalim")
-        ax.set_xlabel("X world (mm)")
-        ax.set_ylabel("Y world (mm)")
-        ax.set_title(title or default_title, fontsize=12)
-        ax.legend(fontsize=8, loc="upper right")
-        _save(fig, output_path, dpi=150)
-    except Exception:
-        logger.warning(f"{log_label} figure failed: {traceback.format_exc()}")
+    ax.axhline(0, color="gray", lw=0.6)
+    ax.axvline(0, color="gray", lw=0.6)
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("X world (mm)")
+    ax.set_ylabel("Y world (mm)")
+    ax.set_title(title or default_title, fontsize=12)
+    ax.legend(fontsize=8, loc="upper right")
+    _save(fig, output_path, dpi=150)
 
 
 def write_dewarp_dots(
@@ -1252,7 +1312,6 @@ def write_dewarp_dots(
         title,
         "Detected dots dewarped to world (markers coincide = models agree)",
         "released board",
-        "dewarp dots",
     )
 
 
@@ -1356,7 +1415,6 @@ def write_dewarp_single_poly(
         title,
         "Dewarped board (polynomial -> world plane; dots on the grid = good fit)",
         mm_per_px,
-        "dewarp single (poly)",
     )
 
 
@@ -1386,7 +1444,6 @@ def write_dewarp_dots_poly(
         title,
         "Detected dots back-projected to world (coincident = cameras agree)",
         "grid target",
-        "dewarp dots (poly)",
     )
 
 
@@ -1408,6 +1465,7 @@ def write_mono_figures(
     per_view,
     rms,
     cam,
+    camera,
     wf,
     spacing,
     board_type,
@@ -1415,63 +1473,155 @@ def write_mono_figures(
     board_meta=None,
     prefix="",
     world_pts=None,
-) -> None:
+    frame_arrows_px=None,
+) -> Dict[str, str]:
     """All single-camera proof figures. ``used`` = list of (pose_index, DetectionResult).
+
+    ``cam`` is the fitted camera model and ``camera`` its camera number, which names each
+    image in the detection titles (:func:`_image_name`).
+
+    ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
+    other than the one that defined it; None draws the frame's own arrows.
 
     The boards-in-physical-space planes figure and the dewarped-board figure are drawn only
     for a true mono run (``prefix`` empty); stereo per-camera calls skip them (the stereo run
     gets one cameras-relative-to-board figure + the red/cyan anaglyph instead). ``world_pts``
     are the datum view's detected dots in world mm (the same correspondence passed to
     ``fit_pose``); when given, the dewarp remaps the datum image onto that world plane.
+
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    families = _MONO_FAMILIES + (() if prefix else _MONO_UNPREFIXED_FAMILIES)
+    figd = _figure_folder(figure_dir, unwritten, families, prefix)
+    if figd is None:
+        return unwritten
     pose_indices = [i for i, _ in used]
     objs = [d.board_local_points for _, d in used]
-    [d.image_points for _, d in used]
     datum_pos = pose_indices.index(datum_index) if datum_index in pose_indices else 0
 
     for i, d in used:
-        write_detection_figure(
-            images[i],
-            d,
-            figd / f"{prefix}detection_{i:02d}.png",
-            title=f"{prefix}pose {i}",
+        out = figd / f"{prefix}detection_{i + 1:02d}.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_detection_figure(images[i], d, out, title=_image_name(camera, i))
+    out = figd / f"{prefix}world_frame.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_world_frame_figure(
+            images[datum_index],
+            detections[datum_index],
+            wf,
+            spacing,
+            out,
+            title=f"{prefix}world frame",
+            arrows_px=frame_arrows_px,
         )
-    write_world_frame_figure(
-        images[datum_index],
-        detections[datum_index],
-        wf,
-        spacing,
-        figd / f"{prefix}world_frame.png",
-        title=f"{prefix}world frame",
-    )
-    write_reprojection_figure(
-        per_view,
-        rms,
-        figd / f"{prefix}reprojection.png",
-        pose_indices=pose_indices,
-        title=f"{prefix}reprojection",
-    )
+    out = figd / f"{prefix}reprojection.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_reprojection_figure(
+            per_view,
+            rms,
+            out,
+            pose_indices=pose_indices,
+            title=f"{prefix}reprojection",
+        )
     if not prefix:
-        write_boards_planes_3d(
-            cam,
-            objs,
-            rvecs,
-            tvecs,
-            pose_indices,
-            figd / "boards_3d.png",
-            datum_pos=datum_pos,
-        )
-        if world_pts is not None and images is not None:
-            write_dewarp_single(
-                cam,
-                images[datum_index],
-                world_pts,
-                spacing,
-                figd / "dewarp.png",
-                title="dewarped board",
+        out = figd / "boards_3d.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_boards_planes_3d(
+                cam, objs, rvecs, tvecs, pose_indices, out, datum_pos=datum_pos
             )
+        if world_pts is not None and images is not None:
+            out = figd / "dewarp.png"
+            with _named_if_unwritable(unwritten, out.name):
+                write_dewarp_single(
+                    cam,
+                    images[datum_index],
+                    world_pts,
+                    spacing,
+                    out,
+                    title="dewarped board",
+                )
+    return unwritten
+
+
+def write_poly3d_reprojection_figure(
+    model, datum_obj, datum_img, image, output_path
+) -> None:
+    """Datum-view reprojection + residual figure for a stepped-board 3D polynomial fit.
+
+    Left, the detected dots coloured by world Z with the polynomial's projection of their
+    world points over the datum image (``image``, None draws no image); right, the
+    reprojection residual quiver.
+    """
+    obj = np.asarray(datum_obj, dtype=np.float64)
+    img = np.asarray(datum_img, dtype=np.float64)
+    proj = model.project(obj)
+    res = proj - img
+    z = obj[:, 2]
+
+    fig, axes = plt.subplots(1, 2, figsize=(13, 6))
+    ax = axes[0]
+    if image is not None:
+        ax.imshow(image, cmap="gray")
+    sc = ax.scatter(img[:, 0], img[:, 1], c=z, cmap="coolwarm", s=12, label="detected")
+    ax.scatter(
+        proj[:, 0],
+        proj[:, 1],
+        facecolors="none",
+        edgecolors="lime",
+        s=24,
+        linewidths=0.6,
+        label="projected",
+    )
+    ax.set_title(f"poly3d datum reprojection (RMS {model.rms_px:.3f} px)")
+    ax.set_xlabel("u (px)")
+    ax.set_ylabel("v (px, image-down)")
+    ax.invert_yaxis()
+    ax.legend(loc="upper right", fontsize=8)
+    fig.colorbar(sc, ax=ax, label="world Z (mm)")
+
+    ax2 = axes[1]
+    mag = np.linalg.norm(res, axis=1)
+    q = ax2.quiver(
+        img[:, 0], img[:, 1], res[:, 0], res[:, 1], mag, cmap="viridis", angles="xy"
+    )
+    ax2.set_title("reprojection residuals")
+    ax2.set_xlabel("u (px)")
+    ax2.set_ylabel("v (px, image-down)")
+    ax2.invert_yaxis()
+    fig.colorbar(q, ax=ax2, label="|residual| (px)")
+
+    fig.tight_layout()
+    _save(fig, output_path, dpi=110)
+
+
+def write_stepped_poly3d_figures(
+    figure_dir,
+    *,
+    model,
+    datum_obj,
+    datum_img,
+    images,
+    datum_index: int,
+    prefix: str = "",
+) -> Dict[str, str]:
+    """The proof figure of a stepped-board 3D polynomial fit: its datum reprojection.
+
+    Returns the figure if it could not be written (module docstring); empty when it was.
+    """
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _POLY3D_FAMILIES, prefix)
+    if figd is None:
+        return unwritten
+    image = (
+        images[datum_index]
+        if images is not None and 0 <= datum_index < len(images)
+        else None
+    )
+    out = figd / f"{prefix}poly3d_reprojection.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_poly3d_reprojection_figure(model, datum_obj, datum_img, image, out)
+    return unwritten
 
 
 def write_stepped_figures(
@@ -1487,14 +1637,21 @@ def write_stepped_figures(
     per_view,
     rms,
     cam,
+    camera,
     wf,
     spacing,
     datum_index,
     datum_detection,
-    pose_levels=None,
     prefix="",
-) -> None:
+    frame_arrows_px=None,
+) -> Dict[str, str]:
     """All single-camera proof figures for a STEPPED (dual-level) fit.
+
+    ``cam`` is the fitted camera model and ``camera`` its camera number, which names each
+    image in the detection titles (:func:`_image_name`).
+
+    ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
+    other than the one that defined it; None draws the frame's own arrows.
 
     The generic ``write_mono_figures`` reprojects ``detection.board_local_points`` (a
     board-canonical neutral frame); a stepped fit instead runs on assembled, oriented,
@@ -1505,56 +1662,59 @@ def write_stepped_figures(
     draw on the image, not the fit).
 
     ``used_pose_indices`` / ``used_detections`` / ``pose_obj_views`` / ``pose_img_views``
-    / ``rvecs`` / ``tvecs`` / ``per_view`` are all position-aligned (datum first). Each
-    sub-figure swallows its own errors, so a figure failure never aborts the fit.
+    / ``rvecs`` / ``tvecs`` / ``per_view`` are all position-aligned (datum first).
+
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    families = _MONO_FAMILIES + (() if prefix else _STEPPED_UNPREFIXED_FAMILIES)
+    figd = _figure_folder(figure_dir, unwritten, families, prefix)
+    if figd is None:
+        return unwritten
     datum_pos = (
         used_pose_indices.index(datum_index) if datum_index in used_pose_indices else 0
     )
 
     if images is not None:
         for pose_idx, det in zip(used_pose_indices, used_detections, strict=True):
-            # pose_levels labels level 'a's face per pose (position-aligned to the original
-            # detections); pass it so the network is split peak(blue)/trough(red).
-            level_a_face = (
-                pose_levels[pose_idx]
-                if pose_levels is not None and 0 <= pose_idx < len(pose_levels)
-                else None
+            out = figd / f"{prefix}detection_{pose_idx + 1:02d}.png"
+            with _named_if_unwritable(unwritten, out.name):
+                write_detection_figure(
+                    images[pose_idx], det, out, title=_image_name(camera, pose_idx)
+                )
+        out = figd / f"{prefix}world_frame.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_world_frame_figure(
+                images[datum_index],
+                datum_detection,
+                wf,
+                spacing,
+                out,
+                title=f"{prefix}world frame",
+                arrows_px=frame_arrows_px,
             )
-            write_detection_figure(
-                images[pose_idx],
-                det,
-                figd / f"{prefix}detection_{pose_idx:02d}.png",
-                title=f"{prefix}pose {pose_idx}",
-                level_a_face=level_a_face,
-            )
-        write_world_frame_figure(
-            images[datum_index],
-            datum_detection,
-            wf,
-            spacing,
-            figd / f"{prefix}world_frame.png",
-            title=f"{prefix}world frame",
+    out = figd / f"{prefix}reprojection.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_reprojection_figure(
+            per_view=per_view,
+            rms=rms,
+            output_path=out,
+            pose_indices=used_pose_indices,
+            title=f"{prefix}reprojection",
         )
-    write_reprojection_figure(
-        per_view=per_view,
-        rms=rms,
-        output_path=figd / f"{prefix}reprojection.png",
-        pose_indices=used_pose_indices,
-        title=f"{prefix}reprojection",
-    )
     if not prefix:
-        write_boards_planes_3d(
-            cam,
-            pose_obj_views,
-            rvecs,
-            tvecs,
-            used_pose_indices,
-            figd / "boards_3d.png",
-            datum_pos=datum_pos,
-        )
+        out = figd / "boards_3d.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_boards_planes_3d(
+                cam,
+                pose_obj_views,
+                rvecs,
+                tvecs,
+                used_pose_indices,
+                out,
+                datum_pos=datum_pos,
+            )
+    return unwritten
 
 
 def write_polynomial_figures(
@@ -1566,125 +1726,127 @@ def write_polynomial_figures(
     model,
     wf: "WorldFrame",
     spacing,
+    camera: int,
+    datum_index: int,
     prefix="",
-) -> None:
+) -> Dict[str, str]:
     """Single-plane polynomial proof figures: detection, world frame, and the fit.
+
+    ``image`` and ``detection`` are of the datum image, ``datum_index`` its 0-based
+    position in the list the fit read, which with the camera number ``camera`` names it
+    in the detection title (:func:`_datum_name`).
 
     The fit figure plots, in the resolved world frame, the detected dots' target
     world-mm positions, the polynomial's evaluation at the same pixels, the residual
     quiver, and a residual scatter with the per-axis RMS — the least-squares analogue
     of the pinhole reprojection figure.
+
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
-    write_detection_figure(
-        image, detection, figd / f"{prefix}detection_datum.png", title=f"{prefix}datum"
-    )
-    write_world_frame_figure(
-        image,
-        detection,
-        wf,
-        spacing,
-        figd / f"{prefix}world_frame.png",
-        title=f"{prefix}world frame",
-    )
-    write_polynomial_fit_figure(
-        detection,
-        world_pts,
-        model,
-        figd / f"{prefix}polynomial_fit.png",
-        title=f"{prefix}polynomial fit",
-    )
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _POLYNOMIAL_FAMILIES, prefix)
+    if figd is None:
+        return unwritten
+    out = figd / f"{prefix}detection_datum.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_detection_figure(
+            image, detection, out, title=_datum_name(camera, datum_index)
+        )
+    out = figd / f"{prefix}world_frame.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_world_frame_figure(
+            image, detection, wf, spacing, out, title=f"{prefix}world frame"
+        )
+    out = figd / f"{prefix}polynomial_fit.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_polynomial_fit_figure(
+            detection, world_pts, model, out, title=f"{prefix}polynomial fit"
+        )
     # Dewarped board (one board for a single-camera fit), matching the pinhole mono dewarp.
-    write_dewarp_single_poly(
-        model,
-        image,
-        world_pts,
-        spacing,
-        figd / f"{prefix}dewarp.png",
-        title=f"{prefix}dewarped board",
-    )
+    out = figd / f"{prefix}dewarp.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_dewarp_single_poly(
+            model, image, world_pts, spacing, out, title=f"{prefix}dewarped board"
+        )
+    return unwritten
 
 
 def write_polynomial_fit_figure(
     detection: "DetectionResult", world_pts, model, output_path, title=None
 ) -> None:
     """World-mm target vs polynomial evaluation: positions + quiver + residual scatter."""
-    try:
-        target = np.asarray(world_pts, np.float64).reshape(-1, 3)[:, :2]
-        px = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
-        evald = model.back_project_to_plane(px)[:, :2]
-        resid = evald - target
-        rms_x = float(model.rms_x_mm)
-        rms_y = float(model.rms_y_mm)
-        rms = float(np.sqrt(np.mean(np.sum(resid**2, axis=1)))) if len(resid) else 0.0
+    target = np.asarray(world_pts, np.float64).reshape(-1, 3)[:, :2]
+    px = np.asarray(detection.image_points, np.float64).reshape(-1, 2)
+    evald = model.back_project_to_plane(px)[:, :2]
+    resid = evald - target
+    rms_x = float(model.rms_x_mm)
+    rms_y = float(model.rms_y_mm)
+    rms = float(np.sqrt(np.mean(np.sum(resid**2, axis=1)))) if len(resid) else 0.0
 
-        fig = plt.figure(figsize=(15, 6))
-        fig.suptitle(
-            f"{title or 'Polynomial fit'} — {len(target)} dots, "
-            f"RMS_x={rms_x:.4f} mm, RMS_y={rms_y:.4f} mm",
-            fontsize=13,
-        )
-        gs = GridSpec(1, 2, figure=fig, wspace=0.25, width_ratios=[1.1, 1.0])
+    fig = plt.figure(figsize=(15, 6))
+    fig.suptitle(
+        f"{title or 'Polynomial fit'}: {len(target)} dots, "
+        f"RMS_x={rms_x:.4f} mm, RMS_y={rms_y:.4f} mm",
+        fontsize=13,
+    )
+    gs = GridSpec(1, 2, figure=fig, wspace=0.25, width_ratios=[1.1, 1.0])
 
-        # Left: world positions + residual quiver (exaggerated so structure is visible).
-        ax = fig.add_subplot(gs[0, 0])
-        ax.scatter(
-            target[:, 0],
-            target[:, 1],
-            s=14,
-            facecolors="none",
-            edgecolors="steelblue",
-            linewidths=0.7,
-            label="grid target",
-        )
-        span = float(max(np.ptp(target[:, 0]), np.ptp(target[:, 1]), 1.0))
-        rmax = float(np.max(np.hypot(resid[:, 0], resid[:, 1]))) if len(resid) else 0.0
-        scale = (0.08 * span / rmax) if rmax > 1e-12 else 1.0
-        ax.quiver(
-            target[:, 0],
-            target[:, 1],
-            resid[:, 0] * scale,
-            resid[:, 1] * scale,
-            angles="xy",
-            scale_units="xy",
-            scale=1.0,
-            color="crimson",
-            width=0.004,
-        )
-        ax.set_aspect("equal", adjustable="datalim")
-        ax.set_xlabel("X (mm)")
-        ax.set_ylabel("Y (mm)")
-        ax.set_title(f"world frame — residual quiver (x{scale:.0f})", fontsize=10)
-        ax.legend(fontsize=8, loc="best")
+    # Left: world positions + residual quiver (exaggerated so structure is visible).
+    ax = fig.add_subplot(gs[0, 0])
+    ax.scatter(
+        target[:, 0],
+        target[:, 1],
+        s=14,
+        facecolors="none",
+        edgecolors="steelblue",
+        linewidths=0.7,
+        label="grid target",
+    )
+    span = float(max(np.ptp(target[:, 0]), np.ptp(target[:, 1]), 1.0))
+    rmax = float(np.max(np.hypot(resid[:, 0], resid[:, 1]))) if len(resid) else 0.0
+    scale = (0.08 * span / rmax) if rmax > 1e-12 else 1.0
+    ax.quiver(
+        target[:, 0],
+        target[:, 1],
+        resid[:, 0] * scale,
+        resid[:, 1] * scale,
+        angles="xy",
+        scale_units="xy",
+        scale=1.0,
+        color="crimson",
+        width=0.004,
+    )
+    ax.set_aspect("equal", adjustable="datalim")
+    ax.set_xlabel("X (mm)")
+    ax.set_ylabel("Y (mm)")
+    ax.set_title(f"world frame: residual quiver (x{scale:.0f})", fontsize=10)
+    ax.legend(fontsize=8, loc="best")
 
-        # Right: residual (dx,dy) scatter with RMS circle.
-        ax2 = fig.add_subplot(gs[0, 1])
-        ax2.scatter(resid[:, 0], resid[:, 1], s=8, alpha=0.6, color="crimson")
-        ax2.add_patch(
-            plt.Circle(
-                (0, 0),
-                rms,
-                fill=False,
-                color="red",
-                ls="--",
-                lw=1.5,
-                label=f"RMS={rms:.4f} mm",
-            )
+    # Right: residual (dx,dy) scatter with RMS circle.
+    ax2 = fig.add_subplot(gs[0, 1])
+    ax2.scatter(resid[:, 0], resid[:, 1], s=8, alpha=0.6, color="crimson")
+    ax2.add_patch(
+        plt.Circle(
+            (0, 0),
+            rms,
+            fill=False,
+            color="red",
+            ls="--",
+            lw=1.5,
+            label=f"RMS={rms:.4f} mm",
         )
-        mr = max(float(np.abs(resid).max()) * 1.15, rms * 1.3) if len(resid) else 1e-3
-        ax2.set_xlim(-mr, mr)
-        ax2.set_ylim(-mr, mr)
-        ax2.set_aspect("equal")
-        ax2.axhline(0, color="gray", lw=0.5)
-        ax2.axvline(0, color="gray", lw=0.5)
-        ax2.set_xlabel("residual X (mm)")
-        ax2.set_ylabel("residual Y (mm)")
-        ax2.set_title("fit residuals", fontsize=10)
-        ax2.legend(fontsize=8, loc="best")
-        _save(fig, output_path)
-    except Exception:
-        logger.warning(f"polynomial fit figure failed: {traceback.format_exc()}")
+    )
+    mr = max(float(np.abs(resid).max()) * 1.15, rms * 1.3) if len(resid) else 1e-3
+    ax2.set_xlim(-mr, mr)
+    ax2.set_ylim(-mr, mr)
+    ax2.set_aspect("equal")
+    ax2.axhline(0, color="gray", lw=0.5)
+    ax2.axvline(0, color="gray", lw=0.5)
+    ax2.set_xlabel("residual X (mm)")
+    ax2.set_ylabel("residual Y (mm)")
+    ax2.set_title("fit residuals", fontsize=10)
+    ax2.legend(fontsize=8, loc="best")
+    _save(fig, output_path)
 
 
 def write_scale_factor_figure(
@@ -1692,32 +1854,31 @@ def write_scale_factor_figure(
     *,
     image: np.ndarray,
     origin_px,
-    col_sign: int,
-    row_sign: int,
-    swap_axes: bool,
+    x_dir: str,
+    y_dir: str,
     mm_per_pixel: float,
     dt: float,
     prefix: str = "",
     origin_mm=(0.0, 0.0),
-) -> None:
+) -> Dict[str, str]:
     """Proof figure for a scale-factor model: frame + origin + +X/+Y arrows + scale.
 
-    The arrows point along the chosen world axes in PIXEL space, so the user can
-    eyeball that the origin and directions match what they picked. ``col_sign`` is
-    the +X sign, ``row_sign`` the +Y sign, ``swap_axes`` selects which pixel delta
-    feeds X — the same convention the model uses.
+    The arrows point along the chosen +X / +Y image directions (``x_dir``, ``y_dir``,
+    a right-handed pair), so the user can eyeball that the origin and directions match
+    what they picked.
+
+    Returns the figure if it could not be written (module docstring); empty when it was.
     """
-    try:
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _SCALE_FACTOR_FAMILIES, prefix)
+    if figd is None:
+        return unwritten
+    out = figd / f"{prefix}scale_factor.png"
+    with _named_if_unwritable(unwritten, out.name):
         gray = _to_uint8_gray(image)
         h, w = gray.shape[:2]
         ox, oy = float(origin_px[0]), float(origin_px[1])
-        # Pixel-space direction of each world axis (see ScaleFactorModel algebra).
-        if not swap_axes:
-            x_dir = (col_sign, 0)  # +X along the column axis
-            y_dir = (0, row_sign)  # +Y along the row axis
-        else:
-            x_dir = (0, col_sign)  # +X along the row axis
-            y_dir = (row_sign, 0)  # +Y along the column axis
+        ex, ey = scale_factor_axes(x_dir, y_dir)
         length = 0.12 * max(w, h)
         px_per_mm = (1.0 / mm_per_pixel) if mm_per_pixel else float("nan")
 
@@ -1726,19 +1887,19 @@ def write_scale_factor_figure(
         ax.plot(ox, oy, "+", color="yellow", markersize=18, markeredgewidth=2.5)
         ax.annotate(
             "",
-            xy=(ox + x_dir[0] * length, oy + x_dir[1] * length),
+            xy=(ox + ex[0] * length, oy + ex[1] * length),
             xytext=(ox, oy),
             arrowprops=dict(arrowstyle="-|>", color="red", lw=2.5),
         )
         ax.annotate(
             "",
-            xy=(ox + y_dir[0] * length, oy + y_dir[1] * length),
+            xy=(ox + ey[0] * length, oy + ey[1] * length),
             xytext=(ox, oy),
             arrowprops=dict(arrowstyle="-|>", color="deepskyblue", lw=2.5),
         )
         ax.text(
-            ox + x_dir[0] * length,
-            oy + x_dir[1] * length,
+            ox + ex[0] * length,
+            oy + ex[1] * length,
             "  +X",
             color="red",
             fontsize=12,
@@ -1746,8 +1907,8 @@ def write_scale_factor_figure(
             va="center",
         )
         ax.text(
-            ox + y_dir[0] * length,
-            oy + y_dir[1] * length,
+            ox + ey[0] * length,
+            oy + ey[1] * length,
             "  +Y",
             color="deepskyblue",
             fontsize=12,
@@ -1757,7 +1918,7 @@ def write_scale_factor_figure(
         om_x, om_y = float(origin_mm[0]), float(origin_mm[1])
         om_txt = f" = ({om_x:g}, {om_y:g}) mm" if (om_x or om_y) else ""
         ax.set_title(
-            f"Scale-factor frame — origin ({ox:.1f}, {oy:.1f}) px{om_txt}, "
+            f"Scale-factor frame: origin ({ox:.1f}, {oy:.1f}) px{om_txt}, "
             f"{px_per_mm:.4f} px/mm ({mm_per_pixel:.5f} mm/px), dt={dt:g} s",
             fontsize=11,
         )
@@ -1765,9 +1926,8 @@ def write_scale_factor_figure(
         ax.set_ylabel("pixel y (image-down)")
         ax.set_xlim(0, w)
         ax.set_ylim(h, 0)
-        _save(fig, Path(figure_dir) / f"{prefix}scale_factor.png")
-    except Exception:
-        logger.warning(f"scale-factor figure failed: {traceback.format_exc()}")
+        _save(fig, out)
+    return unwritten
 
 
 def write_stereo_figures(
@@ -1783,24 +1943,46 @@ def write_stereo_figures(
     spacing,
     cam1_num: int = 1,
     cam2_num: int = 2,
-) -> None:
-    """Stereo-only proof figures: cameras vs the datum board + side-by-side dewarped boards."""
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
-    write_cameras_3d(
-        model1, model2, datum_board_world, R_stereo, T_stereo, figd / "cameras_3d.png"
-    )
-    write_dewarp_pair(
-        model1,
-        model2,
-        img1,
-        img2,
-        datum_board_world,
-        spacing,
-        figd / "dewarp_pair.png",
-        cam1_num=cam1_num,
-        cam2_num=cam2_num,
-    )
+) -> Dict[str, str]:
+    """Stereo-only proof figures: cameras vs the datum board + side-by-side dewarped boards.
+
+    Returns the figures that could not be written (module docstring); empty when all were.
+    """
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _STEREO_FAMILIES)
+    if figd is None:
+        return unwritten
+    out = figd / "cameras_3d.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_cameras_3d(model1, model2, datum_board_world, R_stereo, T_stereo, out)
+    out = figd / "dewarp_pair.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_dewarp_pair(
+            model1,
+            model2,
+            img1,
+            img2,
+            datum_board_world,
+            spacing,
+            out,
+            cam1_num=cam1_num,
+            cam2_num=cam2_num,
+        )
+    return unwritten
+
+
+def _solved_dots(global_index, n_points: int, board) -> Tuple[List[int], List[tuple]]:
+    """The detection rows whose dot is in the solved ``board``, and those dots' keys.
+
+    ``global_index`` holds one key per image point, of any width (a flat board's (X, Y)
+    world-grid index, a stepped board's drawing label).
+    """
+    keys = [
+        tuple(int(v) for v in g)
+        for g in np.asarray(global_index, np.int64).reshape(n_points, -1)
+    ]
+    keep = [i for i, k in enumerate(keys) if k in board]
+    return keep, [keys[i] for i in keep]
 
 
 def write_joint_figures(
@@ -1813,7 +1995,7 @@ def write_joint_figures(
     board_type,
     datum_view,
     image_loader=None,
-) -> None:
+) -> Dict[str, str]:
     """All multi-camera joint proof figures, written beside the joint record.
 
     The joint analogue of ``write_mono_figures``, drawn from the in-memory ``JointResult`` (the saved
@@ -1824,13 +2006,16 @@ def write_joint_figures(
     back-projected-dot scatter for >2.
 
     ``global_index[(cam,view)]`` rows correspond one-for-one with that detection's image points;
-    ``result.board[(gx,gy)]`` gives the released world point. ``image_loader(cam, view) -> ndarray``
+    ``result.board[key]`` gives the released world point. ``image_loader(cam, view) -> ndarray``
     supplies raw images for the image-based figures (detection overlays + dewarp); when it is None
-    those are skipped and only the geometry figures (reprojection, 3D scene) are written. Every
-    sub-figure swallows its own errors, so a figure failure never aborts the calibration.
+    those are skipped and only the geometry figures (reprojection, 3D scene) are written.
+
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _JOINT_FAMILIES)
+    if figd is None:
+        return unwritten
     cams = list(result.cameras)
     board_world = np.array(list(result.board.values()), dtype=np.float64).reshape(-1, 3)
 
@@ -1845,16 +2030,11 @@ def write_joint_figures(
             gi = global_index.get(key)
             if gi is None or not det.success:
                 continue
-            gi = np.asarray(gi, np.int64).reshape(-1, 2)
             ipts = np.asarray(det.image_points, np.float64).reshape(-1, 2)
-            keep = [
-                i for i, g in enumerate(gi) if (int(g[0]), int(g[1])) in result.board
-            ]
+            keep, dot_keys = _solved_dots(gi, len(ipts), result.board)
             if not keep:
                 continue
-            world = np.array(
-                [result.board[(int(gi[i, 0]), int(gi[i, 1]))] for i in keep], np.float64
-            )
+            world = np.array([result.board[k] for k in dot_keys], np.float64)
             ipts = ipts[keep]
             R, t = result.view_poses[key]
             rv, _ = cv2.Rodrigues(np.asarray(R, np.float64))
@@ -1872,25 +2052,24 @@ def write_joint_figures(
             if image_loader is not None:
                 img = image_loader(cam, v)
                 if img is not None:
-                    write_detection_figure(
-                        img,
-                        det,
-                        figd / f"detection_cam{cam}_{v:02d}.png",
-                        title=f"cam{cam} view {v}",
-                    )
+                    out = figd / f"detection_cam{cam}_{v + 1:02d}.png"
+                    with _named_if_unwritable(unwritten, out.name):
+                        write_detection_figure(img, det, out, title=_image_name(cam, v))
         if objs:
-            write_reprojection_figure(
-                per_view,
-                float(result.per_camera_rms.get(cam, float("nan"))),
-                figd / f"reprojection_cam{cam}.png",
-                pose_indices=used_views,
-                title=f"cam{cam} reprojection",
-            )
+            out = figd / f"reprojection_cam{cam}.png"
+            with _named_if_unwritable(unwritten, out.name):
+                write_reprojection_figure(
+                    per_view,
+                    float(result.per_camera_rms.get(cam, float("nan"))),
+                    out,
+                    pose_indices=used_views,
+                    title=f"cam{cam} reprojection",
+                )
 
     # Orientation of the rig in space: every camera around the one shared board.
-    write_cameras_planes_3d(
-        {c: result.models[c] for c in cams}, board_world, figd / "boards_3d.png"
-    )
+    out = figd / "boards_3d.png"
+    with _named_if_unwritable(unwritten, out.name):
+        write_cameras_planes_3d({c: result.models[c] for c in cams}, board_world, out)
 
     # Dewarp agreement proof (image-based; needs the datum-view images).
     if image_loader is not None:
@@ -1901,44 +2080,51 @@ def write_joint_figures(
         no_datum = [c for c in cams if datum_imgs[c] is None]
         if no_datum:
             logger.warning(
-                f"joint figures: cameras {no_datum} have no image for datum view {datum_view}; "
+                f"joint figures: cameras {no_datum} have no image for the datum image "
+                f"{datum_view + 1}; "
                 f"their dewarp proof figure is skipped (the solve itself does not need it)"
             )
         if len(cams) == 1:
             c = cams[0]
             if datum_imgs[c] is not None:
-                write_dewarp_single(
-                    result.models[c],
-                    datum_imgs[c],
-                    board_world,
-                    spacing,
-                    figd / "dewarp.png",
-                    title=f"Cam{c} dewarped board",
-                )
-        elif len(cams) == 2:
-            a, b = cams
-            if datum_imgs[a] is not None and datum_imgs[b] is not None:
-                write_dewarp_overlay(
-                    result.models[a],
-                    result.models[b],
-                    datum_imgs[a],
-                    datum_imgs[b],
-                    board_world,
-                    spacing,
-                    figd / "dewarp_overlay.png",
-                    title=f"Dewarp overlay (Cam{a}=red, Cam{b}=cyan; sharp = agreement)",
-                )
-        else:
-            for c in cams:
-                if datum_imgs[c] is not None:
+                out = figd / "dewarp.png"
+                with _named_if_unwritable(unwritten, out.name):
                     write_dewarp_single(
                         result.models[c],
                         datum_imgs[c],
                         board_world,
                         spacing,
-                        figd / f"dewarp_cam{c}.png",
+                        out,
                         title=f"Cam{c} dewarped board",
                     )
+        elif len(cams) == 2:
+            a, b = cams
+            if datum_imgs[a] is not None and datum_imgs[b] is not None:
+                out = figd / "dewarp_overlay.png"
+                with _named_if_unwritable(unwritten, out.name):
+                    write_dewarp_overlay(
+                        result.models[a],
+                        result.models[b],
+                        datum_imgs[a],
+                        datum_imgs[b],
+                        board_world,
+                        spacing,
+                        out,
+                        title=f"Dewarp overlay (Cam{a}=red, Cam{b}=cyan; sharp = agreement)",
+                    )
+        else:
+            for c in cams:
+                if datum_imgs[c] is not None:
+                    out = figd / f"dewarp_cam{c}.png"
+                    with _named_if_unwritable(unwritten, out.name):
+                        write_dewarp_single(
+                            result.models[c],
+                            datum_imgs[c],
+                            board_world,
+                            spacing,
+                            out,
+                            title=f"Cam{c} dewarped board",
+                        )
 
     # For >2 cameras, the shared world-frame agreement scatter (no raw image needed). Only the
     # dots the solver actually used (global index present in the released board) are plotted —
@@ -1951,21 +2137,21 @@ def write_joint_figures(
             gi = global_index.get((c, datum_view))
             if gi is None or datum_view >= len(dets) or not dets[datum_view].success:
                 continue
-            gi = np.asarray(gi, np.int64).reshape(-1, 2)
             ipts = np.asarray(dets[datum_view].image_points, np.float64).reshape(-1, 2)
-            keep = [
-                i for i, g in enumerate(gi) if (int(g[0]), int(g[1])) in result.board
-            ]
+            keep, _ = _solved_dots(gi, len(ipts), result.board)
             if keep:
                 detect_px[c] = ipts[keep]
         if len(detect_px) >= 2:
-            write_dewarp_dots(
-                {c: result.models[c] for c in cams},
-                detect_px,
-                board_world,
-                spacing,
-                figd / "dewarp_dots.png",
-            )
+            out = figd / "dewarp_dots.png"
+            with _named_if_unwritable(unwritten, out.name):
+                write_dewarp_dots(
+                    {c: result.models[c] for c in cams},
+                    detect_px,
+                    board_world,
+                    spacing,
+                    out,
+                )
+    return unwritten
 
 
 def write_joint_polynomial_figures(
@@ -1978,7 +2164,7 @@ def write_joint_polynomial_figures(
     origin_mm,
     datum_view,
     image_loader=None,
-) -> None:
+) -> Dict[str, str]:
     """All joint per-camera polynomial proof figures, written beside the per-camera records.
 
     The polynomial analogue of ``write_joint_figures``. Each camera fitted a single-plane cubic on
@@ -1988,11 +2174,14 @@ def write_joint_polynomial_figures(
     analogue). For >=2 cameras the single dewarp proof is one shared back-projected-dots agreement
     scatter (both cameras overlaid in one world frame); a lone camera instead gets its own dewarped
     board, since there is no second camera to scatter against. ``image_loader(cam, view) -> ndarray``
-    supplies raw images for the image-based figures (detection + dewarp); None skips those. Every
-    sub-figure swallows its own errors, so a figure failure never aborts the calibration.
+    supplies raw images for the image-based figures (detection + dewarp); None skips those.
+
+    Returns the figures that could not be written (module docstring); empty when all were.
     """
-    figd = Path(figure_dir)
-    figd.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    figd = _figure_folder(figure_dir, unwritten, _JOINT_POLYNOMIAL_FAMILIES)
+    if figd is None:
+        return unwritten
     ox, oy = float(origin_mm[0]), float(origin_mm[1])
     cams = sorted(models_by_cam)
     detect_px: dict = {}
@@ -2013,47 +2202,40 @@ def write_joint_polynomial_figures(
         world_all.append(world)
         detect_px[cam] = ipts
         model = models_by_cam[cam]
-        write_polynomial_fit_figure(
-            det,
-            world,
-            model,
-            figd / f"polynomial_fit_cam{cam}.png",
-            title=f"cam{cam} polynomial fit",
-        )
+        out = figd / f"polynomial_fit_cam{cam}.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_polynomial_fit_figure(
+                det, world, model, out, title=f"cam{cam} polynomial fit"
+            )
         if image_loader is not None:
             img = image_loader(cam, datum_view)
             if img is not None:
-                write_detection_figure(
-                    img,
-                    det,
-                    figd / f"detection_cam{cam}_{datum_view:02d}.png",
-                    title=f"cam{cam} datum",
-                )
+                out = figd / f"detection_cam{cam}_{datum_view + 1:02d}.png"
+                with _named_if_unwritable(unwritten, out.name):
+                    write_detection_figure(
+                        img, det, out, title=_datum_name(cam, datum_view)
+                    )
                 # A lone camera has no agreement scatter, so it still gets its own dewarped-board
                 # proof. For >=2 cameras the shared back-projected-dots figure below is the single
                 # unification proof (both cameras overlaid in one world frame); the redundant
                 # per-camera dewarp panels are intentionally not drawn.
                 if len(cams) == 1:
-                    write_dewarp_single_poly(
-                        model,
-                        img,
-                        world,
-                        spacing,
-                        figd / f"dewarp_cam{cam}.png",
-                        title=f"Cam{cam} dewarped board",
-                    )
+                    out = figd / f"dewarp_cam{cam}.png"
+                    with _named_if_unwritable(unwritten, out.name):
+                        write_dewarp_single_poly(
+                            model,
+                            img,
+                            world,
+                            spacing,
+                            out,
+                            title=f"Cam{cam} dewarped board",
+                        )
     if len(detect_px) >= 2 and world_all:
-        # The figure dir is not cleared between runs, so drop any per-camera dewarp panels left by
-        # an earlier run — for >=2 cameras the shared scatter below is the only dewarp proof.
-        for stale in figd.glob("dewarp_cam*.png"):
-            try:
-                stale.unlink()
-            except OSError:
-                pass
         board_world = np.unique(np.round(np.vstack(world_all), 3), axis=0)
-        write_dewarp_dots_poly(
-            models_by_cam, detect_px, board_world, spacing, figd / "dewarp_dots.png"
-        )
+        out = figd / "dewarp_dots.png"
+        with _named_if_unwritable(unwritten, out.name):
+            write_dewarp_dots_poly(models_by_cam, detect_px, board_world, spacing, out)
+    return unwritten
 
 
 # ---------------------------------------------------------------------------
@@ -2092,26 +2274,32 @@ def write_self_cal_figures(
     figure_dir,
     cam1_num: int = 1,
     cam2_num: int = 2,
-) -> Path:
-    """Write the six self-calibration diagnostic PNGs + ``correlation_planes.mat``.
+) -> Dict[str, str]:
+    """Write the seven self-calibration diagnostic PNGs + ``correlation_planes.mat``.
 
     ``cam1``/``cam2`` are ``PinholeCamera`` objects. Figures land in ``figure_dir``
     (inside the calibration source folder), so the existing figure-serving endpoints
-    surface them and they travel with the dataset. Each figure swallows its own
-    exception so a single failure never aborts the rest.
+    surface them and they travel with the dataset. Returns each output that could not
+    be written, ``{"<file>": "<Type>: <message>"}`` (the folder's path once when the
+    folder cannot be made); the rest are still written. Any other error is a fault of
+    the code and propagates, as does a result with no iteration (``ValueError``).
     """
     from pivtools_gui.stereo_reconstruction.self_calibration import (
         compute_dewarp_maps,
         dewarp_image,
     )
 
-    out_dir = Path(figure_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    out_dir = _figure_folder(figure_dir, unwritten, _SELF_CAL_FAMILIES)
+    if out_dir is None:
+        return unwritten
 
     hist = result.history
     if not hist:
-        logger.warning("self-cal: no iteration history — skipping figures")
-        return out_dir
+        raise ValueError(
+            "self-cal figures: the result holds no iteration, so there is nothing "
+            "to draw"
+        )
 
     # ----- fig1: convergence history -----
     iters = [h.iteration for h in hist]
@@ -2175,7 +2363,8 @@ def write_self_cal_figures(
         table[0, j].set_facecolor("#d0d0d0")
 
     fig.tight_layout()
-    fig.savefig(str(out_dir / "fig1_convergence.png"), dpi=150, bbox_inches="tight")
+    with _named_if_unwritable(unwritten, "fig1_convergence.png"):
+        fig.savefig(str(out_dir / "fig1_convergence.png"), dpi=150, bbox_inches="tight")
     plt.close(fig)
 
     # ----- fig2 + fig3: disparity field before/after + histograms -----
@@ -2220,11 +2409,12 @@ def write_self_cal_figures(
             ax.set_xlabel("Window X")
             ax.set_ylabel("Window Y")
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig2_disparity_before_after.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig2_disparity_before_after.png"):
+            fig.savefig(
+                str(out_dir / "fig2_disparity_before_after.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
         # Mean/std of finite values — what self-cal minimises (mean → 0) and the
@@ -2290,11 +2480,12 @@ def write_self_cal_figures(
         ax2.legend(fontsize=9)
         ax2.axvline(0, color="k", ls="-", alpha=0.3)
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig3_disparity_histograms.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig3_disparity_histograms.png"):
+            fig.savefig(
+                str(out_dir / "fig3_disparity_histograms.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
     # ----- fig4: dewarped red/cyan overlay before/after -----
@@ -2350,248 +2541,243 @@ def write_self_cal_figures(
         )
         ax2.set_xlabel("X (mm)")
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig4_overlay_before_after.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig4_overlay_before_after.png"):
+            fig.savefig(
+                str(out_dir / "fig4_overlay_before_after.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
         # ----- fig7: zoom windows so individual particles are resolvable -----
         # fig4 is too coarse to see particles on a large board. Crop the same dewarped
         # rasters at 5 world locations (corners + centre) and show each as a
         # before|after red/cyan pair so the alignment improvement is visible per spot.
-        try:
-            zoom_px = 100  # window size in dewarped-raster pixels (user-specified)
-            half = zoom_px // 2
-            mx = (x_max - x_min) * 0.15
-            my = (y_max - y_min) * 0.15
-            cx_mm, cy_mm = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
-            locs_mm = [
-                ("centre", cx_mm, cy_mm),
-                ("lower-left", x_min + mx, y_min + my),
-                ("lower-right", x_max - mx, y_min + my),
-                ("upper-left", x_min + mx, y_max - my),
-                ("upper-right", x_max - mx, y_max - my),
-            ]
-            ny_r, nx_r = dw1b.shape[:2]
+        zoom_px = 100  # window size in dewarped-raster pixels (user-specified)
+        half = zoom_px // 2
+        mx = (x_max - x_min) * 0.15
+        my = (y_max - y_min) * 0.15
+        cx_mm, cy_mm = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
+        locs_mm = [
+            ("centre", cx_mm, cy_mm),
+            ("lower-left", x_min + mx, y_min + my),
+            ("lower-right", x_max - mx, y_min + my),
+            ("upper-left", x_min + mx, y_max - my),
+            ("upper-right", x_max - mx, y_max - my),
+        ]
+        ny_r, nx_r = dw1b.shape[:2]
 
-            def _crop4(cx_px, cy_px):
-                x0, y0 = int(round(cx_px)) - half, int(round(cy_px)) - half
-                x1, y1 = x0 + zoom_px, y0 + zoom_px
-                xa, xb = max(0, x0), min(nx_r, x1)
-                ya, yb = max(0, y0), min(ny_r, y1)
-                if xb - xa < 4 or yb - ya < 4:
-                    return None
-                sl = (slice(ya, yb), slice(xa, xb))
-                return dw1b[sl], dw2b[sl], dw1a[sl], dw2a[sl]
+        def _crop4(cx_px, cy_px):
+            x0, y0 = int(round(cx_px)) - half, int(round(cy_px)) - half
+            x1, y1 = x0 + zoom_px, y0 + zoom_px
+            xa, xb = max(0, x0), min(nx_r, x1)
+            ya, yb = max(0, y0), min(ny_r, y1)
+            if xb - xa < 4 or yb - ya < 4:
+                return None
+            sl = (slice(ya, yb), slice(xa, xb))
+            return dw1b[sl], dw2b[sl], dw1a[sl], dw2a[sl]
 
-            n = len(locs_mm)
-            figz, axz = plt.subplots(n, 2, figsize=(7, 3.0 * n), squeeze=False)
-            figz.suptitle(
-                f"Self-cal zoom (red=cam{cam1_num}, cyan=cam{cam2_num}; "
-                f"sharp overlap = aligned), {zoom_px}px windows",
-                fontsize=12,
-                fontweight="bold",
-            )
-            for row, (name, xw, yw) in enumerate(locs_mm):
-                cx_px = (xw - x_min) / mm_per_pixel
-                cy_px = (yw - y_min) / mm_per_pixel
-                crops = _crop4(cx_px, cy_px)
-                if crops is None:
-                    for col in range(2):
-                        axz[row][col].text(
-                            0.5,
-                            0.5,
-                            "out of bounds",
-                            ha="center",
-                            va="center",
-                            transform=axz[row][col].transAxes,
-                            color="red",
-                            fontsize=9,
-                        )
-                        axz[row][col].set_xticks([])
-                        axz[row][col].set_yticks([])
-                    continue
-                c1b, c2b, c1a, c2a = crops
-                axz[row][0].imshow(_rc(c1b, c2b), origin="lower")
-                axz[row][1].imshow(_rc(c1a, c2a), origin="lower")
-                axz[row][0].set_ylabel(f"{name}\n({xw:.0f}, {yw:.0f}) mm", fontsize=8)
-                if row == 0:
-                    axz[row][0].set_title("BEFORE", fontsize=10)
-                    axz[row][1].set_title("AFTER", fontsize=10)
+        n = len(locs_mm)
+        figz, axz = plt.subplots(n, 2, figsize=(7, 3.0 * n), squeeze=False)
+        figz.suptitle(
+            f"Self-cal zoom (red=cam{cam1_num}, cyan=cam{cam2_num}; "
+            f"sharp overlap = aligned), {zoom_px}px windows",
+            fontsize=12,
+            fontweight="bold",
+        )
+        for row, (name, xw, yw) in enumerate(locs_mm):
+            cx_px = (xw - x_min) / mm_per_pixel
+            cy_px = (yw - y_min) / mm_per_pixel
+            crops = _crop4(cx_px, cy_px)
+            if crops is None:
                 for col in range(2):
+                    axz[row][col].text(
+                        0.5,
+                        0.5,
+                        "out of bounds",
+                        ha="center",
+                        va="center",
+                        transform=axz[row][col].transAxes,
+                        color="red",
+                        fontsize=9,
+                    )
                     axz[row][col].set_xticks([])
                     axz[row][col].set_yticks([])
-            figz.tight_layout(rect=[0, 0, 1, 0.97])
+                continue
+            c1b, c2b, c1a, c2a = crops
+            axz[row][0].imshow(_rc(c1b, c2b), origin="lower")
+            axz[row][1].imshow(_rc(c1a, c2a), origin="lower")
+            axz[row][0].set_ylabel(f"{name}\n({xw:.0f}, {yw:.0f}) mm", fontsize=8)
+            if row == 0:
+                axz[row][0].set_title("BEFORE", fontsize=10)
+                axz[row][1].set_title("AFTER", fontsize=10)
+            for col in range(2):
+                axz[row][col].set_xticks([])
+                axz[row][col].set_yticks([])
+        figz.tight_layout(rect=[0, 0, 1, 0.97])
+        with _named_if_unwritable(unwritten, "fig7_zoom_before_after.png"):
             figz.savefig(
                 str(out_dir / "fig7_zoom_before_after.png"),
                 dpi=150,
                 bbox_inches="tight",
             )
-            plt.close(figz)
-        except Exception:
-            logger.warning(f"self-cal zoom figure failed: {traceback.format_exc()}")
+        plt.close(figz)
 
         # ----- fig5: BEFORE vs AFTER correlation planes at 6 world positions -----
         # Pulls correlation planes directly from the C-library output stored in the
         # result (corr_first_iter = iter 1 = before; corr_last_iter = final = after).
         # No Python recomputation — the planes shown are pixel-exact what self-cal
         # optimised on. Each probe snaps to the nearest C-library window centre.
-        try:
-            if (
-                result.corr_first_iter is None
-                or result.corr_last_iter is None
-                or result.win_ctrs_x is None
-                or result.win_ctrs_y is None
-                or result.window_size_used is None
-            ):
-                raise RuntimeError(
-                    "correlation planes missing from SelfCalibrationResult"
+        if (
+            result.corr_first_iter is None
+            or result.corr_last_iter is None
+            or result.win_ctrs_x is None
+            or result.win_ctrs_y is None
+            or result.window_size_used is None
+        ):
+            raise RuntimeError("correlation planes missing from SelfCalibrationResult")
+
+        corr_before = result.corr_first_iter
+        corr_after = result.corr_last_iter
+        win_ctrs_x = np.asarray(result.win_ctrs_x, dtype=np.float32)
+        win_ctrs_y = np.asarray(result.win_ctrs_y, dtype=np.float32)
+        ws_full = int(result.window_size_used)
+
+        crop = min(64, ws_full)
+        c0 = (ws_full - crop) // 2
+        c1 = c0 + crop
+
+        x_min, x_max, y_min, y_max = world_bounds
+        mx = (x_max - x_min) * 0.15
+        my = (y_max - y_min) * 0.15
+        xs_probe = np.linspace(x_min + mx, x_max - mx, 3)
+        ys_probe = np.linspace(y_min + my, y_max - my, 2)
+
+        img1_a = dewarp_image(images_cam1[0], m1a[0], m1a[1])
+        img2_a = dewarp_image(images_cam2[0], m2a[0], m2a[1])
+        out_h, out_w = img1_a.shape
+
+        W_thumb = 64
+        half_thumb = W_thumb // 2
+
+        def _stretch(im, lo_pct=2.0, hi_pct=99.5):
+            lo = float(np.percentile(im, lo_pct))
+            hi = float(np.percentile(im, hi_pct))
+            if hi - lo < 1e-6:
+                hi = lo + 1.0
+            return np.clip((im - lo) / (hi - lo), 0, 1)
+
+        n_iters = len(result.history)
+        crop_label = f" (display crop: {crop}×{crop})" if crop < ws_full else ""
+
+        fig, axes = plt.subplots(2, 15, figsize=(32, 7))
+        fig.suptitle(
+            f"Correlation planes BEFORE vs AFTER self-cal — "
+            f"cam{cam1_num} vs cam{cam2_num} (z={result.z_offset:.4f} mm, "
+            f"tx={math.degrees(result.tilt_x):+.4f}°, "
+            f"ty={math.degrees(result.tilt_y):+.4f}°)\n"
+            f"per position: cam{cam1_num} f0 | cam{cam2_num} f0 | "
+            f"R/G overlay | corr BEFORE (iter 1) | "
+            f"corr AFTER (iter {n_iters}) — "
+            f"C library window: {ws_full}×{ws_full}{crop_label}",
+            fontsize=11,
+            fontweight="bold",
+        )
+
+        for row, y_t in enumerate(ys_probe[::-1]):
+            for col, x_t in enumerate(xs_probe):
+                base_col = col * 5
+
+                probe_px_x = (x_t - x_min) / mm_per_pixel
+                probe_px_y = (y_t - y_min) / mm_per_pixel
+                ix = int(np.argmin(np.abs(win_ctrs_x - probe_px_x)))
+                iy = int(np.argmin(np.abs(win_ctrs_y - probe_px_y)))
+                snap_px_x = float(win_ctrs_x[ix])
+                snap_px_y = float(win_ctrs_y[iy])
+                snap_mm_x = x_min + snap_px_x * mm_per_pixel
+                snap_mm_y = y_min + snap_px_y * mm_per_pixel
+
+                cx_p = int(round(snap_px_x))
+                cy_p = int(round(snap_px_y))
+                x0 = cx_p - half_thumb
+                x1 = cx_p + half_thumb
+                y0 = cy_p - half_thumb
+                y1 = cy_p + half_thumb
+                if x0 < 0 or y0 < 0 or x1 > out_w or y1 > out_h:
+                    for k in range(5):
+                        axes[row, base_col + k].axis("off")
+                    continue
+
+                s1 = _stretch(img1_a[y0:y1, x0:x1])
+                s2 = _stretch(img2_a[y0:y1, x0:x1])
+                axes[row, base_col + 0].imshow(
+                    s1,
+                    origin="lower",
+                    cmap="inferno",
+                    vmin=0,
+                    vmax=1,
+                )
+                axes[row, base_col + 0].set_title(
+                    f"({snap_mm_x:+.0f},{snap_mm_y:+.0f}) c{cam1_num} f0",
+                    fontsize=9,
+                )
+                axes[row, base_col + 1].imshow(
+                    s2,
+                    origin="lower",
+                    cmap="inferno",
+                    vmin=0,
+                    vmax=1,
+                )
+                axes[row, base_col + 1].set_title(f"c{cam2_num} f0", fontsize=9)
+                rgb = np.zeros((W_thumb, W_thumb, 3), dtype=np.float32)
+                rgb[..., 0] = s1
+                rgb[..., 1] = s2
+                axes[row, base_col + 2].imshow(rgb, origin="lower")
+                axes[row, base_col + 2].set_title(
+                    f"R=c{cam1_num}, G=c{cam2_num}",
+                    fontsize=9,
                 )
 
-            corr_before = result.corr_first_iter
-            corr_after = result.corr_last_iter
-            win_ctrs_x = np.asarray(result.win_ctrs_x, dtype=np.float32)
-            win_ctrs_y = np.asarray(result.win_ctrs_y, dtype=np.float32)
-            ws_full = int(result.window_size_used)
+                plane_before = corr_before[iy, ix, c0:c1, c0:c1]
+                plane_after = corr_after[iy, ix, c0:c1, c0:c1]
+                vmax_b = float(np.max(plane_before))
+                vmax_a = float(np.max(plane_after))
 
-            crop = min(64, ws_full)
-            c0 = (ws_full - crop) // 2
-            c1 = c0 + crop
+                axes[row, base_col + 3].imshow(
+                    plane_before,
+                    origin="lower",
+                    cmap="viridis",
+                    vmin=float(np.min(plane_before)),
+                    vmax=vmax_b,
+                )
+                axes[row, base_col + 3].set_title(
+                    f"BEFORE iter 1\npeak={vmax_b:.3g}",
+                    fontsize=8,
+                )
+                axes[row, base_col + 4].imshow(
+                    plane_after,
+                    origin="lower",
+                    cmap="viridis",
+                    vmin=float(np.min(plane_after)),
+                    vmax=vmax_a,
+                )
+                axes[row, base_col + 4].set_title(
+                    f"AFTER iter {n_iters}\npeak={vmax_a:.3g}",
+                    fontsize=8,
+                )
 
-            x_min, x_max, y_min, y_max = world_bounds
-            mx = (x_max - x_min) * 0.15
-            my = (y_max - y_min) * 0.15
-            xs_probe = np.linspace(x_min + mx, x_max - mx, 3)
-            ys_probe = np.linspace(y_min + my, y_max - my, 2)
+                for k in range(5):
+                    axes[row, base_col + k].set_xticks([])
+                    axes[row, base_col + k].set_yticks([])
 
-            img1_a = dewarp_image(images_cam1[0], m1a[0], m1a[1])
-            img2_a = dewarp_image(images_cam2[0], m2a[0], m2a[1])
-            out_h, out_w = img1_a.shape
-
-            W_thumb = 64
-            half_thumb = W_thumb // 2
-
-            def _stretch(im, lo_pct=2.0, hi_pct=99.5):
-                lo = float(np.percentile(im, lo_pct))
-                hi = float(np.percentile(im, hi_pct))
-                if hi - lo < 1e-6:
-                    hi = lo + 1.0
-                return np.clip((im - lo) / (hi - lo), 0, 1)
-
-            n_iters = len(result.history)
-            crop_label = f" (display crop: {crop}×{crop})" if crop < ws_full else ""
-
-            fig, axes = plt.subplots(2, 15, figsize=(32, 7))
-            fig.suptitle(
-                f"Correlation planes BEFORE vs AFTER self-cal — "
-                f"cam{cam1_num} vs cam{cam2_num} (z={result.z_offset:.4f} mm, "
-                f"tx={math.degrees(result.tilt_x):+.4f}°, "
-                f"ty={math.degrees(result.tilt_y):+.4f}°)\n"
-                f"per position: cam{cam1_num} f0 | cam{cam2_num} f0 | "
-                f"R/G overlay | corr BEFORE (iter 1) | "
-                f"corr AFTER (iter {n_iters}) — "
-                f"C library window: {ws_full}×{ws_full}{crop_label}",
-                fontsize=11,
-                fontweight="bold",
-            )
-
-            for row, y_t in enumerate(ys_probe[::-1]):
-                for col, x_t in enumerate(xs_probe):
-                    base_col = col * 5
-
-                    probe_px_x = (x_t - x_min) / mm_per_pixel
-                    probe_px_y = (y_t - y_min) / mm_per_pixel
-                    ix = int(np.argmin(np.abs(win_ctrs_x - probe_px_x)))
-                    iy = int(np.argmin(np.abs(win_ctrs_y - probe_px_y)))
-                    snap_px_x = float(win_ctrs_x[ix])
-                    snap_px_y = float(win_ctrs_y[iy])
-                    snap_mm_x = x_min + snap_px_x * mm_per_pixel
-                    snap_mm_y = y_min + snap_px_y * mm_per_pixel
-
-                    cx_p = int(round(snap_px_x))
-                    cy_p = int(round(snap_px_y))
-                    x0 = cx_p - half_thumb
-                    x1 = cx_p + half_thumb
-                    y0 = cy_p - half_thumb
-                    y1 = cy_p + half_thumb
-                    if x0 < 0 or y0 < 0 or x1 > out_w or y1 > out_h:
-                        for k in range(5):
-                            axes[row, base_col + k].axis("off")
-                        continue
-
-                    s1 = _stretch(img1_a[y0:y1, x0:x1])
-                    s2 = _stretch(img2_a[y0:y1, x0:x1])
-                    axes[row, base_col + 0].imshow(
-                        s1,
-                        origin="lower",
-                        cmap="inferno",
-                        vmin=0,
-                        vmax=1,
-                    )
-                    axes[row, base_col + 0].set_title(
-                        f"({snap_mm_x:+.0f},{snap_mm_y:+.0f}) c{cam1_num} f0",
-                        fontsize=9,
-                    )
-                    axes[row, base_col + 1].imshow(
-                        s2,
-                        origin="lower",
-                        cmap="inferno",
-                        vmin=0,
-                        vmax=1,
-                    )
-                    axes[row, base_col + 1].set_title(f"c{cam2_num} f0", fontsize=9)
-                    rgb = np.zeros((W_thumb, W_thumb, 3), dtype=np.float32)
-                    rgb[..., 0] = s1
-                    rgb[..., 1] = s2
-                    axes[row, base_col + 2].imshow(rgb, origin="lower")
-                    axes[row, base_col + 2].set_title(
-                        f"R=c{cam1_num}, G=c{cam2_num}",
-                        fontsize=9,
-                    )
-
-                    plane_before = corr_before[iy, ix, c0:c1, c0:c1]
-                    plane_after = corr_after[iy, ix, c0:c1, c0:c1]
-                    vmax_b = float(np.max(plane_before))
-                    vmax_a = float(np.max(plane_after))
-
-                    axes[row, base_col + 3].imshow(
-                        plane_before,
-                        origin="lower",
-                        cmap="viridis",
-                        vmin=float(np.min(plane_before)),
-                        vmax=vmax_b,
-                    )
-                    axes[row, base_col + 3].set_title(
-                        f"BEFORE iter 1\npeak={vmax_b:.3g}",
-                        fontsize=8,
-                    )
-                    axes[row, base_col + 4].imshow(
-                        plane_after,
-                        origin="lower",
-                        cmap="viridis",
-                        vmin=float(np.min(plane_after)),
-                        vmax=vmax_a,
-                    )
-                    axes[row, base_col + 4].set_title(
-                        f"AFTER iter {n_iters}\npeak={vmax_a:.3g}",
-                        fontsize=8,
-                    )
-
-                    for k in range(5):
-                        axes[row, base_col + k].set_xticks([])
-                        axes[row, base_col + k].set_yticks([])
-
-            fig.tight_layout()
+        fig.tight_layout()
+        with _named_if_unwritable(unwritten, "fig5_correlation_probes.png"):
             fig.savefig(
                 str(out_dir / "fig5_correlation_probes.png"),
                 dpi=150,
                 bbox_inches="tight",
             )
-            plt.close(fig)
-        except Exception as e:
-            logger.warning(f"self-cal fig5_correlation_probes failed: {e}")
+        plt.close(fig)
 
     # ----- fig6: forward-model decomposition -----
     # Forward-predict the iter-1 BEFORE disparity field from iter-1's recovered
@@ -2606,136 +2792,121 @@ def write_self_cal_figures(
         and result.disp_direction is not None
         and result.history
     ):
-        try:
-            dx_o = result.dx_before
-            dy_o = result.dy_before
-            Xm = result.grid_x_mm
-            Ym = result.grid_y_mm
-            dpm = float(result.disp_px_per_mm)
-            ddir = np.asarray(result.disp_direction, dtype=np.float64)
+        dx_o = result.dx_before
+        dy_o = result.dy_before
+        Xm = result.grid_x_mm
+        Ym = result.grid_y_mm
+        dpm = float(result.disp_px_per_mm)
+        ddir = np.asarray(result.disp_direction, dtype=np.float64)
 
-            h1 = result.history[0]
-            z_i1 = float(h1.cumulative_z)
-            tx_i1 = float(h1.cumulative_tilt_x)
-            ty_i1 = float(h1.cumulative_tilt_y)
+        h1 = result.history[0]
+        z_i1 = float(h1.cumulative_z)
+        tx_i1 = float(h1.cumulative_tilt_x)
+        ty_i1 = float(h1.cumulative_tilt_y)
 
-            disp_mag_pred = dpm * (z_i1 + math.tan(ty_i1) * Xm + math.tan(tx_i1) * Ym)
-            dx_pred = disp_mag_pred * ddir[0]
-            dy_pred = disp_mag_pred * ddir[1]
-            dx_res = dx_o - dx_pred
-            dy_res = dy_o - dy_pred
+        disp_mag_pred = dpm * (z_i1 + math.tan(ty_i1) * Xm + math.tan(tx_i1) * Ym)
+        dx_pred = disp_mag_pred * ddir[0]
+        dy_pred = disp_mag_pred * ddir[1]
+        dx_res = dx_o - dx_pred
+        dy_res = dy_o - dy_pred
 
-            finite_obs = dy_o[np.isfinite(dy_o)]
-            v = (
-                float(np.nanpercentile(np.abs(finite_obs), 98))
-                if finite_obs.size
-                else 1.0
+        finite_obs = dy_o[np.isfinite(dy_o)]
+        v = float(np.nanpercentile(np.abs(finite_obs), 98)) if finite_obs.size else 1.0
+        if v < 0.1:
+            v = 0.1
+
+        def _stats(a):
+            finite = a[np.isfinite(a)]
+            if finite.size == 0:
+                return 0.0, 0.0
+            return float(np.mean(finite)), float(np.std(finite))
+
+        dy_o_m, dy_o_s = _stats(dy_o)
+        dy_p_m, dy_p_s = _stats(dy_pred)
+        dy_r_m, dy_r_s = _stats(dy_res)
+        dx_o_m, dx_o_s = _stats(dx_o)
+        dx_p_m, dx_p_s = _stats(dx_pred)
+        dx_r_m, dx_r_s = _stats(dx_res)
+
+        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+        fig.suptitle(
+            "Forward-Model Decomposition — "
+            f"cam{cam1_num} vs cam{cam2_num}\n"
+            f"Iter-1 fit: dz={z_i1:+.4f} mm, "
+            f"dtx={math.degrees(tx_i1):+.4f}°, "
+            f"dty={math.degrees(ty_i1):+.4f}° | "
+            f"sensitivity={dpm:.2f} px/mm, "
+            f"direction=({ddir[0]:+.3f}, {ddir[1]:+.3f}) | "
+            f"Final converged: z={result.z_offset:+.4f} mm, "
+            f"tx={math.degrees(result.tilt_x):+.4f}°, "
+            f"ty={math.degrees(result.tilt_y):+.4f}°\n"
+            "PREDICTED is the linear fit through iter-1 OBSERVED, "
+            "so RESIDUAL = observation - fit = noise floor.",
+            fontsize=11,
+            fontweight="bold",
+        )
+
+        panels = [
+            ("dy OBSERVED (iter 1)", dy_o, dy_o_m, dy_o_s),
+            ("dy PREDICTED from (z,tx,ty)", dy_pred, dy_p_m, dy_p_s),
+            ("dy RESIDUAL = obs − pred", dy_res, dy_r_m, dy_r_s),
+        ]
+        for i, (title, fld, mean_v, std_v) in enumerate(panels):
+            im = axes[0, i].imshow(fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower")
+            axes[0, i].set_title(
+                f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
             )
-            if v < 0.1:
-                v = 0.1
+            axes[0, i].set_xlabel("Window X")
+            axes[0, i].set_ylabel("Window Y")
+            plt.colorbar(im, ax=axes[0, i], shrink=0.8)
 
-            def _stats(a):
-                finite = a[np.isfinite(a)]
-                if finite.size == 0:
-                    return 0.0, 0.0
-                return float(np.mean(finite)), float(np.std(finite))
-
-            dy_o_m, dy_o_s = _stats(dy_o)
-            dy_p_m, dy_p_s = _stats(dy_pred)
-            dy_r_m, dy_r_s = _stats(dy_res)
-            dx_o_m, dx_o_s = _stats(dx_o)
-            dx_p_m, dx_p_s = _stats(dx_pred)
-            dx_r_m, dx_r_s = _stats(dx_res)
-
-            fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-            fig.suptitle(
-                "Forward-Model Decomposition — "
-                f"cam{cam1_num} vs cam{cam2_num}\n"
-                f"Iter-1 fit: dz={z_i1:+.4f} mm, "
-                f"dtx={math.degrees(tx_i1):+.4f}°, "
-                f"dty={math.degrees(ty_i1):+.4f}° | "
-                f"sensitivity={dpm:.2f} px/mm, "
-                f"direction=({ddir[0]:+.3f}, {ddir[1]:+.3f}) | "
-                f"Final converged: z={result.z_offset:+.4f} mm, "
-                f"tx={math.degrees(result.tilt_x):+.4f}°, "
-                f"ty={math.degrees(result.tilt_y):+.4f}°\n"
-                "PREDICTED is the linear fit through iter-1 OBSERVED, "
-                "so RESIDUAL = observation - fit = noise floor.",
-                fontsize=11,
-                fontweight="bold",
+        panels_x = [
+            ("dx OBSERVED (iter 1)", dx_o, dx_o_m, dx_o_s),
+            ("dx PREDICTED", dx_pred, dx_p_m, dx_p_s),
+            ("dx RESIDUAL", dx_res, dx_r_m, dx_r_s),
+        ]
+        for i, (title, fld, mean_v, std_v) in enumerate(panels_x):
+            im = axes[1, i].imshow(fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower")
+            axes[1, i].set_title(
+                f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
             )
+            axes[1, i].set_xlabel("Window X")
+            axes[1, i].set_ylabel("Window Y")
+            plt.colorbar(im, ax=axes[1, i], shrink=0.8)
 
-            panels = [
-                ("dy OBSERVED (iter 1)", dy_o, dy_o_m, dy_o_s),
-                ("dy PREDICTED from (z,tx,ty)", dy_pred, dy_p_m, dy_p_s),
-                ("dy RESIDUAL = obs − pred", dy_res, dy_r_m, dy_r_s),
-            ]
-            for i, (title, fld, mean_v, std_v) in enumerate(panels):
-                im = axes[0, i].imshow(
-                    fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower"
-                )
-                axes[0, i].set_title(
-                    f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
-                )
-                axes[0, i].set_xlabel("Window X")
-                axes[0, i].set_ylabel("Window Y")
-                plt.colorbar(im, ax=axes[0, i], shrink=0.8)
-
-            panels_x = [
-                ("dx OBSERVED (iter 1)", dx_o, dx_o_m, dx_o_s),
-                ("dx PREDICTED", dx_pred, dx_p_m, dx_p_s),
-                ("dx RESIDUAL", dx_res, dx_r_m, dx_r_s),
-            ]
-            for i, (title, fld, mean_v, std_v) in enumerate(panels_x):
-                im = axes[1, i].imshow(
-                    fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower"
-                )
-                axes[1, i].set_title(
-                    f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
-                )
-                axes[1, i].set_xlabel("Window X")
-                axes[1, i].set_ylabel("Window Y")
-                plt.colorbar(im, ax=axes[1, i], shrink=0.8)
-
-            fig.tight_layout()
+        fig.tight_layout()
+        with _named_if_unwritable(unwritten, "fig6_forward_model.png"):
             fig.savefig(
                 str(out_dir / "fig6_forward_model.png"), dpi=150, bbox_inches="tight"
             )
-            plt.close(fig)
-        except Exception as e:
-            logger.warning(f"self-cal fig6_forward_model failed: {e}")
+        plt.close(fig)
 
     # ----- correlation_planes.mat (first + last iteration C-correlator output) -----
-    try:
-        from scipy.io import savemat
+    from scipy.io import savemat
 
-        if result.corr_first_iter is not None and result.corr_last_iter is not None:
-            mat_data = {
-                "corr_first_iter": result.corr_first_iter.astype(np.float32),
-                "corr_last_iter": result.corr_last_iter.astype(np.float32),
-                "win_ctrs_x": np.asarray(result.win_ctrs_x, dtype=np.float32),
-                "win_ctrs_y": np.asarray(result.win_ctrs_y, dtype=np.float32),
-                "n_win_x": np.int32(result.n_win_x or 0),
-                "n_win_y": np.int32(result.n_win_y or 0),
-                "window_size": np.int32(result.window_size_used or 0),
-                "mm_per_pixel": np.float64(result.mm_per_pixel or 0.0),
-                "world_bounds": np.asarray(world_bounds, dtype=np.float64),
-                "z_offset_final": np.float64(result.z_offset),
-                "tilt_x_final": np.float64(result.tilt_x),
-                "tilt_y_final": np.float64(result.tilt_y),
-                "n_iterations": np.int32(result.n_iterations),
-            }
-            if result.grid_x_mm is not None:
-                mat_data["grid_x_mm"] = np.asarray(result.grid_x_mm, dtype=np.float32)
-            if result.grid_y_mm is not None:
-                mat_data["grid_y_mm"] = np.asarray(result.grid_y_mm, dtype=np.float32)
-            savemat(
-                str(out_dir / "correlation_planes.mat"), mat_data, do_compression=True
-            )
-        else:
-            logger.warning("self-cal: no correlation planes captured — skipping .mat")
-    except Exception as e:
-        logger.warning(f"self-cal: failed to save correlation_planes.mat: {e}")
+    if result.corr_first_iter is None or result.corr_last_iter is None:
+        raise RuntimeError("correlation planes missing from SelfCalibrationResult")
+    mat_data = {
+        "corr_first_iter": result.corr_first_iter.astype(np.float32),
+        "corr_last_iter": result.corr_last_iter.astype(np.float32),
+        "win_ctrs_x": np.asarray(result.win_ctrs_x, dtype=np.float32),
+        "win_ctrs_y": np.asarray(result.win_ctrs_y, dtype=np.float32),
+        "n_win_x": np.int32(result.n_win_x or 0),
+        "n_win_y": np.int32(result.n_win_y or 0),
+        "window_size": np.int32(result.window_size_used or 0),
+        "mm_per_pixel": np.float64(result.mm_per_pixel or 0.0),
+        "world_bounds": np.asarray(world_bounds, dtype=np.float64),
+        "z_offset_final": np.float64(result.z_offset),
+        "tilt_x_final": np.float64(result.tilt_x),
+        "tilt_y_final": np.float64(result.tilt_y),
+        "n_iterations": np.int32(result.n_iterations),
+    }
+    if result.grid_x_mm is not None:
+        mat_data["grid_x_mm"] = np.asarray(result.grid_x_mm, dtype=np.float32)
+    if result.grid_y_mm is not None:
+        mat_data["grid_y_mm"] = np.asarray(result.grid_y_mm, dtype=np.float32)
+    with _named_if_unwritable(unwritten, "correlation_planes.mat"):
+        savemat(str(out_dir / "correlation_planes.mat"), mat_data, do_compression=True)
 
     logger.info(f"self-cal: saved figures to {out_dir}")
-    return out_dir
+    return unwritten

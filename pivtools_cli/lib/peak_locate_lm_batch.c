@@ -31,7 +31,7 @@
  *
  * NUMERICAL PARITY WITH THE SCALAR ORACLE:
  *   - JtJ/Jtr accumulate in double vectors; Cholesky solves in double; the
- *     residual sum + improvement statistic are double too (2026-07-13, in
+ *     residual sum + improvement statistic are double too (in
  *     lockstep with the scalar file — see LM_STEP_MASKS); params/pred/exp
  *     stay float (peak_locate_lm.c contract).
  *   - The trust rule, clamps, Marquardt schedule and tolerances are copied
@@ -72,7 +72,7 @@ int peakfit_batch_lanes(void)     { return PK_LANES; }
 
 /* ── constants: MUST track peak_locate_lm.c ─────────────────────────────── */
 #define LM_ACCEPT_RESID_FRAC 1e-3f
-#define LM_MAX_ITER 50            /* was 20 — see 2026-07-13 note below */
+#define LM_MAX_ITER 50            /* was 20 — see the DOUBLE-vector note below */
 #define LM_TOL 1e-6               /* double, compared against a double improve */
 
 #define NSUB (PKSIZE_X * PKSIZE_Y)   /* 25 */
@@ -347,11 +347,11 @@ static void jac_pass_6(const pk_vf *sub, const pk_vf *pred_cur,
  ******************************************************************************/
 
 /* per-iteration mask bookkeeping shared by all three fitters.
- * residual/new_resid/improve are DOUBLE vectors (2026-07-13): the improvement
+ * residual/new_resid/improve are DOUBLE vectors: the improvement
  * statistic is a difference of two nearly-equal sums, and tol=1e-6 sits below
  * float32's resolution there — in float the convergence test was decided by
  * last-ulp dust (batch lost the race ~3x more than scalar and NaN'd ~4% of
- * good windows; wiki sessions/2026-07-13-code1-lm-convergence-race.md).
+ * good windows).
  * Comparisons produce 64-bit lane masks; pk_mask_l2i narrows them to the
  * 32-bit masks the float-lane bookkeeping uses. */
 #define LM_STEP_MASKS(new_resid_expr)                                          \

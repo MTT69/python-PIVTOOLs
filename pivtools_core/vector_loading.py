@@ -304,7 +304,7 @@ def _stack_velocity_components(
     """
     # b_mask is required — every writer (per-camera PIV and stereo reconstruction) emits it.
     # A result missing it is stale: fail loudly here (AttributeError) so it gets re-run,
-    # rather than faking an all-valid mask. See CLAUDE.md "Forward-looking only".
+    # rather than faking an all-valid mask.
     b_mask = (
         np.asarray(pr.b_mask).astype(ux.dtype, copy=False)
         if ux.size > 0
@@ -492,10 +492,20 @@ def load_coords_from_directory(
 ) -> Tuple[Sequence[np.ndarray], Sequence[np.ndarray]]:
     """
     Locate and read the coordinates.mat file in data_dir and return (x_list, y_list).
-    - runs: list of 1-based run numbers to include; if None or empty, include all runs present in the coords file.
-    - Returns:
-        x_list: list of x arrays in the same order as 'runs' (or all runs if None)
-        y_list: list of y arrays in the same order as 'runs' (or all runs if None)
+
+    Args:
+        data_dir: The run folder.
+        runs: 1-based run numbers to read, in the order wanted; None or empty reads
+            every run the file holds.
+
+    Returns:
+        x_list, y_list: one x and one y array per run, in the order of ``runs``.
+
+    Raises:
+        FileNotFoundError: data_dir has no coordinates.mat.
+        KeyError: the file holds no ``coordinates``.
+        ValueError: a run in ``runs`` is not in the file, so the vectors and their
+            coordinates disagree on the runs; the message names the run and the file.
     """
     data_dir = Path(data_dir)
     coords_path = data_dir / "coordinates.mat"
@@ -506,39 +516,24 @@ def load_coords_from_directory(
     if "coordinates" not in mat:
         raise KeyError(f"'coordinates' variable not found in {coords_path.name}")
     coords = mat["coordinates"]
+    # squeeze_me reads a one-run struct array as the struct itself.
+    structs = (
+        list(coords.flat)
+        if isinstance(coords, np.ndarray) and coords.dtype == object
+        else [coords]
+    )
 
-    def _xy_from_struct(obj):
-        return np.asarray(obj.x), np.asarray(obj.y)
-
-    x_list, y_list = [], []
-
-    if isinstance(coords, np.ndarray) and coords.dtype == object:
-        if runs:
-            zero_based = [r - 1 for r in runs if 1 <= r <= coords.size]
-            if len(zero_based) != len(runs):
-                missing = sorted(set(runs) - set([z + 1 for z in zero_based]))
-                warnings.warn(
-                    f"Skipping out-of-range run indices {missing} for coordinates",
-                    stacklevel=2,
-                )
-        else:
-            zero_based = list(range(coords.size))
-
-        for idx in zero_based:
-            x, y = _xy_from_struct(coords[idx])
-            x_list.append(x)
-            y_list.append(y)
-    else:
-        if runs and 1 not in runs:
-            warnings.warn(
-                "Requested runs do not include run 1 present in coordinates; returning empty coords",
-                stacklevel=2,
+    wanted = list(runs) if runs else list(range(1, len(structs) + 1))
+    for run in wanted:
+        if not 1 <= run <= len(structs):
+            raise ValueError(
+                f"{coords_path} holds coordinates for runs 1 to {len(structs)}, not "
+                f"run {run}, so the run's vectors and coordinates disagree and the "
+                "run is damaged or incomplete. Re-run the step that made it."
             )
-            return [], []
-        x, y = _xy_from_struct(coords)
-        x_list.append(x)
-        y_list.append(y)
 
+    x_list = [np.asarray(structs[run - 1].x) for run in wanted]
+    y_list = [np.asarray(structs[run - 1].y) for run in wanted]
     return x_list, y_list
 
 

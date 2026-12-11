@@ -17,19 +17,32 @@ import pickle
 import threading
 from concurrent.futures import Future, ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 import numpy as np
 import scipy.io
 import yaml
 
+from pivtools_core import calibration_settings as cs
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.calibration_settings import (
     read_stored_settings,
     require_stored_settings,
 )
-from pivtools_core.config import Config
-from pivtools_core.config_schema.spec import CALIBRATION_ACTIVE_METHODS
+from pivtools_core.config_schema.spec import (
+    CALIBRATION_ACTIVE_METHODS,
+    OLD_CALIBRATION_ACTIVE_IDS,
+    PLANAR_CALIBRATION_METHOD,
+    SCALE_FACTOR_CALIBRATION_METHOD,
+    STEREO_CALIBRATION_METHOD,
+)
+from pivtools_core.coordinate_utils import (
+    GRID_PERMUTATION_VARIABLE,
+    GridPermutation,
+    camera_grid_permutation,
+    grid_layout,
+    grid_permutation_record,
+)
 from pivtools_core.paths import get_data_paths
 from pivtools_core.run_manifest import UnfinishedRunError, unfinished_run_reason
 from pivtools_gui.utils.worker_pool import (
@@ -46,7 +59,6 @@ from .apply import (
     calibrate_stress_tensor,
 )
 from .camera_model import CameraModel
-from .frame_match import check_calibration_frames
 from .record import MonoRecord, StereoRecord
 
 logger = logging.getLogger(__name__)
@@ -98,14 +110,34 @@ class ApplyFailed(RuntimeError):
 # Frames named in a stereo frame-set mismatch error (the rest are counted only).
 _MISMATCH_NAMES_SHOWN = 3
 
+# A generate with no dt: the GUI and the command line answer it alike, naming where each
+# sets it. Velocity scales with dt, so a generated model never takes a default one.
+DT_NOT_SET = (
+    "No Δt (the time between frames) is set, and velocity scales with it, so it has no "
+    "default. Set Δt (seconds) in the Calibration tab, or rig.dt in the source's "
+    "calibration/settings.yaml, or pass --dt on the command line."
+)
+# An apply with no dt given and none recorded in the model: the GUI and the command line
+# answer it alike. Every generated model records its dt, so a model without one was made
+# by an older PIVTOOLs.
+DT_NOT_RESOLVED = (
+    "No Δt (the time between frames) is set, and the model does not record one, so it "
+    "was made by an older PIVTOOLs. Velocity scales with Δt, so it has no default. Set "
+    "Δt (seconds) in the Calibration tab, or pass --dt on the command line, or generate "
+    "the model again, which records it."
+)
+
 
 def require_positive_dt(dt, where: str) -> float:
     """Return ``dt`` as a float, raising ValueError unless it is finite and > 0.
 
     Velocity scales as 1/dt, so a zero dt writes inf/NaN into every vector, a negative
     dt silently flips the velocity sign, and a non-finite dt poisons the whole field.
-    ``where`` names the source of the value (for the error message).
+    ``where`` names the source of the value (for the error message). A bool is not a
+    number here: ``true`` would otherwise be read as a dt of 1 s.
     """
+    if isinstance(dt, bool):
+        raise ValueError(f"dt from {where} must be a number, got {dt!r}")
     try:
         value = float(dt)
     except (TypeError, ValueError):
@@ -131,24 +163,19 @@ def resolve_dt(explicit_dt, model_dt) -> float:
         return require_positive_dt(explicit_dt, "the explicit request/--dt")
     if model_dt is not None:
         return require_positive_dt(model_dt, "the model-stamped board_meta")
-    raise ValueError(
-        "dt could not be resolved — not given explicitly and not stamped in the "
-        "model; re-generate the model (generation stamps dt) or pass dt"
-    )
+    raise ValueError(DT_NOT_RESOLVED)
 
 
-def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, object]]:
-    """The source's settings file as an apply reads it, shared by the CLI and the GUI.
+def apply_settings(source, method: str, stereo: bool) -> Optional[Dict[str, object]]:
+    """The source's settings file as an apply of ``method`` reads it, shared by the CLI and the GUI.
 
     Read as stored (:func:`calibration_settings.read_stored_settings`): an apply
     calibrates vectors, not calibration images, so an unset image format or type
-    does not stop this read (the planner's calibration frame check then refuses it,
-    as it needs the calibration images the file names). The file gives the values a
-    request or flag leaves out (model type, camera, stereo pair and kernel), so it
-    is required: with none they would come from the defaults template. The one
-    exception is a mono scale-factor apply, which may have no file: a scale factor
-    typed in without calibration images has none, which is how the frame check tells
-    it apart (``frame_match.IMAGELESS``), and its apply reads no value from the file.
+    does not stop this read. The file gives the values a request or flag leaves out
+    (board, model type, camera, stereo pair and kernel), so it is required: with
+    none they would come from the defaults template. The one exception is a mono
+    scale-factor apply, which may have no file: a scale factor typed in without
+    calibration images has none, and its apply reads no value from the file.
 
     Returns:
         The checked document, or None for a mono scale-factor source with no file.
@@ -158,7 +185,7 @@ def apply_settings(source, board: str, stereo: bool) -> Optional[Dict[str, objec
         OSError: The file exists but cannot be read.
         CalibrationSettingsRefused: The schema refuses it.
     """
-    if not stereo and board == IMAGELESS_BOARD:
+    if not stereo and method == SCALE_FACTOR_CALIBRATION_METHOD:
         return read_stored_settings(source)
     return require_stored_settings(source)
 
@@ -228,15 +255,6 @@ def plan_apply_units(
     Every unit also carries ``cameras``: ``(cam,)`` for mono, ``(cam1, cam2)`` in record
     order for stereo, so a caller can say which cameras the run covers.
 
-    Before returning, the calibration's pixel frame is checked against the PIV images
-    of every unit (``frame_match.check_calibration_frames``): the PIV source paired
-    with each planned base path, or every configured source for an ``explicit`` unit,
-    whose vectors name no base path. A mismatch raises ``CalibrationFrameMismatch``
-    (a ``ValueError``) before any job starts, and a ``.pivraw`` run the reader refuses
-    raises its ``PivrawError``. A pairing applied without a comparison puts its warning
-    in every unit's ``frame_warnings`` (a tuple, the same for every unit), which the
-    callers show in the apply result.
-
     Stereo ``uncal1`` / ``uncal2`` follow the RECORD's camera order (``rec.record_pair``),
     not ``camera_pair``'s: the pair dir is shared by ``(1, 2)`` and ``(2, 1)``, and
     ``reconstruct_stereo_run`` pairs ``uncal1`` with ``record.model1``, which is
@@ -295,7 +313,6 @@ def plan_apply_units(
                 )
             ]
             _require_finished_runs(units)
-            _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
             base = base_paths[bi]
@@ -349,7 +366,6 @@ def plan_apply_units(
                 )
             ]
             _require_finished_runs(units)
-            _check_frames(full_cfg, source, units, None)
             return units
         for bi in base_indices:
             base = base_paths[bi]
@@ -380,7 +396,6 @@ def plan_apply_units(
                     )
                 )
     _require_finished_runs(units)
-    _check_frames(full_cfg, source, units, base_indices)
     return units
 
 
@@ -411,43 +426,6 @@ def _require_finished_runs(units: List[Dict]) -> None:
         )
 
 
-def _check_frames(
-    full_cfg: Config,
-    source: Path,
-    units: List[Dict],
-    base_indices: Optional[List[int]],
-) -> None:
-    """Refuse the plan unless the calibration's pixel frame is the PIV images'.
-
-    Stores the check's warnings in each unit's ``frame_warnings``.
-
-    ``base_indices`` are the planned base paths; each is paired with the PIV source
-    at the same index of ``paths.source_paths``. None (an explicit unit, which names
-    no base path) checks every configured source.
-
-    Raises:
-        ValueError: A planned base path has no source path at its index.
-        CalibrationFrameMismatch: ``frame_match.check_calibration_frames`` refuses.
-    """
-    sources = full_cfg.source_paths
-    if base_indices is None:
-        piv_sources = list(sources)
-    else:
-        unpaired = [i for i in base_indices if i >= len(sources)]
-        if unpaired:
-            raise ValueError(
-                f"base path(s) {unpaired} have no source path at the same index "
-                f"({len(sources)} source path(s) configured), so the PIV images "
-                "behind their vectors are unknown and the calibration cannot be "
-                "checked against them"
-            )
-        piv_sources = [sources[i] for i in base_indices]
-    cameras = sorted({int(c) for u in units for c in u["cameras"]})
-    warnings = check_calibration_frames(full_cfg, source, cameras, piv_sources)
-    for unit in units:
-        unit["frame_warnings"] = warnings
-
-
 # Config.save_timestamped_copy names snapshots "config_<YYYY-MM-DD_HH-MM-SS>.yaml".
 # Every field is fixed-width and zero-padded, so a lexical sort IS chronological and
 # max() picks the newest without parsing the stamp.
@@ -459,44 +437,65 @@ _YAML_DUMP_KWARGS = dict(default_flow_style=False, sort_keys=False)
 
 
 def active_method_name(board: str, stereo: bool) -> str:
-    """Config's ``calibration.active`` name for a board applied mono or stereo.
+    """Config's ``calibration.active`` method for a model applied by board and mode.
 
-    The apply paths carry the bare board ("charuco") plus a separate ``stereo`` flag,
-    but config stores the fused name ("stereo_charuco"). Callers may pass either form —
-    an already-prefixed board is returned unchanged rather than double-prefixed.
+    The apply paths carry the board (``charuco``, ``dotboard``, ``stepped``,
+    ``scale_factor``) and a ``stereo`` flag; config stores the method: the scale
+    factor's own, else ``stereo`` or ``planar``.
     """
-    if not stereo or board.startswith("stereo_"):
-        return board
-    return f"stereo_{board}"
+    if board == SCALE_FACTOR_CALIBRATION_METHOD:
+        return SCALE_FACTOR_CALIBRATION_METHOD
+    return STEREO_CALIBRATION_METHOD if stereo else PLANAR_CALIBRATION_METHOD
 
 
-def parse_active_method(active: Optional[str]) -> Tuple[str, bool]:
-    """Split a ``calibration.active`` id into ``(board, stereo)``.
+def parse_active_method(active: Optional[str]) -> str:
+    """The calibration method ``active`` names, checked: one of ``CALIBRATION_ACTIVE_METHODS``.
 
-    The inverse of ``active_method_name``: ``"stereo_charuco"`` -> ``("charuco", True)``,
-    ``"scale_factor"`` -> ``("scale_factor", False)``. Calibration routes and CLI commands
-    use it when the request / command line names no board, so an active id is never used
-    verbatim as a board name.
+    ``active`` is ``calibration.active`` or a request's ``method``. Calibration
+    routes and CLI commands use it to decide which model they act on.
 
     Raises
     ------
     ValueError
-        ``active`` is missing/blank, or not one of ``CALIBRATION_ACTIVE_METHODS``.
+        ``active`` is missing/blank, an id from before the board moved to the
+        settings sidecar (named with its replacement), or not a method.
     """
     allowed = ", ".join(CALIBRATION_ACTIVE_METHODS)
     if active is None or not str(active).strip():
         raise ValueError(
-            f"calibration.active is required in config.yaml (one of {allowed}) when "
-            "no board is given. Set it with the calibration tab's 'Set as Active' "
-            "button, or pass the board explicitly."
+            f"calibration.active is required in config.yaml (one of {allowed}). Set "
+            "it with the calibration tab's 'Set as Active' button."
+        )
+    if active in OLD_CALIBRATION_ACTIVE_IDS:
+        raise ValueError(
+            f"calibration.active {active!r} is not a calibration method (one of "
+            f"{allowed}): {OLD_CALIBRATION_ACTIVE_IDS[active]}"
         )
     if active not in CALIBRATION_ACTIVE_METHODS:
         raise ValueError(
             f"calibration.active {active!r} is not a calibration method (one of {allowed})"
         )
-    if active.startswith("stereo_"):
-        return active[len("stereo_") :], True
-    return active, False
+    return active
+
+
+def active_board(method: str, settings: Optional[Dict[str, Any]]) -> Tuple[str, bool]:
+    """``(board, stereo)`` for a calibration ``method`` on a source's ``settings``.
+
+    The scale factor is its own board, and reads no settings (``settings`` may be
+    None for it). Planar and Stereo take the detection backend the settings'
+    ``board`` block picks (``cs.board_backend``), which also names the model folder.
+
+    Raises
+    ------
+    ValueError
+        ``method`` is not a calibration method (:func:`parse_active_method`).
+    CalibrationSettingsError
+        Planar or Stereo, and the settings have no board yet.
+    """
+    method = parse_active_method(method)
+    if method == SCALE_FACTOR_CALIBRATION_METHOD:
+        return SCALE_FACTOR_CALIBRATION_METHOD, False
+    return cs.board_backend(settings), method == STEREO_CALIBRATION_METHOD
 
 
 def build_applied_pointer(source, board: str, stereo: bool) -> Dict[str, object]:
@@ -708,7 +707,7 @@ def read_vectors(
     uxf, uyf = pr["ux"], pr["uy"]
     # b_mask is required — every PIV writer emits it (save_results.py). A missing field
     # means a stale pre-b_mask file: fail loudly so it gets re-run, never fake a default
-    # (forward-looking, no silent fallback — see CLAUDE.md).
+    # (forward-looking, no silent fallback).
     if "b_mask" not in pr.dtype.names:
         raise ValueError(
             f"{bmat_path.name}: piv_result has no b_mask field — stale pre-b_mask PIV "
@@ -752,14 +751,21 @@ def calibrate_ensemble_file(
     z_world: float = 0.0,
     tilt_x: float = 0.0,
     tilt_y: float = 0.0,
+    *,
+    layouts: Mapping[int, GridPermutation],
 ) -> None:
     """Calibrate an ``ensemble_result.mat``: mean velocity + every Reynolds-stress triple.
 
     ``ux/uy`` (mean displacement px/frame) -> m/s via the model; each UU/VV/UV triple
     (px^2/frame^2) -> m^2/s^2 via the tensor transform ``J R J^T / (dt^2 1e6)``. All
-    other fields (counts, window centres, masks) pass through untouched. The world
-    offset is NOT applied here — it is a position translation; velocity and stress are
+    other fields (counts, window centres, masks) keep their values. The world offset is
+    NOT applied here — it is a position translation; velocity and stress are
     offset-invariant (coordinates carry it, written separately).
+
+    ``layouts[i]`` lays pass ``i`` out as its coordinates are saved
+    (:func:`mono_layouts`): every field of the pass shaped like its grid is reordered
+    with it, so each node keeps its vector; fields of any other shape (window centres)
+    are written as they are.
     """
     # squeeze_me is deliberately omitted: the struct stays a mutable structured array so
     # `er[field][i] = ...` writes through the reshape(-1) view and persists on savemat.
@@ -827,6 +833,10 @@ def calibrate_ensemble_file(
             er["UU" + suf][i] = cu
             er["VV" + suf][i] = cv
             er["UV" + suf][i] = cuv
+        for nm in names:
+            val = er[nm][i]
+            if isinstance(val, np.ndarray) and val.shape == xpx.shape:
+                er[nm][i] = layouts[i].apply(val)
     # One float dtype on disk: the calibrated fields and every passed-through float
     # field (window centres, peak heights, ...) are written float32 alike.
     for nm in names:
@@ -896,6 +906,7 @@ def _mono_frame_task(bmat_path: str, out_path: str, ctx: Optional[dict] = None) 
             c["z_world"],
             c["tilt_x"],
             c["tilt_y"],
+            layouts=c["layouts"],
         )
         return str(out_b)
     vecs = read_vectors(bmat)
@@ -919,7 +930,17 @@ def _mono_frame_task(bmat_path: str, out_path: str, ctx: Optional[dict] = None) 
             c["tilt_x"],
             c["tilt_y"],
         )
-        cal_vecs[i] = (u, v, b)
+        perm = c["layouts"][i]
+        if b is not None and b.shape != u.shape:
+            raise ValueError(
+                f"{bmat.name}: pass {i} b_mask is {b.shape} but its vectors are "
+                f"{u.shape}; the file is inconsistent, re-run the PIV pass"
+            )
+        cal_vecs[i] = (
+            perm.apply(u),
+            perm.apply(v),
+            None if b is None else perm.apply(b),
+        )
     scipy.io.savemat(
         str(out_b),
         {"piv_result": _vectors_struct(cal_vecs, c["n_passes"])},
@@ -1070,6 +1091,26 @@ def _run_frame_tasks(
     return sorted(written)
 
 
+def mono_layouts(
+    cal_coords: Mapping[int, Tuple[np.ndarray, np.ndarray]],
+) -> Dict[int, GridPermutation]:
+    """The reordering of each pass of a mono run into the saved layout.
+
+    ``cal_coords[i]`` is pass ``i``'s calibrated world (x, y) grid in the run's camera's
+    pixel order. One decision holds for the whole run, read from its last pass
+    (``coordinate_utils.grid_layout``): the pixel order as it is, or, when the world
+    frame is turned past 45 degrees in that camera's image, transposed and flipped so x
+    ascends along the columns and row 0 holds the largest y. An empty run has no passes
+    to lay out.
+    """
+    if not cal_coords:
+        return {}
+    turned = grid_layout(*cal_coords[max(cal_coords)]).turned
+    return {
+        i: camera_grid_permutation(x, y, turned) for i, (x, y) in cal_coords.items()
+    }
+
+
 def calibrate_mono_run(
     record: MonoRecord,
     uncal_dir: Path,
@@ -1085,7 +1126,11 @@ def calibrate_mono_run(
     """Apply a mono model to a whole run: coordinates.mat + every vector .mat.
 
     Reads ``<uncal_dir>/coordinates.mat`` and ``<uncal_dir>/<vector_glob>``; writes
-    calibrated world-mm coordinates and m/s velocities to ``<out_dir>``. ``vector_glob``
+    calibrated world-mm coordinates and m/s velocities to ``<out_dir>``, every pass in
+    the saved layout (:func:`mono_layouts`). ``coordinates.mat`` also records each
+    pass's permutation from the camera's pixel order to the saved layout
+    (``coordinate_utils.GRID_PERMUTATION_VARIABLE``), so a reader holding a field in
+    pixel order (the correlation-quality maps) lays it out the same way. ``vector_glob``
     matches the per-frame vector files (default ``B*.mat``; PIV's ``vector_fmt`` may
     differ, e.g. ``[0-9]*.mat``). ``progress_cb(done, total)`` runs after each frame.
     A set ``cancel_event`` stops the run between frames (see ``_run_frame_tasks``).
@@ -1111,9 +1156,17 @@ def calibrate_mono_run(
             model, stacked, z_world, tilt_x, tilt_y, offset_mm=offset_mm
         )
         cal_coords[i] = (world[..., 0], world[..., 1])
+    layouts = mono_layouts(cal_coords)
+    cal_coords = {
+        i: (layouts[i].apply(x), layouts[i].apply(y))
+        for i, (x, y) in cal_coords.items()
+    }
     scipy.io.savemat(
         str(out_dir / "coordinates.mat"),
-        {"coordinates": _coords_struct(cal_coords, n_passes)},
+        {
+            "coordinates": _coords_struct(cal_coords, n_passes),
+            GRID_PERMUTATION_VARIABLE: grid_permutation_record(layouts, n_passes),
+        },
         oned_as="row",
         do_compression=True,
     )
@@ -1121,6 +1174,7 @@ def calibrate_mono_run(
     ctx = {
         "model": model,
         "coords_px": coords_px,
+        "layouts": layouts,
         "n_passes": n_passes,
         "dt": dt,
         "z_world": z_world,
@@ -1177,7 +1231,6 @@ def reconstruct_stereo_run(
             uncal_dir2,
         )
     common = sorted(bmats1)
-    out_dir.mkdir(parents=True, exist_ok=True)
 
     coords1 = read_coordinates(uncal_dir1 / "coordinates.mat")
     coords2 = read_coordinates(uncal_dir2 / "coordinates.mat")
@@ -1201,6 +1254,10 @@ def reconstruct_stereo_run(
         tilt_x,
         tilt_y,
     )
+
+    # Made only once the grid is built, so a refused frame (a quarter turn in camera
+    # 1's image, an empty overlap) leaves no output behind.
+    out_dir.mkdir(parents=True, exist_ok=True)
 
     ctx = {
         "model1": record.model1,

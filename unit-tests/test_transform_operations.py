@@ -27,7 +27,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pivtools_gui.transforms.transform_operations import (
+    APPLIED_KEY,
     apply_transformation_to_piv_result,
+    mat_dict_to_saveable,
     parse_parametric_transform,
     simplify_transformations,
     validate_transformations,
@@ -154,10 +156,10 @@ class TestSimplifyTransformations:
     # --- Non-adjacent cancellation ---
 
     def test_non_adjacent_rotation_cancels(self):
-        """rotate_90_cw, flip_ud, rotate_90_ccw → flip_ud only."""
+        """rotate_90_cw, flip_ud, rotate_90_ccw → flip_lr: the turns cancel, and the
+        row flip made between them flips the columns of the unturned grid."""
         result = simplify_transformations(["rotate_90_cw", "flip_ud", "rotate_90_ccw"])
-        assert "flip_ud" in result
-        assert not any("rotate" in r for r in result)
+        assert result == ["flip_lr"]
 
     # --- Edge cases ---
 
@@ -397,3 +399,39 @@ class TestValidateTransformations:
         """scale_velocity:1000 should pass."""
         valid, err = validate_transformations(["scale_velocity:1000"])
         assert valid
+
+
+# ===========================================================================
+# Tests: a refused re-layout leaves the result as it was
+# ===========================================================================
+
+
+class TestRefusedRelayoutChangesNothing:
+    """A grid field off the vector grid refuses a flip or rotation before any field
+    of the pass is laid out again or mapped."""
+
+    @pytest.mark.parametrize("name", ["rotate_90_cw", "flip_ud"])
+    def test_an_off_grid_mask_leaves_every_field_as_it_was(self, name):
+        pr = _make_piv_result(shape=(3, 4), with_stresses=True)
+        pr.ux = np.arange(12, dtype=np.float64).reshape(3, 4)
+        pr.b_mask = np.zeros((4, 4))
+        before = {k: np.array(v, copy=True) for k, v in vars(pr).items()}
+
+        with pytest.raises(ValueError, match="b_mask"):
+            apply_transformation_to_piv_result(pr, name)
+
+        for key, value in before.items():
+            np.testing.assert_array_equal(getattr(pr, key), value, err_msg=key)
+
+
+# ===========================================================================
+# Tests: a damaged record of the applied list names its file
+# ===========================================================================
+
+
+def test_a_frame_with_a_damaged_applied_list_is_refused_naming_its_file(tmp_path):
+    frame_file = tmp_path / "B00001.mat"
+    mat = {"piv_result": _make_piv_result(), APPLIED_KEY: np.array([1.0, 2.0])}
+
+    with pytest.raises(ValueError, match=re.escape(f"{frame_file}: {APPLIED_KEY}")):
+        mat_dict_to_saveable(mat, frame_file)

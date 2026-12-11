@@ -1,6 +1,6 @@
 """A pixel mask that does not fit its camera's images is refused by name.
 
-Decision (Morgan, 17 Nov 2026, readers ledger R2c): a mask whose size does not
+A mask whose size does not
 match the camera's image is refused, never stretched. With masking on, a
 camera whose mask file is missing or unreadable is refused too, never run
 unmasked. With masking off there is no mask, and that is fine.

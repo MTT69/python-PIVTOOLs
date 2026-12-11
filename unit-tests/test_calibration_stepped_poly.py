@@ -1,4 +1,4 @@
-"""Hermetic tests for the stepped-board 3D polynomial model (calibration, S7).
+"""Hermetic tests for the stepped-board 3D polynomial model.
 
 Covers the new ``Polynomial3DModel`` (world->image cubic, degree-3 in X,Y x degree-1
 in Z): fit recovery, the analytic Jacobian, the Newton back-projection (flat + tilted
@@ -8,6 +8,7 @@ reconstruction with two polynomial models. No DaVis data, no GUI, no network.
 
 import numpy as np
 import pytest
+import scipy.io
 
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import (
@@ -16,10 +17,7 @@ from pivtools_gui.calibration.camera_model import (
     fit_polynomial3d,
 )
 from pivtools_gui.calibration.record import WorldFrame
-from pivtools_gui.calibration.stereo_model import (
-    camera_z_sign,
-    reconstruct_3c_at_points,
-)
+from pivtools_gui.calibration.stereo_model import reconstruct_3c_at_points
 
 np.seterr(
     all="ignore"
@@ -89,7 +87,7 @@ def test_requires_two_distinct_planes():
     flat = np.column_stack(
         [np.random.default_rng(0).normal(size=(40, 2)) * 50, np.zeros(40)]
     )
-    with pytest.raises(RuntimeError, match=r">=2 distinct Z planes"):
+    with pytest.raises(ValueError, match=r">=2 distinct Z planes"):
         fit_polynomial3d(
             flat, np.random.default_rng(1).normal(size=(40, 2)), IMAGE_SIZE
         )
@@ -135,7 +133,7 @@ def test_back_projection_round_trip_tilted_sheet(model, world):
 
 def test_tilt_convention_matches_pinhole_contract(model):
     """Identical (z_world, tilt_x, tilt_y) must mean the SAME sheet through the
-    polynomial3d model as through the pinhole model (the A1 tilt-axis contract).
+    polynomial3d model as through the pinhole model (the shared tilt-axis contract).
 
     Both back-projections must land on Z = z_world + X*tan(tilt_y) + Y*tan(tilt_x);
     a swapped coupling in either model puts its points on the transposed plane.
@@ -187,11 +185,7 @@ def test_mono_record_round_trips(model, world, tmp_path):
         mode="clicks",
         origin_px=np.array([10.0, 10]),
         x_axis_px=np.array([20.0, 10]),
-        y_axis_px=np.array([10.0, 20]),
-        swap_axes=False,
-        col_sign=1,
-        row_sign=1,
-        origin_grid=np.array([0.0, 0]),
+        y_axis_px=np.array([10.0, 0]),
         origin_mm=np.array([0.0, 0]),
     )
     mr = rec.MonoRecord(
@@ -231,11 +225,7 @@ def test_stereo_record_round_trips_without_pose(world, tmp_path):
         mode="clicks",
         origin_px=np.array([10.0, 10]),
         x_axis_px=np.array([20.0, 10]),
-        y_axis_px=np.array([10.0, 20]),
-        swap_axes=False,
-        col_sign=1,
-        row_sign=1,
-        origin_grid=np.array([0.0, 0]),
+        y_axis_px=np.array([10.0, 0]),
         origin_mm=np.array([0.0, 0]),
     )
     sr = rec.StereoRecord(
@@ -258,9 +248,22 @@ def test_stereo_record_round_trips_without_pose(world, tmp_path):
     )
 
 
-def test_poly_camera_z_sign_uses_stored_convention(world):
+def test_a_polynomial3d_stereo_record_stores_no_z_sign(world, tmp_path):
     m1, m2 = _stereo_pair(world)
-    assert camera_z_sign(m1, m2) == 1.0  # stepped clicked-level convention
+    sr = rec.StereoRecord(
+        cam1=1,
+        cam2=2,
+        board_type="stepped",
+        model1=m1,
+        model2=m2,
+        R_stereo=None,
+        T_stereo=None,
+        world_frame=rec.WorldFrame(mode="clicks"),
+    )
+    mat = scipy.io.loadmat(
+        str(rec.save_stereo(sr, tmp_path)), squeeze_me=True, struct_as_record=False
+    )
+    assert "world_z_toward_camera" not in mat["model1"]._fieldnames
 
 
 def test_3c_reconstruction_recovers_known_displacement(world):

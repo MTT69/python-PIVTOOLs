@@ -8,7 +8,8 @@ Each fixture is a real recording cut down to a few images:
 - StreamSet.xml is the recording's own, with its ``<Transformer>`` nodes removed
   (their correction images are tens of MB and are not what these fixtures test);
 - the ``.set`` file is the recording's own, with the first comment line (which
-  names the acquisition PC's folder) made generic;
+  names the acquisition PC's folder) made generic, and so is lvpyio's ``LoadSet``
+  attribute (the folder the cut was read from) in the saved attributes;
 - the ``.scales`` files are the recording's own;
 - the pixel streams are tiny ``raw-16-bit`` stand-ins. Streams of equal real
   shape get equal tiny shapes, so the shape rule sees the same equalities as on
@@ -57,6 +58,12 @@ _U32 = 4
 # .ims index: int32 header words 2 (frames per image), 3 (width), 4 (height).
 _IMS_WORD = struct.Struct("<i")
 _WORD_SPAN, _WORD_WIDTH, _WORD_HEIGHT = 2, 3, 4
+
+# lvpyio's buffer attribute naming the folder it read the set from, and the folder
+# written in its place: the committed oracle must not carry the generating machine's
+# local path (user name included).
+LOAD_SET_KEY = "LoadSet"
+GENERIC_LOAD_SET_FOLDER = "C:/data/davis_project"
 
 _TRANSFORMER_NODE = re.compile(rb"[ \t]*<Transformer\b.*?</Transformer>\r?\n?", re.S)
 _FRAME_READER = re.compile(
@@ -172,6 +179,15 @@ def _jsonable(value):
     }
 
 
+def _generic_load_set(buffer: dict, set_path: Path) -> dict:
+    """``buffer`` with lvpyio's ``LoadSet`` (the local folder the cut was read from)
+    moved under :data:`GENERIC_LOAD_SET_FOLDER`, as the ``.set`` comment line is made
+    generic. The tests read only that lvpyio adds the key, never its value."""
+    if LOAD_SET_KEY in buffer:
+        buffer[LOAD_SET_KEY] = f"{GENERIC_LOAD_SET_FOLDER}/{set_path.stem}"
+    return buffer
+
+
 def lvpyio_attributes(set_path: Path) -> List[dict]:
     """lvpyio's buffer and frame attributes for every image of ``set_path``."""
     import lvpyio as lv
@@ -183,7 +199,10 @@ def lvpyio_attributes(set_path: Path) -> List[dict]:
             buf = s[i]
             rows.append(
                 {
-                    "buffer": {k: _jsonable(v) for k, v in buf.attributes.items()},
+                    "buffer": _generic_load_set(
+                        {k: _jsonable(v) for k, v in buf.attributes.items()},
+                        set_path,
+                    ),
                     "frames": [
                         {k: _jsonable(v) for k, v in fr.attributes.items()}
                         for fr in buf.frames

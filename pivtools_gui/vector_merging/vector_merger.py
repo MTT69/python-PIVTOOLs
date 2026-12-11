@@ -13,7 +13,7 @@ calibration module.
 import logging
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Dict, List, Mapping, Optional
 
 import numpy as np
 import scipy.io
@@ -22,11 +22,21 @@ from scipy.interpolate import RegularGridInterpolator
 from scipy.ndimage import distance_transform_edt
 
 from pivtools_core.config import get_config, reload_config
+from pivtools_core.coordinate_utils import grid_layout, layout_meshgrid
 from pivtools_core.paths import get_data_paths
 from pivtools_core.vector_loading import (
     find_valid_piv_runs,
     load_coords_from_directory,
     read_mat_contents,
+)
+from pivtools_gui.transforms.transform_operations import (
+    COORDINATES_FILENAME,
+    frame_holds_transform,
+    load_mat_for_transform,
+    preview_held_refusal,
+    read_applied_transformations,
+    simplify_transformations,
+    stamp_transform_rules,
 )
 from pivtools_gui.utils.worker_pool import get_max_workers, worker_initializer
 
@@ -99,6 +109,25 @@ def _convert_to_single_precision(arr: np.ndarray) -> np.ndarray:
     return arr
 
 
+# A flip or rotation turns a camera's positions and vectors about the coordinate origin,
+# so cameras transformed with different lists lie in different frames and one blended
+# field would mix them.
+CAMERAS_TRANSFORMED_DIFFERENTLY = (
+    "the cameras are transformed with different lists ({held}), so their vectors lie "
+    "in different frames and cannot be merged: transform every camera with the same "
+    "list, or clear the transforms, then merge"
+)
+
+
+def _stamped(contents: dict, applied: List[str]) -> dict:
+    """``contents`` of a merged file about to be saved, with the record of the list
+    ``applied`` to the cameras merged (``stamp_transform_rules``) when they share one.
+    Untransformed cameras give a merged file with no record, as the PIV run writes."""
+    if applied:
+        stamp_transform_rules(contents, applied)
+    return contents
+
+
 def _process_frame_worker(args: tuple) -> tuple:
     """
     Worker function for parallel frame processing.
@@ -118,6 +147,7 @@ def _process_frame_worker(args: tuple) -> tuple:
         is_ensemble,
         vector_format,
         output_dir,
+        applied,
     ) = args
 
     # Call the static method directly - no VectorMerger instantiation needed
@@ -129,6 +159,7 @@ def _process_frame_worker(args: tuple) -> tuple:
         is_ensemble=is_ensemble,
         vector_format=vector_format,
         output_dir=Path(output_dir),
+        applied=applied,
     )
 
 
@@ -303,6 +334,70 @@ class VectorMerger:
             mat_file, run_idx, self._get_result_key()
         )
 
+    def camera_data_dirs(self) -> Dict[int, Path]:
+        """Each camera's result tree that exists, by camera: the trees merged."""
+        dirs = {
+            camera: get_data_paths(
+                base_dir=self.base_dir,
+                num_frame_pairs=self.num_frame_pairs,
+                cam=camera,
+                type_name=self.type_name,
+                endpoint=self.endpoint,
+            )["data_dir"]
+            for camera in self.cameras
+        }
+        return {camera: d for camera, d in dirs.items() if Path(d).exists()}
+
+    def transform_list_to_merge(self, data_dirs: Mapping[int, Path]) -> List[str]:
+        """The one list of transformations the cameras' trees share, which the merged
+        tree records.
+
+        A flip or rotation turns a camera's positions and vectors about the
+        coordinate origin, so trees transformed with different lists lie in different
+        frames and one blended field would mix them. A tree holding a viewer preview
+        has coordinates turned by the preview while its record describes the data
+        before it.
+
+        Args:
+            data_dirs: ``{camera: result tree}``, the trees to merge.
+
+        Returns:
+            The list recorded on every tree's coordinates.mat, simplified; empty for
+            untransformed trees.
+
+        Raises:
+            ValueError: a tree holds a preview (``preview_held_refusal``, naming the
+                camera and the frames holding it); the lists differ
+                (:data:`CAMERAS_TRANSFORMED_DIFFERENTLY`, naming each camera and its
+                list); or a file cannot be read or holds a damaged record, naming it.
+        """
+        frames = [1] if self.is_ensemble else range(1, self.num_frame_pairs + 1)
+        lists = {}
+        for camera in sorted(data_dirs):
+            data_dir = Path(data_dirs[camera])
+            coords_file = data_dir / COORDINATES_FILENAME
+            coords_mat = load_mat_for_transform(coords_file)
+            if "coordinates_original" in coords_mat:
+                files = {n: self._get_vector_file_path(data_dir, n) for n in frames}
+                held = [
+                    n
+                    for n, f in files.items()
+                    if f.exists() and frame_holds_transform(f)
+                ]
+                raise ValueError(
+                    f"camera {camera}: {preview_held_refusal(held, coords_file)}"
+                )
+            lists[camera] = simplify_transformations(
+                read_applied_transformations(coords_mat, coords_file)
+            )
+        if len({tuple(ops) for ops in lists.values()}) > 1:
+            held = "; ".join(
+                f"camera {cam}: {', '.join(ops) or 'none'}"
+                for cam, ops in lists.items()
+            )
+            raise ValueError(CAMERAS_TRANSFORMED_DIFFERENTLY.format(held=held))
+        return next(iter(lists.values()), [])
+
     def find_valid_runs(self) -> tuple:
         """
         Find which runs have valid (non-empty) vector data.
@@ -357,10 +452,15 @@ class VectorMerger:
             }
 
         Returns:
-            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged)
+            Tuple of (X_merged, Y_merged, ux_merged, uy_merged, uz_merged) in camera
+            1's saved layout (``coordinate_utils.grid_layout``): like camera 1's image,
+            or by the world axes when the frame is turned past 45 degrees in it.
+            Camera 1 is the lowest camera index, and its own ``x``/``y`` must be a
+            calibrated output (mono or stereo), which is already in that layout.
 
         Raises:
-            ValueError: If fewer than 2 cameras provided
+            ValueError: If fewer than 2 cameras provided, or camera 1's grid gives
+                world x or y no direction across its image
         """
         if len(camera_data_dict) < 2:
             raise ValueError(f"Need at least 2 cameras, got {len(camera_data_dict)}")
@@ -389,12 +489,20 @@ class VectorMerger:
         y_min = min(cam_data["y"].min() for cam_data in camera_data_dict.values())
         y_max = max(cam_data["y"].max() for cam_data in camera_data_dict.values())
 
-        # Create unified grid
+        # Create unified grid in camera 1's saved layout: camera 1's own grid is in
+        # that layout, so reading it gives the layout back.
+        if x_first.ndim == 1:
+            x_first_2d, y_first_2d = np.meshgrid(x_first_vec, y_first_vec)
+        else:
+            x_first_2d, y_first_2d = x_first, y_first
+        layout = grid_layout(x_first_2d, y_first_2d)
         nx = int(np.round((x_max - x_min) / dx)) + 1
         ny = int(np.round((y_max - y_min) / dy)) + 1
-        x_grid = np.linspace(x_min, x_max, nx)
-        y_grid = np.linspace(y_min, y_max, ny)
-        xg, yg = np.meshgrid(x_grid, y_grid, indexing="xy")
+        xg, yg = layout_meshgrid(
+            np.linspace(x_min, x_max, nx),
+            np.linspace(y_min, y_max, ny),
+            layout,
+        )
 
         logger.debug(
             f"Unified grid: {nx} x {ny}, X:[{x_min:.2f}, {x_max:.2f}], Y:[{y_min:.2f}, {y_max:.2f}]"
@@ -570,6 +678,7 @@ class VectorMerger:
         is_ensemble: bool,
         vector_format: str,
         output_dir: Path,
+        applied: List[str],
     ) -> tuple:
         """
         Process a single frame without instantiating VectorMerger.
@@ -589,6 +698,8 @@ class VectorMerger:
             is_ensemble: Whether this is ensemble data
             vector_format: Format string for vector filenames (e.g., "%05d.mat")
             output_dir: Directory to save output files
+            applied: The list the cameras share (:meth:`transform_list_to_merge`),
+                recorded on the merged file
 
         Returns:
             Tuple of (frame_idx, success, merged_runs_dict)
@@ -731,14 +842,12 @@ class VectorMerger:
 
                 b_mask_merged = np.isnan(ux_merged) | np.isnan(uy_merged)
 
-                ux_merged_save = np.nan_to_num(ux_merged, nan=0.0)[::-1, :]
-                uy_merged_save = np.nan_to_num(uy_merged, nan=0.0)[::-1, :]
+                ux_merged_save = np.nan_to_num(ux_merged, nan=0.0)
+                uy_merged_save = np.nan_to_num(uy_merged, nan=0.0)
                 uz_merged_save = np.nan_to_num(
                     uz_merged if uz_merged is not None else np.zeros_like(ux_merged),
                     nan=0.0,
-                )[::-1, :]
-                b_mask_merged = b_mask_merged[::-1, :]
-                Y_merged = Y_merged[::-1, :]
+                )
 
                 merged_runs[run_num] = {
                     "ux": ux_merged_save,
@@ -767,9 +876,7 @@ class VectorMerger:
                             _, _, stress_merged, _, _ = (
                                 VectorMerger.merge_n_camera_fields(stress_camera_data)
                             )
-                            stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)[
-                                ::-1, :
-                            ]
+                            stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)
                             merged_runs[run_num][stress_name] = stress_merged_save
 
             if not merged_runs:
@@ -783,6 +890,7 @@ class VectorMerger:
                 output_dir,
                 is_ensemble,
                 vector_format,
+                applied,
             )
 
             return frame_idx, True, merged_runs
@@ -799,6 +907,7 @@ class VectorMerger:
         output_dir: Path,
         is_ensemble: bool,
         vector_format: str,
+        applied: List[str],
     ) -> Path:
         """
         Save merged frame result to .mat file (static version).
@@ -810,6 +919,7 @@ class VectorMerger:
             output_dir: Directory to save to
             is_ensemble: Whether this is ensemble data
             vector_format: Format string for vector filenames
+            applied: The list the cameras share, recorded on the file (:func:`_stamped`)
 
         Returns:
             Path to saved file
@@ -873,7 +983,9 @@ class VectorMerger:
                     piv_result[run_idx]["UV_stress"] = np.array([])
 
         scipy.io.savemat(
-            str(output_file), {result_key: piv_result}, do_compression=True
+            str(output_file),
+            _stamped({result_key: piv_result}, applied),
+            do_compression=True,
         )
 
         return output_file
@@ -1088,13 +1200,6 @@ class VectorMerger:
                 nan=0.0,
             )
 
-            # Flip arrays vertically to match Cartesian coordinates (smallest y at bottom)
-            ux_merged_save = ux_merged_save[::-1, :]
-            uy_merged_save = uy_merged_save[::-1, :]
-            uz_merged_save = uz_merged_save[::-1, :]
-            b_mask_merged = b_mask_merged[::-1, :]
-            Y_merged = Y_merged[::-1, :]
-
             # Store with run_num as key to preserve run indices
             merged_runs[run_num] = {
                 "ux": ux_merged_save,
@@ -1128,7 +1233,6 @@ class VectorMerger:
                             stress_camera_data
                         )
                         stress_merged_save = np.nan_to_num(stress_merged, nan=0.0)
-                        stress_merged_save = stress_merged_save[::-1, :]  # Flip
                         merged_runs[run_num][stress_name] = stress_merged_save
 
         return merged_runs
@@ -1138,6 +1242,7 @@ class VectorMerger:
         frame_idx: int,
         merged_runs: dict,
         total_runs: int,
+        applied: List[str],
     ) -> Path:
         """
         Save merged frame result to .mat file.
@@ -1146,6 +1251,7 @@ class VectorMerger:
             frame_idx: Frame index
             merged_runs: Dict mapping run_num -> merged data
             total_runs: Total number of runs in file
+            applied: The list the cameras share, recorded on the file (:func:`_stamped`)
 
         Returns:
             Path to saved file
@@ -1211,19 +1317,22 @@ class VectorMerger:
 
         scipy.io.savemat(
             str(output_file),
-            {result_key: piv_result},
+            _stamped({result_key: piv_result}, applied),
             do_compression=True,
         )
 
         return output_file
 
-    def save_coordinates(self, merged_runs: dict, total_runs: int) -> Path:
+    def save_coordinates(
+        self, merged_runs: dict, total_runs: int, applied: List[str]
+    ) -> Path:
         """
         Save merged coordinates to .mat file.
 
         Args:
             merged_runs: Dict from a merged frame containing coordinate info
             total_runs: Total number of runs
+            applied: The list the cameras share, recorded on the file (:func:`_stamped`)
 
         Returns:
             Path to saved coordinates file
@@ -1255,7 +1364,9 @@ class VectorMerger:
                 coordinates[run_idx]["y"] = np.array([], dtype=np.float32)
 
         scipy.io.savemat(
-            str(coords_file), {"coordinates": coordinates}, do_compression=True
+            str(coords_file),
+            _stamped({"coordinates": coordinates}, applied),
+            do_compression=True,
         )
 
         return coords_file
@@ -1315,10 +1426,6 @@ class VectorMerger:
                 }
             )
 
-        # Create output directory
-        self.output_dir.mkdir(parents=True, exist_ok=True)
-        logger.debug(f"Output directory: {self.output_dir}")
-
         # Limit workers
         max_workers = get_max_workers(num_files_to_process)
 
@@ -1362,6 +1469,25 @@ class VectorMerger:
                 "error": f"Need at least 2 cameras with data, only found {len(camera_paths)}",
             }
 
+        # Camera 1 (the lowest-numbered camera) decides the merged grid's layout
+        # (merge_n_camera_fields). A grid that gives no direction is refused here,
+        # before any output is written: inside a worker it would only count as failed
+        # frames. So are cameras transformed with different lists.
+        first = camera_paths[min(camera_paths)]
+        try:
+            applied = self.transform_list_to_merge(
+                {cam: info["data_dir"] for cam, info in camera_paths.items()}
+            )
+            for cx, cy in zip(first["coords_x"], first["coords_y"], strict=True):
+                if np.ndim(cx) == 1:
+                    cx, cy = np.meshgrid(cx, cy)
+                grid_layout(cx, cy)
+        except ValueError as exc:
+            return {"success": False, "error": str(exc)}
+
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        logger.debug(f"Output directory: {self.output_dir}")
+
         # Prepare arguments for all frames (or single file for ensemble)
         frame_indices = (
             [1] if self.is_ensemble else list(range(1, self.num_frame_pairs + 1))
@@ -1375,6 +1501,7 @@ class VectorMerger:
                 self.is_ensemble,
                 self.vector_format,
                 str(self.output_dir),
+                applied,
             )
             for frame_idx in frame_indices
         ]
@@ -1438,7 +1565,7 @@ class VectorMerger:
 
             # Save coordinates
             if last_merged_runs:
-                self.save_coordinates(last_merged_runs, total_runs)
+                self.save_coordinates(last_merged_runs, total_runs, applied)
 
             # Surface failures — a frame that errored or produced no output is
             # logged and reported, never silently counted as merged.

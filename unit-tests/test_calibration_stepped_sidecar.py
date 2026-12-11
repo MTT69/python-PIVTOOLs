@@ -1,30 +1,57 @@
-"""Stepped-board detection sidecar: persistence + reuse round-trip (Phase 1).
+"""Stepped-board detection sidecar: persistence + reuse round-trip.
 
 The stepped flow holds detections in a process-memory cache during a session; the
 sidecar (``model/inputs.mat``) is the durable store that lets a model be regenerated
 from disk — detections AND the operator's clicks — without re-detecting or re-clicking.
-These tests pin the round-trip and the det_key invalidation that gates reuse.
+These tests pin the round-trip (every pose keeps its status, reason and labels) and the
+det_key invalidation that gates reuse.
 """
 
 import numpy as np
 
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.app import stepped_views as sv
+from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.base import DetectionResult
-from pivtools_gui.calibration.detection.stepped_levels import SteppedBoardSpec
-from pivtools_gui.calibration.inputs_store import save_inputs, try_load_inputs
+from pivtools_gui.calibration.detection.dot_board import DotBoardParams
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
+from pivtools_gui.calibration.inputs_store import try_load_inputs, update_inputs
+
+PRESET = "lavision-309-15-3"
 
 
-def _det(ok: bool = True):
-    """A minimal successful detection, or None for a failed pose."""
-    if not ok:
-        return None
+def _params() -> DotBoardParams:
+    return DotBoardParams(load_preset(PRESET))
+
+
+def _labelled() -> DetectionResult:
+    """A minimal labelled detection: two dots on the A lattice, one on each level."""
     return DetectionResult(
         success=True,
         board_type="stepped",
         image_points=np.array([[10.0, 20.0], [30.0, 40.0]]),
-        board_local_points=np.array([[0.0, 0.0, 0.0], [15.0, 0.0, 0.0]]),
+        board_local_points=np.array([[-150.0, 150.0, 0.0], [-135.0, 150.0, -3.0]]),
         grid_indices=np.array([[0, 0], [1, 0]]),
+        spacing_mm=15.0,
+        status=OK,
+        lattice=np.array(["A", "A"]),
+        level=np.array([0, 1]),
+        anchored=True,
+    )
+
+
+def _needs_clicks() -> DetectionResult:
+    return DetectionResult(
+        success=False,
+        board_type="stepped",
+        image_points=np.empty((0, 2)),
+        board_local_points=np.empty((0, 3)),
+        grid_indices=np.empty((0, 2), int),
+        status=NEEDS_CLICKS,
+        reason="the fiducials were not found: click the origin, a dot along +x and a dot along +y",
+        lattice=np.empty(0, "<U1"),
+        level=np.empty(0, int),
+        anchored=False,
     )
 
 
@@ -33,19 +60,24 @@ def _entry(params):
         "cameras": [1, 2],
         "frame_indices": [1, 2, 3],
         "datum_frame_idx": 1,
-        "source_idx": 0,
         "params": params,
         "image_format": None,
         "image_type": None,
-        # Pose 2 (cam1) and pose 3 (cam2) failed -> None, to prove the slots survive.
-        "detections": {1: [_det(), None, _det()], 2: [_det(), _det(), None]},
+        "detections": {
+            1: [_labelled(), _needs_clicks(), _labelled()],
+            2: [
+                _labelled(),
+                _labelled(),
+                sv._unread_det("the image could not be read: x"),
+            ],
+        },
         "images": {1: [None, None, None], 2: [None, None, None]},
         "image_size": {1: (640, 480), 2: (640, 480)},
     }
 
 
 def test_sequence_sidecar_round_trip(tmp_path):
-    params = SteppedBoardSpec()
+    params = _params()
     sv._save_sequence_sidecar(tmp_path, _entry(params))
 
     model_dir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "stepped")
@@ -63,17 +95,33 @@ def test_sequence_sidecar_round_trip(tmp_path):
     seq = side.coords["sequence"]
     assert seq["frame_indices"] == [1, 2, 3]
     assert seq["datum_frame_idx"] == 1
+    # The file lives in its source's folder: it names no index into the source list.
+    assert set(seq) == {
+        "frame_indices",
+        "datum_frame_idx",
+        "cameras",
+        "image_format",
+        "image_type",
+    }
     assert side.board_params["dot_spacing_mm"] == params.dot_spacing_mm
+    assert side.board_params["step_height_mm"] == params.board["step_mm"]
 
-    # Detections round-trip with the failed-pose slots preserved as None (positional).
-    recon = sv._dets_from_sidecar(side.detections)
-    assert [d is None for d in recon[1]] == [False, True, False]
-    assert [d is None for d in recon[2]] == [False, False, True]
-    np.testing.assert_allclose(recon[1][0].image_points, _det().image_points)
+    # Every pose keeps its slot, status and reason; labelled poses keep their labels.
+    entry = _entry(params)
+    for cam in (1, 2):
+        for got, want in zip(
+            side.detections[cam], entry["detections"][cam], strict=True
+        ):
+            assert (got.status, got.reason) == (want.status, want.reason)
+            np.testing.assert_allclose(got.image_points, want.image_points)
+            np.testing.assert_allclose(got.board_local_points, want.board_local_points)
+    first = side.detections[1][0]
+    assert first.lattice.tolist() == ["A", "A"] and first.level.tolist() == [0, 1]
+    assert side.detections[2][2].status == REFUSED
 
 
 def test_det_key_invalidates_on_frame_change():
-    params = SteppedBoardSpec()
+    params = _params()
 
     def key(frames, datum, zero_based=False):
         return sv._stepped_det_key(
@@ -87,33 +135,36 @@ def test_det_key_invalidates_on_frame_change():
     assert base != key([1, 2, 3], 1, zero_based=True)
 
 
-def test_coords_spec_merges_with_sequence(tmp_path):
-    """The clicks block persists and merges with the sequence descriptor (no clobber)."""
-    params = SteppedBoardSpec()
-    sv._save_sequence_sidecar(tmp_path, _entry(params))
-    model_dir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "stepped")
+def test_det_key_invalidates_on_a_board_change():
+    other = load_preset(PRESET)
+    other["step_mm"] = 4.0
+    key = [
+        sv._stepped_det_key([1], [1, 2], 1, None, None, p, zero_based=False)
+        for p in (_params(), DotBoardParams(other))
+    ]
+    assert key[0] != key[1]
 
-    specs = {
-        1: (
-            {"origin": [1.0, 2.0], "x_axis": [3.0, 2.0], "y_axis": [1.0, 4.0]},
-            "peak",
-            {1: "peak", 2: "trough", 3: "peak"},
-        ),
-        2: (
-            {"origin": [5.0, 6.0], "x_axis": [7.0, 6.0], "y_axis": [5.0, 8.0]},
-            "trough",
-            {1: "trough", 2: "peak", 3: "trough"},
-        ),
+
+def test_saved_click_records_survive_a_redetected_sequence(tmp_path):
+    """A sequence written again (re-detected) keeps the click records stored beside it."""
+    sv._save_sequence_sidecar(tmp_path, _entry(_params()))
+    model_dir = rec.stereo_model_dir_for_source(tmp_path, 1, 2, "stepped")
+    record = {
+        "origin": {"px": [1.0, 2.0], "index": [0, 0], "lattice": "A", "level": 0},
+        "x_axis": {"px": [3.0, 2.0], "index": [1, 0], "lattice": "A", "level": 0},
+        "y_axis": {"px": [1.0, 0.0], "index": [0, -1], "lattice": "A", "level": 0},
+        "origin_mm": None,
     }
-    coords = dict(try_load_inputs(model_dir).coords)
-    coords.update(
-        sv._spec_to_coords(specs, [1, 2], True, {"stereo_config": "same_side"})
+    update_inputs(
+        model_dir,
+        lambda prev: {
+            "path_type": "stepped",
+            "board_type": "stepped",
+            "clicks": {2: {1: record}},
+        },
     )
-    save_inputs(model_dir, path_type="stepped", board_type="stepped", coords=coords)
+    sv._save_sequence_sidecar(tmp_path, _entry(_params()))
 
     side = try_load_inputs(model_dir)
-    # Sequence block survived the clicks save (independent merge).
     assert side.coords["sequence"]["frame_indices"] == [1, 2, 3]
-    assert side.coords["stereo_config"] == "same_side"
-    assert side.coords["cameras"]["1"]["clicked_level"] == "peak"
-    assert side.coords["cameras"]["2"]["pose_levels"]["2"] == "peak"
+    assert side.clicks == {2: {1: record}}

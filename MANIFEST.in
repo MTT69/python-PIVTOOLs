@@ -12,6 +12,8 @@ exclude pivtools_cli/lib/codelets_gen.h
 # Include GUI static files and templates
 recursive-include pivtools_gui/static *
 recursive-include pivtools_gui/templates *
+# Shipped calibration-board presets
+recursive-include pivtools_gui/calibration/boards *.yaml
 
 # Exclude unnecessary files
 global-exclude __pycache__

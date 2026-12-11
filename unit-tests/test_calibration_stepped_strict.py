@@ -1,14 +1,15 @@
-"""Stepped-board routes and stitch: no silent fallbacks (P4 1b, item 12 + orientation).
+"""Stepped-board routes: no silent fallbacks.
 
 Route tests drive the REAL stepped Flask handlers and job threads against the synthetic
-stepped scene of ``test_calibration_stepped_routes`` (only the image reader, config and
-frame count are mocked there). What is pinned:
+stepped scene of ``test_calibration_stepped_routes`` (only the image reader, config,
+frame count and detector replay are mocked there). What is pinned:
 
-- the stitch honours an ``orientation_override`` in every branch (no-anchor and
-  single-level included), so the returned indices match the metadata it reports;
-- generate merges the picks per camera key, refuses a live sequence whose sidecar was
-  re-detected elsewhere, and a mono generate solves the camera it was asked for;
+- generate refuses a live sequence whose sidecar was re-detected elsewhere, and a mono
+  generate solves the camera it was asked for;
 - a reloaded pinhole stereo model keeps ``stereo_config`` (the Geometry row);
+- generate needs the sequence source's settings file (its model type and stereo
+  configuration), and a fit's ``fix_k2`` setting is that file's, whatever the frame
+  count (the fit applies it to the poses that enter it);
 - detect counts the frames when ``num_frames`` is absent and refuses more than exist;
 - a read-only detect keeps the previous stamp and the later save says why it failed;
 - ``inputs/save`` always explains ``saved: false`` and rejects a malformed camera block;
@@ -19,13 +20,14 @@ frame count are mocked there). What is pinned:
 from __future__ import annotations
 
 # ruff: noqa: F811  (imported pytest fixtures are re-bound by every test's parameter)
-import numpy as np
 import pytest
 from flask import Flask
 from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E402  (sibling-test reuse)
     FRAMES,
+    _cameras_named,
+    _clicks,
     _detect,
-    _spec,
+    _generate,
     _start_detect,
     _stereo_model_dir,
     _wait,
@@ -36,124 +38,30 @@ from test_calibration_stepped_routes import (  # noqa: F401  (fixtures); noqa: E
 import pivtools_gui.calibration.app.stepped_views as sv
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CalibrationSourceError
+from pivtools_gui.calibration import click_save
 from pivtools_gui.calibration import inputs_store as INP
-from pivtools_gui.calibration.detection.stepped_levels import (
-    SteppedBoardSpec,
-    stitch_levels_pose_local,
-)
-from pivtools_gui.calibration.inputs_store import load_inputs, update_inputs
-
-# ---------------------------------------------------------------------------
-# Stitch: the orientation override reaches every branch
-# ---------------------------------------------------------------------------
-
-_OVERRIDE = {"swap_axes": True, "col_sign": -1, "row_sign": 1}
-
-
-def _level(n_cols: int, n_rows: int, origin_px=(0.0, 0.0), pitch_px: float = 10.0):
-    """A level's BFS output: centres on a pixel lattice, raw (col, row) indices."""
-    cols, rows = np.meshgrid(np.arange(n_cols), np.arange(n_rows))
-    gi = np.column_stack([cols.ravel(), rows.ravel()]).astype(np.int32)
-    centers = np.asarray(origin_px) + gi * pitch_px
-    return {"centers": centers.astype(float), "grid_indices": gi}
-
-
-def _oriented(gi):
-    out = np.asarray(gi)[:, ::-1].copy()
-    out[:, 0] *= -1
-    return out
-
-
-def test_stitch_no_anchor_branch_applies_the_orientation_override():
-    """Zero anchors: the reference indices must carry the override, as when anchored."""
-    board = SteppedBoardSpec()
-    ref = _level(5, 4)
-    anchored_other = _level(4, 3, origin_px=(5.0, 5.0))  # cell centres -> anchors
-    lonely_other = {"centers": np.array([[900.0, 900.0]]), "grid_indices": [[0, 0]]}
-
-    anchored = stitch_levels_pose_local(ref, anchored_other, board, _OVERRIDE)
-    no_anchor = stitch_levels_pose_local(ref, lonely_other, board, _OVERRIDE)
-
-    assert anchored["metadata"]["n_anchors"] > 0
-    assert no_anchor["metadata"]["n_anchors"] == 0
-    np.testing.assert_array_equal(
-        no_anchor["reference"]["grid_indices"], anchored["reference"]["grid_indices"]
-    )
-    np.testing.assert_array_equal(
-        no_anchor["reference"]["grid_indices"], _oriented(ref["grid_indices"])
-    )
-
-
-@pytest.mark.parametrize("missing", ["A", "B"])
-def test_stitch_single_level_honours_the_orientation_override(missing):
-    board = SteppedBoardSpec()
-    lone = _level(5, 4)
-    a, b = (None, lone) if missing == "A" else (lone, None)
-
-    out = stitch_levels_pose_local(a, b, board, _OVERRIDE)
-
-    np.testing.assert_array_equal(
-        out["reference"]["grid_indices"], _oriented(lone["grid_indices"])
-    )
-    meta = out["metadata"]
-    assert (meta["swap_axes"], meta["col_sign"], meta["row_sign"]) == (True, -1, 1)
-    assert meta["degraded_single_level"] is True
-
-
-def test_stitch_single_level_without_override_is_identity():
-    lone = _level(3, 2)
-    out = stitch_levels_pose_local(lone, None, SteppedBoardSpec())
-    np.testing.assert_array_equal(
-        out["reference"]["grid_indices"], lone["grid_indices"]
-    )
-
+from pivtools_gui.calibration.inputs_store import update_inputs
 
 # ---------------------------------------------------------------------------
 # Generate
 # ---------------------------------------------------------------------------
 
 
-def _generate(client, scene, sid, cams, stereo, **extra):
-    body = {
-        "sequence_id": sid,
-        "stereo": stereo,
-        "dt": 1.0,
-        "no_figures": True,
-        "stereo_config": "auto",
-        "cameras": {str(c): _spec(scene, c) for c in cams},
-        **extra,
-    }
-    return client.post("/calibration/stepped/generate_model", json=body)
-
-
-def test_generate_merges_picks_per_camera_key(client, scene, tmp_path):
-    sid, _ = _detect(client, [1, 2])
-    mdir = _stereo_model_dir(tmp_path)
-    extra = {"fiducials": {"origin": [1.0, 1.0]}, "clicked_level": "peak"}
-
-    def _add_cam3(prev):
-        coords = dict(prev.coords)
-        coords["cameras"] = {"3": extra}
-        return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
-
-    update_inputs(mdir, _add_cam3)
-
-    r = _generate(client, scene, sid, (1, 2), True)
-    done = _wait(
-        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
-    )
-    assert done["status"] == "completed", done
-
-    cams = load_inputs(mdir).coords["cameras"]
-    assert sorted(cams) == ["1", "2", "3"]
-    assert cams["3"] == extra
+def _generate_cams(client, sid, cams, stereo, **extra):
+    """Generate for ``cams``: the pair for stereo, the one camera for mono."""
+    if stereo:
+        extra["camera_pair"] = list(cams)
+    else:
+        extra["camera"] = cams[0]
+    return _generate(client, sid, stereo, no_figures=True, **extra)
 
 
 def test_generate_refuses_a_live_sequence_redetected_elsewhere(client, scene):
     sid_old, _ = _detect(client, [1, 2])
     _detect(client, [1, 2])  # another tab re-detects: the sidecar now holds a new set
 
-    r = _generate(client, scene, sid_old, (1, 2), True)
+    r = _generate_cams(client, sid_old, (1, 2), True)
 
     assert r.status_code == 409, r.get_json()
     assert "re-detected" in r.get_json()["error"]
@@ -166,7 +74,7 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
     ``stereo_config`` (the stepped results card's Geometry row), as the polynomial
     branch already does."""
     sid, _ = _detect(client, [1, 2])
-    r = _generate(client, scene, sid, (1, 2), True)
+    r = _generate_cams(client, sid, (1, 2), True)
     done = _wait(
         client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
     )
@@ -182,7 +90,6 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
             "/calibration/model",
             query_string={
                 "source_path_idx": 0,
-                "board": "stepped",
                 "stereo": "1",
                 "camera_pair": "1,2",
             },
@@ -195,10 +102,55 @@ def test_reloaded_pinhole_stereo_model_keeps_stereo_config(
     assert body["stereo_config"] == done["stereo_config"]
 
 
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_the_stepped_model_names_the_view_its_world_frame_was_set_on(
+    client, scene, monkeypatch, stereo
+):
+    """A stepped sequence's datum is a frame of the sequence (frame 2 here, the second
+    pose); the summary's world frame names that frame and camera 1."""
+    cams = [1, 2] if stereo else [1]
+    r = client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": 0,
+            **_cameras_named(cams),
+            "num_frames": len(FRAMES),
+            "start_frame_idx": 1,
+            "datum_frame_idx": 2,
+        },
+    )
+    assert r.status_code == 200, r.get_json()
+    sid, job = r.get_json()["sequence_id"], r.get_json()["job_id"]
+    done = _wait(client, f"/calibration/stepped/detect_sequence/status/{job}")
+    assert done["status"] == "completed", done
+    r = _generate_cams(client, sid, tuple(cams), stereo)
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "completed", done
+
+    monkeypatch.setattr(V, "get_config", sv.get_config)
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+    query = (
+        {"method": "stereo", "camera_pair": "1,2"}
+        if stereo
+        else {"method": "planar", "camera": 1}
+    )
+    body = (
+        app.test_client()
+        .get("/calibration/model", query_string={"source_path_idx": 0, **query})
+        .get_json()
+    )
+    assert body["exists"] is True, body
+    frame = body["world_frame"]
+    assert (frame["datum_frame"], frame["datum_camera"]) == (2, 1)
+
+
 def test_mono_generate_solves_the_requested_camera(client, scene):
     sid, _ = _detect(client, [1, 2])
 
-    r = _generate(client, scene, sid, (2,), False, model_type="pinhole")
+    r = _generate_cams(client, sid, (2,), False)
 
     body = r.get_json()
     assert r.status_code == 200, body
@@ -211,7 +163,7 @@ def test_mono_generate_solves_the_requested_camera(client, scene):
 def test_mono_generate_refuses_a_camera_not_in_the_sequence(client, scene):
     sid, _ = _detect(client, [1])
 
-    r = _generate(client, scene, sid, (2,), False, model_type="pinhole")
+    r = _generate_cams(client, sid, (2,), False)
 
     assert r.status_code == 400
     assert "camera 2" in r.get_json()["error"]
@@ -230,7 +182,7 @@ def test_stereo_generate_requires_the_pair_count_in_the_record(
 
     monkeypatch.setattr(sv, "calibrate_stepped_stereo", _no_count)
 
-    r = _generate(client, scene, sid, (1, 2), True)
+    r = _generate_cams(client, sid, (1, 2), True)
     done = _wait(
         client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
     )
@@ -247,7 +199,8 @@ def test_stereo_generate_requires_the_pair_count_in_the_record(
 def _post_detect(client, **extra):
     body = {
         "source_path_idx": 0,
-        "cameras": [1, 2],
+        "method": "stereo",
+        "camera_pair": [1, 2],
         "start_frame_idx": 1,
         "datum_frame_idx": 1,
         **extra,
@@ -290,28 +243,34 @@ def test_read_only_detect_keeps_previous_stamp_and_save_explains(
         raise PermissionError("read-only file system")
 
     monkeypatch.setattr(sv, "_save_sequence_sidecar", _read_only_save)
-    done = _start_detect(client, [1, 2])
+    _sid, done = _start_detect(client, [1, 2])
     assert done["status"] == "completed", done
     assert done["persisted"] is False
     assert done["detection_stamp"] == stamp
-    assert "detections were not saved (read-only source)" in done["persist_skipped"]
+    assert done["persist_skipped"] == (
+        "detections were not saved: inputs.mat could not be written "
+        "(read-only file system)"
+    )
 
     def _read_only_update(model_dir, mutate):
         raise PermissionError("read-only file system")
 
-    monkeypatch.setattr(sv, "update_inputs", _read_only_update)
+    monkeypatch.setattr(click_save, "update_inputs", _read_only_update)
     r = client.post(
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": stamp,
-            "cameras": {"1": _spec(scene, 1)},
+            "clicks": {"1": {"1": _clicks(scene, 1)}},
         },
     )
     body = r.get_json()
-    assert body["saved"] is False
-    assert "detections were not saved (read-only source)" in body["error"]
+    assert body["success"] is False
+    assert body["error"] == (
+        "clicks not saved: inputs.mat could not be written (read-only file system)"
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -324,13 +283,14 @@ def test_inputs_save_without_detection_says_so(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": "0" * 32,
-            "cameras": {"1": _spec(scene, 1)},
+            "clicks": {"1": {"1": _clicks(scene, 1)}},
         },
     )
     body = r.get_json()
-    assert body["saved"] is False and "detect" in body["error"].lower()
+    assert body["success"] is False and "detect" in body["error"].lower()
 
 
 def test_inputs_save_rejects_a_non_dict_camera_block(client, scene):
@@ -339,9 +299,10 @@ def test_inputs_save_rejects_a_non_dict_camera_block(client, scene):
         "/calibration/stepped/inputs/save",
         json={
             "camera_pair": "1,2",
+            "method": "stereo",
             "source_path_idx": 0,
             "detection_stamp": done["detection_stamp"],
-            "cameras": {"1": ["not", "a", "dict"]},
+            "clicks": {"1": ["not", "a", "dict"]},
         },
     )
     assert r.status_code == 400
@@ -353,21 +314,27 @@ def test_inputs_save_unconfigured_source_says_so(client, scene, monkeypatch):
         calibration: dict = {}
 
         def get_calibration_source(self, idx):
-            raise IndexError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
 
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.post(
         "/calibration/stepped/inputs/save",
-        json={"camera_pair": "1,2", "source_path_idx": 3, "cameras": {}},
+        json={
+            "camera_pair": "1,2",
+            "method": "stereo",
+            "source_path_idx": 3,
+            "clicks": {},
+        },
     )
     body = r.get_json()
-    assert body["saved"] is False and "source" in body["error"]
+    assert r.status_code == 400, body
+    assert body["error"] == "no calibration source 3"
 
 
 def test_restore_sequence_first_use_is_a_plain_absent(client):
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 200 and r.get_json() == {"exists": False}
 
@@ -384,7 +351,7 @@ def test_restore_sequence_reports_a_missing_descriptor(client, scene, tmp_path):
 
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 410
     assert "sequence descriptor" in r.get_json()["error"]
@@ -410,7 +377,7 @@ def test_restore_sequence_refuses_detections_not_covering_a_camera(
 
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 0},
+        query_string={"camera_pair": "1,2", "source_path_idx": 0, "method": "stereo"},
     )
     assert r.status_code == 410
     assert "camera 2" in r.get_json()["error"]
@@ -421,18 +388,20 @@ def test_restore_sequence_unconfigured_source_is_an_error(client, monkeypatch):
         calibration: dict = {}
 
         def get_calibration_source(self, idx):
-            raise IndexError(f"no calibration source {idx}")
+            raise CalibrationSourceError(f"no calibration source {idx}")
 
     monkeypatch.setattr(sv, "get_config", lambda: _NoSource())
     r = client.get(
         "/calibration/stepped/restore_sequence",
-        query_string={"camera_pair": "1,2", "source_path_idx": 3},
+        query_string={"camera_pair": "1,2", "source_path_idx": 3, "method": "stereo"},
     )
-    assert r.status_code == 400 and "not configured" in r.get_json()["error"]
+    # The config's to fix: the app answers it in the config's words.
+    assert r.status_code == 400, r.get_json()
+    assert r.get_json() == {"success": False, "error": "no calibration source 3"}
 
 
 # ---------------------------------------------------------------------------
-# Item 13 (implemented by agent 1a in inputs_store): a read error is not "corrupt"
+# inputs_store: a read error is not "corrupt"
 # ---------------------------------------------------------------------------
 
 
@@ -452,61 +421,122 @@ def test_try_load_inputs_lets_a_read_error_through(tmp_path, monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# The stepped fit's model type: the request's, else the stored file's
+# The stepped fit's settings: the sequence source's file, required
 # ---------------------------------------------------------------------------
 
 
-def test_mono_generate_without_a_model_type_is_refused(client, scene):
-    """The settings file keeps a stepped model type for the stereo fit only, so a
-    mono request must name one: none is assumed."""
-    sid, _ = _detect(client, [1])
-
-    r = _generate(client, scene, sid, (1,), False)
-
-    assert r.status_code == 400
-    assert r.get_json() == {
-        "error": "model_type is required for a mono stepped fit (pinhole or "
-        "polynomial3d): the settings file keeps a stepped model type for the "
-        "stereo fit only"
-    }
-
-
-def test_stereo_generate_takes_the_stored_model_type(client, scene, tmp_path):
-    """No request model_type: the stereo fit takes methods.stepped_stereo.model_type.
-    The stored polynomial3d is the one value a stereo fit refuses, so the refusal
-    shows the stored value was read (it was 'pinhole' from the request default)."""
-    cs.save_settings(
-        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
-    )
-    sid, _ = _detect(client, [1, 2])
-
-    r = _generate(client, scene, sid, (1, 2), True)
-
-    assert r.status_code == 400
-    assert (
-        "stereo polynomial3d calibration is temporarily disabled"
-        in r.get_json()["error"]
-    )
-
-
-def test_stereo_generate_request_model_type_wins_over_the_file(client, scene, tmp_path):
-    cs.save_settings(
-        tmp_path, {"methods": {"stepped_stereo": {"model_type": "polynomial3d"}}}
-    )
-    sid, _ = _detect(client, [1, 2])
-
-    r = _generate(client, scene, sid, (1, 2), True, model_type="pinhole")
-
-    assert r.status_code == 200, r.get_json()
-
-
-def test_stereo_generate_without_a_model_type_or_a_settings_file_is_refused(
-    client, scene, tmp_path
-):
+@pytest.mark.parametrize("stereo", [False, True])
+def test_generate_without_a_settings_file_is_refused(client, tmp_path, stereo):
     sid, _ = _detect(client, [1, 2])
     cs.settings_path(tmp_path).unlink()
 
-    r = _generate(client, scene, sid, (1, 2), True)
+    r = _generate_cams(client, sid, (1, 2), stereo)
 
     assert r.status_code == 400
-    assert r.get_json() == {"error": cs.missing_settings_message(tmp_path)}
+    assert r.get_json() == {
+        "success": False,
+        "error": cs.missing_settings_message(tmp_path),
+    }
+
+
+# ---------------------------------------------------------------------------
+# The stereo fit's fix_k2 setting: the source file's fit.fix_k2. The fit applies it
+# to the poses that enter it (test_calibration_stepped_mono), so the route never counts.
+# ---------------------------------------------------------------------------
+
+
+class _FitCaptured(Exception):
+    """Raised by the stub stereo fit once it has seen its keyword arguments."""
+
+
+def _stereo_fix_k2(client, scene, monkeypatch, **request) -> bool:
+    """The fix_k2 setting the stepped stereo generate hands the fit."""
+    seen = {}
+
+    def _capture(*args, **kwargs):
+        seen["fix_k2"] = kwargs["few_view_fix_k2"]
+        raise _FitCaptured
+
+    monkeypatch.setattr(sv, "calibrate_stepped_stereo", _capture)
+    sid, _ = _detect(client, [1, 2])
+    r = _generate_cams(client, sid, (1, 2), True, **request)
+    assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "failed", done
+    return seen["fix_k2"]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_stereo_fix_k2_is_the_files(client, scene, monkeypatch, tmp_path, stored):
+    """The request's fix_k2 is not read, nor the frames counted: the file's value goes."""
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
+    assert _stereo_fix_k2(client, scene, monkeypatch, fix_k2=not stored) is stored
+
+
+# ---------------------------------------------------------------------------
+# The mono fit's fix_k2 setting: the same as every other pinhole fit
+# ---------------------------------------------------------------------------
+
+
+def _mono_fix_k2(client, monkeypatch) -> bool:
+    """The fix_k2 setting the stepped mono generate hands the fit."""
+    seen = {}
+
+    def _capture(*args, **kwargs):
+        seen["fix_k2"] = kwargs["few_view_fix_k2"]
+        raise _FitCaptured
+
+    monkeypatch.setattr(sv, "calibrate_stepped_mono", _capture)
+    sid, _ = _detect(client, [1])
+    r = _generate_cams(client, sid, (1,), False)
+    assert r.status_code == 200, r.get_json()
+    done = _wait(
+        client, f"/calibration/stepped/generate_model/status/{r.get_json()['job_id']}"
+    )
+    assert done["status"] == "failed", done
+    return seen["fix_k2"]
+
+
+@pytest.mark.parametrize("stored", [True, False])
+def test_mono_fix_k2_is_the_files(client, monkeypatch, tmp_path, stored):
+    assert len(FRAMES) >= cs.FEW_VIEW_LIMIT
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": stored}})
+    assert _mono_fix_k2(client, monkeypatch) is stored
+
+
+# ---------------------------------------------------------------------------
+# Inputs the stepped fit no longer takes are refused by name, never ignored
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("key", ["pose_levels", "assumed_poses"])
+@pytest.mark.parametrize("where", ["top", "camera"])
+def test_generate_refuses_a_removed_input_by_name(client, key, where):
+    sid, _ = _detect(client, [1])
+    extra = {key: {"2": "peak"}}
+    if where == "camera":
+        extra = {"cameras": {"1": {key: {"2": "peak"}}}}
+    r = _generate_cams(client, sid, (1,), False, **extra)
+    assert r.status_code == 400
+    assert key in r.get_json()["error"]
+    assert "each pose's level is read from the board" in r.get_json()["error"]
+
+
+@pytest.mark.parametrize("key", ["pose_levels", "assumed_poses"])
+def test_inputs_save_refuses_a_removed_input_by_name(client, key):
+    sid, done = _detect(client, [1])
+    r = client.post(
+        "/calibration/stepped/inputs/save",
+        json={
+            "source_path_idx": 0,
+            "camera": 1,
+            "method": "planar",
+            "detection_stamp": done["detection_stamp"],
+            "cameras": {"1": {key: {"2": "peak"}}},
+        },
+    )
+    assert r.status_code == 400
+    assert key in r.get_json()["error"]

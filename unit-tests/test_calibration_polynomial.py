@@ -11,6 +11,13 @@ model-agnostic.
 from __future__ import annotations
 
 import numpy as np
+from fixtures.frames import (
+    ParamsOnlyDetector,
+    corner_clicks,
+    custom_dot_params,
+    drawing_points,
+    front_labels,
+)
 
 from pivtools_gui.calibration import apply as c2apply
 from pivtools_gui.calibration import record as REC
@@ -52,7 +59,11 @@ def _project(world, *, rvec, tvec, k, dist, size):
 
 
 def _synthetic_detection(tilt_deg=14.0):
-    """A tilted planar dotboard detection: image pixels + board-local mm + grid."""
+    """A tilted planar dotboard detection: image pixels + board-frame mm + grid.
+
+    Rows grow down the image; the board-frame points follow the drawing convention
+    (``fixtures.frames.drawing_points``).
+    """
     world, grid = _planar_board()
     w, h = 1600, 1200
     k = np.array([[2200.0, 0, w / 2], [0, 2200.0, h / 2], [0, 0, 1]], np.float64)
@@ -64,27 +75,18 @@ def _synthetic_detection(tilt_deg=14.0):
     rvec = np.array([0.0, theta, 0.0], np.float64)
     tvec = np.array([-cx_mm, -cy_mm, 600.0], np.float64)
     px = _project(world, rvec=rvec, tvec=tvec, k=k, dist=dist, size=(w, h))
+    lattice, level = front_labels(len(grid))
     det = DetectionResult(
         success=True,
         board_type="dotboard",
         image_points=px,
-        board_local_points=world,
+        board_local_points=drawing_points(grid, SPACING_MM),
         grid_indices=grid,
         spacing_mm=SPACING_MM,
+        lattice=lattice,
+        level=level,
     )
     return det, (w, h)
-
-
-class _FixedDetector:
-    """A BoardDetector that returns the same synthetic detection for every image."""
-
-    board_type = "dotboard"
-
-    def __init__(self, detection):
-        self._det = detection
-
-    def detect(self, image):
-        return self._det
 
 
 # ---------------------------------------------------------------------------
@@ -145,13 +147,7 @@ def test_save_load_model_type_dispatch(tmp_path):
     """A polynomial MonoRecord round-trips and loads back as a PolynomialModel."""
     det, size = _synthetic_detection()
     m = fit_polynomial(det.image_points, det.board_local_points, size)
-    wf = REC.WorldFrame(
-        mode="clicks",
-        origin_grid=np.array([0.0, 0.0]),
-        col_sign=1,
-        row_sign=-1,
-        origin_mm=np.array([10.0, 5.0]),
-    )
+    wf = REC.WorldFrame(mode="clicks", origin_mm=np.array([10.0, 5.0]))
     rec_in = REC.MonoRecord(
         camera=1,
         board_type="dotboard",
@@ -186,6 +182,7 @@ def test_pinhole_record_still_loads(tmp_path):
         rms=0.2,
     )
     rec_in = REC.MonoRecord(
+        world_frame=REC.WorldFrame(mode="image"),
         camera=1,
         board_type="dotboard",
         camera_model=cm,
@@ -207,24 +204,28 @@ def test_run_mono_polynomial_pipeline():
     det, size = _synthetic_detection()
     images = [np.zeros((size[1], size[0]), np.uint8)]  # only datum is read
     calr = Calibrator(
-        detector=_FixedDetector(det), board_type="dotboard", model_type="polynomial"
+        detector=ParamsOnlyDetector(custom_dot_params(SPACING_MM)),
+        board_type="dotboard",
+        model_type="polynomial",
     )
-    # No clicks -> default frame (origin at the min grid corner), origin_mm offset (10, 5).
+    # Origin clicked at the bottom-left dot, which must read (10, 5) mm.
     record = calr.run_mono(
-        images, camera=1, datum_index=0, spacing_mm=SPACING_MM, origin_mm=(10.0, 5.0)
+        images,
+        camera=1,
+        clicks=corner_clicks(det, (10.0, 5.0)),
+        datum_index=0,
+        spacing_mm=SPACING_MM,
+        detections=[det],
     )
     assert isinstance(record.camera_model, PolynomialModel)
-    # The fit target is apply_world_frame(grid, spacing, wf) — back_project must match it.
-    world = WF.apply_world_frame(det.grid_indices, SPACING_MM, record.world_frame)
+    # The fit target is the datum's world points; back_project must match them.
+    world = WF.world_points(record.world_frame, det, custom_dot_params(SPACING_MM))
     back = record.camera_model.back_project_to_plane(det.image_points)
     assert np.allclose(back[:, :2], world[:, :2], atol=0.05)
-    # The origin dot (min grid corner) must read the user-specified (10, 5) mm.
-    og = record.world_frame.origin_grid
     oi = int(
-        np.argmin(
-            np.abs(det.grid_indices[:, 0] - og[0])
-            + np.abs(det.grid_indices[:, 1] - og[1])
-        )
+        np.nonzero(
+            (det.grid_indices[:, 0] == 0) & (det.grid_indices[:, 1] == DOT_ROWS - 1)
+        )[0][0]
     )
     assert np.allclose(back[oi, :2], [10.0, 5.0], atol=0.05)
 

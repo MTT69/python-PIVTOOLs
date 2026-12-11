@@ -695,6 +695,18 @@ def run_ensemble_piv(
     del temp_correlator
     gradient_correction = config.ensemble_gradient_correction
 
+    # Coordinates before the first pass: every pass's window grid is in the cache,
+    # from the config and the camera's image shape alone, so the folder holds the
+    # grid of any pass it saves. A resume rewrites the same grid, as its settings
+    # match the run it joins.
+    logger.info("Saving coordinates...")
+    save_ensemble_coordinates_from_config_distributed(
+        config,
+        output_path,
+        correlator_cache=correlator_cache,
+        runs_to_save=config.ensemble_runs_0based,
+    )
+
     logger.info(
         f"Processing passes {start_pass_idx + 1} to {num_passes} with {num_chunks} chunks each..."
     )
@@ -829,16 +841,6 @@ def run_ensemble_piv(
         filename="ensemble_result.mat",
         gradient_correction=gradient_correction,
         image_height=image_height,
-    )
-
-    # Save coordinates
-    logger.info("Saving coordinates...")
-
-    save_ensemble_coordinates_from_config_distributed(
-        config,
-        output_path,
-        correlator_cache=correlator_cache,
-        runs_to_save=config.ensemble_runs_0based,
     )
 
     final_path = output_path / "ensemble_result.mat"

@@ -55,24 +55,26 @@ def test_round_trip_with_knob_defaults(tmp_path):
     assert loaded["image"]["image_format"] == "calib%05d.tif"
     assert loaded["rig"]["dt"] == 0.004
     # knob defaults are written from the template into the new file
-    assert loaded["methods"]["dotboard"]["k_neighbors"] == 9
+    assert loaded["methods"]["charuco"]["min_corners"] == 6
     assert loaded["rig"]["interpolator"] == "lanczos"
     assert loaded["schema_version"] == cs.SCHEMA_VERSION
 
 
 def test_partial_save_preserves_other_blocks(tmp_path):
     src = _source(tmp_path)
+    board = cs.board_templates()["custom_dot"]
+    board["pitch_mm"] = 12.5
     cs.save_settings(
         src,
         {
             "image": {"image_format": "a%03d.png", "image_type": "standard"},
-            "methods": {"dotboard": {"dot_spacing_mm": 12.5}},
+            "board": board,
         },
     )
-    cs.save_settings(src, {"methods": {"charuco": {"squares_h": 11}}})
+    cs.save_settings(src, {"methods": {"charuco": {"min_corners": 11}}})
     loaded = cs.load_settings(src)
-    assert loaded["methods"]["dotboard"]["dot_spacing_mm"] == 12.5
-    assert loaded["methods"]["charuco"]["squares_h"] == 11
+    assert loaded["board"] == board
+    assert loaded["methods"]["charuco"]["min_corners"] == 11
     assert loaded["image"]["image_format"] == "a%03d.png"
 
 
@@ -210,12 +212,13 @@ def test_seed_recovers_board_meta_from_mono_record(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=10.0,
         dt=1.0,
+        x_dir="right",
+        y_dir="up",
     )
     record.board_meta = {
         "geometry": {
             "board_type": "dotboard",
             "dot_spacing_mm": 12.5,
-            "k_neighbors": 7,
             "model_type": "pinhole",
             "datum_frame": 3,
         },
@@ -224,12 +227,50 @@ def test_seed_recovers_board_meta_from_mono_record(tmp_path):
     }
     REC.save_mono(record, REC.mono_model_dir_for_source(src, 2, "dotboard"))
     seeded = seed_settings(src)
-    assert seeded["methods"]["dotboard"]["dot_spacing_mm"] == 12.5
-    assert seeded["methods"]["dotboard"]["k_neighbors"] == 7
+    assert seeded["board"]["kind"] == "custom_dot"
+    assert seeded["board"]["pitch_mm"] == 12.5
+    assert seeded["board"]["stepped"] is False
+    assert seeded["methods"]["planar"]["model_type"] == "pinhole"
     assert seeded["rig"]["dt"] == 0.004
     assert seeded["rig"]["datum_frame"] == 3
     assert seeded["image"]["n_views"] == 24
     assert seeded["rig"]["camera"] == 2
+
+
+def test_seed_recovers_a_charuco_board_from_its_record(tmp_path):
+    """The record stamps metres as square_size_m; the board block holds square_size."""
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=10.0,
+        dt=1.0,
+        x_dir="right",
+        y_dir="up",
+    )
+    record.board_meta = {
+        "geometry": {
+            "board_type": "charuco",
+            "squares_h": 10,
+            "squares_v": 7,
+            "square_size_m": 0.03,
+            "marker_ratio": 0.75,
+            "aruco_dict": "DICT_5X5_100",
+            "min_corners": 8,
+        }
+    }
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "charuco"))
+    seeded = seed_settings(src)
+    assert seeded["board"] == {
+        "kind": "charuco",
+        "squares_h": 10,
+        "squares_v": 7,
+        "square_size": 0.03,
+        "marker_ratio": 0.75,
+        "aruco_dict": "DICT_5X5_100",
+    }
+    assert seeded["methods"]["charuco"]["min_corners"] == 8
+    assert cs.validate_settings(seeded) == []
 
 
 def test_seed_scale_factor_px_per_mm(tmp_path):
@@ -239,11 +280,31 @@ def test_seed_scale_factor_px_per_mm(tmp_path):
         origin_px=(0.0, 0.0),
         px_per_mm=13.65,
         dt=0.0057,
+        x_dir="right",
+        y_dir="up",
     )
     REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "scale_factor"))
     seeded = seed_settings(src)
     assert seeded["methods"]["scale_factor"]["px_per_mm"] == pytest.approx(13.65)
     assert seeded["rig"]["dt"] == pytest.approx(0.0057)
+
+
+@pytest.mark.parametrize("x_dir, y_dir", [("left", "down"), ("up", "left")])
+def test_seed_scale_factor_axes_from_the_model(tmp_path, x_dir, y_dir):
+    """After a Reset the form shows the image directions the saved model maps, not the
+    template's right/up."""
+    src = _source(tmp_path)
+    record = build_scale_factor_record(
+        camera=1,
+        origin_px=(0.0, 0.0),
+        px_per_mm=13.65,
+        dt=0.0057,
+        x_dir=x_dir,
+        y_dir=y_dir,
+    )
+    REC.save_mono(record, REC.mono_model_dir_for_source(src, 1, "scale_factor"))
+    block = seed_settings(src)["methods"]["scale_factor"]
+    assert (block["x_dir"], block["y_dir"]) == (x_dir, y_dir)
 
 
 def test_seed_camera_pair_from_stereo_dir_even_if_record_unreadable(tmp_path):
@@ -270,6 +331,8 @@ def test_seed_shared_rig_keys_come_from_newest_record(tmp_path):
             origin_px=(0.0, 0.0),
             px_per_mm=10.0,
             dt=dt,
+            x_dir="right",
+            y_dir="up",
         )
         record.board_meta["geometry"] = {"board_type": board}
         model_dir = REC.mono_model_dir_for_source(src, camera, board)

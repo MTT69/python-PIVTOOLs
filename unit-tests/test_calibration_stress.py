@@ -1,10 +1,10 @@
 """Ensemble Reynolds-stress calibration (calibration).
 
 A Reynolds stress is a tensor; it transforms by the local pixel->world Jacobian as
-``R_world = J R_px J^T / (dt^2 1e6)``. These C-free tests cover: reduction to the
-legacy isotropic scalar; the mirror flipping the cross-term sign automatically; the
-exact tensor transform for a known anisotropic Jacobian; symmetry; and the runio
-``ensemble_result.mat`` round-trip.
+``R_world = J R_px J^T / (dt^2 1e6)``. These C-free tests cover: the scale-factor
+scaling (image-down rows against a +Y-up world flip the cross term); a quarter turn of
+the scale-factor axes swapping the normal stresses; the exact tensor transform for a
+known anisotropic Jacobian; symmetry; and the runio ``ensemble_result.mat`` round-trip.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ from typing import Tuple
 import numpy as np
 import scipy.io
 
+from pivtools_core.coordinate_utils import IDENTITY_PERMUTATION
 from pivtools_gui.calibration import apply as APPLY
 from pivtools_gui.calibration import runio
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
@@ -39,17 +40,16 @@ class _AffineModel:
         return np.column_stack([xy, np.zeros(len(pts))])
 
 
-def test_isotropic_reduces_to_scalar():
-    """Scale-factor (J = s*I) -> UU*s^2, VV*s^2, UV*s^2 (the legacy scalar)."""
+def test_scale_factor_scales_normal_stresses_and_flips_the_cross_term():
+    """+X right, +Y up: J = diag(s, -s) -> UU*s^2, VV*s^2, UV*(-s^2)."""
     p, dt = 10.0, 5e-4
-    # +X right, +Y down -> col_sign=+1, row_sign=+1 -> J = diag(mmpp, mmpp), isotropic.
     m = build_scale_factor_record(
         camera=1,
         origin_px=(0, 0),
         px_per_mm=p,
         dt=dt,
         x_dir="right",
-        y_dir="down",
+        y_dir="up",
     ).camera_model
     coords = np.stack(np.meshgrid([0.0, 10.0], [0.0, 20.0]), axis=-1)
     UU = np.full((2, 2), 4.0)
@@ -59,36 +59,37 @@ def test_isotropic_reduces_to_scalar():
     s2 = (1.0 / p) ** 2 / dt**2 / 1e6
     assert np.allclose(cu, 4.0 * s2)
     assert np.allclose(cv, 9.0 * s2)
-    assert np.allclose(cuv, 2.0 * s2)
+    assert np.allclose(cuv, -2.0 * s2)
 
 
-def test_mirror_flips_cross_term_only():
-    """+X left flips UV sign vs +X right; UU/VV unchanged (this replaces invert_ux)."""
+def test_quarter_turn_swaps_normal_stresses_and_flips_the_cross_term():
+    """(+X up, +Y left) against (+X right, +Y up): UU and VV swap, UV changes sign.
+
+    A half turn (+X left, +Y down) leaves every component unchanged.
+    """
     p, dt = 10.0, 5e-4
     coords = np.stack(np.meshgrid([0.0, 10.0], [0.0, 20.0]), axis=-1)
     UU = np.full((2, 2), 4.0)
     VV = np.full((2, 2), 9.0)
     UV = np.full((2, 2), 2.0)
-    mr = build_scale_factor_record(
-        camera=1,
-        origin_px=(0, 0),
-        px_per_mm=p,
-        dt=dt,
-        x_dir="right",
-        y_dir="down",
-    ).camera_model
-    ml = build_scale_factor_record(
-        camera=1,
-        origin_px=(0, 0),
-        px_per_mm=p,
-        dt=dt,
-        x_dir="left",
-        y_dir="down",
-    ).camera_model
-    uuR, vvR, uvR = APPLY.calibrate_stress_tensor(mr, coords, UU, VV, UV, dt)
-    uuL, vvL, uvL = APPLY.calibrate_stress_tensor(ml, coords, UU, VV, UV, dt)
-    assert np.allclose(uuL, uuR) and np.allclose(vvL, vvR)
-    assert np.allclose(uvL, -uvR) and not np.allclose(uvR, 0.0)
+
+    def stresses(x_dir, y_dir):
+        m = build_scale_factor_record(
+            camera=1,
+            origin_px=(0, 0),
+            px_per_mm=p,
+            dt=dt,
+            x_dir=x_dir,
+            y_dir=y_dir,
+        ).camera_model
+        return APPLY.calibrate_stress_tensor(m, coords, UU, VV, UV, dt)
+
+    uu0, vv0, uv0 = stresses("right", "up")
+    uuQ, vvQ, uvQ = stresses("up", "left")
+    uuH, vvH, uvH = stresses("left", "down")
+    assert np.allclose(uuQ, vv0) and np.allclose(vvQ, uu0)
+    assert np.allclose(uvQ, -uv0) and not np.allclose(uv0, 0.0)
+    assert np.allclose(uuH, uu0) and np.allclose(vvH, vv0) and np.allclose(uvH, uv0)
 
 
 def test_anisotropic_tensor_transform_exact():
@@ -133,7 +134,7 @@ def test_runio_ensemble_roundtrip(tmp_path):
         px_per_mm=p,
         dt=dt,
         x_dir="right",
-        y_dir="down",
+        y_dir="up",
     ).camera_model
     H = W = 2
     xg = np.array([[0.0, 10.0], [0.0, 10.0]])
@@ -156,14 +157,19 @@ def test_runio_ensemble_roundtrip(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
 
     runio.calibrate_ensemble_file(
-        tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+        tmp_path / "ensemble_result.mat",
+        tmp_path / "out.mat",
+        m,
+        {0: (xg, yg)},
+        dt,
+        layouts={0: IDENTITY_PERMUTATION},
     )
     out = scipy.io.loadmat(str(tmp_path / "out.mat"))["ensemble_result"].reshape(-1)
     mmpp = 1.0 / p
     s2 = mmpp**2 / dt**2 / 1e6
     assert np.allclose(out["UU_stress"][0], 4.0 * s2)
     assert np.allclose(out["VV_stress"][0], 9.0 * s2)
-    assert np.allclose(out["UV_stress"][0], 2.0 * s2)  # +Y down -> no sign flip
+    assert np.allclose(out["UV_stress"][0], -2.0 * s2)  # +Y up flips the cross term
     assert np.allclose(out["ux"][0], 8.0 * mmpp / dt / 1000.0)
 
 
@@ -177,7 +183,7 @@ def test_calibrated_ensemble_file_saves_every_float_field_as_float32(tmp_path):
     """
     dt = 5e-4
     m = build_scale_factor_record(
-        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=dt, x_dir="right", y_dir="down"
+        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=dt, x_dir="right", y_dir="up"
     ).camera_model
     xg = np.array([[0.0, 10.0], [0.0, 10.0]])
     yg = np.array([[0.0, 0.0], [20.0, 20.0]])
@@ -196,7 +202,12 @@ def test_calibrated_ensemble_file_saves_every_float_field_as_float32(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
 
     runio.calibrate_ensemble_file(
-        tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+        tmp_path / "ensemble_result.mat",
+        tmp_path / "out.mat",
+        m,
+        {0: (xg, yg)},
+        dt,
+        layouts={0: IDENTITY_PERMUTATION},
     )
     out = scipy.io.loadmat(str(tmp_path / "out.mat"))["ensemble_result"].reshape(-1)
     for k in fields + ("win_ctrs_x", "peakheight"):
@@ -225,7 +236,7 @@ def test_ensemble_shape_mismatch_raises(tmp_path):
         px_per_mm=10.0,
         dt=dt,
         x_dir="right",
-        y_dir="down",
+        y_dir="up",
     ).camera_model
     # coords are 2x2; the ensemble velocity field is 3x3 -> mismatch.
     xg = np.array([[0.0, 10.0], [0.0, 10.0]])
@@ -236,7 +247,12 @@ def test_ensemble_shape_mismatch_raises(tmp_path):
     scipy.io.savemat(str(tmp_path / "ensemble_result.mat"), {"ensemble_result": er})
     with pytest.raises(ValueError, match="does not match coordinates"):
         runio.calibrate_ensemble_file(
-            tmp_path / "ensemble_result.mat", tmp_path / "out.mat", m, {0: (xg, yg)}, dt
+            tmp_path / "ensemble_result.mat",
+            tmp_path / "out.mat",
+            m,
+            {0: (xg, yg)},
+            dt,
+            layouts={0: IDENTITY_PERMUTATION},
         )
 
 
@@ -253,12 +269,21 @@ def test_resolve_dt_precedence_and_no_silent_default():
     assert runio.resolve_dt(None, 0.5) == 0.5  # model-stamped next
     # Two cameras with different stamped dt each resolve to THEIR OWN value (not cam1's).
     rec_a = build_scale_factor_record(
-        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=0.5
+        camera=1, origin_px=(0, 0), px_per_mm=10.0, dt=0.5, x_dir="right", y_dir="up"
     ).board_meta["dt"]
     rec_b = build_scale_factor_record(
-        camera=2, origin_px=(0, 0), px_per_mm=10.0, dt=2.0
+        camera=2, origin_px=(0, 0), px_per_mm=10.0, dt=2.0, x_dir="right", y_dir="up"
     ).board_meta["dt"]
     assert runio.resolve_dt(None, rec_a) == 0.5
     assert runio.resolve_dt(None, rec_b) == 2.0
-    with pytest.raises(ValueError, match="re-generate the model"):
+    with pytest.raises(ValueError) as unresolved:
         runio.resolve_dt(None, None)
+    assert str(unresolved.value) == runio.DT_NOT_RESOLVED
+
+
+def test_an_unresolved_dt_names_the_gui_field_the_cli_flag_and_regenerating():
+    """The apply answers a model with no dt as the generate answers a missing one: the
+    Calibration tab's field, the command-line flag, and no dash."""
+    text = runio.DT_NOT_RESOLVED
+    assert "Δt (seconds)" in text and "--dt" in text and "generate" in text
+    assert "\u2014" not in text and "pass dt" not in text

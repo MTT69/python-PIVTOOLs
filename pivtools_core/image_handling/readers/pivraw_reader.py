@@ -26,19 +26,19 @@ Layout facts the reader relies on:
 * Mono12p is the PFNC LSB-first packing (two pixels in three bytes), the layout
   ``set_reader.decode_mono12p`` already decodes, so that decoder is reused.
 * BayerRG8 becomes a 2x2 superpixel sum R+G+G+B at half resolution, with no
-  demosaicing (decision 2026-10-26). The sum of four 8-bit photosites is at most
+  demosaicing. The sum of four 8-bit photosites is at most
   1020, exact in float32.
 * A double-frame run holds whole pairs A, B, A, B, ... so a recorded pair is
   frames ``(2k-1, 2k)`` (1-based): the ``skip_frames`` pairing preset
   (frame_stride 1, pair_stride 2). A time-resolved run pairs any two frames.
 * PIV pairs are matched across cameras by trigger, not by file position
-  (:func:`align_pivraw_run`, decision 02-1). Pairs are never dropped: a run
+  (:func:`align_pivraw_run`). Pairs are never dropped: a run
   in which a selected camera lost any frame is refused (``dropped``) and is
   recorded again, and a run whose cameras cannot be shown to count from the
   same trigger is refused by name.
 
-Frames arrive as a DaVis image would, with the run's own corrections applied
-(decisions 2026-11-17, ticket P3), in this order:
+Frames arrive as a DaVis image would, with the run's own corrections applied,
+in this order:
 
 1. The in-run dark. ``run.yaml`` ``dark: {id, path: "dark"}`` points to
    ``<run>/dark/``, an ordinary container of one trigger. Per photosite
@@ -1032,31 +1032,27 @@ def read_pivraw_pair(
 
 
 # ---------------------------------------------------------------------------
-# Trigger alignment (decision 02-1)
+# Trigger alignment
 # ---------------------------------------------------------------------------
 #
 # Frames are paired across cameras by trigger, never by position in the file:
 # with unequal drops, file pair k of one camera is another trigger than file
-# pair k of the next. The rules and constants are the decided alignment,
-# prototyped in the pivraw-contract research
-# (``02-pivraw-reader/followup/pivraw-contract/scripts/pivraw_align.py``) and
-# mirrored by the acquisition app's TIFF export (``recorder/export.py``
+# pair k of the next. The same rules and constants are mirrored by the
+# acquisition app's TIFF export (``recorder/export.py``
 # ``align_run``). Both are held to the outcome of every case in
 # ``pivraw_contract/expected.json``, which keeps the two aligners in agreement.
 
 # Fraction of a trigger period two host times may differ by and still be the
 # same trigger. The rig measured its cameras within 0.74 ms of each other at a
-# 200 ms period (pivraw-contract REPORT C8); a quarter period keeps a wide
-# margin and stays below the half period at which a one-trigger offset becomes
-# ambiguous. Prototype ``pivraw_align.TOL_FRAC``, acquisition
+# 200 ms period; a quarter period keeps a wide margin and stays below the half
+# period at which a one-trigger offset becomes ambiguous. Acquisition
 # ``export.TRIGGER_TOL_FRAC``.
 TRIGGER_TOL_FRAC = 0.25
 # Double-frame A/B phase on the camera clock: B->next A no longer than
 # (1 - margin) of A->B is a flip, A->B no longer than (1 - margin) of B->next A
 # is proven, and in between the phase is not provable (the CX-25 near its
-# 9.6 pairs/s maximum reads B out 52 ms after A and the next A 59 ms after B,
-# REPORT C9). Prototype ``pivraw_align.PHASE_MARGIN``, acquisition
-# ``export.AB_PHASE_MARGIN``.
+# 9.6 pairs/s maximum reads B out 52 ms after A and the next A 59 ms after B).
+# Acquisition ``export.AB_PHASE_MARGIN``.
 AB_PHASE_MARGIN = 0.2
 # host_ns and camera_ns are nanoseconds; messages show milliseconds.
 _NS_PER_MS = 1e6
@@ -1275,9 +1271,9 @@ def _check_tr_spacing(
 ) -> None:
     """Time-resolved: the two frames of each pair are their triggers apart in host time.
 
-    Host time, as in the prototype and the acquisition export: it is one
-    nanosecond clock for every camera, while the unit of a camera's own clock
-    is not yet confirmed on the rig (lab visit L1).
+    Host time, as in the acquisition export: it is one nanosecond clock for
+    every camera, while the unit of a camera's own clock is not yet confirmed
+    on the rig.
 
     Raises:
         PivrawAlignmentError: ``tr_interval``, naming the camera, the triggers
@@ -1326,7 +1322,7 @@ def _check_no_drops(
 ) -> None:
     """Every selected camera holds every trigger of the run.
 
-    Pairs are never dropped (Morgan, 17 Nov 2026): a run that lost a frame is
+    Pairs are never dropped: a run that lost a frame is
     recorded again, not paired around the gap. The run's triggers are
     ``[0, max(requested, last + 1))``: run.yaml ``config.record.n`` and every
     trigger up to ``last``, the highest one any selected camera accounts for.
@@ -1413,7 +1409,7 @@ def align_pivraw_run(
     ``Camera<k>.pivraw`` in the folder (the run import, which selects them
     all).
 
-    Pairs are never dropped (Morgan, 17 Nov 2026): a run in which a selected
+    Pairs are never dropped: a run in which a selected
     camera lost any frame is refused with reason ``dropped`` and is recorded
     again. Nothing is skipped or paired around a gap.
 

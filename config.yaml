@@ -186,7 +186,7 @@ calibration:
   calibration_sources:
   - ' E:\zef-stepped-calibration'
   source_idx: 0
-  active: stereo_stepped
+  active: stereo
 filters:
 - type: ssmin
   size:

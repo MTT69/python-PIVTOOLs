@@ -8,10 +8,15 @@ reprojection RMS — with one board all cameras agree on (cross-camera agreement
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+
 import cv2
 import numpy as np
 import pytest
+from fixtures.impossible_solves import NEGATIVE_FX, corrupt_pinhole_solves
 
+from pivtools_gui.calibration import joint as J
+from pivtools_gui.calibration.camera_model import ImpossibleIntrinsicsError
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.joint import run_joint, run_joint_polynomial
 
@@ -239,10 +244,11 @@ def test_joint_polynomial_shares_one_global_frame():
 
 
 def test_joint_polynomial_requires_datum_view_in_grid():
-    """A camera whose datum view is not resolved raises, never silently drops it."""
+    """A camera whose datum view is not resolved raises, never silently drops it. The
+    image is named 1-based, as the Datum view setting is."""
     detections, gi, _ = _dataset(seed=8, flat=True)
     gi.pop((2, 0))  # cam2's datum view is no longer in the resolved global grid
-    with pytest.raises(ValueError, match="no resolved global grid for camera 2"):
+    with pytest.raises(ValueError) as refusal:
         run_joint_polynomial(
             detections,
             gi,
@@ -252,6 +258,28 @@ def test_joint_polynomial_requires_datum_view_in_grid():
             origin_mm=(0.0, 0.0),
             image_size_by_cam=_IMG_SIZES,
         )
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_NOT_IN_GRID.format(
+        camera=2, image=1
+    )
+    assert "image 1" in str(refusal.value) and "\u2014" not in str(refusal.value)
+
+
+def test_joint_polynomial_requires_a_detection_of_the_datum_view():
+    detections, gi, _ = _dataset(seed=8, flat=True)
+    del detections[2]
+    with pytest.raises(ValueError) as refusal:
+        run_joint_polynomial(
+            detections,
+            gi,
+            SPACING,
+            cameras=[1, 2],
+            datum_view=0,
+            origin_mm=(0.0, 0.0),
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_NOT_DETECTED.format(
+        camera=2, image=1
+    )
 
 
 def test_joint_polynomial_requires_image_size():
@@ -273,7 +301,7 @@ def test_joint_polynomial_rejects_count_mismatch():
     """Global indices and image points must correspond one-for-one."""
     detections, gi, _ = _dataset(seed=10, flat=True)
     gi[(1, 0)] = gi[(1, 0)][:-1]  # drop one global index so the counts disagree
-    with pytest.raises(ValueError, match="global indices but"):
+    with pytest.raises(ValueError) as refusal:
         run_joint_polynomial(
             detections,
             gi,
@@ -283,6 +311,10 @@ def test_joint_polynomial_rejects_count_mismatch():
             origin_mm=(0.0, 0.0),
             image_size_by_cam=_IMG_SIZES,
         )
+    n_points = len(detections[1][0].image_points)
+    assert str(refusal.value) == J.POLYNOMIAL_DATUM_COUNTS_DIFFER.format(
+        camera=1, image=1, n_index=n_points - 1, n_points=n_points
+    )
 
 
 def test_joint_requires_image_size():
@@ -292,6 +324,53 @@ def test_joint_requires_image_size():
         run_joint(
             detections, gi, SPACING, 1, 0, board_release="none", image_size_by_cam=None
         )
+
+
+def test_a_view_with_too_few_dots_to_pose_is_refused_by_camera_and_image():
+    """A view whose labelled dots cannot place the board is refused in a plain
+    sentence before OpenCV is asked for its pose."""
+    detections, gi, _ = _dataset(seed=11)
+    three = detections[3][2]
+    detections[3][2] = DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=three.image_points[:3],
+        board_local_points=three.board_local_points[:3],
+        grid_indices=three.grid_indices[:3],
+        spacing_mm=SPACING,
+    )
+    gi[(3, 2)] = gi[(3, 2)][:3]
+    with pytest.raises(ValueError) as err:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            1,
+            0,
+            board_release="none",
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(err.value) == (
+        "camera 3 image 3 has 3 labelled dots; placing the board in an image needs at "
+        "least 4, so leave this image out or label more of its dots"
+    )
+
+
+def test_a_datum_outside_the_grid_is_refused_by_camera_and_image():
+    detections, gi, _ = _dataset(seed=11)
+    with pytest.raises(ValueError) as err:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            1,
+            _N_VIEWS,
+            board_release="none",
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(err.value) == (
+        f"joint: the datum, camera 1 image {_N_VIEWS + 1}, is not in the resolved grid"
+    )
 
 
 def test_joint_validates_expected_cameras():
@@ -347,8 +426,50 @@ def test_joint_figures_full_suite(tmp_path):
     assert "dewarp_dots.png" in names  # >2 cameras: agreement scatter
     for cam in (1, 2, 3):
         assert f"reprojection_cam{cam}.png" in names
-        assert f"detection_cam{cam}_00.png" in names  # one overlay per (cam, view)
+        assert (
+            f"detection_cam{cam}_01.png" in names
+        )  # one overlay per (cam, image from 1)
         assert f"dewarp_cam{cam}.png" in names  # >2 cameras: per-camera dewarp panels
+
+
+def test_a_camera_with_no_datum_image_is_named_with_the_image_counted_from_one(
+    tmp_path,
+):
+    from loguru import logger
+
+    from pivtools_gui.calibration import figures
+
+    detections, gi, _ = _dataset(seed=0)
+    res = run_joint(
+        detections,
+        gi,
+        SPACING,
+        datum_camera=1,
+        datum_view=2,
+        board_release="none",
+        image_size_by_cam=_IMG_SIZES,
+    )
+    messages: list[str] = []
+    sink = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        figures.write_joint_figures(
+            tmp_path / "figures",
+            result=res,
+            detections_by_cam=detections,
+            global_index=gi,
+            spacing=SPACING,
+            board_type="dotboard",
+            datum_view=2,
+            image_loader=lambda cam, view: (
+                None if cam == 2 else _gradient_image(cam, view)
+            ),
+        )
+    finally:
+        logger.remove(sink)
+    assert (
+        "joint figures: cameras [2] have no image for the datum image 3; their dewarp "
+        "proof figure is skipped" in "".join(messages)
+    )
 
 
 def test_joint_figures_geometry_only_without_images(tmp_path):
@@ -383,3 +504,48 @@ def test_joint_figures_geometry_only_without_images(tmp_path):
     assert "dewarp_dots.png" in names  # back-projected dots need no raw image
     assert not any(n.startswith("detection_") for n in names)
     assert not any(n.startswith("dewarp_cam") for n in names)
+
+
+def test_an_impossible_intrinsic_seed_is_refused_by_name(monkeypatch):
+    """Each camera's intrinsics are seeded by the shared pinhole fitter, which refuses a
+    solve no camera can have; the first camera seeded is named."""
+    detections, gi, _ = _dataset(seed=0)
+    corrupt_pinhole_solves(monkeypatch, NEGATIVE_FX)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 1"):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )
+
+
+def test_an_impossible_bundle_output_is_refused_by_name(monkeypatch):
+    """The bundle refines every camera's intrinsics; output it hands back with a negative
+    focal length is refused, naming the camera, before any model is made. (A camera turned
+    half a turn about its axis with -fx reprojects identically, so the solve could in
+    principle land there.)"""
+    detections, gi, _ = _dataset(seed=0)
+    real_solve = J.least_squares
+    camera_2_fx = 7 * 1  # the bundle packs 7 intrinsics per camera, cameras in order
+
+    def solve(fun, x0, **kw):
+        sol = real_solve(fun, x0, **kw)
+        x = np.array(sol.x, copy=True)
+        x[camera_2_fx] = -x[camera_2_fx]
+        return SimpleNamespace(x=x, status=sol.status, nfev=sol.nfev)
+
+    monkeypatch.setattr(J, "least_squares", solve)
+    # Accept the corrupted bundle as an improvement, so it becomes the output.
+    monkeypatch.setattr(J._JointBA, "rms", lambda self, x: 0.0)
+    with pytest.raises(ImpossibleIntrinsicsError, match="camera 2 .*fx="):
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            datum_camera=1,
+            datum_view=0,
+            image_size_by_cam=_IMG_SIZES,
+        )

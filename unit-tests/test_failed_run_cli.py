@@ -6,8 +6,12 @@ blank pair's empty correlation, counted it, exited 0 and wrote a complete-lookin
 ``ensemble_result.mat``; an instantaneous run exited non-zero but named only the
 pair's slot inside its batch. Each run must exit non-zero and
 name the pair as numbered in the run together with the file to look at. An
-ensemble run must also write no result (instantaneous may already have saved
-the pairs before the blank one).
+ensemble run must also write no result: no ``ensemble_result.mat`` and no
+vector file (instantaneous may already have saved the pairs before the blank
+one). Its ``coordinates.mat`` may be there: a run writes the window grid before
+the first pass, from the config and the image shape alone, so a folder a reader
+opens mid-run or after a failure holds the grid; the run manifest still marks
+the run unfinished.
 """
 
 from __future__ import annotations
@@ -31,6 +35,9 @@ IMAGE_SHAPE = (128, 128)
 NUM_PAIRS = 3
 BLANK_PAIR = 2
 SHIFT_DX_DY = (2.3, -1.2)
+# The one file a failed ensemble run may leave: the window grid, written before
+# the first pass so a folder opened mid-run or after a failure holds it.
+GRID_WRITTEN_FIRST = "coordinates.mat"
 OVERRIDES = {
     "instantaneous": {
         "instantaneous_piv": {
@@ -69,6 +76,11 @@ def test_one_blank_pair_fails_the_run_naming_pair_and_file(tmp_path: Path, mode)
         cli_log_tail(run)
     )
     if mode == "ensemble":
-        # Ensemble writes one result for the whole run; none may exist.
-        written = sorted(p.name for p in (tmp_path / "base").rglob("*.mat"))
+        # Ensemble writes one result for the whole run; none may exist. The
+        # window grid is written before the first pass, so it may.
+        written = sorted(
+            p.name
+            for p in (tmp_path / "base").rglob("*.mat")
+            if p.name != GRID_WRITTEN_FIRST
+        )
         assert written == [], f"a failed ensemble run wrote {written}"

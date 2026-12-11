@@ -7,7 +7,7 @@ per step, in sensor coordinates; then at most one geometry. A 90 degree geometry
 makes the stream read as (W, H) of its index header, so every caller sizes
 buffers and splits cameras on the OUTPUT shape.
 
-Evidence: rotation-shape and transformer-order follow-up REPORTs (2026-11-16).
+Evidence: synthetic and real recordings read with lvpyio 1.3.1.
 The committed oracle ``fixtures/lavision_transformers/lvpyio_oracle.npz`` holds
 the exact bytes lvpyio read and its frames (``make_oracle.py`` regenerates it).
 """
@@ -56,8 +56,8 @@ X35 = np.array(
     dtype=np.uint16,
 )
 
-# What each geometric id makes of X35, written out by hand from the rotation-shape
-# REPORT table A1 (where the sensor's top-left pixel lands), not from numpy.
+# What each geometric id makes of X35, written out by hand from where lvpyio puts
+# the sensor's top-left pixel, not from numpy.
 GEOMETRY_EXPECTED = {
     "rotate-180": [[14, 13, 12, 11, 10], [9, 8, 7, 6, 5], [4, 3, 2, 1, 0]],
     "vertical-mirror": [[10, 11, 12, 13, 14], [5, 6, 7, 8, 9], [0, 1, 2, 3, 4]],
@@ -162,7 +162,7 @@ def test_read_equals_lvpyio(case, tmp_path):
 
 def test_manifest_order_and_prefixes_do_not_change_the_read(tmp_path):
     """Dark + a quarter turn in both manifest orders and both prefix schemes reads
-    one array (transformer-order REPORT §6 (c) 2)."""
+    one array."""
     dark = (X35 % 4).astype(np.uint16)
     dark_id = "dark-image-subtraction"
     for geo in ("rotate-cw-90", "rotate-ccw-90"):
@@ -218,7 +218,7 @@ def test_geometry_by_hand(tid, tmp_path):
 
 def test_every_geometry_output_shape_agrees_with_frame_info(tmp_path):
     """On a 4 x 7 frame, the read and IMSFrameInfo.shape are (7, 4) exactly for the
-    four quarter turns (rotation-shape REPORT §6 item 3)."""
+    four quarter turns."""
     frame = np.arange(28, dtype=np.uint16).reshape(4, 7)
     for tid in GEOMETRY_EXPECTED:
         set_file = _one_stream_set(tmp_path, frame, [(tid, "T0")], name=tid)
@@ -261,7 +261,7 @@ def test_correction_by_hand(tid, want, tmp_path):
 
 
 def test_corrections_clip_per_step_in_lavision_order(tmp_path):
-    """ic1 runs first and clips, then dark (transformer-order REPORT §6 (c) 3).
+    """ic1 runs first and clips, then dark.
 
     Raw 65500, T 100, D 50: per step clip(65500 - 100 + 300) = 65535, minus 50 is
     65485. Clipping once at the end would give 65535. Dark is listed first in the
@@ -313,7 +313,7 @@ def test_correction_runs_in_sensor_shape_before_a_quarter_turn(
 def test_correction_not_in_sensor_shape_is_refused(shape, tmp_path):
     """A transposed (output-shaped) dark on a quarter-turn stream and a wrong
     size are both refused, though lvpyio reads the transposed one in the sensor
-    raster (transformer-order REPORT Q1b, §6 (c) 5)."""
+    raster."""
     set_file = _one_stream_set(
         tmp_path,
         X35,
@@ -358,7 +358,7 @@ def test_repeated_id_on_one_stream_is_refused(tid, tmp_path):
 
 @pytest.mark.parametrize("tid", ["background-subtraction", "intensity-correction-1"])
 def test_missing_correction_file_is_refused_at_parse(tid, tmp_path):
-    """rotation-shape REPORT §6 item 8."""
+    """A correction transformer whose file is missing is refused at parse."""
     set_file = _one_stream_set(tmp_path, X35, [(tid, "Transformer3")])
     with pytest.raises(
         FileNotFoundError, match=f"Transformer3-{CORRECTION_FILES[tid]}.im7"
@@ -391,7 +391,7 @@ def test_unknown_id_refuses_the_whole_recording(tid, tmp_path):
 
 @pytest.mark.parametrize("tid", REFUSED_IDS)
 def test_refused_id_blocks_only_its_stream(tid, tmp_path):
-    """rotation-shape REPORT §6 item 9: the other stream reads, its own refuses."""
+    """A refused id blocks only its stream: the other stream reads, its own refuses."""
     cam1 = np.arange(15, dtype=np.uint16).reshape(3, 5)
     set_file = build_set(
         tmp_path, "raw-16-bit", [[cam1.tobytes()], [cam1.tobytes()]], 5, 3
@@ -439,8 +439,7 @@ def test_frame_info_keeps_stored_and_output_shape(tmp_path):
 
 
 def test_split_uses_output_shapes(tmp_path):
-    """Equal stored shapes, one stream rotated: not one camera's A/B pair
-    (rotation-shape REPORT §6 item 5, C3)."""
+    """Equal stored shapes, one stream rotated: not one camera's A/B pair."""
     set_file = _two_streams_one_rotated(tmp_path)
     with pytest.raises(SetConfigError, match="Camera counts that fit: 2") as exc:
         set_camera_streams(set_file, 1)
@@ -482,7 +481,7 @@ def test_config_and_time_resolved_read_use_output_shape(tmp_path):
 
 
 def test_config_shape_of_a_quarter_turn_needs_no_decode(tmp_path):
-    """transformer-order REPORT §6 (c) 5: the data file is empty, so any decode
+    """The data file is empty, so any decode
     would fail; the shape still comes out (W, H)."""
     set_file = build_set(tmp_path, "raw-16-bit", [[b""]], 6, 4, declared_sizes=[[48]])
     write_manifest(

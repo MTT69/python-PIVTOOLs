@@ -22,20 +22,21 @@ are exercised against one another rather than against a hand-built sidecar.
 
 from __future__ import annotations
 
+from fixtures.frames import corner_clicks
+
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     FMT,
     N_VIEWS,
+    NO_BOARD,
     TILTS,
     _FakeDetector,
     _post_views,
+    _RefusesFrameTwo,
     _uneven_counts,
     env,  # noqa: F401  (pytest fixture)
 )
-from test_calibration_sidecar_resolve import (  # noqa: E402
-    _clicks_from_detection,
-    _detection,
-)
+from test_calibration_sidecar_resolve import _detection  # noqa: E402
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_gui.calibration import inputs_store as INP
@@ -47,7 +48,6 @@ def _restore(client, **extra):
     reproduced by construction, not by a parallel encoding that can drift."""
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         **extra,
@@ -68,7 +68,6 @@ def test_restore_with_no_sidecar_reports_absent_not_an_error(env):
         "/calibration/restore_detections",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "image_format": FMT,
             "frame_total": N_VIEWS,
             "camera": 1,
@@ -89,7 +88,7 @@ def test_restore_missing_camera_reports_absent(env):
         detections={1: [_detection(t)[0] for t in TILTS]},
         det_key="whatever",
     )
-    data = _restore(client, stereo=True, camera_pair=[1, 2])
+    data = _restore(client, method="stereo", camera_pair=[1, 2])
     assert data == {"exists": False}
 
 
@@ -132,33 +131,22 @@ def test_restore_opens_no_images_and_builds_no_detector(env, monkeypatch):
 
 def test_restore_stereo_returns_both_cameras_in_one_call(env):
     client, _base, _params = env
-    drawn = _post_views(client, stereo=True, camera_pair=[1, 2])
+    drawn = _post_views(client, method="stereo", camera_pair=[1, 2])
 
-    restored = _restore(client, stereo=True, camera_pair=[1, 2])
+    restored = _restore(client, method="stereo", camera_pair=[1, 2])
 
     assert restored["fresh"] is True
     assert sorted(restored["by_camera"]) == ["1", "2"]
     assert restored["by_camera"] == drawn["by_camera"]
 
 
-def test_restore_omits_failed_views_so_that_frame_blanks(env, monkeypatch):
-    """A view where the board was not found stays blank rather than restoring an
-    empty point list. Both render as "no detection", but only omission is honest
-    about there being nothing there. Also pins the index -> frame mapping: the
-    stored list is dense, so position i is frame i+1."""
+def test_restore_reports_a_refused_view_with_its_reason_and_no_points(env, monkeypatch):
+    """A view where the board was not found restores with its status and reason and
+    no points, so the overlay can say why that frame is blank. Also pins the
+    index -> frame mapping: the stored list is dense, so position i is frame i+1."""
     client, base, params = env
-
-    class _MissTwo(_FakeDetector):
-        def detect(self, img):
-            d = super().detect(img)
-            if int(img[0, 0]) == 2:
-                d.success = False
-            return d
-
-    miss = _MissTwo()
-    monkeypatch.setattr(
-        V, "_resolve_board", lambda get, overrides=None: ({}, "dotboard", params, miss)
-    )
+    miss = _RefusesFrameTwo()
+    monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
     # detect_views detects through the pool, so the fake detector goes in there.
     monkeypatch.setattr(
         V,
@@ -173,8 +161,12 @@ def test_restore_omits_failed_views_so_that_frame_blanks(env, monkeypatch):
 
     restored = _restore(client, camera=1)
 
-    assert sorted(restored["by_camera"]["1"]["frames"]) == ["1", "3"]
+    frames = restored["by_camera"]["1"]["frames"]
+    assert sorted(frames) == ["1", "2", "3"]
+    assert [frames[f]["status"] for f in ("1", "2", "3")] == ["ok", "refused", "ok"]
+    assert frames["2"]["reason"] == NO_BOARD and frames["2"]["image_points"] == []
     assert restored["by_camera"]["1"]["n_detected"] == N_VIEWS - 1
+    assert restored["by_camera"]["1"]["n_fit_views"] == N_VIEWS - 1
     assert restored["n_views"] == N_VIEWS
 
 
@@ -214,13 +206,18 @@ def test_restore_under_different_board_geometry_returns_no_points(env, monkeypat
     client, _base, _params = env
     _post_views(client, camera=1)
 
-    from pivtools_gui.calibration.detection.dotboard import DotboardParams
+    from fixtures.calibration_boards import dot_board
 
-    other = DotboardParams(dot_spacing_mm=999.0)
+    from pivtools_gui.calibration.detection.dot_board import (
+        DotBoardParams,
+        detector_board,
+    )
+
+    other = DotBoardParams(detector_board(dot_board(pitch_mm=999.0)))
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, overrides=None: ({}, "dotboard", other, _FakeDetector()),
+        lambda get: ({}, "dotboard", other, _FakeDetector()),
     )
     restored = _restore(client, camera=1)
 
@@ -276,13 +273,13 @@ def test_restore_without_board_geometry_reports_absent(env, monkeypatch):
     and that is not an error."""
     client, _base, _params = env
 
-    def _no_geometry(get, overrides=None):
+    def _no_geometry(get):
         raise ValueError("dot_spacing_mm is required")
 
     monkeypatch.setattr(V, "_resolve_board", _no_geometry)
     response = client.post(
         "/calibration/restore_detections",
-        json={"source_path_idx": 0, "board": "dotboard", "camera": 1},
+        json={"source_path_idx": 0, "camera": 1},
     )
     assert response.status_code == 200
     assert response.get_json() == {"exists": False}
@@ -300,26 +297,31 @@ def test_generate_after_restore_reuses_the_same_cached_detections(env):
     catches a future drift between this route's det_key construction and
     ``generate_model``'s.
     """
-    client, _base, _params = env
+    client, base, _params = env
     _post_views(client, camera=1)
     restored = _restore(client, camera=1)
     assert restored["fresh"] is True
+    INP.save_inputs(
+        rec.mono_model_dir_for_source(base, 1, "dotboard"),
+        path_type="mono",
+        board_type="dotboard",
+        clicks={1: {1: corner_clicks(_detection(TILTS[0])[0], [2.5, 5.0])}},
+    )
 
     generated = client.post(
         "/calibration/generate_model",
         json={
             "source_path_idx": 0,
-            "board": "dotboard",
             "camera": 1,
             "image_format": FMT,
             "frame_total": N_VIEWS,
-            "model_type": "pinhole",
             "dt": 1.0,
-            "clicks": _clicks_from_detection(_detection(TILTS[0])[0]),
         },
     ).get_json()
 
     assert generated.get("detections_cached") is True, generated
+    # The count the tab shows before generate is the count the generate fitted.
+    assert generated["num_images_used"] == restored["by_camera"]["1"]["n_fit_views"]
 
 
 # ---------------------------------------------------------------------------
@@ -372,7 +374,7 @@ def test_restore_stereo_count_mismatch_reports_error(env, monkeypatch):
     """A stereo pair whose cameras auto-count differently has no det_key: nothing is
     restored, and the mismatch is returned rather than restoring under cam1's count."""
     client, _base, _params = env
-    drawn = _post_views(client, stereo=True, camera_pair=[1, 2])
+    drawn = _post_views(client, method="stereo", camera_pair=[1, 2])
     assert drawn["persisted"] is True
     monkeypatch.setattr(
         V,
@@ -381,7 +383,7 @@ def test_restore_stereo_count_mismatch_reports_error(env, monkeypatch):
     )
     monkeypatch.setattr(V, "get_calibration_frame_count", _uneven_counts)
 
-    data = _restore(client, stereo=True, camera_pair=[1, 2], frame_total=None)
+    data = _restore(client, method="stereo", camera_pair=[1, 2], frame_total=None)
 
     assert data["exists"] is False
     assert f"camera 2 has {N_VIEWS - 1}" in data["error"]
@@ -408,10 +410,10 @@ def _backend_client():
     return app.test_client()
 
 
-def test_corrupt_sidecar_reaches_restore_and_detect_responses(env):
-    """A truncated/garbage ``inputs.mat`` used to read as "no sidecar": restore
-    reported nothing stored, and the next Detect Dots overwrote the user's file.
-    Both routes must now say so and leave the bytes alone."""
+def test_a_corrupt_sidecar_is_refused_by_restore_and_replaced_by_detect(env):
+    """A truncated/garbage ``inputs.mat`` never reads as "no sidecar": restore says it
+    is unreadable and that detecting again replaces it, leaving the bytes alone; Detect
+    Dots, the remedy, replaces it and says its clicks were not used."""
     _client, base, _params = env
     path = INP.inputs_path(rec.mono_model_dir_for_source(base, 1, "dotboard"))
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -419,16 +421,21 @@ def test_corrupt_sidecar_reaches_restore_and_detect_responses(env):
     client = _backend_client()
     body = {
         "source_path_idx": 0,
-        "board": "dotboard",
         "image_format": FMT,
         "frame_total": N_VIEWS,
         "camera": 1,
     }
 
-    for route in ("restore_detections", "detect_views"):
-        response = client.post(f"/backend/calibration/{route}", json=body)
-        data = response.get_json()
-        assert data["success"] is False, route
-        assert "inputs.mat unreadable" in data["error"], route
-        assert str(path) in data["error"], route
-        assert path.read_bytes() == _CORRUPT_BYTES, route
+    restored = client.post("/backend/calibration/restore_detections", json=body)
+    data = restored.get_json()
+    assert data["success"] is False
+    assert "inputs.mat unreadable" in data["error"] and str(path) in data["error"]
+    assert "Detect the views again, which replaces it" in data["error"]
+    assert path.read_bytes() == _CORRUPT_BYTES
+
+    detected = client.post("/backend/calibration/detect_views", json=body).get_json()
+    assert detected["success"] and detected["persisted"], detected
+    assert detected["clicks_ignored"].startswith(
+        INP.STORED_CLICKS_NOT_USED.format(why=f"{path} could not be read (")
+    )
+    assert len(INP.load_inputs(path.parent).detections[1]) == N_VIEWS

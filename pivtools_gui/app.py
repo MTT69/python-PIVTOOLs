@@ -34,7 +34,6 @@ from loguru import logger
 from pivtools_cli.piv.save_results import get_output_path
 from pivtools_cli.preprocessing.preprocess import apply_filters_to_batch
 from pivtools_cli.run_import import RunImportConflict, import_run
-from pivtools_core.calibration_settings import CalibrationSettingsRefused
 from pivtools_core.config import (
     ActivePathsError,
     Config,
@@ -50,6 +49,7 @@ from pivtools_core.config_schema import (
     refusal_text,
 )
 from pivtools_core.config_schema.spec import TEMPORAL_FILTER_TYPES
+from pivtools_core.console import write_console_as_utf8
 from pivtools_core.features import acquisition_runs_offered
 from pivtools_core.fft_sizes import BUILT_FFT_SIZES, SINGLE_MODE_WINDOW_SIZES
 from pivtools_core.image_handling.load_images import (
@@ -90,6 +90,7 @@ from pivtools_core.validation import (
 # shared leaves relocated to pivtools_gui/services, calibration/detection, and
 # stereo_reconstruction).
 from pivtools_gui.calibration.app import calibration_bp, calibration_stepped_bp
+from pivtools_gui.calibration.app.views import APP_ANSWERED_SETTINGS_ERRORS
 from pivtools_gui.errors import register_json_error_handlers
 from pivtools_gui.masking.app.views import masking_bp
 from pivtools_gui.piv_runner import get_runner, job_paths, require_piv_job_inputs
@@ -97,8 +98,10 @@ from pivtools_gui.plotting.app.plotting_views import vector_plot_bp
 
 # Transform endpoints (per-file storage with backup/restore, used by frontend)
 from pivtools_gui.plotting.app.transform_views import transform_bp
+from pivtools_gui.request_fields import RequestFieldRefused
 from pivtools_gui.source_picker.views import source_picker_bp
 from pivtools_gui.utils import (
+    ENCODED_IMAGE_FORMATS,
     camera_number,
     encode_display_frame,
     parse_display_bounds,
@@ -112,6 +115,29 @@ from pivtools_gui.video_maker.app.views import video_maker_bp
 # dataset (a .pivraw count aligns the selected runs). Routes that read pairs
 # answer 400 with the message; the config routes carry it as pairing_error.
 PAIR_COUNT_ERRORS = (PivrawError, PairingStrideError, ActivePathsError)
+
+# The viewer's image-pair encoding when a request names none: JPEG, for speed.
+VIEWER_DEFAULT_FORMAT = "jpeg"
+VIEWER_FORMAT_REFUSED = "format must be one of {formats}, got {value!r}"
+
+
+def _viewer_image_format(value: object) -> str:
+    """An image-pair request's ``format``: one of the encoder's
+    :data:`~pivtools_gui.utils.ENCODED_IMAGE_FORMATS`, named exactly.
+
+    Raises:
+        RequestFieldRefused: Any other value, named with the formats the encoder
+            writes (answered 400 by the app). Never served as another format: the
+            viewer labels the bytes with the name it asked for.
+    """
+    if value not in ENCODED_IMAGE_FORMATS:
+        raise RequestFieldRefused(
+            VIEWER_FORMAT_REFUSED.format(
+                formats=", ".join(ENCODED_IMAGE_FORMATS), value=value
+            )
+        )
+    return value
+
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 register_json_error_handlers(app)
@@ -241,7 +267,7 @@ def make_raw_cache_key(
 ) -> tuple:
     """Generate consistent cache key for raw images. Include all parameters that affect output.
 
-    The image settings are in it (CLAUDE.md gotcha 6): the type and format
+    The image settings are in it: the type and format
     decide the files read, and the pairing settings decide which recorded
     frames pair ``idx`` is (time_resolved pair 2 is frames 2 and 3,
     skip_frames pair 2 is frames 3 and 4). The camera path carries
@@ -429,7 +455,7 @@ def get_frame_pair():
     camera = request.args.get("camera", type=int)
     idx = request.args.get("idx", type=int)
     source_path_idx = request.args.get("source_path_idx", default=0, type=int)
-    img_format = request.args.get("format", default="jpeg", type=str).lower()
+    img_format = _viewer_image_format(request.args.get("format", VIEWER_DEFAULT_FORMAT))
     # Optional manual display window in intensity counts; absent = auto window
     try:
         display_bounds = parse_display_bounds(
@@ -437,10 +463,6 @@ def get_frame_pair():
         )
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-
-    # Validate format - default to jpeg for speed
-    if img_format not in ("png", "jpeg"):
-        img_format = "jpeg"
 
     # Use consistent cache key function
     cache_key_tuple = make_raw_cache_key(
@@ -587,16 +609,12 @@ def preload_images():
     start_idx = data.get("start_idx", 1)
     count = data.get("count", 30)
     source_path_idx = data.get("source_path_idx", 0)
-    img_format = data.get("format", "jpeg").lower()
+    img_format = _viewer_image_format(data.get("format", VIEWER_DEFAULT_FORMAT))
     auto_limits = data.get("auto_limits", False)
     try:
         display_bounds = parse_display_bounds(data.get("vmin"), data.get("vmax"))
     except ValueError as e:
         return jsonify({"error": str(e)}), 400
-
-    # Validate format
-    if img_format not in ("png", "jpeg"):
-        img_format = "jpeg"
 
     cfg = get_config()
 
@@ -1520,8 +1538,15 @@ def import_run_endpoint():
         )
     except PivrawError:
         raise  # errors.py answers 400 with the reader's message
-    except CalibrationSettingsRefused:
-        raise  # errors.py answers the refused-sidecar body naming the file
+    except APP_ANSWERED_SETTINGS_ERRORS:
+        # The calibration source's settings, answered by errors.py: a refused
+        # settings.yaml as the refused-sidecar body naming the file.
+        raise
+    except ConfigRefused as refused:
+        # The config the import would write fails the schema: a refused change, the
+        # 400 CONFIG_REFUSED body listing its issues. config.yaml on disk was read
+        # above and is unchanged, so never the 503 of a refused file.
+        raise ConfigUpdateRefused(refused.issues) from refused
     except ValueError as e:
         return _bad_request(str(e))
     except OSError as e:
@@ -2705,6 +2730,7 @@ def _network_addresses() -> str:
 
 def main(argv: Optional[list] = None) -> None:
     """Run the PIVTOOLs GUI: on this machine only, or with ``--network`` for others."""
+    write_console_as_utf8()
     parser = argparse.ArgumentParser(
         prog="pivtools-gui", description="Run the PIVTOOLs GUI."
     )

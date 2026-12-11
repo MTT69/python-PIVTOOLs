@@ -10,7 +10,7 @@ the routes return ``success: false``.
 from __future__ import annotations
 
 import pytest
-from flask import Flask
+from fixtures.backend_app import backend_client
 from test_calibration_self_cal import (  # noqa: E402  (sibling-test reuse, as elsewhere)
     _FakeResult,
     _stereo_record,
@@ -46,9 +46,7 @@ def client(tmp_path, monkeypatch):
         raise AssertionError("an invalid request must not start a job")
 
     monkeypatch.setattr(V.job_manager, "create_job", _no_job)
-    app = Flask(__name__)
-    app.register_blueprint(V.calibration_bp)
-    return app.test_client(), record
+    return backend_client(V.calibration_bp), record
 
 
 @pytest.mark.parametrize(
@@ -57,9 +55,13 @@ def client(tmp_path, monkeypatch):
 )
 def test_run_rejects_non_positive_counts(client, field, value):
     c, _record = client
-    out = c.post("/calibration/self_cal/run", json={field: value}).get_json()
+    r = c.post("/calibration/self_cal/run", json={field: value})
+    out = r.get_json()
+    assert r.status_code == 400, out
     assert out["success"] is False
-    assert out["error"] == f"{field} must be a positive integer (got {value!r})"
+    assert out["error"] == V.WHOLE_NUMBER_REFUSED.format(
+        field=field, minimum=1, value=value
+    )
 
 
 def _block(**overrides) -> dict:
@@ -78,8 +80,9 @@ def _block(**overrides) -> dict:
 def test_payload_rejects_missing_or_zero_stored_count(field):
     block = _block()
     del block[field]
-    with pytest.raises(ValueError, match=f"self_cal.{field} must be a positive"):
+    with pytest.raises(ValueError) as missing:
         V._self_cal_payload(_stereo_record(self_cal=block))
+    assert str(missing.value) == V.SELF_CAL_BLOCK_STALE.format(fields=field)
     with pytest.raises(ValueError, match=f"self_cal.{field} must be a positive"):
         V._self_cal_payload(_stereo_record(self_cal=_block(**{field: 0})))
 
@@ -106,3 +109,59 @@ def test_load_particle_pairs_rejects_non_positive_n_images(bad):
     """The division by n_images is guarded for every caller (GUI and CLI)."""
     with pytest.raises(ValueError, match="n_images must be a positive integer"):
         SC.load_particle_pairs(None, 0, 1, 2, bad)
+
+
+# The fields of a stored block the payload reports beside the counts: every block this
+# code writes (SC.baked_block) carries each of them.
+_REPORTED = (
+    "fitted_z_offset",
+    "fitted_tilt_x",
+    "fitted_tilt_y",
+    "baked",
+    "converged",
+    "final_rms_disparity",
+    "overlap",
+    "source",
+    "n_bakes",
+)
+
+
+def test_every_stored_block_carries_each_reported_field():
+    """The writer is what the refusal below holds a block to."""
+    assert set(V.SELF_CAL_REPORTED_FIELDS) == set(_REPORTED) | {
+        "n_iterations",
+        "n_images",
+        "window_size",
+    }
+    assert set(V.SELF_CAL_REPORTED_FIELDS) <= set(_block())
+
+
+@pytest.mark.parametrize("field", _REPORTED)
+def test_result_route_refuses_a_block_missing_a_reported_field_as_stale(client, field):
+    """A stored block without a field this code always writes is stale: it is refused
+    naming the field, never answered with a zero, an applied value or a stand-in."""
+    c, record = client
+    block = _block()
+    del block[field]
+    record.self_cal = block
+
+    out = c.get("/calibration/self_cal/result").get_json()
+
+    assert out.get("success") is False, out
+    assert out == {
+        "success": False,
+        "exists": True,
+        "has_self_calibration": True,
+        "error": V.SELF_CAL_BLOCK_STALE.format(fields=field),
+    }
+
+
+@pytest.mark.parametrize("field", ["final_rms_disparity", "overlap", "fitted_tilt_x"])
+def test_a_non_finite_stored_value_is_answered_null(client, field):
+    c, record = client
+    record.self_cal = _block(**{field: float("nan")})
+
+    out = c.get("/calibration/self_cal/result").get_json()
+
+    reported = "tilt_x" if field == "fitted_tilt_x" else field
+    assert out["exists"] is True and out[reported] is None, out

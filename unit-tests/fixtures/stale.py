@@ -16,6 +16,7 @@ from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 import scipy.io
 
+from fixtures.pose_diversity import pose_diversity_meta
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
@@ -35,10 +36,9 @@ WORLD_FRAME_FIELDS: Tuple[str, ...] = (
     "origin_px",
     "x_axis_px",
     "y_axis_px",
-    "swap_axes",
-    "col_sign",
-    "row_sign",
-    "origin_grid",
+    "arrows_note",
+    "rotation",
+    "origin_board_mm",
     "origin_mm",
     "world_offset_mm",
 )
@@ -95,16 +95,26 @@ def _restore_empty_blocks(value):
     return value
 
 
-def rewrite_mat(path: Path, drop: Optional[FieldPath] = None) -> Path:
+def rewrite_mat(
+    path: Path,
+    drop: Optional[FieldPath] = None,
+    replace: Optional[Dict[str, object]] = None,
+) -> Path:
     """Re-save ``path`` through ``scipy.io``, optionally deleting one (nested) field.
 
     ``drop`` is a top-level variable name, or a tuple descending into struct fields,
     e.g. ``("world_frame", "origin_px")`` or ``("camera_models", "cam_rms")``.
-    With ``drop=None`` the file is rewritten unchanged — the control that shows the
+    ``replace`` maps top-level variable names to the value written in their place (each
+    must already be in the file), e.g. a block in an older writer's layout.
+    With neither the file is rewritten unchanged — the control that shows the
     rewrite itself does not break the loader.
     """
     path = Path(path)
     mat = scipy.io.loadmat(str(path))
+    for name, value in (replace or {}).items():
+        if name not in mat:
+            raise KeyError(f"{path.name}: variable {name!r} not present to replace")
+        mat[name] = value
     if drop is not None:
         fp = (drop,) if isinstance(drop, str) else tuple(drop)
         if len(fp) == 1:
@@ -206,7 +216,6 @@ def _world_frame() -> REC.WorldFrame:
         origin_px=np.array([10.0, 20.0]),
         x_axis_px=np.array([110.0, 20.0]),
         y_axis_px=np.array([10.0, 120.0]),
-        origin_grid=np.array([0.0, 0.0]),
         origin_mm=np.array([5.0, -3.0]),
         world_offset_mm=np.array([1.0, 2.0]),
     )
@@ -278,7 +287,7 @@ def _joint(model_dir: Path) -> Path:
         per_camera_rms={1: 0.18, 2: 0.21},
         rms_px=0.2,
         board_meta={"n_union": 3, "converged": 1, "dt": 1e-4},
-        pose_diversity={"n_views": np.array([3, 3])},
+        pose_diversity=pose_diversity_meta((1, 2)),
     )
     return REC.save_joint(rec, model_dir)
 

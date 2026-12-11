@@ -14,31 +14,38 @@ import warnings
 
 import numpy as np
 import pytest
-from test_calibration_global_grid import (  # noqa: E402  (sibling-test reuse, as elsewhere)
-    SPACING,
-    _make_dataset,
-    _spec,
-)
+from fixtures import joint_views as V
 
 from pivtools_gui.calibration import joint as J
-from pivtools_gui.calibration.global_grid import resolve_global_grid
+from pivtools_gui.calibration.global_grid import resolve_joint_grid
 
-# The synthetic projects around principal point (640, 512) with a 1280x1024-ish sensor.
-_IMAGE_SIZE = (1280, 1024)
+CAMERAS = (1, 2, 3)
+N_FRAMES = 4
 
 
 def _solve(**kwargs) -> J.JointResult:
-    """Run the pinhole joint solve on the noise-free three-camera synthetic dataset."""
-    detections, _truth, pixel_of = _make_dataset(0)
-    spec = _spec(pixel_of)
-    global_index = resolve_global_grid(detections, spec, spacing_mm=SPACING)
+    """Run the pinhole joint solve on a noise-free three-camera rig every image of which the fiducials label."""
+    imgs = V.rig(N_FRAMES, CAMERAS)
+    detections = {
+        c: [V.labelled(imgs[(c, f)]) for f in range(1, N_FRAMES + 1)] for c in CAMERAS
+    }
+    global_index = resolve_joint_grid(
+        detections,
+        V.PARAMS,
+        datum_frame=1,
+        datum_clicks=None,
+        origin_mm=None,
+        pairings=[],
+        skipped=[],
+        placements=[],
+    ).index
     return J.run_joint(
         detections,
         global_index,
-        SPACING,
+        V.PITCH_MM,
         datum_camera=1,
         datum_view=0,
-        image_size_by_cam={c: _IMAGE_SIZE for c in detections},
+        image_size_by_cam={c: V.IMAGE_SIZE for c in detections},
         expected_cameras=sorted(detections),
         **kwargs,
     )

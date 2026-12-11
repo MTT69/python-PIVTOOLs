@@ -5,7 +5,6 @@ test/
 check_mat.ipynb
 .gitignore
 __pycache__/
-morgan.jpeg
 
 # Python build artifacts
 *.pyc
@@ -39,6 +38,8 @@ unit-tests/**/*.png
 unit-tests/**/*.npz
 # The .pivraw contract fixtures' decoded frames, copied from pivtools-acquisition (read bit-identical by the tests).
 !unit-tests/fixtures/pivraw_contract/expected_arrays.npz
+# The dot detector's frozen research-oracle output on the real calibration views (test_dot_detector_oracle.py).
+!unit-tests/fixtures/dot_detector_oracle.npz
 unit-tests/**/*.mat
 # IDE
 .vscode/
@@ -77,8 +78,9 @@ docs/
 # Paper submission (published separately to SoftwareX + Pure DOI)
 paper_submission/
 
-# Claude worktrees
+# Claude worktrees, and each machine's own Claude Code settings
 .claude/worktrees/
+.claude/settings.local.json
 
 # Packaging artifacts
 dist/

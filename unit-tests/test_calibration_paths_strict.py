@@ -1,9 +1,9 @@
-"""Calibration P4 brief 1c: paths, counts and forward-only config strictness.
+"""Calibration paths, counts and forward-only config strictness.
 
 Covers, in order:
 
-1. The camera-subfolder rule is the PIV rule on both sides (user decision
-   2026-10-19): containers never use a subfolder, IM7 is gated by
+1. The camera-subfolder rule is the PIV rule on both sides: containers never
+   use a subfolder, IM7 is gated by
    ``use_camera_subfolders``, standard formats always resolve ``Cam{N}`` (or the
    explicit entry) at camera_count > 1. ``Config.get_camera_folder`` and
    ``calibration_camera_folder`` share one function.

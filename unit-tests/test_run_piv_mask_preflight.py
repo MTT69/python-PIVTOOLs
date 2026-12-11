@@ -1,6 +1,6 @@
-"""Run PIV refuses a mask that cannot be used before any job starts (R2d).
+"""Run PIV refuses a mask that cannot be used before any job starts.
 
-Decision (Morgan, 17 Nov 2026): the GUI's Run PIV checks every camera's mask
+The GUI's Run PIV checks every camera's mask
 on every dataset the job will process, before launching it. A refused mask is
 a 400 with the MaskError message, as the .pivraw pairing preflight refuses.
 With masking off there is nothing to check.

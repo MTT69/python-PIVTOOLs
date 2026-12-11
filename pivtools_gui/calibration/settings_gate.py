@@ -8,8 +8,12 @@ JSON error handlers, which answer the CONFIG_REFUSED body naming the file.
 
 The source checked is the one the blueprint's routes resolve, by the blueprint's
 own resolver over the request's parameters (the query string over the JSON
-body). A source the resolver cannot name (an index out of range, a config with
-no sources) is left to the route, which reports it in its own words. A file the
+body). A source the resolver cannot name (a request naming none, an index out
+of range, a config with no sources: :data:`UNRESOLVED_SOURCE`) is left to the
+route, which reports it in its own words; a refused config.yaml the resolver
+meets is the app's answer from here. A route that reads no source (a stepped
+pose fetch or snap, which read their cached sequence) names none and so is not
+gated on any source. A file the
 route reads for another source (a stepped sequence's own source), or one edited
 into a refused one while the route runs, raises at the route's read instead.
 
@@ -29,10 +33,17 @@ from typing import Any, Callable, Dict, Optional, TypeVar
 from flask import Blueprint, current_app, request
 
 from pivtools_core import calibration_settings as cs
+from pivtools_core.config import CalibrationSourceError
 from pivtools_gui.config_gate import PREFLIGHT_METHOD, answers_without_the_gate
+from pivtools_gui.request_fields import RequestFieldRefused
 
-# What a resolver raises for a source the config does not name.
-UNRESOLVED_SOURCE = (TypeError, ValueError, IndexError)
+# What a resolver raises for a source the request cannot name, each left to the route to
+# report in its own words: a request index that is missing or not a whole number from 0
+# (RequestFieldRefused), and an index the config does not list or a config with no
+# sources (CalibrationSourceError). A config.yaml the schema refuses (ConfigRefused) is
+# not among them: raised from the gate, it is answered by the app as the route would
+# answer it. Any other error is a fault of the resolver, answered 500.
+UNRESOLVED_SOURCE = (RequestFieldRefused, CalibrationSourceError)
 
 _PAST_THE_GATE_ATTRIBUTE = "answers_on_a_refused_settings_file"
 

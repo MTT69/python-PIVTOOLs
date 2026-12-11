@@ -5,7 +5,7 @@ import pytest
 
 from pivtools_gui.calibration.camera_model import CameraModel, DistortionModel
 from pivtools_gui.calibration.global_coords import compute_camera_shifts
-from pivtools_gui.calibration.record import MonoRecord
+from pivtools_gui.calibration.record import MonoRecord, WorldFrame
 
 
 def _model(D: float = 100.0) -> CameraModel:
@@ -24,7 +24,12 @@ def _model(D: float = 100.0) -> CameraModel:
 
 
 def _rec(cam: int, D: float = 100.0) -> MonoRecord:
-    return MonoRecord(camera=cam, board_type="dotboard", camera_model=_model(D))
+    return MonoRecord(
+        world_frame=WorldFrame(mode="image"),
+        camera=cam,
+        board_type="dotboard",
+        camera_model=_model(D),
+    )
 
 
 def test_datum_shift_places_origin():

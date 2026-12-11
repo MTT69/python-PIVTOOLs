@@ -73,7 +73,7 @@ def test_release_is_not_a_noop_and_recovers_bow():
     imgs = _views(true)
     objs = [nominal] * len(imgs)
     K, dist, rvecs, tvecs, rms, pv, released = fit_intrinsics(
-        objs, imgs, (W, H), DistortionModel.STANDARD, use_release_object=True
+        objs, imgs, (W, H), DistortionModel.STANDARD, use_release_object=True, camera=1
     )
 
     assert released is not None and released.shape == nominal.shape
@@ -101,6 +101,7 @@ def test_release_beats_flat_on_held_out_view():
         (W, H),
         DistortionModel.STANDARD,
         use_release_object=False,
+        camera=1,
     )
     K_f, d_f = flat[0], flat[1]
     K_r, d_r, _rv, _tv, _rms, _pv, released = fit_intrinsics(
@@ -109,11 +110,12 @@ def test_release_beats_flat_on_held_out_view():
         (W, H),
         DistortionModel.STANDARD,
         use_release_object=True,
+        camera=1,
     )
 
     img = imgs[held]
-    R_f, t_f = fit_pose(nominal, img, K_f, d_f, planar=True)
-    R_r, t_r = fit_pose(released, img, K_r, d_r, planar=False)
+    R_f, t_f = fit_pose(nominal, img, K_f, d_f, planar=True, camera=1, view=held + 1)
+    R_r, t_r = fit_pose(released, img, K_r, d_r, planar=False, camera=1, view=held + 1)
     rms_f = reprojection_rms(nominal, img, K_f, d_f, cv2.Rodrigues(R_f)[0], t_f)
     rms_r = reprojection_rms(released, img, K_r, d_r, cv2.Rodrigues(R_r)[0], t_r)
     assert rms_r < rms_f, (

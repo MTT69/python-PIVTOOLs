@@ -1,4 +1,4 @@
-"""Calibration view counts never guess (2026-10-18, plan Phase A).
+"""Calibration view counts never guess.
 
 ``get_calibration_frame_count`` returns a ``FrameCount(n, source)`` read from the
 images themselves -- a file glob, the ``.set`` index or the ``.cine`` header -- or
@@ -15,7 +15,10 @@ report ``frame_count: None`` with the reason instead of a fake ``0``.
 
 from __future__ import annotations
 
+import struct
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from typing import Tuple
 
 import numpy as np
 import pytest
@@ -23,11 +26,14 @@ from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core.calibration_settings import save_settings
+from pivtools_core.config import CalibrationSourceError
+from pivtools_core.config_schema import ConfigRefused, Issue
 from pivtools_core.image_handling import calibration_loader as CL
 from pivtools_core.image_handling.calibration_loader import (
     FrameCount,
     get_calibration_frame_count,
 )
+from pivtools_gui.calibration.detection.base import DetectionResult
 
 FMT = "cal_%03d.tif"
 CINE_FMT = "cam%d.cine"
@@ -127,22 +133,61 @@ def test_set_count_read_from_index(tmp_path, monkeypatch):
     assert seen == [str(set_file)]
 
 
-def test_set_reader_error_raises_chained(tmp_path, monkeypatch):
-    set_file = tmp_path / "board.set"
-    set_file.write_bytes(b"stub")
-    underlying = OSError("companion folder missing")
+def _raising(fault: BaseException):
+    """A reader stand-in that raises ``fault``."""
 
     def _boom(path):
-        raise underlying
+        raise fault
 
-    monkeypatch.setattr(CL, "get_set_entry_count", _boom)
-    cfg = _source(set_file, image_format="board.set", image_type="lavision_set")
+    return _boom
+
+
+def _set_source(tmp_path: Path) -> Tuple[Path, _FakeConfig]:
+    set_file = tmp_path / "board.set"
+    set_file.write_bytes(b"stub")
+    return set_file, _source(
+        set_file, image_format="board.set", image_type="lavision_set"
+    )
+
+
+def _config_refused() -> ConfigRefused:
+    return ConfigRefused([Issue("calibration.sources[0]", "refused by the schema")])
+
+
+# What the .set reader raises for a container it cannot read: a file or folder the disk
+# will not give up, a layout it refuses by name, a decoder or scales XML that will not
+# parse.
+SET_UNREADABLE = pytest.mark.parametrize(
+    "underlying",
+    [
+        OSError("companion folder missing"),
+        ValueError("index header word 0 is 7"),
+        ET.ParseError("not well-formed (invalid token): line 1, column 0"),
+    ],
+    ids=["disk", "layout", "xml"],
+)
+
+
+@SET_UNREADABLE
+def test_set_reader_error_raises_chained(tmp_path, monkeypatch, underlying):
+    set_file, cfg = _set_source(tmp_path)
+    monkeypatch.setattr(CL, "get_set_entry_count", _raising(underlying))
 
     with pytest.raises(ValueError) as err:
         get_calibration_frame_count(1, cfg, 0)
     assert str(set_file) in str(err.value)
-    assert "companion folder missing" in str(err.value)
+    assert str(underlying) in str(err.value)
     assert err.value.__cause__ is underlying
+
+
+def test_a_set_with_no_companion_folder_is_an_unreadable_container(tmp_path):
+    """The real reader on a .set with no companion folder: a refusal naming the file."""
+    set_file, cfg = _set_source(tmp_path)
+
+    with pytest.raises(ValueError) as err:
+        get_calibration_frame_count(1, cfg, 0)
+    assert str(err.value).startswith(f"could not read the entry count of {set_file}")
+    assert isinstance(err.value.__cause__, FileNotFoundError)
 
 
 def test_missing_set_file_raises_file_not_found(tmp_path):
@@ -190,20 +235,90 @@ def test_missing_cine_file_raises_naming_file(tmp_path):
         get_calibration_frame_count(1, cfg, 0)
 
 
-def test_cine_reader_error_raises_chained(tmp_path, monkeypatch):
-    (tmp_path / "cam1.cine").write_bytes(b"stub")
-    underlying = RuntimeError("bad header")
+def _cine_source(tmp_path: Path, header: bytes = b"stub") -> _FakeConfig:
+    (tmp_path / "cam1.cine").write_bytes(header)
+    return _source(tmp_path, image_format=CINE_FMT, image_type="cine")
 
-    def _boom(path):
-        raise underlying
 
-    monkeypatch.setattr(CL, "get_cine_frame_count", _boom)
-    cfg = _source(tmp_path, image_format=CINE_FMT, image_type="cine")
+# What cinereader raises for a header it cannot read, as measured on truncated and
+# garbled files: a short read (struct.error), a file-type field that is not text
+# (UnicodeDecodeError, a ValueError), a file the disk will not give up (OSError).
+CINE_UNREADABLE = pytest.mark.parametrize(
+    "underlying",
+    [
+        struct.error("unpack requires a buffer of 4 bytes"),
+        UnicodeDecodeError("utf-8", b"\x8a", 0, 1, "invalid start byte"),
+        OSError("the device is not ready"),
+    ],
+    ids=["short", "garbled", "disk"],
+)
+
+
+@CINE_UNREADABLE
+def test_cine_reader_error_raises_chained(tmp_path, monkeypatch, underlying):
+    cfg = _cine_source(tmp_path)
+    monkeypatch.setattr(CL, "get_cine_frame_count", _raising(underlying))
 
     with pytest.raises(ValueError) as err:
         get_calibration_frame_count(1, cfg, 0)
-    assert "cam1.cine" in str(err.value) and "bad header" in str(err.value)
+    assert "cam1.cine" in str(err.value) and str(underlying) in str(err.value)
     assert err.value.__cause__ is underlying
+
+
+def test_a_truncated_cine_header_is_an_unreadable_container(tmp_path):
+    """The real reader on a header cut short: a refusal naming the file."""
+    cfg = _cine_source(tmp_path, header=b"CI" + b"\x00" * 48)
+
+    with pytest.raises(ValueError) as err:
+        get_calibration_frame_count(1, cfg, 0)
+    assert str(err.value).startswith(
+        f"could not read the frame count of {tmp_path / 'cam1.cine'}"
+    )
+    assert isinstance(err.value.__cause__, struct.error)
+
+
+# A fault of the code (a reader called wrongly, a bug) and of the config are not an
+# unreadable container: each reaches its own handler as it was raised.
+@pytest.mark.parametrize(
+    "fault",
+    [TypeError("unsupported operand"), AttributeError("no attribute 'n_entries'")],
+    ids=["TypeError", "AttributeError"],
+)
+@pytest.mark.parametrize("container", ["set", "cine"])
+def test_a_coding_fault_in_the_reader_is_not_an_unreadable_container(
+    tmp_path, monkeypatch, container, fault
+):
+    if container == "set":
+        _set_file, cfg = _set_source(tmp_path)
+        monkeypatch.setattr(CL, "get_set_entry_count", _raising(fault))
+    else:
+        cfg = _cine_source(tmp_path)
+        monkeypatch.setattr(CL, "get_cine_frame_count", _raising(fault))
+
+    with pytest.raises(type(fault)) as err:
+        get_calibration_frame_count(1, cfg, 0)
+    assert err.value is fault
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [_config_refused(), CalibrationSourceError("no calibration source 0")],
+    ids=["config refused", "source"],
+)
+@pytest.mark.parametrize("container", ["set", "cine"])
+def test_a_config_fault_in_the_reader_is_raised_as_itself(
+    tmp_path, monkeypatch, container, fault
+):
+    if container == "set":
+        _set_file, cfg = _set_source(tmp_path)
+        monkeypatch.setattr(CL, "get_set_entry_count", _raising(fault))
+    else:
+        cfg = _cine_source(tmp_path)
+        monkeypatch.setattr(CL, "get_cine_frame_count", _raising(fault))
+
+    with pytest.raises(type(fault)) as err:
+        get_calibration_frame_count(1, cfg, 0)
+    assert err.value is fault
 
 
 def test_cine_type_on_png_names_the_mismatch(tmp_path):
@@ -283,8 +398,10 @@ def test_pair_frame_total_mismatch_raises(counts):
     counts[2] = FrameCount(9, "files")
     with pytest.raises(ValueError) as err:
         V._pair_frame_total(_getter(), [1, 2], 0)
-    msg = str(err.value)
-    assert "Camera 1 has 10 views" in msg and "camera 2 has 9" in msg
+    assert str(err.value) == (
+        "Camera 1 has 10 views, camera 2 has 9. Calibration pairs views by index, so "
+        "the counts must match."
+    )
 
 
 def test_pair_frame_total_explicit_request_not_compared(counts):
@@ -305,14 +422,21 @@ def test_pair_frame_total_settings_not_compared(counts, monkeypatch):
 # ---------------------------------------------------------------------------
 
 
-class _OneDetection:
-    success = False
-    diagnostics: dict = {}
+NO_BOARD = "no lattice of marks was found"
 
 
 class _NeverDetects:
+    """A dot-board detector that refuses every view: no board in view."""
+
     def detect(self, img):
-        return _OneDetection()
+        return DetectionResult(
+            success=False,
+            board_type="dotboard",
+            image_points=np.empty((0, 2)),
+            board_local_points=np.empty((0, 3)),
+            status="refused",
+            reason=NO_BOARD,
+        )
 
 
 @pytest.fixture
@@ -329,7 +453,7 @@ def frame_client(tmp_path, monkeypatch):
     monkeypatch.setattr(
         V,
         "_resolve_board",
-        lambda get, overrides=None: ({}, "dotboard", None, _NeverDetects()),
+        lambda get: ({}, "dotboard", None, _NeverDetects()),
     )
 
     def _boom(cam, cfg, src):
@@ -342,7 +466,9 @@ def frame_client(tmp_path, monkeypatch):
 
 
 def test_frame_json_reports_count_error_and_serves_frame(frame_client):
-    resp = frame_client.get("/calibration/frame?camera=1&idx=2&format=png")
+    resp = frame_client.get(
+        "/calibration/frame?source_path_idx=0&camera=1&idx=2&format=png"
+    )
     data = resp.get_json()
 
     assert resp.status_code == 200
@@ -355,7 +481,9 @@ def test_frame_json_count_ok_has_null_error(frame_client, monkeypatch):
     monkeypatch.setattr(
         V, "get_calibration_frame_count", lambda cam, cfg, src: FrameCount(3, "files")
     )
-    data = frame_client.get("/calibration/frame?camera=1&idx=2&format=png").get_json()
+    data = frame_client.get(
+        "/calibration/frame?source_path_idx=0&camera=1&idx=2&format=png"
+    ).get_json()
 
     assert data["frame_count"] == 3 and data["frame_count_error"] is None
 
@@ -364,17 +492,7 @@ def test_frame_json_index_beyond_count_rejected(frame_client, monkeypatch):
     monkeypatch.setattr(
         V, "get_calibration_frame_count", lambda cam, cfg, src: FrameCount(3, "files")
     )
-    resp = frame_client.get("/calibration/frame?camera=1&idx=4")
+    resp = frame_client.get("/calibration/frame?source_path_idx=0&camera=1&idx=4")
 
     assert resp.status_code == 400
     assert resp.get_json()["frame_count"] == 3
-
-
-def test_detect_frame_reports_count_error(frame_client):
-    data = frame_client.post(
-        "/calibration/detect_frame", json={"camera": 1, "frame": 1}
-    ).get_json()
-
-    assert data["frame_count"] is None
-    assert "cal_*.tif" in data["frame_count_error"]
-    assert data["error"] == "board not detected"

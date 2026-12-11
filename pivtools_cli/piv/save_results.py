@@ -134,7 +134,7 @@ def save_corr_plane_dump(
         ),
         "pk_origin_note": (
             "plane peak pixel = (pk_loc_y_raw + H//2, pk_loc_x_raw + W//2); "
-            "planes are RAW (what the peak search saw — since 2026-07-13 the "
+            "planes are RAW (what the peak search saw — the "
             "loss-of-correlation compensation is applied only to the 5x5 fit "
             "patch inside the fitter); all-zero plane = window skipped "
             "(masked/out of bounds)"
@@ -171,6 +171,21 @@ def save_corr_plane_dump(
     np.savez_compressed(filename, **payload)
     logging.info(f"Correlation-plane dump saved to {filename}")
     return str(filename)
+
+
+def _write_coordinates_atomically(filename: Path, coords_struct: np.ndarray) -> None:
+    """Write a run's ``coordinates.mat`` so a reader never sees half of it.
+
+    A run writes it before its first pair, and a resume rewrites it, while the
+    viewer may be reading the folder (the Run PIV live preview); a process killed
+    mid-write leaves the previous file whole.
+    """
+    write_atomically(
+        filename,
+        lambda path: scipy.io.savemat(
+            path, {"coordinates": coords_struct}, oned_as="row", do_compression=True
+        ),
+    )
 
 
 def save_coordinates_from_config_distributed(
@@ -228,7 +243,9 @@ def save_coordinates_from_config_distributed(
             # Save coords in y-down image convention (matches the compute pipeline):
             # win_ctrs_y is ascending pixel order [low_pixel_y, ..., high_pixel_y], i.e.
             # row 0 = top of image. No flip applied — the saved coordinate y is the raw
-            # pixel center (ascending down the rows). Display layer flips to physical y-up.
+            # pixel center (ascending down the rows). Uncalibrated output stays in raw
+            # pixels, +x right and +y down, and nothing downstream flips it: the viewer
+            # draws row 0 at the top. Only a calibration gives a y-up world frame.
             y_physical = y_centers
 
             # Create meshgrid (MATLAB-style 1-based coords)
@@ -246,9 +263,7 @@ def save_coordinates_from_config_distributed(
     output_path.mkdir(parents=True, exist_ok=True)
 
     filename = output_path / "coordinates.mat"
-    scipy.io.savemat(
-        filename, {"coordinates": coords_struct}, oned_as="row", do_compression=True
-    )
+    _write_coordinates_atomically(filename, coords_struct)
     logging.info(f"Worker saved coordinates to {filename}")
 
     return str(filename)
@@ -375,7 +390,9 @@ def save_ensemble_coordinates_from_config_distributed(
             # Save coords in y-down image convention (matches the compute pipeline):
             # win_ctrs_y is ascending pixel order [low_pixel_y, ..., high_pixel_y], i.e.
             # row 0 = top of image. No flip applied — the saved coordinate y is the raw
-            # pixel center (ascending down the rows). Display layer flips to physical y-up.
+            # pixel center (ascending down the rows). Uncalibrated output stays in raw
+            # pixels, +x right and +y down, and nothing downstream flips it: the viewer
+            # draws row 0 at the top. Only a calibration gives a y-up world frame.
             y_physical = y_centers
 
             # Create meshgrid (MATLAB-style 1-based coords)
@@ -393,9 +410,7 @@ def save_ensemble_coordinates_from_config_distributed(
     output_path.mkdir(parents=True, exist_ok=True)
 
     filename = output_path / "coordinates.mat"
-    scipy.io.savemat(
-        filename, {"coordinates": coords_struct}, oned_as="row", do_compression=True
-    )
+    _write_coordinates_atomically(filename, coords_struct)
     logging.info(f"Saved ensemble coordinates to {filename}")
 
     return str(filename)
