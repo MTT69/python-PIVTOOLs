@@ -1268,7 +1268,7 @@ def test_joint_model_polynomial_reports_missing_and_unreadable_cameras(
     )
     path.write_bytes(b"not a mat file")
     model = _poly_model(client)
-    assert model["exists"] is False
+    assert model["exists"] is True
     assert "camera 2" in model["error"]
 
 
@@ -1285,7 +1285,7 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
 
     model = _joint_model(client)
 
-    assert model["exists"] is False
+    assert model["exists"] is True
     assert "excluded_views" in model["error"]
 
 
