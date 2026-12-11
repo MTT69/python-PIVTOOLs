@@ -131,3 +131,17 @@ def test_a_failed_tree_reports_its_error(monkeypatch, capsys):
 
     assert code == 1
     assert "  Camera 1: FAILED - Data directory not found\n" in capsys.readouterr().out
+
+
+def test_a_camera_whose_list_cancels_out_reports_the_processors_message(
+    monkeypatch, capsys
+):
+    cfg = _FakeConfig("regular")
+    cfg.transforms_cameras = {1: ["flip_ud", "flip_ud"]}  # cancels out
+
+    _, code = _run(monkeypatch, cfg, processor=tp.TransformProcessor)
+
+    assert code == 0
+    assert "  Camera 1: No transforms configured for camera 1\n" in (
+        capsys.readouterr().out
+    )

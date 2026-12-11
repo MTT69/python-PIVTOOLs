@@ -97,12 +97,12 @@ class TransformProcessor:
         self.stereo_camera_pair = stereo_camera_pair
         self._config = config or get_config()
 
-        # Simplify transforms before storing
-        self.camera_transforms = {}
-        for cam, ops in camera_transforms.items():
-            simplified = simplify_transformations(ops)
-            if simplified:  # Only store non-empty
-                self.camera_transforms[cam] = simplified
+        # Every configured camera is kept, its list simplified: one whose list
+        # cancels out is reported by process_camera as left alone, never dropped
+        # without a word.
+        self.camera_transforms = {
+            cam: simplify_transformations(ops) for cam, ops in camera_transforms.items()
+        }
 
         logger.info(f"Simplified transforms: {self.camera_transforms}")
 
@@ -128,11 +128,13 @@ class TransformProcessor:
         Raises:
             ValueError: the cameras hold different lists, naming each.
         """
-        lists = {tuple(ops) for ops in self.camera_transforms.values()}
+        held_lists = {
+            cam: ops for cam, ops in sorted(self.camera_transforms.items()) if ops
+        }
+        lists = {tuple(ops) for ops in held_lists.values()}
         if len(lists) > 1:
             held = "; ".join(
-                f"camera {cam}: {', '.join(ops)}"
-                for cam, ops in sorted(self.camera_transforms.items())
+                f"camera {cam}: {', '.join(ops)}" for cam, ops in held_lists.items()
             )
             raise ValueError(
                 "the Merged tree is one tree for all cameras, so it takes one list "
