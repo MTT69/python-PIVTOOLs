@@ -37,6 +37,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import logging
+import math
 import threading
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
@@ -5831,6 +5832,10 @@ JOINT_STORED_MODEL_TYPE_REFUSED = (
     "the calibration source's settings.yaml gives the planar fit model_type {value!r}, "
     "and a joint model is one of {known}"
 )
+JOINT_CAMERA_RMS_NOT_FINITE = (
+    "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
+    "not a number: generate the joint model again"
+)
 JOINT_CAMERAS_DIFFER = (
     "the saved joint model {path} was solved over cameras {solved}, not the requested "
     "{requested}: generate the joint model again for these cameras"
@@ -5866,7 +5871,9 @@ def joint_model():
     summary, ``geometry`` and ``images``: the per-image rows its records saved
     (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
     record without them was made by an older PIVTOOLs and answers its refusal as
-    ``error``.
+    ``error``. A pinhole model answers each camera's RMS and image size in
+    ``per_camera``; a camera whose RMS is missing or not finite is refused by name
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`).
 
     The model type is the request's ``model_type``, else the settings' planar type: a
     joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
@@ -6001,6 +6008,18 @@ def joint_model():
     per_camera = {}
     positions = {}
     for c in jr.cameras:
+        # The solve gives every camera a finite RMS: a record holding none, or NaN, is
+        # named, never shown as a camera with no residual.
+        rms = float(jr.per_camera_rms.get(c, float("nan")))
+        if not math.isfinite(rms):
+            return answer(
+                {
+                    "exists": False,
+                    "error": JOINT_CAMERA_RMS_NOT_FINITE.format(
+                        path=jp, camera=int(c), value=rms
+                    ),
+                }
+            )
         m = jr.models[c]
         K = np.asarray(m.K, dtype=np.float64)
         R = np.asarray(m.R, dtype=np.float64)
@@ -6015,7 +6034,7 @@ def joint_model():
             "cy": float(K[1, 2]),
             "dist": [float(x) for x in np.asarray(m.dist, dtype=np.float64).ravel()],
             "image_size": [int(m.image_size[0]), int(m.image_size[1])],
-            "rms_px": float(jr.per_camera_rms.get(c, float("nan"))),
+            "rms_px": rms,
             "position_mm": [float(x) for x in pos],
             "rotation_deg": [
                 float(x) for x in np.asarray(euler, dtype=np.float64).ravel()
@@ -6035,7 +6054,6 @@ def joint_model():
             "model_type": "pinhole",
             "board": jr.board_type,
             "cameras": [int(c) for c in jr.cameras],
-            "per_camera_rms": {str(c): float(r) for c, r in jr.per_camera_rms.items()},
             "rms_px": float(jr.rms_px),
             "spacing_mm": float(jr.spacing_mm),
             "board_release": jr.board_release,
@@ -6047,13 +6065,6 @@ def joint_model():
                 meta["cross_camera_board_agreement_mm"]
             ),
             "n_board_dots": int(meta["n_board_dots"]),
-            "image_sizes": {
-                str(c): [
-                    int(jr.models[c].image_size[0]),
-                    int(jr.models[c].image_size[1]),
-                ]
-                for c in jr.cameras
-            },
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
             "geometry": geometry,
