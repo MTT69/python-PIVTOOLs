@@ -32,6 +32,8 @@ import sys
 from pathlib import Path
 from typing import Callable
 
+from pivtools_core.console import write_console_as_utf8
+
 # =============================================================================
 # HELPER FUNCTIONS
 # =============================================================================
@@ -713,12 +715,7 @@ DEBUG_ENV_VAR = "PIVTOOLS_DEBUG"
 
 
 def main():
-    # A pipe or redirect on Windows encodes with the ANSI code page (cp1252), which
-    # has no Δ: stderr would carry it as \u0394 and stdout would refuse it. Write
-    # UTF-8 whatever the code page. backslashreplace keeps the one thing UTF-8
-    # cannot encode (a lone surrogate) visible instead of raising mid-message.
-    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
-    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
+    write_console_as_utf8()
     parser = argparse.ArgumentParser(
         description="PIVTOOLs - Particle Image Velocimetry Tools", prog="pivtools-cli"
     )
