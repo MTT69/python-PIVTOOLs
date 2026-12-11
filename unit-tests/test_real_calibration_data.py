@@ -6,7 +6,7 @@ Every test reads a frame through the production calibration reader at native bit
 and detects it with the production dot detector.
 
 DaVis's ``MarkPositionTable.xml`` is a comparison, never truth. It is a second, closed
-detector, and on Bailey its marks sit a steady sub-pixel offset from every estimator we
+detector, and on ``bailey_calibration`` its marks sit a steady sub-pixel offset from every estimator we
 have measured. So each DaVis test checks three things, and only the first is exact.
 
 * Labels (``davis_compare.compare_with_davis``, shared with the acceptance tests). Every
@@ -16,20 +16,21 @@ have measured. So each DaVis test checks three things, and only the first is exa
   conflict, and a label pair farther apart than a quarter pitch is a far match. Both must
   be zero.
 * Shared fraction. The share of DaVis's marks the detector labels, against a floor per
-  view set from the measured value (quoted, with its date, at each floor).
-* World positions (Andre and Type 11, whose DaVis world frame is the board drawing's): the
-  board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``. On Bailey,
-  whose DaVis origin is a dot chosen per run, clicks on that dot and its +X and
-  +Y neighbours give the same world positions on every view of the run.
+  view set from the measured value (quoted at each floor).
+* World positions (``andre`` and Type 11, whose DaVis world frame is the board drawing's):
+  the board-frame point of every dot DaVis also marks equals DaVis's ``WorldPos``. On
+  ``bailey_calibration``, whose DaVis origin is a dot chosen per run, clicks on that dot
+  and its +X and +Y neighbours give the same world positions on every view of the run.
 * Centres. The distance to DaVis is printed (median, mean offset, 95th percentile), not
   gated. One gate catches a broken detector without tuning on DaVis: the median distance
   left after removing the view's own shift and isotropic scale.
 
-Views: Andre (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Type 11 (one view of the back face, world positions only), Bailey (QR7, the views
-whose fiducial rings the detector reads, and the views it asks clicks for).
+Views: ``andre`` (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
+face), Type 11 (one view of the back face, world positions only), ``bailey_calibration``
+(QR7, the views whose fiducial rings the detector reads, and the views it asks clicks
+for).
 
-Merle's QR7 run (3 cameras) is not tested here: every camera has overexposed views, with
+The ``merle`` QR7 run (3 cameras) is not tested here: every camera has overexposed views, with
 pixels clipped at the 12-bit maximum over 34-83 % of the frame on camera 3's views and
 on view 1 of cameras 1 and 2.
 """
@@ -70,12 +71,12 @@ from pivtools_gui.calibration.world_frame import (
 pytestmark = [pytest.mark.slow, pytest.mark.real_data]
 
 # The one centre gate. After removing a view's own shift and isotropic scale to DaVis,
-# the median distance must stay below 0.5 px. Measured 2026-12-02 on all 11 views:
-# Andre 0.10-0.17, Bailey 0.19-0.28 px. So 0.5 px is well above the
+# the median distance must stay below 0.5 px. Measured on all 11 views: andre 0.10-0.17,
+# bailey_calibration 0.19-0.28 px. So 0.5 px is well above the
 # scatter on every view, and well below the 150-300 px between neighbouring dots, so a broken
-# centre fit trips it. The scale term is there for Bailey: its DaVis marks differ from
+# centre fit trips it. The scale term is there for bailey_calibration: its DaVis marks differ from
 # ours by a steady shift plus a -0.06 to -0.07 % scale on every view, both cameras. With
-# the mean offset alone removed, Bailey leaves 0.98-1.29 px.
+# the mean offset alone removed, bailey_calibration leaves 0.98-1.29 px.
 MAX_RESIDUAL_MEDIAN_PX = 0.5
 
 
@@ -119,7 +120,7 @@ def _detect(preset: str, image: np.ndarray) -> DetectionResult:
 
 
 # ---------------------------------------------------------------------------
-# Andre: 309-15-3 stepped board, two cameras on opposite faces
+# andre: 309-15-3 stepped board, two cameras on opposite faces
 # ---------------------------------------------------------------------------
 
 ANDRE_PRESET = "lavision-309-15-3"
@@ -130,7 +131,7 @@ ANDRE_PROJECTS = (
     "Project_FlowMaster_260129_152105_x25",
 )
 # Floors on the share of DaVis marks labelled, per (project, camera), set to the largest
-# 0.01 step below the value measured 2026-12-02 (quoted). Camera 2 sees the back face,
+# 0.01 step below the measured value (quoted). Camera 2 sees the back face,
 # where the detector drops far-level marks it cannot label with confidence.
 ANDRE_MIN_SHARED = {
     (ANDRE_PROJECTS[0], 1): 0.98,  # 457/464 = 0.985
@@ -216,8 +217,9 @@ def _back_face_datum_world(folder: Path, preset: str, camera: int, n_cameras: in
 def test_an_andre_back_face_datum_takes_davis_world_without_clicks(
     real_calibration_data, project
 ):
-    """Andre's camera 2 sees the back face; taken as the datum, its world frame needs no
-    clicks and puts every mark at DaVis's WorldPos (+Z away from the camera)."""
+    """Camera 2 of the ``andre`` runs sees the back face; taken as the datum, its world
+    frame needs no clicks and puts every mark at DaVis's WorldPos (+Z away from the
+    camera)."""
     folder = real_calibration_data / "andre" / project / "Properties/Calibration"
     result, world, davis = _back_face_datum_world(
         folder / "camera2", ANDRE_PRESET, 2, ANDRE_NUM_CAMERAS
@@ -235,7 +237,7 @@ def test_the_type11_back_face_camera_1_takes_davis_world_without_clicks(
 
 
 # ---------------------------------------------------------------------------
-# Bailey: QR7 flat board, hand-held
+# bailey_calibration: QR7 flat board, hand-held
 # ---------------------------------------------------------------------------
 
 QR7_PRESET = "lavision-qr7-560-21.2"
@@ -244,11 +246,11 @@ BAILEY_NUM_CAMERAS = 2
 # seven the rings are not visible (0-2 seen) and the detector asks for clicks.
 BAILEY_ANCHORED_VIEWS = ((1, 1), (1, 2), (2, 3), (2, 5), (2, 6))
 # Floors on the share of DaVis marks labelled, per (camera, view), set to the largest
-# 0.01 step below the value measured 2026-12-02 (quoted).
+# 0.01 step below the measured value (quoted).
 BAILEY_MIN_SHARED = {
     (1, 1): 0.94,  # 158/167 = 0.946
     (1, 2): 0.91,  # 217/237 = 0.916
-    # re-measured 2026-12-02 after the outline fit stopped excluding arcs: the consistency check drops 2 more
+    # the outline fit keeps arcs, so the consistency check drops 2 more marks here
     (2, 3): 0.88,  # 191/215 = 0.888
     (2, 5): 0.93,  # 164/176 = 0.932
     (2, 6): 0.96,  # 185/192 = 0.964
@@ -278,11 +280,11 @@ def test_bailey_dotboard_labels_match_davis(real_calibration_data, camera, view)
 
 
 # ---------------------------------------------------------------------------
-# Bailey: clicks at DaVis's origin give DaVis's world frame
+# bailey_calibration: clicks at DaVis's origin give DaVis's world frame
 # ---------------------------------------------------------------------------
 
 # A clicked world position equals DaVis's WorldPos up to float rounding of the mm sums
-# (measured 2026-12-03: at most 6e-14 mm on every view).
+# (measured: at most 6e-14 mm on every view).
 CLICKED_WORLD_TOL_MM = 1e-9
 # Per run: (data folder, camera count, the view the clicks are made on, the views checked).
 # The clicked view is the first that shows DaVis's origin dot with its +X and +Y
@@ -367,7 +369,7 @@ def test_clicks_at_the_davis_origin_reproduce_davis_world(real_calibration_data,
 # ---------------------------------------------------------------------------
 
 # (dataset folder, rig camera count, camera, view) of every QR7 view the detector asks
-# clicks for: Bailey's seven.
+# clicks for: the seven of bailey_calibration.
 QR7_CLICKED_VIEWS = (
     *[("bailey_calibration/Calibration", 2, 1, v) for v in (3, 4, 5, 6)],
     *[("bailey_calibration/Calibration", 2, 2, v) for v in (1, 2, 4)],

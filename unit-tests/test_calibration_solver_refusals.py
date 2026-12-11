@@ -147,13 +147,152 @@ def _raises_opencv_error(*_args, **_kwargs):
 
 def test_a_pose_no_solvepnp_method_finds_is_refused_naming_the_camera(monkeypatch):
     monkeypatch.setattr(cv2, "solvePnP", lambda *a, **k: (False, None, None))
-    with pytest.raises(PoseNotFoundError, match="camera 4"):
-        fit_pose(THREE_POINTS_OBJ, THREE_POINTS_IMG, K_ANY, np.zeros(5), camera=4)
+    with pytest.raises(PoseNotFoundError, match="^camera 4 image 2 pose: "):
+        fit_pose(
+            THREE_POINTS_OBJ, THREE_POINTS_IMG, K_ANY, np.zeros(5), camera=4, view=2
+        )
 
 
 def test_an_opencv_error_in_the_pose_solve_is_refused_naming_the_camera():
-    with pytest.raises(ValueError, match="camera 4.*npoints"):
-        fit_pose(THREE_POINTS_OBJ, THREE_POINTS_IMG, K_ANY, np.zeros(5), camera=4)
+    with pytest.raises(ValueError, match="^camera 4 image 2 pose .*npoints"):
+        fit_pose(
+            THREE_POINTS_OBJ, THREE_POINTS_IMG, K_ANY, np.zeros(5), camera=4, view=2
+        )
+
+
+# A board seen at 600 mm with a small tilt: a 4 x 4 grid of 15 mm pitch whose dots sit on
+# two levels 3 mm apart, so its pose is solved as general 3D points (SQPNP first).
+POSE_RVEC = np.array([0.2, -0.1, 0.05])
+POSE_TVEC = np.array([10.0, -5.0, 600.0])
+TWO_LEVEL_OBJ = np.array(
+    [(15.0 * i, 15.0 * j, -3.0 * ((i + j) % 2)) for i in range(4) for j in range(4)]
+)
+# A pose solved from exact projections is the truth to well under this (mm, rad).
+POSE_TOL = 1e-6
+POSE_LOGGER = "pivtools_gui.calibration.camera_model"
+
+
+def _projected(obj: np.ndarray) -> np.ndarray:
+    px, _ = cv2.projectPoints(obj, POSE_RVEC, POSE_TVEC, K_ANY, np.zeros(5))
+    return px.reshape(-1, 2)
+
+
+# OpenCV's own solvePnP, kept before any test replaces it.
+REAL_SOLVE_PNP = cv2.solvePnP
+
+
+def _sqpnp_on_a_line():
+    """OpenCV refusing SQPNP's geometry with a failed assertion: six points on one line."""
+    line = np.array([(15.0 * i, 0.0, -1.0 * i) for i in range(6)])
+    REAL_SOLVE_PNP(line, _projected(line), K_ANY, np.zeros(5), flags=cv2.SOLVEPNP_SQPNP)
+    raise AssertionError("SQPNP accepted six points on one line")
+
+
+def _dlt_on_five_points():
+    """An OpenCV refusal that is not a failed assertion: the DLT given five points."""
+    obj = TWO_LEVEL_OBJ[:5]
+    REAL_SOLVE_PNP(
+        obj, _projected(obj), K_ANY, np.zeros(5), flags=cv2.SOLVEPNP_ITERATIVE
+    )
+    raise AssertionError("the DLT accepted five non-coplanar points")
+
+
+def _opencv_reason(refused) -> str:
+    """OpenCV's description of the error ``refused()`` raises, read as it is raised: the
+    bindings keep ``code`` and ``err`` on the ``cv2.error`` class, so a later OpenCV
+    error overwrites what an earlier exception object reads back."""
+    try:
+        refused()
+    except cv2.error as exc:
+        return exc.err.strip()
+    raise AssertionError(f"{refused.__name__} raised nothing")
+
+
+def _first_method_fails(monkeypatch, failure) -> list:
+    """Make every ``solvePnP`` call but ``SOLVEPNP_ITERATIVE`` end in ``failure()``; the
+    iterative one is OpenCV's own. Returns the flags of every call made."""
+    flags = []
+
+    def _solve(*args, **kwargs):
+        flags.append(kwargs["flags"])
+        if kwargs["flags"] == cv2.SOLVEPNP_ITERATIVE:
+            return REAL_SOLVE_PNP(*args, **kwargs)
+        return failure()
+
+    monkeypatch.setattr(cv2, "solvePnP", _solve)
+    return flags
+
+
+def _assert_pose_is_the_truth(R, t):
+    np.testing.assert_allclose(cv2.Rodrigues(R)[0].ravel(), POSE_RVEC, atol=POSE_TOL)
+    np.testing.assert_allclose(np.ravel(t), POSE_TVEC, atol=POSE_TOL)
+
+
+def test_a_pose_the_first_method_refuses_by_assertion_falls_back_with_a_warning(
+    monkeypatch, caplog
+):
+    reason = _opencv_reason(_sqpnp_on_a_line)
+    flags = _first_method_fails(monkeypatch, _sqpnp_on_a_line)
+    with caplog.at_level("WARNING", logger=POSE_LOGGER):
+        R, t = fit_pose(
+            TWO_LEVEL_OBJ,
+            _projected(TWO_LEVEL_OBJ),
+            K_ANY,
+            np.zeros(5),
+            planar=False,
+            camera=4,
+            view=2,
+        )
+    _assert_pose_is_the_truth(R, t)
+    assert flags == [cv2.SOLVEPNP_SQPNP, cv2.SOLVEPNP_ITERATIVE]
+    assert (
+        "camera 4 image 2 pose: SOLVEPNP_SQPNP refused the points "
+        f"({reason}); solving with SOLVEPNP_ITERATIVE"
+    ) in caplog.text
+
+
+def test_a_pose_the_first_method_finds_none_of_falls_back_with_a_warning(
+    monkeypatch, caplog
+):
+    flags = _first_method_fails(monkeypatch, lambda: (False, None, None))
+    with caplog.at_level("WARNING", logger=POSE_LOGGER):
+        R, t = fit_pose(
+            TWO_LEVEL_OBJ,
+            _projected(TWO_LEVEL_OBJ),
+            K_ANY,
+            np.zeros(5),
+            planar=False,
+            camera=4,
+            view=2,
+        )
+    _assert_pose_is_the_truth(R, t)
+    assert flags == [cv2.SOLVEPNP_SQPNP, cv2.SOLVEPNP_ITERATIVE]
+    assert (
+        "camera 4 image 2 pose: SOLVEPNP_SQPNP found no pose; solving with "
+        "SOLVEPNP_ITERATIVE"
+    ) in caplog.text
+
+
+def test_a_first_method_failure_that_is_not_an_assertion_is_refused_with_no_fallback(
+    monkeypatch,
+):
+    reason = _opencv_reason(_dlt_on_five_points)
+    flags = _first_method_fails(monkeypatch, _dlt_on_five_points)
+    with pytest.raises(OpenCVRefusedError) as err:
+        fit_pose(
+            TWO_LEVEL_OBJ,
+            _projected(TWO_LEVEL_OBJ),
+            K_ANY,
+            np.zeros(5),
+            planar=False,
+            camera=4,
+            view=2,
+        )
+    assert flags == [cv2.SOLVEPNP_SQPNP]
+    assert str(err.value) == (
+        f"camera 4 image 2 pose (SOLVEPNP_SQPNP): OpenCV could not solve it: {reason}"
+    )
+    assert isinstance(err.value.__cause__, cv2.error)
 
 
 @pytest.mark.parametrize("release", [False, True], ids=["plain", "release-object"])

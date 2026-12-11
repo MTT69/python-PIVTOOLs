@@ -1,8 +1,8 @@
 """Calibration acceptance: the dot detector on the real acceptance sets, through the routes.
 
-The acceptance sets are the real DaVis calibration runs of Andre (309-15-3 stepped board,
-3 projects x 2 cameras), Zefanya (309-15-3, 2 cameras) and Bailey (QR7, 2 cameras): 20
-views. The detector is checked against production's dot detection by these test files:
+The acceptance sets are the real DaVis calibration runs in the data volume's ``andre``
+(309-15-3 stepped board, 3 projects x 2 cameras), ``zefanya`` (309-15-3, 2 cameras) and
+``bailey_calibration`` (QR7, 2 cameras) folders: 20 views. The detector is checked against production's dot detection by these test files:
 
 1. Zero wrong labels on the 70 sealed synthetic views, against their render truth:
    ``test_dot_detector_sealed_synthetic.py``.
@@ -19,11 +19,11 @@ image reader and the frame count stubbed. The source folder is a temporary one w
 from the board block exactly as the app builds it. Images are read from the read-only
 volume at native bit depth through the production calibration reader.
 
-* Flat boards (Bailey): ``/calibration/detect_views``. Each view that needs clicks
+* Flat boards (``bailey_calibration``): ``/calibration/detect_views``. Each view that needs clicks
   is clicked once through ``/calibration/clicks/save``, which labels it and stores the
   record in ``inputs.mat``; the next ``/calibration/detect_views`` labels it from that
   stored record, as Detect Dots does in the app.
-* Stepped boards (Andre, Zefanya): ``/calibration/stepped/detect_sequence``, one view at a
+* Stepped boards (``andre``, ``zefanya``): ``/calibration/stepped/detect_sequence``, one view at a
   time as the datum. Every stepped acceptance view reads its fiducials, so none needs
   clicks.
 
@@ -31,7 +31,7 @@ The clicks are DaVis's own marks in DaVis's world frame (+Y up the board): the m
 nearest the world origin with marked neighbours one pitch along +X and +Y, and its world
 X, Y as ``origin_mm``.
 
-Merle's QR7 run (3 cameras) is not an acceptance set: every camera has overexposed views,
+The ``merle`` QR7 run (3 cameras) is not an acceptance set: every camera has overexposed views,
 with pixels clipped at the 12-bit maximum over 34-83 % of the frame on camera 3's views
 and on view 1 of cameras 1 and 2. The production baseline still records it.
 """
@@ -75,7 +75,7 @@ QR7 = "lavision-qr7-560-21.2"
 BOARD_309 = "lavision-309-15-3"
 ANDRE = "andre/Project_FlowMaster_260129_{}/Properties/Calibration"
 # A clicked dot's world position equals DaVis's WorldPos up to float rounding of the mm
-# sums (measured 2026-12-03: at most 6e-14 mm).
+# sums (measured: at most 6e-14 mm).
 WORLD_TOL_MM = 1e-9
 # A stepped detection job on one 25 MP view takes 3-10 s; this bounds a hung job.
 JOB_TIMEOUT_S = 300.0
@@ -87,7 +87,7 @@ BASELINE = json.loads(
         / "calibration_acceptance_baseline.json"
     ).read_text(encoding="utf-8")
 )
-# The baseline's sets that are not acceptance sets: Merle's run, frozen before it was
+# The baseline's sets that are not acceptance sets: the ``merle`` run, frozen before it was
 # taken out for its overexposed views, so the hold-out check skips them.
 BASELINE_SETS_NOT_ACCEPTED = {"merle_c1", "merle_c2", "merle_c3"}
 # The hold-out folds compared: the random K-fold, whose RMS the baseline's set medians are.
@@ -420,7 +420,7 @@ def test_labels_through_the_routes_are_identical_to_davis(
 
 
 def test_every_view_that_needs_clicks_was_labelled_from_its_stored_record(route_views):
-    """The seven Bailey views whose fiducial rings are not in view are the ones clicked,
+    """The seven ``bailey_calibration`` views whose fiducial rings are not in view are the ones clicked,
     and each came back labelled."""
     clicked = {
         (s.name, v.frame)
@@ -435,8 +435,8 @@ def test_every_view_that_needs_clicks_was_labelled_from_its_stored_record(route_
     }
 
 
-def test_the_frozen_baseline_holds_every_acceptance_set_and_merles_sets_beside_them():
-    """The frozen production baseline scores every acceptance set; its Merle entries
+def test_the_frozen_baseline_holds_every_acceptance_set_and_the_merle_sets_beside_them():
+    """The frozen production baseline scores every acceptance set; its ``merle`` entries
     are the only others, and the hold-out check skips them by name."""
     accepted = {s.name for s in ACCEPTANCE_SETS}
     assert set(BASELINE["sets"]) == accepted | BASELINE_SETS_NOT_ACCEPTED

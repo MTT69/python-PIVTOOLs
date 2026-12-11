@@ -89,6 +89,12 @@ _SEED_DROPPED = (ImpossibleIntrinsicsError, OpenCVRefusedError)
 _POSE_REFUSED = (PoseNotFoundError, OpenCVRefusedError)
 _MIN_COMMON_CORE = 6  # dots a camera must see in ALL its views to use calibrateCameraRO
 _MIN_VIEW_DOTS = 4  # dots a view must have to contribute a pose
+# A view of the solve with too few dots to place the board: OpenCV's pose solvers need
+# _MIN_VIEW_DOTS, so it is refused by name before they are asked.
+VIEW_TOO_FEW_DOTS_REFUSED = (
+    "camera {camera} image {image} has {n} labelled dots; placing the board in an image "
+    "needs at least {need}, so leave this image out or label more of its dots"
+)
 _MIN_RELEASE_RAYS = 2  # a dot is triangulable (released) only if seen by >= 2 rays
 _MAX_ALT_ITERS = 25
 # Alternation stop: |d rms| between rounds below this many PIXELS (the test is on the
@@ -583,7 +589,7 @@ class _JointBA:
             for name, col in self._intr_col[cam].items():
                 add(col, jc[:, _INTRINSIC_JAC_COLS[name]].sum(axis=1))
             # NumPy 2.2.6 on arm64 Apple Accelerate raises spurious divide/invalid/overflow FP
-            # status flags on these finite matmuls (measured 2026-10-21 on the Merle joint solve:
+            # status flags on these finite matmuls (measured on the merle set's joint solve:
             # 300 jac calls, all warned, every product finite). Silence the flags, then check
             # finiteness explicitly so a real non-finite product still fails loudly.
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
@@ -677,7 +683,7 @@ def _seed_reproj(
             continue
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
-        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam)
+        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam, view=v + 1)
         proj, _ = cv2.projectPoints(
             obj, cv2.Rodrigues(R)[0], np.asarray(t).reshape(3), K, dist
         )
@@ -1460,6 +1466,15 @@ def run_joint(
     image_size_by_cam = {
         c: (int(image_size_by_cam[c][0]), int(image_size_by_cam[c][1])) for c in cams
     }
+    # Every view's board pose is solved below; one too sparse to pose is refused here.
+    for cam, view in view_keys:
+        n = len(global_of[(cam, view)])
+        if n < _MIN_VIEW_DOTS:
+            raise ValueError(
+                VIEW_TOO_FEW_DOTS_REFUSED.format(
+                    camera=cam, image=view + 1, n=n, need=_MIN_VIEW_DOTS
+                )
+            )
 
     # ---- 1. bootstrap intrinsics per camera ----
     views_of = {c: sorted(v for (cc, v) in view_keys if cc == c) for c in cams}
@@ -1505,6 +1520,7 @@ def run_joint(
             dist_by_cam[k[0]],
             planar=True,
             camera=k[0],
+            view=k[1] + 1,
         )
         pose_by_view[k] = (R, t)
 
@@ -1586,6 +1602,7 @@ def run_joint(
                     dist_by_cam[k[0]],
                     planar=False,
                     camera=k[0],
+                    view=k[1] + 1,
                 )
                 pose_by_view[k] = (R, t)
 
