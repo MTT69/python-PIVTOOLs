@@ -481,7 +481,7 @@ def test_the_inputs_schema_is_version_5():
 def test_the_labels_of_a_clicked_detections_clicks_round_trip(tmp_path):
     clicked = [
         {"index": [0, 0], "lattice": "B", "level": 0},
-        None,
+        {"index": [3, 0], "lattice": "B", "level": 0},
         {"index": [0, -3], "lattice": "B", "level": 1},
     ]
     dets = {
@@ -498,6 +498,29 @@ def test_the_labels_of_a_clicked_detections_clicks_round_trip(tmp_path):
 
     assert by_clicks.click_labels == clicked
     assert by_rings.click_labels is None
+
+
+def test_a_stored_clicked_dot_with_no_label_is_refused(tmp_path):
+    """Every clicked dot of a click detection has a label, so a stored null is a
+    damaged file, refused by sentence before any reader meets it."""
+    clicked = [
+        {"index": [0, 0], "lattice": "B", "level": 0},
+        None,
+        {"index": [0, -3], "lattice": "B", "level": 1},
+    ]
+    dets = {
+        1: [
+            dataclasses.replace(
+                _labelled_dot_detection(), anchored_by="clicks", click_labels=clicked
+            )
+        ]
+    }
+    save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
+
+    with pytest.raises(InputsCorrupt) as err:
+        try_load_inputs(tmp_path)
+
+    assert INP.CLICK_LABELS_MALFORMED.format(labels=clicked) in str(err.value)
 
 
 # Byte patterns for an unreadable sidecar: a valid file cut short, and non-MAT bytes.
