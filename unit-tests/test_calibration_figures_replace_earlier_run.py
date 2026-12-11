@@ -157,6 +157,8 @@ def _polynomial(figd: Path, prefix: str = "") -> dict:
         model=None,
         wf=None,
         spacing=SPACING,
+        camera=2,
+        datum_index=0,
         prefix=prefix,
     )
 

@@ -209,6 +209,12 @@ def _image_name(cam: int, view: int) -> str:
     return f"camera {cam} image {view + 1}"
 
 
+def _datum_name(cam: int, view: int) -> str:
+    """The datum image of a single-plane polynomial fit, the one image it fits, named as
+    :func:`_image_name` names it and marked as the datum."""
+    return f"{_image_name(cam, view)} (datum)"
+
+
 def _is_2d_image(img) -> bool:
     """True if ``img`` is a usable 2-D (gray) or 3-D (colour) image array.
 
@@ -1720,9 +1726,15 @@ def write_polynomial_figures(
     model,
     wf: "WorldFrame",
     spacing,
+    camera: int,
+    datum_index: int,
     prefix="",
 ) -> Dict[str, str]:
     """Single-plane polynomial proof figures: detection, world frame, and the fit.
+
+    ``image`` and ``detection`` are of the datum image, ``datum_index`` its 0-based
+    position in the list the fit read, which with the camera number ``camera`` names it
+    in the detection title (:func:`_datum_name`).
 
     The fit figure plots, in the resolved world frame, the detected dots' target
     world-mm positions, the polynomial's evaluation at the same pixels, the residual
@@ -1737,7 +1749,9 @@ def write_polynomial_figures(
         return unwritten
     out = figd / f"{prefix}detection_datum.png"
     with _named_if_unwritable(unwritten, out.name):
-        write_detection_figure(image, detection, out, title=f"{prefix}datum")
+        write_detection_figure(
+            image, detection, out, title=_datum_name(camera, datum_index)
+        )
     out = figd / f"{prefix}world_frame.png"
     with _named_if_unwritable(unwritten, out.name):
         write_world_frame_figure(
@@ -2198,7 +2212,9 @@ def write_joint_polynomial_figures(
             if img is not None:
                 out = figd / f"detection_cam{cam}_{datum_view + 1:02d}.png"
                 with _named_if_unwritable(unwritten, out.name):
-                    write_detection_figure(img, det, out, title=f"cam{cam} datum")
+                    write_detection_figure(
+                        img, det, out, title=_datum_name(cam, datum_view)
+                    )
                 # A lone camera has no agreement scatter, so it still gets its own dewarped-board
                 # proof. For >=2 cameras the shared back-projected-dots figure below is the single
                 # unification proof (both cameras overlaid in one world frame); the redundant
