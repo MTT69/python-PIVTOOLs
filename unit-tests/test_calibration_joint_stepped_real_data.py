@@ -13,6 +13,9 @@ DaVis's ``Calibration.xml``: second calibrations, not truth.
 * Zefanya (309-15-3): one image per camera, both cameras on the front face.
 * Type 11: six positions, the cameras on opposite faces; three images per camera are
   labelled by the fiducials (the others are refused or need clicks).
+
+Both solves run with a new source's ``fit.fix_k2``: a camera with fewer than three labelled
+images holds k2 at 0 (Andre's and Zefanya's cameras), one with three or more fits it.
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ import numpy as np
 import pytest
 from davis_compare import davis_pinhole_poses, read_im7_native
 
+from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
@@ -81,7 +85,9 @@ class Solved:
 
 @lru_cache(maxsize=None)
 def _solved(root: Path, run: Run) -> Solved:
-    """Detect every image of ``run``, label it with no clicks, and calibrate it both ways."""
+    """Detect every image of ``run``, label it with no clicks, and calibrate it both ways
+    with a new source's fit settings."""
+    fix_k2 = cs.fit_knobs(cs.default_settings())["few_view_fix_k2"]
     folder = root / run.folder
     board = load_preset(run.preset)
     params = DotBoardParams(board)
@@ -109,8 +115,11 @@ def _solved(root: Path, run: Run) -> Solved:
         board_release="full3d",
         image_size_by_cam=size,
         board_points=grid.points,
+        few_view_fix_k2=fix_k2,
     )
-    stereo = calibrate_stepped_stereo(dets[1], dets[2], board, size[1], size[2])
+    stereo = calibrate_stepped_stereo(
+        dets[1], dets[2], board, size[1], size[2], few_view_fix_k2=fix_k2
+    )
     return Solved(joint, stereo)
 
 
@@ -134,6 +143,29 @@ def test_the_multi_camera_solve_fits_each_camera_at_least_as_well_as_the_stereo_
         )
 
 
+# The cameras that hold k2 at 0: Andre's and Zefanya's have one labelled image each,
+# Type 11's three each.
+K2_HELD = {
+    ANDRE_X0_2: [1, 2],
+    ANDRE_X_50: [1, 2],
+    ANDRE_X25: [1, 2],
+    ZEFANYA: [1, 2],
+    TYPE_11_RUN: [],
+}
+
+
+@pytest.mark.parametrize("run", STEPPED_RUNS, ids=[r.name for r in STEPPED_RUNS])
+def test_the_multi_camera_solve_holds_k2_on_the_cameras_with_few_images(
+    real_calibration_data, run
+):
+    solved = _solved(real_calibration_data, run)
+
+    assert solved.joint.k2_fixed_cameras == K2_HELD[run]
+    for c in CAMERAS:
+        k2 = float(np.asarray(solved.joint.models[c].dist).reshape(-1)[1])
+        assert (k2 == 0.0) is (c in K2_HELD[run]), (c, k2)
+
+
 def _position_gap(run: Run, measured_mm: float):
     return pytest.param(
         run,
@@ -151,10 +183,10 @@ def _position_gap(run: Run, measured_mm: float):
 @pytest.mark.parametrize(
     "run",
     [
-        _position_gap(ANDRE_X0_2, 12.1),
-        _position_gap(ANDRE_X_50, 19.2),
-        _position_gap(ANDRE_X25, 19.2),
-        _position_gap(ZEFANYA, 7.6),
+        _position_gap(ANDRE_X0_2, 24.6),
+        _position_gap(ANDRE_X_50, 20.4),
+        _position_gap(ANDRE_X25, 32.4),
+        _position_gap(ZEFANYA, 8.3),
         _position_gap(TYPE_11_RUN, 42.2),
     ],
 )
@@ -192,10 +224,10 @@ def _davis_gap(run: Run, measured_mm: float):
 @pytest.mark.parametrize(
     "run",
     [
-        _davis_gap(ANDRE_X0_2, 17.6),
-        _davis_gap(ANDRE_X_50, 4.3),
-        _davis_gap(ZEFANYA, 9.8),
-        _davis_gap(TYPE_11_RUN, 80.9),
+        _davis_gap(ANDRE_X0_2, 6.3),
+        _davis_gap(ANDRE_X_50, 2.3),
+        _davis_gap(ZEFANYA, 9.2),
+        _davis_gap(TYPE_11_RUN, 81.1),
     ],
 )
 def test_the_multi_camera_solve_places_camera_2_where_davis_does(
