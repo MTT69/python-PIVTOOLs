@@ -461,6 +461,7 @@ class StereoCalibrator:
                     per_view=pv2,
                     rms=rms2,
                     cam=model2,
+                    camera=cam2,
                     wf=wf,
                     spacing=sp,
                     board_type=self.board_type,

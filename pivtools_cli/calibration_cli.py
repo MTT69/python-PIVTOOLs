@@ -328,10 +328,7 @@ def _generate_dt_cli(args, source: Path) -> float:
         v = ((settings or {}).get("rig") or {}).get("dt")
         where = f"rig.dt in {cs.settings_path(source)}"
         if v is None:
-            raise SystemExit(
-                "calibration: dt is required to generate a model — pass --dt or set "
-                f"{where} (velocity has no safe default)"
-            )
+            raise SystemExit(f"calibration: {runio.DT_NOT_SET}")
     else:
         where = "--dt"
     try:
@@ -948,11 +945,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
     _, moved = inputs.datum_clicks_at(min(cameras), datum_frame)
     if moved is not None:
         raise SystemExit(f"detect-joint: {moved}")
-    model_type = args.model_type or cs.planar_model_type(settings)
-    if model_type not in ("pinhole", "polynomial"):
-        raise SystemExit(
-            f"detect-joint: model_type must be pinhole|polynomial, got {model_type!r}"
-        )
+    model_type = args.model_type or cs.joint_model_type(settings)
     board_release = args.board_release or JOINT_BOARD_RELEASE
     if board_release not in ("full3d", "z_only", "none"):
         raise SystemExit(

@@ -148,6 +148,7 @@ from pivtools_gui.calibration.joint_driver import (
     JOINT_DISTORTION_MODEL,
     JOINT_FIX_ASPECT_RATIO,
     JOINT_MIN_CAMERAS,
+    STEPPED_POLYNOMIAL_REFUSED,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -735,11 +736,7 @@ def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
     settings = cs.try_load_settings(source)
     dt = ((settings or {}).get("rig") or {}).get("dt")
     if dt is None:
-        raise ValueError(
-            "dt is required to generate a calibration model — velocity has no "
-            "safe default. Set dt in the Calibration tab (saved to the "
-            "source's calibration/settings.yaml) or pass 'dt' in the request."
-        )
+        raise ValueError(c2runio.DT_NOT_SET)
     return c2runio.require_positive_dt(dt, "settings rig.dt")
 
 
@@ -5717,9 +5714,11 @@ def joint_generate():
     Body: ``method`` and ``source_path_idx`` only. Everything else is the settings' and
     the saved inputs', as the CLI's ``detect-joint`` reads them: the config's cameras, the
     settings' image format, type, view count (else the images counted), planar model
-    type, ``rig.dt`` and Datum view (``rig.datum_frame``), and the joint inputs.mat's
-    datum clicks, typed origin, pairings and skips. The board release is
-    :data:`JOINT_BOARD_RELEASE`. Datum clicks made on another camera than the lowest
+    type (``cs.joint_model_type``), ``rig.dt`` and Datum view (``rig.datum_frame``), and
+    the joint inputs.mat's datum clicks, typed origin, pairings and skips. The board
+    release is :data:`JOINT_BOARD_RELEASE`. A stepped board set to the polynomial is
+    refused by the rule (``joint_driver.STEPPED_POLYNOMIAL_REFUSED``, the sentence the GUI
+    shows) before any job starts. Datum clicks made on another camera than the lowest
     calibrated, or on another image than the Datum view, are refused by name
     (``joint_driver.DATUM_CLICKS_ON_ANOTHER_CAMERA``,
     ``joint_driver.DATUM_CLICKS_ON_ANOTHER_IMAGE``) before any job starts, and a labelling any saved input of which is refused fails the job by name
@@ -5741,12 +5740,9 @@ def joint_generate():
     get = data.get
     try:
         s = _joint_setup(get, generate=True)
-        model_type = cs.planar_model_type(_settings_idx(s.source_idx))
-        if model_type not in PLANAR_MODEL_TYPES:
-            raise ValueError(
-                f"joint: model_type must be {'|'.join(PLANAR_MODEL_TYPES)}, "
-                f"got {model_type!r}"
-            )
+        model_type = cs.joint_model_type(_settings_idx(s.source_idx))
+        if model_type == "polynomial" and s.board == "stepped":
+            raise ValueError(STEPPED_POLYNOMIAL_REFUSED)
         gen_dt = _generate_dt(get, s.source)
         inputs = JointInputs.of(s.side)
         _, moved = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
@@ -5885,10 +5881,6 @@ def joint_generate_status(job_id):
     return _job_status_response(job_id)
 
 
-JOINT_STORED_MODEL_TYPE_REFUSED = (
-    "the calibration source's settings.yaml gives the planar fit model_type {value!r}, "
-    "and a joint model is one of {known}"
-)
 JOINT_CAMERA_RMS_NOT_FINITE = (
     "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
     "not a number: generate the joint model again"
@@ -5937,9 +5929,13 @@ def joint_model():
     (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite is refused
     (:data:`JOINT_RMS_NOT_FINITE`).
 
-    The model type is the request's ``model_type``, else the settings' planar type: a
-    joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
-    name (400), never loaded as the pinhole. The request's ``cameras`` names the cameras
+    The model type is the request's ``model_type``, else the settings' planar type as
+    stored (``cs.joint_model_type``): a joint model is one of :data:`PLANAR_MODEL_TYPES`,
+    and a request naming any other type is refused by name (400), never loaded as the
+    pinhole. A stepped board has no multi-camera polynomial
+    (``joint_driver.STEPPED_POLYNOMIAL_REFUSED``, which the GUI shows beside the model
+    choice), so the polynomial there answers ``exists: false`` with no ``error``, as any
+    model not saved does. The request's ``cameras`` names the cameras
     shown: the per-camera polynomial records to load, or the cameras the pinhole record
     must have been solved over (another set answers ``exists: false`` with the reason).
     """
@@ -5954,7 +5950,7 @@ def joint_model():
     requested_cameras = _request_camera_list(get)
     board = _request_board(get)[0]
     source = _source_path(_source_idx(get))
-    model_type = _model_type_arg(get, board)
+    model_type = requested_type or cs.joint_model_type(_stored_settings_for(get))
     inputs_error: Optional[str] = None
     try:
         side = try_load_inputs(rec.joint_model_dir_for_source(source, board))
@@ -5967,15 +5963,8 @@ def joint_model():
     def answer(body: Dict[str, Any]):
         return jsonify({**body, **inputs}), 200
 
-    if model_type is not None and model_type not in PLANAR_MODEL_TYPES:
-        return answer(
-            {
-                "exists": False,
-                "error": JOINT_STORED_MODEL_TYPE_REFUSED.format(
-                    known=", ".join(PLANAR_MODEL_TYPES), value=model_type
-                ),
-            }
-        )
+    if model_type == "polynomial" and board == "stepped":
+        return answer({"exists": False})
 
     if model_type == "polynomial":
         cameras = requested_cameras or _joint_int_list(get_config().camera_numbers)

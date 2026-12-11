@@ -618,6 +618,7 @@ def calibrate_stepped_mono(
                 per_view=list(pv),
                 rms=float(rms),
                 cam=cam,
+                camera=camera,
                 wf=wf,
                 spacing=pitch,
                 datum_index=datum_index,

@@ -110,9 +110,11 @@ JOINT_FIX_ASPECT_RATIO = True
 # DaVis does) and the CLI's default; the CLI's --board-release chooses another.
 JOINT_BOARD_RELEASE = "full3d"
 # The multi-camera polynomial maps one plane per camera; a stepped board's dots lie on two.
+# The GUI shows the same sentence beside the model choice on a stepped rig.
 STEPPED_POLYNOMIAL_REFUSED = (
-    "the multi-camera polynomial maps one plane per camera, and a stepped board's dots lie "
-    "on two levels; use the pinhole model for a stepped board"
+    "A stepped board on two or more cameras is calibrated with the pinhole model only: "
+    "the multi-camera polynomial maps one plane per camera, and a stepped board's dots "
+    "lie on two levels."
 )
 # The multi-camera polynomial fits each camera on its own datum image, so a camera whose
 # datum image the labelling left out has nothing to fit on (the labelling refuses this
