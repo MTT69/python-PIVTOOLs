@@ -168,7 +168,9 @@ def transform_command(args):
                             f"  {tree}: {already} files already transformed with "
                             f"{', '.join(res['transforms'])}, left as they were"
                         )
-        except Exception as e:
+        except ValueError as e:
+            # The processor's refusals: a list it cannot read, a path it cannot
+            # place. Any other exception is a fault and is raised with its traceback.
             print(f"  FAILED - {e}")
             results.append({"success": False, "error": str(e), "path_idx": path_idx})
 

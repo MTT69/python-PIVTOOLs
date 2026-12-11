@@ -252,6 +252,13 @@ class TransformProcessor:
             already_transformed_files (files that already held the list, left
             as they were), total_files, elapsed_time; error (naming the files
             not written) when it fails.
+
+        Raises
+        ------
+        Exception
+            Any fault other than a refusal (``ValueError``: a file refused by
+            name or not readable as a .mat file; ``OSError``: a file not read or
+            written), raised with its traceback, never reported as a failed tree.
         """
         start_time = time.time()
         try:
@@ -382,8 +389,8 @@ class TransformProcessor:
                 "elapsed_time": time.time() - start_time,
             }
 
-        except Exception as e:
-            logger.exception(f"Error transforming {label}: {e}")
+        except (OSError, ValueError) as e:
+            logger.info(f"Refused transforming {label}: {e}")
             return {
                 "success": False,
                 "error": str(e),

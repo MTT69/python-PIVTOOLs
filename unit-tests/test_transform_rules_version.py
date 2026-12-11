@@ -32,6 +32,7 @@ from pivtools_core.config_schema import ConfigRefused, template_document
 from pivtools_core.transform_rules import TRANSFORMS_RULES_VERSION_KEY
 from pivtools_gui.transforms import VectorTransformProcessor
 from pivtools_gui.transforms import transform_operations as TO
+from pivtools_gui.transforms import transform_production as TP
 from pivtools_gui.transforms.transform_operations import (
     PENDING_KEY,
     TRANSFORM_RULES_KEY,
@@ -517,3 +518,23 @@ def test_a_fault_transforming_a_frame_is_raised_not_reported_as_a_refusal(
     with pytest.raises(TypeError, match="a fault in the transform"):
         TO.process_frame_worker(path, ["flip_ud"], True)
     assert path.read_bytes() == before
+
+
+def test_a_fault_transforming_a_tree_is_raised_not_reported_as_a_refusal(
+    tree, monkeypatch
+):
+    """The command line's tree reports refusals (a file it cannot read or write, a
+    refusal by name) as a failed tree; any other fault is raised with its
+    traceback, and nothing is written."""
+
+    def _fault(coords, run, transformation):
+        raise TypeError("a fault in the coordinates")
+
+    monkeypatch.setattr(TP, "apply_transformation_to_coordinates", _fault)
+    before = _snapshot(tree)
+
+    with pytest.raises(TypeError, match="a fault in the coordinates"):
+        TransformProcessor(
+            base_dir=tree, camera_transforms={1: ["flip_ud"]}
+        ).process_camera(1)
+    assert _snapshot(tree) == before

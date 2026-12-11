@@ -145,3 +145,30 @@ def test_a_camera_whose_list_cancels_out_reports_the_processors_message(
     assert "  Camera 1: No transforms configured for camera 1\n" in (
         capsys.readouterr().out
     )
+
+
+def test_a_list_the_processor_refuses_is_reported_as_failed(monkeypatch, capsys):
+    cfg = _FakeConfig("regular")
+    cfg.transforms_cameras = {1: ["not_a_transform"]}
+
+    _, code = _run(monkeypatch, cfg, processor=tp.TransformProcessor)
+
+    assert code == 1
+    out = capsys.readouterr().out
+    assert "  FAILED - " in out and "not_a_transform" in out
+
+
+def test_a_fault_in_the_processor_is_raised_not_reported_as_failed(monkeypatch, capsys):
+    """A programming error is not a refusal: it reaches the user with its
+    traceback, never as one "FAILED" line."""
+
+    class _Faulty:
+        def __init__(self, **kwargs):
+            pass
+
+        def process_trees(self):
+            raise TypeError("a fault in the processor")
+
+    with pytest.raises(TypeError, match="a fault in the processor"):
+        _run(monkeypatch, _FakeConfig("regular"), processor=_Faulty)
+    assert "FAILED" not in capsys.readouterr().out
