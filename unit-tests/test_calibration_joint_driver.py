@@ -28,6 +28,7 @@ from pivtools_gui.calibration.joint_driver import (
     LABELS_REFUSED,
     JointInputs,
     clicked_detector,
+    image_rows,
     label_joint_images,
     run_joint_from_inputs,
     view_outcome_text,
@@ -179,6 +180,24 @@ def test_the_saved_joint_record_carries_the_rows(tmp_path, truth_clicks):
 
     stored = rec.load_joint(result.paths[0])
     assert rec.parse_image_rows(stored.board_meta, result.paths[0]) == result.images
+
+
+@pytest.mark.parametrize("units", ["px", "mm"])
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_row_whose_solve_residual_is_not_a_number_is_refused_naming_the_image(
+    units, value
+):
+    images = [
+        GG.ImageLabel(1, 1, "ok", GG.LABELLED_BY_FIDUCIALS, None, False, 40, ""),
+        GG.ImageLabel(2, 3, "ok", GG.LABELLED_BY_FIDUCIALS, None, False, 40, ""),
+    ]
+
+    with pytest.raises(ValueError) as refusal:
+        image_rows(images, {(1, 0): 0.1, (2, 2): value}, units)
+
+    assert str(refusal.value) == rec.IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+        camera=2, frame=3, value=value, units=units
+    )
 
 
 def test_each_polynomial_record_carries_its_cameras_rows(tmp_path, truth_clicks):

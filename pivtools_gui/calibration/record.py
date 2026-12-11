@@ -24,6 +24,7 @@ model can never be silently misread.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
@@ -581,14 +582,36 @@ IMAGE_ROWS_MISSING = (
     "multi-camera model again"
 )
 IMAGE_ROWS_MALFORMED = "{path} holds malformed per-image rows: {why}"
+IMAGE_ROW_RESIDUAL_NOT_FINITE = (
+    "camera {camera} image {frame}'s solve residual is {value} {units}, not a number"
+)
+
+
+def require_finite_residual(row: Dict[str, Any]) -> None:
+    """``ValueError`` (:data:`IMAGE_ROW_RESIDUAL_NOT_FINITE`, naming the image) when a
+    per-image row's residual (``rms_px`` or ``rms_mm``) is present and not finite: a
+    residual is a number or absent (None), never NaN or infinite."""
+    for units in ("px", "mm"):
+        value = row[f"rms_{units}"]
+        if value is not None and not math.isfinite(value):
+            raise ValueError(
+                IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
+                    camera=row["camera"], frame=row["frame"], value=value, units=units
+                )
+            )
 
 
 def format_image_rows(rows: Sequence[Dict[str, Any]]) -> str:
     """The per-image rows as the one JSON string ``board_meta["image_rows"]`` holds.
 
     A string, as ``excluded_views`` is one: ``squeeze_me`` would reshape a struct array of
-    one row, and JSON keeps each row's nulls."""
-    return json.dumps([{k: row[k] for k in IMAGE_ROW_KEYS} for row in rows])
+    one row, and JSON keeps each row's nulls. A residual that is not finite is refused
+    (:func:`require_finite_residual`), never saved as a JSON ``NaN``."""
+    for row in rows:
+        require_finite_residual(row)
+    return json.dumps(
+        [{k: row[k] for k in IMAGE_ROW_KEYS} for row in rows], allow_nan=False
+    )
 
 
 def parse_image_rows(board_meta: Dict[str, Any], path: Any) -> List[Dict[str, Any]]:
@@ -596,7 +619,8 @@ def parse_image_rows(board_meta: Dict[str, Any], path: Any) -> List[Dict[str, An
 
     Raises:
         ValueError: The record holds none (:data:`IMAGE_ROWS_MISSING`), or they are not a
-            list of rows with exactly :data:`IMAGE_ROW_KEYS`.
+            list of rows with exactly :data:`IMAGE_ROW_KEYS`, each residual finite or
+            absent (:func:`require_finite_residual`).
     """
     if "image_rows" not in board_meta:
         raise ValueError(IMAGE_ROWS_MISSING.format(path=path))
@@ -617,6 +641,11 @@ def parse_image_rows(board_meta: Dict[str, Any], path: Any) -> List[Dict[str, An
                 path=path, why=f"each row must hold {', '.join(IMAGE_ROW_KEYS)}"
             )
         )
+    for row in rows:
+        try:
+            require_finite_residual(row)
+        except ValueError as exc:
+            raise ValueError(IMAGE_ROWS_MALFORMED.format(path=path, why=exc)) from exc
     return rows
 
 

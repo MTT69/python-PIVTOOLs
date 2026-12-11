@@ -237,7 +237,8 @@ def image_rows(
     in-plane fit) fills ``rms_mm``. An image the solve did not use (skipped, unlabelled,
     or outside the polynomial's datum position) has neither. ``partner`` is ``[camera,
     frame]`` or None, and ``reason`` why the image is left out (None when it is placed).
-    The keys are ``record.IMAGE_ROW_KEYS``.
+    The keys are ``record.IMAGE_ROW_KEYS``. A residual the solve gave that is not finite
+    is refused, naming the image (``record.require_finite_residual``).
     """
     if rms_units not in ("px", "mm"):
         raise ValueError(f"rms_units must be px or mm, got {rms_units!r}")
@@ -257,6 +258,7 @@ def image_rows(
                 "reason": img.reason or None,
             }
         )
+        rec.require_finite_residual(rows[-1])
     return rows
 
 

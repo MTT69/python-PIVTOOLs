@@ -5844,18 +5844,6 @@ def _joint_inputs_payload(side: Optional[InputsRecord]) -> Dict[str, Any]:
     }
 
 
-def _image_rows_payload(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
-    """Per-image rows as JSON: a residual that is not finite is null, never a bare NaN."""
-    return [
-        {
-            **r,
-            "rms_px": _finite_or_none(r["rms_px"]),
-            "rms_mm": _finite_or_none(r["rms_mm"]),
-        }
-        for r in rows
-    ]
-
-
 @calibration_bp.route("/calibration/joint/model", methods=["GET"])
 def joint_model():
     """The saved joint inputs and, when one is saved, the joint model for display: the
@@ -5963,7 +5951,7 @@ def joint_model():
                 "geometry": geom,
                 "excluded_views": [[c, f] for c, f in sorted(excluded)],
                 "missing_cameras": missing,
-                "images": _image_rows_payload(rows),
+                "images": rows,
             }
         )
 
@@ -6068,7 +6056,7 @@ def joint_model():
                 else None
             ),
             "excluded_views": [[c, f] for c, f in excluded],
-            "images": _image_rows_payload(rows),
+            "images": rows,
         }
     )
 
