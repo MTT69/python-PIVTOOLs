@@ -408,6 +408,29 @@ def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monke
     assert {len(k) for k in record.board} == {4}
 
 
+@pytest.mark.parametrize(("fix_k2", "held"), [(True, [2]), (False, [])])
+def test_the_routes_solve_holds_k2_as_the_stored_fit_setting_says(
+    tmp_path, monkeypatch, fix_k2, held
+):
+    """Camera 2 is labelled on one image only (the others need clicks and are not tied):
+    the job holds its k2 at 0 when the source's fit.fix_k2 is set, and fits it when not."""
+    rig = SteppedRig()
+    for frame in range(2, N_FRAMES + 1):
+        rig.detections[(2, frame)] = S.needs_clicks()
+    stepped = _serve(
+        tmp_path, monkeypatch, rig, S.detect_clicked, boards.preset_board(S.PRESET)
+    )
+    cs.save_settings(tmp_path, {"fit": {"fix_k2": fix_k2}})
+    _detect(stepped)
+
+    status, started = _post(stepped, "generate")
+    assert status == 200 and started["success"], started
+    _job(started["job_id"])
+    record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
+    assert record.k2_fixed_cameras == held
+    assert (float(record.models[2].dist.reshape(-1)[1]) == 0.0) is fix_k2
+
+
 # Custom stepped board clicks: the datum's on the near level (lattice A), camera 2's ties
 # on the far level (lattice B); dots every image of the stepped rig shows.
 NEAR_DOTS = (("A", (10, 10)), ("A", (11, 10)), ("A", (10, 9)))

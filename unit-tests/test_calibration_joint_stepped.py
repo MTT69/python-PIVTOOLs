@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import dataclasses
 
+import cv2
 import numpy as np
 import pytest
 from fixtures import joint_flat_golden as FLAT
@@ -28,7 +29,13 @@ from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.boards import load_preset
 from pivtools_gui.calibration.detection.dots import OK
 from pivtools_gui.calibration.global_grid import resolve_joint_grid
-from pivtools_gui.calibration.joint import STEPPED_Z_ONLY_REFUSED, _kabsch, run_joint
+from pivtools_gui.calibration.joint import (
+    STEPPED_Z_ONLY_REFUSED,
+    _compose,
+    _JointBA,
+    _kabsch,
+    run_joint,
+)
 from pivtools_gui.calibration.joint_driver import (
     STEPPED_POLYNOMIAL_REFUSED,
     JointInputs,
@@ -118,7 +125,7 @@ def test_a_stepped_rig_its_fiducials_label_is_placed_on_its_drawing_labels_and_h
     np.testing.assert_allclose(z[level == 1], -S.STEP_MM)
 
 
-def _solve(grid, board_release="full3d"):
+def _solve(grid, board_release="full3d", few_view_fix_k2=False):
     return run_joint(
         grid.detections_by_cam,
         grid.index,
@@ -128,6 +135,7 @@ def _solve(grid, board_release="full3d"):
         board_release=board_release,
         image_size_by_cam={c: S.IMAGE_SIZE for c in CAMERAS},
         board_points=grid.points,
+        few_view_fix_k2=few_view_fix_k2,
     )
 
 
@@ -203,7 +211,15 @@ FAR_LEVEL_DOTS = (("B", (6, 9)), ("B", (7, 9)), ("B", (6, 8)))
 NEAR_LEVEL_DOTS = (("A", (6, 9)), ("A", (7, 9)), ("A", (6, 8)))
 
 
-def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
+def _run(
+    tmp_path,
+    imgs,
+    dets,
+    inputs,
+    model_type="pinhole",
+    figure_dir=None,
+    few_view_fix_k2=False,
+):
     return run_joint_from_inputs(
         dets,
         {c: S.IMAGE_SIZE for c in dets},
@@ -219,6 +235,7 @@ def _run(tmp_path, imgs, dets, inputs, model_type="pinhole", figure_dir=None):
         n_views=len(dets[1]),
         board_params=S.PARAMS,
         figure_dir=figure_dir,
+        few_view_fix_k2=few_view_fix_k2,
     )
 
 
@@ -390,3 +407,182 @@ def test_a_rendered_three_camera_stepped_rig_solves_to_the_true_rig(tmp_path):
     assert baseline < RENDERED_RIG_TOL_MM
     assert shape < RENDERED_RIG_TOL_MM
     assert abs(step - S.STEP_MM) < RENDERED_STEP_TOL_MM
+
+
+# The stored ``fit.fix_k2``: a camera with fewer labelled images than this holds k2 at 0.
+FEW_IMAGES = (1, 2)
+FEW_IMAGE_CAMERA = 3
+# The few-image camera's lens is pinned by one or two views; 0.1 px of noise makes a fitted
+# k2 a non-zero number, so "fitted" and "held at 0" are told apart exactly.
+K2_NOISE_SEED = 5
+
+
+def _few_image_dets(n_images: int):
+    """The four-position labelled rig with 0.1 px of noise, camera 3 labelled only on its
+    first ``n_images`` images (the rest need clicks and are not tied, so not placed)."""
+    imgs, _, dets = _labelled_rig(4)
+    rng = np.random.default_rng(K2_NOISE_SEED)
+    noisy = {
+        c: [
+            dataclasses.replace(
+                d,
+                image_points=d.image_points
+                + rng.normal(0.0, NOISE_PX, d.image_points.shape),
+            )
+            for d in views
+        ]
+        for c, views in dets.items()
+    }
+    for f in range(n_images, len(noisy[FEW_IMAGE_CAMERA])):
+        noisy[FEW_IMAGE_CAMERA][f] = S.needs_clicks()
+    return imgs, noisy
+
+
+def _k2(result, camera: int) -> float:
+    return float(np.asarray(result.models[camera].dist).reshape(-1)[1])
+
+
+@pytest.mark.parametrize("n_images", FEW_IMAGES)
+def test_a_stepped_camera_with_few_images_holds_k2_at_zero_when_fix_k2_is_set(
+    n_images,
+):
+    _, dets = _few_image_dets(n_images)
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [], placements=[])
+    assert sum(c == FEW_IMAGE_CAMERA for c, _ in grid.index) == n_images
+
+    result = _solve(grid, few_view_fix_k2=True)
+
+    assert _k2(result, FEW_IMAGE_CAMERA) == 0.0
+    assert result.k2_fixed_cameras == [FEW_IMAGE_CAMERA]
+    # The cameras with four images fit their k2 whatever the setting.
+    for c in (1, 2):
+        assert _k2(result, c) != 0.0
+
+
+@pytest.mark.parametrize("n_images", FEW_IMAGES)
+def test_a_stepped_camera_with_few_images_fits_k2_when_fix_k2_is_cleared(n_images):
+    _, dets = _few_image_dets(n_images)
+    grid = resolve_joint_grid(dets, S.PARAMS, 1, None, None, [], [], placements=[])
+
+    result = _solve(grid, few_view_fix_k2=False)
+
+    assert _k2(result, FEW_IMAGE_CAMERA) != 0.0
+    assert result.k2_fixed_cameras == []
+
+
+# A small bundle for the finite-difference check: dots spread over both levels.
+JAC_DOTS = 12
+JAC_SEED = 11
+# Central differences agree with the analytic columns to this relative error (the existing
+# all-k2-free check's pass mark).
+JAC_REL_TOL = 1e-4
+
+
+def test_the_bundle_jacobian_matches_finite_differences_with_k2_held_on_one_camera():
+    """Camera 3 holds k2 at 0: it has no k2 column, and every other column, its own
+    included, still agrees with central finite differences."""
+    rng = np.random.default_rng(JAC_SEED)
+    ij, lattice, level = S.all_dots()
+    pick = rng.choice(len(ij), JAC_DOTS, replace=False)
+    board = S.drawing_mm(ij[pick], lattice[pick], level[pick])
+    # Every camera turned well away from no turn and from half a turn: the rotation
+    # vector's derivative is singular at half a turn and loses its digits at a turn of a
+    # few microradians, where central differences and the analytic column part ways.
+    views = (0, 1, 2)
+    board_pose = {
+        v: (cv2.Rodrigues(rng.uniform(-0.2, 0.2, 3))[0], rng.uniform(-10, 10, (3, 1)))
+        for v in views
+    }
+    rig = {
+        c: (
+            cv2.Rodrigues(np.array([0.0, yaw, 0.0]))[0],
+            np.array([[0.0], [0.0], [S.STANDOFF_MM]]),
+        )
+        for c, yaw in zip(CAMERAS, (-0.15, 0.15, 0.25), strict=True)
+    }
+    K_by = {c: S.K.copy() for c in CAMERAS}
+    dist_by = {c: np.array([-0.05, 0.01, 0.001, -0.002, 0.0]) for c in CAMERAS}
+    dist_by[FEW_IMAGE_CAMERA][1] = 0.0
+    observations, view_keys = [], []
+    for c in CAMERAS:
+        for v in views:
+            R, t = _compose(rig[c], board_pose[v])
+            px = cv2.projectPoints(board, cv2.Rodrigues(R)[0], t, K_by[c], dist_by[c])[
+                0
+            ].reshape(-1, 2)
+            view_keys.append((c, v))
+            observations += [
+                (c, v, i, float(px[i, 0]), float(px[i, 1])) for i in range(JAC_DOTS)
+            ]
+    # The board's gauge is held by the datum view's pose; release every dot but three.
+    ba = _JointBA(
+        board,
+        observations,
+        CAMERAS,
+        view_keys,
+        list(range(3, JAC_DOTS)),
+        "full3d",
+        datum_view=0,
+        fixed_k2_cams=[FEW_IMAGE_CAMERA],
+    )
+    x0 = ba.pack(K_by, dist_by, rig, board_pose, board)
+    x0 = x0 + rng.normal(0, 1e-5, x0.shape) * np.maximum(1.0, np.abs(x0))
+
+    assert ba._n_intr == 7 * len(CAMERAS) - 1
+    np.testing.assert_array_equal(ba._K_dist(x0, FEW_IMAGE_CAMERA)[1][[1, 4]], 0.0)
+    J = ba.jac(x0).toarray()
+    J_fd = np.empty_like(J)
+    for j in range(len(x0)):
+        h = 1e-6 * max(1.0, abs(x0[j]))
+        xp, xm = x0.copy(), x0.copy()
+        xp[j] += h
+        xm[j] -= h
+        J_fd[:, j] = (ba.residuals(xp) - ba.residuals(xm)) / (2 * h)
+    rel = np.abs(J - J_fd).max(axis=0) / (np.abs(J_fd).max(axis=0) + 1e-9)
+    assert rel.max() < JAC_REL_TOL, f"column {rel.argmax()}: {rel.max():.2e}"
+
+
+def test_the_bundle_refuses_a_held_k2_whose_seed_is_not_zero():
+    """A camera that holds k2 at 0 is seeded with k2 = 0; any other seed is a broken
+    first lens estimate and is refused rather than silently zeroed."""
+    ba = _JointBA(
+        np.zeros((1, 3)),
+        [(1, 0, 0, 0.0, 0.0)],
+        [1],
+        [(1, 0)],
+        [],
+        "none",
+        datum_view=0,
+        fixed_k2_cams=[1],
+    )
+    with pytest.raises(ValueError, match="holds k2 at 0 but its seed has k2"):
+        ba.pack(
+            {1: S.K},
+            {1: np.array([0.0, 1e-3, 0.0, 0.0, 0.0])},
+            {1: (np.eye(3), np.zeros((3, 1)))},
+            {0: (np.eye(3), np.zeros((3, 1)))},
+            np.zeros((1, 3)),
+        )
+
+
+def test_the_joint_record_names_the_cameras_whose_k2_was_held(tmp_path):
+    imgs, dets = _few_image_dets(1)
+
+    out = _run(tmp_path, imgs, dets, JointInputs(), few_view_fix_k2=True)
+
+    record = rec.load_joint(out.paths[0])
+    assert record.k2_fixed_cameras == [FEW_IMAGE_CAMERA]
+    assert float(record.models[FEW_IMAGE_CAMERA].dist.reshape(-1)[1]) == 0.0
+
+
+def test_a_joint_record_without_its_held_k2_cameras_is_refused(tmp_path):
+    """The record is written with the cameras whose k2 was held; one without them comes
+    from before they were recorded and is refused, to be recalibrated."""
+    imgs, _, dets = _labelled_rig(3)
+    path = _run(tmp_path, imgs, dets, JointInputs()).paths[0]
+    mat = loadmat(str(path))
+    del mat["k2_fixed_cameras"]
+    savemat(str(path), {k: v for k, v in mat.items() if not k.startswith("__")})
+
+    with pytest.raises(ValueError, match="k2_fixed_cameras"):
+        rec.load_joint(path)

@@ -94,8 +94,12 @@ def solve(tmp_path: Path) -> Dict[str, np.ndarray]:
         cameras=list(CAMERAS),
         n_views=N_FRAMES,
         board_params=J.PARAMS,
+        # Set, as a new source stores it: every flat camera has three images or more, so
+        # the solve still fits every k2.
+        few_view_fix_k2=True,
     )
     record = rec.load_joint(out.paths[0])
+    assert record.k2_fixed_cameras == []
     arrays: Dict[str, np.ndarray] = {"rms": np.array(out.rms_px)}
     for (c, v), index in grid.index.items():
         arrays[f"index_{c}_{v}"] = np.asarray(index)

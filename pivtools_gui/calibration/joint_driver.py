@@ -317,6 +317,7 @@ def run_joint_from_inputs(
     board_release: str = "full3d",
     distortion_model: DistortionModel = DistortionModel.STANDARD,
     fix_aspect_ratio: bool = True,
+    few_view_fix_k2: bool = False,
     figure_dir: Optional[Path] = None,
     image_loader: Optional[Callable[[int, int], Optional[np.ndarray]]] = None,
 ) -> JointDriverResult:
@@ -341,7 +342,10 @@ def run_joint_from_inputs(
     missed it. Callers translate ``ValueError`` to their own error surface (CLI
     ``SystemExit`` / route JSON). Every record saved carries the per-image rows
     (:func:`image_rows`, ``record.format_image_rows``): the joint record all of them, each
-    polynomial record its camera's.
+    polynomial record its camera's. ``few_view_fix_k2`` is the stored ``fit.fix_k2``: the
+    pinhole solve holds k2 at 0 on a camera with fewer labelled images than
+    ``FEW_VIEW_LIMIT`` (``joint.run_joint``), and the record names those cameras
+    (``k2_fixed_cameras``).
 
     ``figure_dir`` writes the proof-figure suite beside the record — the pinhole bundle for a
     pinhole solve, the per-camera polynomial figures (detection, fit residual, dewarped board,
@@ -504,6 +508,7 @@ def run_joint_from_inputs(
         distortion_model=distortion_model,
         fix_aspect_ratio=fix_aspect_ratio,
         board_points=grid.points if stepped else None,
+        few_view_fix_k2=few_view_fix_k2,
     )
     rows = image_rows(grid.images, result.pose_diversity.view_rms_px, "px")
 
@@ -518,6 +523,7 @@ def run_joint_from_inputs(
         per_camera_rms=result.per_camera_rms,
         rms_px=result.rms_px,
         pose_diversity=pose_diversity_to_meta(result.pose_diversity),
+        k2_fixed_cameras=list(result.k2_fixed_cameras),
         board_meta={
             "converged": int(result.converged),
             "n_views": n_views,
@@ -583,6 +589,7 @@ def run_joint_from_inputs(
             "rms_rigid_seed": float(result.info["rms_rigid_seed"]),
             "effective_board_release": str(result.info["effective_board_release"]),
             "n_released": int(result.info["n_released"]),
+            "k2_fixed_cameras": list(result.k2_fixed_cameras),
         },
         pose_diversity=result.pose_diversity,
         excluded_views=excluded_views,

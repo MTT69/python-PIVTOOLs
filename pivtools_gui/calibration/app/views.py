@@ -5662,6 +5662,7 @@ def joint_generate():
                 cameras=s.cameras,
                 distortion_model=_MODEL,
                 fix_aspect_ratio=True,
+                few_view_fix_k2=_fit_knobs(s.source_idx)["few_view_fix_k2"],
                 n_views=s.n_views,
                 figure_dir=figure_dir,
                 image_loader=image_loader,

@@ -214,7 +214,7 @@ class JointRecord:
     """
 
     cameras: List[int]
-    board_type: str  # 'dotboard' | 'charuco'
+    board_type: str  # joint_driver.JOINT_BOARDS: 'dotboard' | 'stepped' | 'charuco'
     models: Dict[int, CameraModel]  # per-camera pinhole (datum-view pose)
     # Each dot's key -> its released (x, y, z) mm. A flat board's key is its (X, Y)
     # world-grid index, a stepped board's its drawing label (i, j, level, lattice
@@ -232,6 +232,9 @@ class JointRecord:
     # per-camera MonoRecord). Always written; a record without the variable is stale and
     # ``load_joint`` raises. Never default a missing field inside a present block.
     pose_diversity: Dict[str, Any] = field(default_factory=dict)
+    # Cameras whose k2 the solve held at 0 (few labelled images and fit.fix_k2 set).
+    # Always written; a record without the variable is stale and ``load_joint`` raises.
+    k2_fixed_cameras: List[int] = field(default_factory=list)
     model_type: str = "pinhole"
     contract_version: int = CONTRACT_VERSION
 
@@ -1156,6 +1159,9 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),
         "pose_diversity": _meta_to_dict(record.pose_diversity),
+        "k2_fixed_cameras": np.asarray(
+            [int(c) for c in record.k2_fixed_cameras], dtype=np.int64
+        ).reshape(1, -1),
         **_opencv_stamp(record.board_type),
     }
     savemat(str(path), data, oned_as="row")
@@ -1214,6 +1220,12 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         rms_px=float(_scalar(_require(mat, "rms_px", path))),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
         pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
+        k2_fixed_cameras=[
+            int(c)
+            for c in np.asarray(
+                _require(mat, "k2_fixed_cameras", path), dtype=np.int64
+            ).reshape(-1)
+        ],
         model_type=tag,
         contract_version=contract_version,
     )
