@@ -275,13 +275,20 @@ class StereoRecord:
     per_view_rms2: List[float] = field(default_factory=list)
     board_meta: Dict[str, Any] = field(default_factory=dict)
     # Stereo self-calibration result (Wieneke disparity minimisation), written by a
-    # post-model self-cal run. Empty == no self-cal == sheet at the datum plane.
-    # Keys: z_offset (mm), tilt_x/tilt_y (rad), converged, final_rms_disparity,
-    # n_iterations, n_images, window_size, overlap, source ("auto"|"manual").
-    # A baked block (baked=1, applied sheet zero) adds fitted_* (total sheet in the
-    # clicked frame), last_fitted_* (latest increment), n_bakes and the cumulative
-    # map cum_rvec_*/cum_t_* — see self_cal.baked_block. Regenerating the stereo model builds a fresh record with this empty, so a stale
-    # offset can never bleed into the next run.
+    # post-model self-cal run (self_cal.baked_block, its only writer). Empty == no
+    # self-cal == sheet at the datum plane. Every written block carries:
+    # - the applied sheet z_offset (mm), tilt_x/tilt_y (rad): zero, as the correction
+    #   is baked into the extrinsics, and baked=1;
+    # - fitted_z_offset/fitted_tilt_x/fitted_tilt_y: the total sheet over all bakes,
+    #   in the clicked frame; last_fitted_*: this run's increment; n_bakes;
+    # - the cumulative map cum_rvec_x/y/z and cum_t_x/y/z;
+    # - the run: converged, final_rms_disparity (px), n_iterations, n_images,
+    #   window_size (px), overlap (%);
+    # - source: always "auto", recording that the sheet was fitted from the particle
+    #   images' disparity; nothing reads it but the result payload, which echoes it.
+    # A non-empty block missing a field is stale (SELF_CAL_BLOCK_STALE). Regenerating
+    # the stereo model builds a fresh record with this empty, so a stale offset can
+    # never bleed into the next run.
     self_cal: Dict[str, Any] = field(default_factory=dict)
     contract_version: int = CONTRACT_VERSION
 
