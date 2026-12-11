@@ -602,7 +602,9 @@ def _settings_for(get: Callable[[str], Any]) -> dict:
 
 
 def _rig(get: Callable[[str], Any]) -> dict:
-    return _settings_for(get).get("rig") or {}
+    """The ``rig`` block of the source's settings (checked, or the defaults template):
+    every key of the block is present."""
+    return _settings_for(get)["rig"]
 
 
 def _sidecar_rig(get: Callable[[str], Any]) -> dict:
@@ -1022,7 +1024,7 @@ def _datum_frame(get: Callable[[str], Any]) -> int:
     """
     v = get("datum_frame")
     if v in (None, ""):
-        return int(_rig(get).get("datum_frame") or 1)
+        return int(_rig(get)["datum_frame"])
     return _whole_number(v, "datum_frame", 1)
 
 

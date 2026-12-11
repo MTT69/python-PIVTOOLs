@@ -554,7 +554,7 @@ def detect_mono_command(args):
     board = _sidecar_board(source, "detect-charuco")
     settings = _source_settings(source)
     scfg = _settings_cfg(source)
-    camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
+    camera = int(args.camera if args.camera is not None else scfg["camera"])
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
     datum_index = _resolve_datum_index(scfg)
@@ -681,7 +681,7 @@ def detect_stereo_command(args):
     board = _sidecar_board(source, "detect-stereo")
     settings = _source_settings(source)
     scfg = _settings_cfg(source)
-    pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
+    pair = args.camera_pair or scfg["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
@@ -1338,15 +1338,13 @@ def self_calibrate_command(args):
     source = _source(cfg, args.source)
     board = _sidecar_board(source, "self-calibrate")
     scfg = _settings_cfg(source)
-    pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
+    pair = args.camera_pair or scfg["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
     base_idx = int(args.base_path_idx if args.base_path_idx is not None else 0)
     n_images = int(
-        args.n_images
-        if args.n_images is not None
-        else scfg.get("self_cal_n_images") or 20
+        args.n_images if args.n_images is not None else scfg["self_cal_n_images"]
     )
     window_size = int(args.window_size if args.window_size is not None else 64)
     overlap = float(args.overlap if args.overlap is not None else 50.0)
@@ -1418,7 +1416,7 @@ def scale_factor_command(args):
     # Read as stored: an image-less scale factor needs no image key; the image branch
     # below requires them.
     scfg = _stored_settings_cfg(source)
-    camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
+    camera = int(args.camera if args.camera is not None else scfg["camera"])
     # The axes default to the source's stored pair, so the CLI and the GUI build the
     # same frame for the same source.
     stored_axes = scfg["scale_factor"]
