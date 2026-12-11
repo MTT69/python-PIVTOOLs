@@ -154,16 +154,20 @@ def transform_command(args):
             results.append(result)
 
             for tree, res in result["tree_results"].items():
-                if res.get("success"):
-                    print(f"  {tree}: {res.get('transformed_files', 0)} files")
-                    already = res.get("already_transformed_files", 0)
+                # A tree left alone says why (message); one transformed has its counts;
+                # one refused, its error.
+                if not res["success"]:
+                    print(f"  {tree}: FAILED - {res['error']}")
+                elif "message" in res:
+                    print(f"  {tree}: {res['message']}")
+                else:
+                    print(f"  {tree}: {res['transformed_files']} files")
+                    already = res["already_transformed_files"]
                     if already:
                         print(
                             f"  {tree}: {already} files already transformed with "
                             f"{', '.join(res['transforms'])}, left as they were"
                         )
-                else:
-                    print(f"  {tree}: FAILED - {res.get('error')}")
         except Exception as e:
             print(f"  FAILED - {e}")
             results.append({"success": False, "error": str(e), "path_idx": path_idx})

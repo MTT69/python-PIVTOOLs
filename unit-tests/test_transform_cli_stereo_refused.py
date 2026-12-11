@@ -1,10 +1,14 @@
-"""``pivtools-cli transform`` does not offer stereo (3C) transforms yet.
+"""``pivtools-cli transform``: what it refuses and what it reports.
 
-The operations are written for 2C fields and their effect on uz / the right-handed stereo
-frame is unverified, so a stereo request must stop before any file is written, never fall
-through to transforming the per-camera data. ``-s stereo`` on the command line is not a
-choice, so argparse rejects it (exit 2, "invalid choice"); a stereo endpoint read from
-config.yaml is refused by ``transform_command`` itself (exit 1).
+It does not offer stereo (3C) transforms yet. The operations are written for 2C fields and
+their effect on uz / the right-handed stereo frame is unverified, so a stereo request must
+stop before any file is written, never fall through to transforming the per-camera data.
+``-s stereo`` on the command line is not a choice, so argparse rejects it (exit 2,
+"invalid choice"); a stereo endpoint read from config.yaml is refused by
+``transform_command`` itself (exit 1).
+
+Each tree's line is the processor's own: its message when it has one (a Merged tree whose
+cameras' operations cancel out), else its file counts, else its error.
 """
 
 from __future__ import annotations
@@ -34,7 +38,18 @@ class _FakeConfig:
         """Config persistence is not under test."""
 
 
-def _run(monkeypatch, cfg, source_endpoint=None):
+# A tree's result as ``TransformProcessor._transform_tree`` returns it.
+_TRANSFORMED = {
+    "success": True,
+    "transforms": ["flip_ud"],
+    "transformed_files": 3,
+    "already_transformed_files": 0,
+    "total_files": 3,
+    "elapsed_time": 0.1,
+}
+
+
+def _run(monkeypatch, cfg, source_endpoint=None, processor=None):
     calls: list = []
 
     class _Recorder:
@@ -42,9 +57,9 @@ def _run(monkeypatch, cfg, source_endpoint=None):
             calls.append(kwargs)
 
         def process_trees(self):
-            return {"success": True, "tree_results": {"Camera 1": {"success": True}}}
+            return {"success": True, "tree_results": {"Camera 1": _TRANSFORMED}}
 
-    monkeypatch.setattr(tp, "TransformProcessor", _Recorder)
+    monkeypatch.setattr(tp, "TransformProcessor", processor or _Recorder)
     monkeypatch.setattr(config_mod, "get_config", lambda: cfg)
     args = SimpleNamespace(
         operations=None,
@@ -78,3 +93,41 @@ def test_regular_endpoint_still_transforms(monkeypatch):
     calls, code = _run(monkeypatch, _FakeConfig("regular"))
     assert code == 0 and len(calls) == 1
     assert calls[0]["camera_transforms"] == {1: ["flip_ud"]}
+
+
+def test_a_merged_tree_left_alone_reports_the_processors_message(monkeypatch, capsys):
+    cfg = _FakeConfig("merged")
+    cfg.transforms_cameras = {1: ["flip_ud", "flip_ud"]}  # cancels out
+
+    _, code = _run(monkeypatch, cfg, processor=tp.TransformProcessor)
+
+    out = capsys.readouterr().out
+    assert code == 0
+    assert "  Merged: No transforms configured for the Merged tree\n" in out
+    assert "Merged: 0 files" not in out
+
+
+def test_a_transformed_tree_reports_its_file_count(monkeypatch, capsys):
+    _, code = _run(monkeypatch, _FakeConfig("regular"))
+
+    assert code == 0
+    assert "  Camera 1: 3 files\n" in capsys.readouterr().out
+
+
+def test_a_failed_tree_reports_its_error(monkeypatch, capsys):
+    class _Failed:
+        def __init__(self, **kwargs):
+            pass
+
+        def process_trees(self):
+            return {
+                "success": False,
+                "tree_results": {
+                    "Camera 1": {"success": False, "error": "Data directory not found"}
+                },
+            }
+
+    _, code = _run(monkeypatch, _FakeConfig("regular"), processor=_Failed)
+
+    assert code == 1
+    assert "  Camera 1: FAILED - Data directory not found\n" in capsys.readouterr().out
