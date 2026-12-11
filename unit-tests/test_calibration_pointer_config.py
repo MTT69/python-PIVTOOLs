@@ -40,6 +40,7 @@ from pivtools_core.config import (
 from pivtools_core.config_schema import template_document
 from pivtools_gui.calibration.app.views import _generate_dt
 from pivtools_gui.calibration.record import StereoRecord, WorldFrame
+from pivtools_gui.calibration.runio import DT_NOT_SET
 
 # The source and output folders the config points at; nothing here reads them.
 _PATHS = {"base_paths": ["/tmp/results"], "source_paths": ["/tmp/source"]}
@@ -206,22 +207,31 @@ def test_generate_dt_empty_string_is_unset(tmp_path):
 
 def test_generate_dt_raises_when_nowhere(tmp_path):
     unseeded = tmp_path / "no_sidecar"
-    with pytest.raises(ValueError, match="dt is required"):
+    with pytest.raises(ValueError) as refused:
         _generate_dt({}.get, unseeded)
+    assert str(refused.value) == DT_NOT_SET
 
     seeded_null = tmp_path / "seeded"
     # valid image block, template rig.dt stays null
     cs.save_settings(seeded_null, {"image": dict(_VALID_IMAGE)})
-    with pytest.raises(ValueError, match="dt is required"):
+    with pytest.raises(ValueError) as refused:
         _generate_dt({}.get, seeded_null)
+    assert str(refused.value) == DT_NOT_SET
 
 
 def test_generate_dt_cli_flag_wins_then_sidecar_then_exit(tmp_path):
     source = _source_with_dt(tmp_path, 0.25)
     assert _generate_dt_cli(argparse.Namespace(dt=2.0), source) == 2.0
     assert _generate_dt_cli(argparse.Namespace(dt=None), source) == 0.25
-    with pytest.raises(SystemExit, match="dt is required"):
+    with pytest.raises(SystemExit) as refused:
         _generate_dt_cli(argparse.Namespace(dt=None), tmp_path / "no_sidecar")
+    assert str(refused.value) == f"calibration: {DT_NOT_SET}"
+
+
+def test_a_missing_dt_is_one_sentence_naming_the_gui_field_and_the_cli_flag():
+    """The GUI and the command line answer a missing dt alike, naming where each sets it."""
+    assert "Δt (seconds)" in DT_NOT_SET and "--dt" in DT_NOT_SET
+    assert "\u2014" not in DT_NOT_SET and "request" not in DT_NOT_SET
 
 
 def test_detect_stereo_reads_geometry_from_sidecar(tmp_path, monkeypatch):

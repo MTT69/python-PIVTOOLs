@@ -736,11 +736,7 @@ def _generate_dt(get: Callable[[str], Any], source: Path) -> float:
     settings = cs.try_load_settings(source)
     dt = ((settings or {}).get("rig") or {}).get("dt")
     if dt is None:
-        raise ValueError(
-            "dt is required to generate a calibration model — velocity has no "
-            "safe default. Set dt in the Calibration tab (saved to the "
-            "source's calibration/settings.yaml) or pass 'dt' in the request."
-        )
+        raise ValueError(c2runio.DT_NOT_SET)
     return c2runio.require_positive_dt(dt, "settings rig.dt")
 
 

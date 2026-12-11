@@ -110,6 +110,14 @@ class ApplyFailed(RuntimeError):
 # Frames named in a stereo frame-set mismatch error (the rest are counted only).
 _MISMATCH_NAMES_SHOWN = 3
 
+# A generate with no dt: the GUI and the command line answer it alike, naming where each
+# sets it. Velocity scales with dt, so a generated model never takes a default one.
+DT_NOT_SET = (
+    "No Δt (the time between frames) is set, and velocity scales with it, so it has no "
+    "default. Set Δt (seconds) in the Calibration tab, or rig.dt in the source's "
+    "calibration/settings.yaml, or pass --dt on the command line."
+)
+
 
 def require_positive_dt(dt, where: str) -> float:
     """Return ``dt`` as a float, raising ValueError unless it is finite and > 0.
