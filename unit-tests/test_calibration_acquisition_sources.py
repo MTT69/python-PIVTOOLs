@@ -490,13 +490,15 @@ def _self_cal_body() -> dict:
 def _cli_self_cal_args(source: Path):
     from types import SimpleNamespace
 
+    from pivtools_gui.calibration import self_cal as SC
+
     return SimpleNamespace(
         source=str(source),
         camera_pair="1,2",
         base_path_idx=0,
         n_images=None,
-        window_size=None,
-        overlap=None,
+        window_size=SC.SELF_CAL_WINDOW_SIZE,
+        overlap=SC.SELF_CAL_OVERLAP_PCT,
         no_filters=True,
         no_figures=True,
         model_type=None,

@@ -1372,12 +1372,12 @@ def self_calibrate_command(args):
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
-    base_idx = int(args.base_path_idx if args.base_path_idx is not None else 0)
+    base_idx = int(args.base_path_idx)
     n_images = int(
         args.n_images if args.n_images is not None else scfg["self_cal_n_images"]
     )
-    window_size = int(args.window_size if args.window_size is not None else 64)
-    overlap = float(args.overlap if args.overlap is not None else 50.0)
+    window_size = int(args.window_size)
+    overlap = float(args.overlap)
     apply_filters = not getattr(args, "no_filters", False)
 
     model_dir = rec.stereo_model_dir_for_source(source, cam1, cam2, board)
@@ -1847,16 +1847,25 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--base-path-idx",
         type=int,
-        default=None,
-        help="index into config.base_paths for the PIV particle images",
+        default=c2sc.SELF_CAL_BASE_PATH_IDX,
+        help="index into config.base_paths for the PIV particle images "
+        f"(default {c2sc.SELF_CAL_BASE_PATH_IDX})",
     )
     p.add_argument(
         "--n-images", type=int, default=None, help="number of frame pairs to correlate"
     )
     p.add_argument(
-        "--window-size", type=int, default=None, help="correlation window (px)"
+        "--window-size",
+        type=int,
+        default=c2sc.SELF_CAL_WINDOW_SIZE,
+        help=f"correlation window side, px (default {c2sc.SELF_CAL_WINDOW_SIZE})",
     )
-    p.add_argument("--overlap", type=float, default=None, help="window overlap (%%)")
+    p.add_argument(
+        "--overlap",
+        type=float,
+        default=c2sc.SELF_CAL_OVERLAP_PCT,
+        help=f"window overlap, %% (default {c2sc.SELF_CAL_OVERLAP_PCT:g})",
+    )
     p.add_argument(
         "--no-filters",
         action="store_true",

@@ -6161,14 +6161,6 @@ def _stereo_locators(get: Callable[[str], Any]):
     return source, cam1, cam2, board, model_dir, figdir
 
 
-# A self-calibration request's defaults when it sends none: the particle image pairs
-# correlated, the correlation window side (px) and the window overlap (%), as the GUI's
-# self-calibration panel starts.
-SELF_CAL_N_IMAGES = 20
-SELF_CAL_WINDOW_SIZE = 64
-SELF_CAL_OVERLAP_PCT = 50.0
-
-
 def _require_positive_int(value: Any, field: str) -> int:
     """``value`` as a positive int, else ``ValueError`` naming ``field``.
 
@@ -6291,12 +6283,18 @@ def self_cal_run():
     """
     data = request.get_json() or {}
     full_cfg = get_config()
-    base_idx = _whole_number(data.get("base_path_idx", 0), "base_path_idx", 0)
-    n_images = _whole_number(data.get("n_images", SELF_CAL_N_IMAGES), "n_images", 1)
-    window_size = _whole_number(
-        data.get("window_size", SELF_CAL_WINDOW_SIZE), "window_size", 1
+    # A field the request leaves out takes the self-calibration's default, the one the
+    # CLI's flags take too (c2sc.SELF_CAL_*).
+    base_idx = _whole_number(
+        data.get("base_path_idx", c2sc.SELF_CAL_BASE_PATH_IDX), "base_path_idx", 0
     )
-    overlap = _request_number(data.get, "overlap", SELF_CAL_OVERLAP_PCT)
+    n_images = _whole_number(
+        data.get("n_images", c2sc.SELF_CAL_N_IMAGES), "n_images", 1
+    )
+    window_size = _whole_number(
+        data.get("window_size", c2sc.SELF_CAL_WINDOW_SIZE), "window_size", 1
+    )
+    overlap = _request_number(data.get, "overlap", c2sc.SELF_CAL_OVERLAP_PCT)
     apply_filters = _request_flag(data, "apply_filters", True)
     try:
         source, req1, req2, board, model_dir, figdir = _stereo_locators(data.get)
