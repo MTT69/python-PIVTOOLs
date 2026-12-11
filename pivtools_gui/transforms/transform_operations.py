@@ -60,7 +60,6 @@ from typing import (
     Optional,
     Sequence,
     Tuple,
-    TypedDict,
 )
 
 import numpy as np
@@ -155,30 +154,6 @@ GRID_RECORD_PASS_MISSING = (
     "{path}: the grid layout record has no pass {pass_idx}, whose coordinates were "
     "transformed. Re-apply the calibration."
 )
-
-
-# =============================================================================
-# TypedDict Return Types
-# =============================================================================
-
-
-class TransformResult(TypedDict, total=False):
-    """Return type for single-frame transform operations."""
-
-    success: bool
-    has_original: bool
-    pending_transformations: List[str]
-    error: str
-
-
-class TransformAllResult(TypedDict, total=False):
-    """Return type for batch transform operations."""
-
-    success: bool
-    total_frames: int
-    total_cameras: int
-    elapsed_time: float
-    error: str
 
 
 # =============================================================================
