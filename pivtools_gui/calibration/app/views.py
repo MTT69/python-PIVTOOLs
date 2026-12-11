@@ -3968,7 +3968,7 @@ def calibration_set_datum():
     # a calibrated mono run's layout record (statistics places the correlation-quality
     # maps with it) and a transform's record of its rules and applied list (the command
     # line reads it to leave a transformed run as it is).
-    out = coords_mat_to_saveable(mat)
+    out = coords_mat_to_saveable(mat, coords_path)
     out["coordinates"] = coords_struct
     save_mat_from_transform(coords_path, out)
     logger.info(
