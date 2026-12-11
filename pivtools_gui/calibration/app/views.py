@@ -2519,6 +2519,23 @@ def clicks_save():
     changed = stamp_refusal(side, request_stamp)
     if changed is not None:
         return jsonify(_clicks_not_saved(ClickSave(None, changed, stale=True)))
+    # Saved detections the current settings did not make: each clicked view below is
+    # detected under the current ones, and splicing it into that set would mix views
+    # detected under two settings. Checked here only: new detections under the lock
+    # carry a new stamp, which save_clicks checks there.
+    if side is not None and side.detections:
+        current_key = joint_det_key(
+            board,
+            frame_total,
+            image_format,
+            infer_image_type(image_format),
+            cameras,
+            params,
+            zero_based=_zero_based(source_idx),
+        )
+        if side.det_key != current_key:
+            stale = _stale_detections_text(side, cameras, frame_total)
+            return jsonify(_clicks_not_saved(ClickSave(None, stale, stale=True)))
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
