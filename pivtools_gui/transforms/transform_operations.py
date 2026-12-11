@@ -66,6 +66,7 @@ from typing import (
 import numpy as np
 from loguru import logger
 from scipy.io import loadmat, savemat, whosmat
+from scipy.io.matlab import MatReadError
 
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.coordinate_utils import (
@@ -1365,6 +1366,11 @@ def process_frame_worker(
         The outcome. A refused file (by :func:`require_current_transform_rules`,
         :func:`configured_list_to_apply`, for a field no rule covers, or not readable
         or writable) is left as it was.
+
+    Raises:
+        Any fault other than those refusals (``OSError``, ``ValueError``, scipy's
+        ``MatReadError``): it reaches the caller through ``future.result()``, never
+        reported as a refused frame.
     """
     mat_file = Path(mat_file)
     try:
@@ -1389,8 +1395,9 @@ def process_frame_worker(
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
         return FrameOutcome(refused=None, already_transformed=False)
 
-    except Exception as e:  # a worker process: the reason goes back to the caller
-        logger.error(f"Error transforming {mat_file}: {e}")
+    except (OSError, ValueError, MatReadError) as e:
+        # Not readable or writable, or refused by name: the reason goes back to the
+        # caller, which names the frame.
         return FrameOutcome(
             refused=f"{type(e).__name__}: {e}", already_transformed=False
         )
