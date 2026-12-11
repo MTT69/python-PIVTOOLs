@@ -1020,8 +1020,8 @@ def _pair_frame_total(
         m, _ = _frame_total(get, other, source_idx)
         if m != n:
             raise ValueError(
-                f"Camera {cameras[0]} has {n} views, camera {other} has {m} -- "
-                "calibration pairs views by index, so the counts must match"
+                f"Camera {cameras[0]} has {n} views, camera {other} has {m}. "
+                "Calibration pairs views by index, so the counts must match."
             )
     return n, source
 
