@@ -118,6 +118,24 @@ def test_the_rig_is_recovered_and_its_config_read_from_the_detections(
         _figure(rec, R_gt, T_gt, output_dir / f"stepped_stereo_{config}.png")
 
 
+def test_an_unusable_datum_on_camera_2_is_named_by_its_image_number_counted_from_one():
+    v1, v2 = _views("front")
+    d2 = [v.detection for v in v2]
+    d2[1] = None
+    with pytest.raises(ValueError) as err:
+        calibrate_stepped_stereo(
+            detections1=[v.detection for v in v1],
+            detections2=d2,
+            board=S.board(),
+            image_size1=S.SIZE,
+            image_size2=S.SIZE,
+            datum_index=1,
+        )
+    assert str(err.value).startswith(
+        "cam2: the datum view (image 2) cannot anchor the board frame: "
+    )
+
+
 def test_a_stated_config_the_detections_contradict_is_refused():
     with pytest.raises(ValueError, match="detections show a transmission rig"):
         _solve("back", stereo_config="same_side")

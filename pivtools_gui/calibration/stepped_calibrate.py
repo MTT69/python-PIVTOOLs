@@ -437,7 +437,7 @@ def calibrate_stepped_mono(
     datum = detections[datum_index]
     if not _usable(datum):
         raise ValueError(
-            f"cam{camera}: the datum view (pose {datum_index}) cannot anchor the board "
+            f"cam{camera}: the datum view (image {datum_index + 1}) cannot anchor the board "
             f"frame: {_why_unusable(datum)}"
         )
     z_toward_own = _z_toward_camera(datum, camera)
@@ -490,7 +490,7 @@ def calibrate_stepped_mono(
             continue
         if not _usable(det):
             logger.warning(
-                f"cam{camera} pose {pose_idx}: skipped, {_why_unusable(det)}"
+                f"cam{camera} image {pose_idx + 1}: skipped, {_why_unusable(det)}"
             )
             continue
         pose_obj_views.append(np.asarray(det.board_local_points, dtype=np.float32))
@@ -536,12 +536,12 @@ def calibrate_stepped_mono(
         for vi, k in enumerate(keep):
             if k.sum() < _GATE_MIN_VIEW_POINTS:
                 raise RuntimeError(
-                    f"cam{camera} pose {used_pose_indices[vi]}: only {int(k.sum())} dots "
+                    f"cam{camera} image {used_pose_indices[vi] + 1}: only {int(k.sum())} dots "
                     f"within the {gate_limit:.2f} px reprojection gate (of {len(k)}); "
                     "the view does not fit the model"
                 )
         dropped = [
-            f"pose {used_pose_indices[vi]} ({x:.1f}, {y:.1f}) {r:.1f} px"
+            f"image {used_pose_indices[vi] + 1} ({x:.1f}, {y:.1f}) {r:.1f} px"
             for vi, (img, k, res) in enumerate(
                 zip(pose_img_views, keep, resid, strict=True)
             )
@@ -718,7 +718,7 @@ def calibrate_stepped_stereo(
                 else "it is out of range"
             )
             raise ValueError(
-                f"cam{cam}: the datum view (pose {datum_index}) cannot anchor the board "
+                f"cam{cam}: the datum view (image {datum_index + 1}) cannot anchor the board "
                 f"frame: {reason}"
             )
     # The cameras are tied together at the datum view alone (camera 2's datum pose is
