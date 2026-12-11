@@ -20,6 +20,7 @@ images holds k2 at 0 (Andre's and Zefanya's cameras), one with three or more fit
 
 from __future__ import annotations
 
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from functools import lru_cache
 from pathlib import Path
@@ -27,7 +28,7 @@ from typing import Dict, Tuple
 
 import numpy as np
 import pytest
-from davis_compare import davis_pinhole_poses, read_im7_native
+from davis_compare import MARK_TABLE, davis_pinhole_poses, read_im7_native
 
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration.boards import load_preset
@@ -166,7 +167,13 @@ def test_the_multi_camera_solve_holds_k2_on_the_cameras_with_few_images(
         assert (k2 == 0.0) is (c in K2_HELD[run]), (c, k2)
 
 
-def _position_gap(run: Run, measured_mm: float):
+# A gap's size against the multi-camera solve's own uncertainty: the Mahalanobis distance
+# of the difference under the covariance of camera 2's position from the bundle's Jacobian
+# (measured by a probe; the solve's 1-sigma is 0.6 to 2.7 mm per axis on Andre's runs, 1.5
+# to 5.0 mm on Zefanya's, about 7.5 mm on Type 11's).
+
+
+def _position_gap(run: Run, measured_mm: float, sigmas: float):
     return pytest.param(
         run,
         id=run.name,
@@ -174,7 +181,8 @@ def _position_gap(run: Run, measured_mm: float):
             strict=True,
             reason=(
                 f"measured: camera 2's position in camera 1's frame differs from the "
-                f"Stereo tab's by {measured_mm} mm; the 0.1 mm mark is open, not loosened"
+                f"Stereo tab's by {measured_mm} mm ({sigmas} sigma of the multi-camera "
+                "solve's own uncertainty); the 0.1 mm mark is open, not loosened"
             ),
         ),
     )
@@ -183,11 +191,11 @@ def _position_gap(run: Run, measured_mm: float):
 @pytest.mark.parametrize(
     "run",
     [
-        _position_gap(ANDRE_X0_2, 24.6),
-        _position_gap(ANDRE_X_50, 20.4),
-        _position_gap(ANDRE_X25, 32.4),
-        _position_gap(ZEFANYA, 8.3),
-        _position_gap(TYPE_11_RUN, 42.2),
+        _position_gap(ANDRE_X0_2, 24.6, 9.4),
+        _position_gap(ANDRE_X_50, 20.4, 7.6),
+        _position_gap(ANDRE_X25, 32.4, 11.5),
+        _position_gap(ZEFANYA, 8.3, 3.3),
+        _position_gap(TYPE_11_RUN, 42.2, 9.7),
     ],
 )
 def test_the_multi_camera_solve_places_camera_2_where_the_stereo_tab_does(
@@ -205,7 +213,7 @@ def test_the_multi_camera_solve_places_camera_2_where_the_stereo_tab_does(
     np.testing.assert_allclose(ours, tab, rtol=0, atol=CAMERA_POSITION_TOL_MM)
 
 
-def _davis_gap(run: Run, measured_mm: float):
+def _davis_gap(run: Run, measured_mm: float, sigmas: float):
     return pytest.param(
         run,
         id=run.name,
@@ -213,7 +221,8 @@ def _davis_gap(run: Run, measured_mm: float):
             strict=True,
             reason=(
                 f"measured: camera 2's position in camera 1's frame differs from DaVis's "
-                f"pinhole calibration by {measured_mm} mm (the Stereo tab's differs too); "
+                f"pinhole calibration by {measured_mm} mm ({sigmas} sigma of the "
+                "multi-camera solve's own uncertainty; the Stereo tab's differs too); "
                 "the 0.1 mm mark is open, not loosened"
             ),
         ),
@@ -224,10 +233,10 @@ def _davis_gap(run: Run, measured_mm: float):
 @pytest.mark.parametrize(
     "run",
     [
-        _davis_gap(ANDRE_X0_2, 6.3),
-        _davis_gap(ANDRE_X_50, 2.3),
-        _davis_gap(ZEFANYA, 9.2),
-        _davis_gap(TYPE_11_RUN, 81.1),
+        _davis_gap(ANDRE_X0_2, 6.3, 2.8),
+        _davis_gap(ANDRE_X_50, 2.3, 1.1),
+        _davis_gap(ZEFANYA, 9.2, 4.0),
+        _davis_gap(TYPE_11_RUN, 81.0, 14.8),
     ],
 )
 def test_the_multi_camera_solve_places_camera_2_where_davis_does(
@@ -246,3 +255,80 @@ def test_the_multi_camera_solve_places_camera_2_where_davis_does(
         f"DaVis {theirs.round(3)}, |difference| {np.linalg.norm(ours - theirs):.3f}"
     )
     np.testing.assert_allclose(ours, theirs, rtol=0, atol=CAMERA_POSITION_TOL_MM)
+
+
+# For 2D Gaussian residuals the median distance is sqrt(ln 2) of the RMS distance; unlike the
+# RMS it ignores the few marks DaVis's fit rejected (it does not say which).
+RAYLEIGH_MEDIAN_OVER_RMS = float(np.sqrt(np.log(2.0)))
+# DaVis's marks' median residual through its own calibration against the median its
+# FitError predicts (measured on these runs: 0.87 to 1.10).
+FIT_ERROR_MEDIAN_REL_TOL = 0.2
+
+
+def _board_pos(mark: ET.Element) -> ET.Element:
+    """A DaVis mark's board position: ``FittedWorldPos`` where DaVis bundled the board, else
+    the drawing's ``WorldPos``. (An element with no children is falsy, so not ``or``.)"""
+    fitted = mark.find("FittedWorldPos")
+    return fitted if fitted is not None else mark.find("WorldPos")
+
+
+def _davis_mark_residuals(run_dir: Path, camera: int) -> Tuple[np.ndarray, float]:
+    """Pixel residuals of DaVis's marks of ``camera``, each projected from its own board
+    position (``FittedWorldPos`` where DaVis bundled the board, else the drawing's
+    ``WorldPos``) through DaVis's pose, intrinsics and distortion of its view, and the
+    camera's FitError RMS. A stepped table repeats a mark Index on both levels, so each
+    mark's own position is read rather than a board keyed by Index."""
+    poses = davis_pinhole_poses(run_dir / "Calibration.xml")
+    root = ET.parse(run_dir / "camera1" / MARK_TABLE).getroot()
+    (cam,) = [c for c in root.findall("Camera") if int(c.get("CameraNumber")) == camera]
+    residuals = []
+    for view, by_camera in poses.items():
+        marks = cam.findall("View")[view - 1].findall("Mark")
+        if not marks:
+            continue
+        px = np.array([[float(m.find("RawPos").get(k)) for k in "xy"] for m in marks])
+        board = np.array([[float(_board_pos(m).get(k)) for k in "xyz"] for m in marks])
+        residuals.append(by_camera[camera].project(board) - px)
+    return np.vstack(residuals), by_camera[camera].fit_error_px
+
+
+def _davis_unreadable(run: Run, measured: str):
+    return pytest.param(
+        run,
+        id=run.name,
+        marks=pytest.mark.xfail(
+            strict=True,
+            reason=(
+                f"measured: DaVis's marks land {measured} px (median) from where its "
+                "Calibration.xml projects them, against about 0.36 px from its FitError, so "
+                "this run's DaVis pose comparison is not a verified reference"
+            ),
+        ),
+    )
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        _davis_unreadable(ANDRE_X0_2, "3.89 and 4.19"),
+        ANDRE_X_50,
+        ZEFANYA,
+        TYPE_11_RUN,
+    ],
+    ids=lambda r: r.name,
+)
+def test_davis_marks_reproject_through_its_calibration_at_its_fit_error(
+    real_calibration_data, run
+):
+    """The verifier's reading of each run's DaVis pinhole calibration: DaVis's own marks
+    reproject at the median its FitError predicts, so its camera poses are read right."""
+    for camera in CAMERAS:
+        residuals, fit_error = _davis_mark_residuals(
+            real_calibration_data / run.folder, camera
+        )
+        median = float(np.median(np.linalg.norm(residuals, axis=1)))
+        expected = RAYLEIGH_MEDIAN_OVER_RMS * fit_error
+        print(
+            f"\n[{run.name}] camera {camera}: median {median:.3f} px, {expected:.3f} expected"
+        )
+        assert abs(median / expected - 1.0) < FIT_ERROR_MEDIAN_REL_TOL
