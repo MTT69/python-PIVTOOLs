@@ -1855,7 +1855,11 @@ def register_calibration_subparsers(subparsers):
         f"(default {c2sc.SELF_CAL_BASE_PATH_IDX})",
     )
     p.add_argument(
-        "--n-images", type=int, default=None, help="number of frame pairs to correlate"
+        "--n-images",
+        type=int,
+        default=None,
+        help="number of frame pairs to correlate (default: fit.self_cal_n_images in "
+        "the source's settings.yaml)",
     )
     p.add_argument(
         "--window-size",

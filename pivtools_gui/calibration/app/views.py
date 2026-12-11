@@ -6326,12 +6326,13 @@ def self_cal_run():
     data = request.get_json() or {}
     full_cfg = get_config()
     # A field the request leaves out takes the self-calibration's default, the one the
-    # CLI's flags take too (c2sc.SELF_CAL_*).
+    # CLI's flags take too (c2sc.SELF_CAL_*); the image count is the source's
+    # settings' (fit.self_cal_n_images), read with the board below, as the CLI reads it.
     base_idx = _whole_number(
         data.get("base_path_idx", c2sc.SELF_CAL_BASE_PATH_IDX), "base_path_idx", 0
     )
-    n_images = _whole_number(
-        data.get("n_images", c2sc.SELF_CAL_N_IMAGES), "n_images", 1
+    requested_images = (
+        _whole_number(data["n_images"], "n_images", 1) if "n_images" in data else None
     )
     window_size = _whole_number(
         data.get("window_size", c2sc.SELF_CAL_WINDOW_SIZE), "window_size", 1
@@ -6340,6 +6341,11 @@ def self_cal_run():
     apply_filters = _request_flag(data, "apply_filters", True)
     try:
         source, req1, req2, board, model_dir, figdir = _stereo_locators(data.get)
+        n_images = (
+            requested_images
+            if requested_images is not None
+            else int(_stored_settings_for(data.get)["fit"]["self_cal_n_images"])
+        )
         record = rec.load_stereo(
             model_dir, model_type=_model_type_arg(data.get, board, stereo=True)
         )

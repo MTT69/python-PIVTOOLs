@@ -46,11 +46,10 @@ from .record import StereoRecord
 logger = logging.getLogger(__name__)
 
 # A self-calibration's defaults when the GUI request or the CLI command gives none:
-# the PIV base path whose particle images are correlated, the image pairs
-# correlated (the GUI route's; the CLI's is the settings' rig.self_cal_n_images),
-# the correlation window side (px) and the window overlap (%).
+# the PIV base path whose particle images are correlated, the correlation window
+# side (px) and the window overlap (%). The image pairs correlated are the source's
+# settings (fit.self_cal_n_images), read by the route and the CLI alike.
 SELF_CAL_BASE_PATH_IDX = 0
-SELF_CAL_N_IMAGES = 20
 SELF_CAL_WINDOW_SIZE = 64
 SELF_CAL_OVERLAP_PCT = 50.0
 
