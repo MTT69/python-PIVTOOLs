@@ -35,6 +35,14 @@ from .transform_operations import (
 
 logger = logging.getLogger(__name__)
 
+# A tree whose coordinates.mat has no vector files beside it: its coordinates turned
+# alone would be out of step with vectors written there later.
+NO_VECTOR_FILES = (
+    "{data_dir} holds no vector files, so its coordinates would be transformed without "
+    "the vectors they place: re-run the step that made the run, or transform another "
+    "tree"
+)
+
 
 # ===================== PROCESSOR CLASS =====================
 
@@ -261,6 +269,12 @@ class TransformProcessor:
                     self._config.vector_format,
                     self._config.num_frame_pairs,
                 )
+            if not vector_files:
+                return {
+                    "success": False,
+                    "error": NO_VECTOR_FILES.format(data_dir=data_dir),
+                    "elapsed_time": time.time() - start_time,
+                }
 
             total_files = len(vector_files)
             processed_files = 0
@@ -334,14 +348,9 @@ class TransformProcessor:
                         else:
                             transformed_files += 1
                     if progress_callback:
-                        progress = (
-                            int(processed_files / total_files * 100)
-                            if total_files > 0
-                            else 100
-                        )
                         progress_callback(
                             {
-                                "progress": progress,
+                                "progress": int(processed_files / total_files * 100),
                                 "processed_files": processed_files,
                                 "total_files": total_files,
                             }
