@@ -2729,6 +2729,12 @@ def _network_addresses() -> str:
 
 def main(argv: Optional[list] = None) -> None:
     """Run the PIVTOOLs GUI: on this machine only, or with ``--network`` for others."""
+    # A pipe or redirect on Windows encodes with the ANSI code page (cp1252), which
+    # has no Δ: the console log, printed to stdout, would refuse it. Write
+    # UTF-8 whatever the code page. backslashreplace keeps the one thing UTF-8
+    # cannot encode (a lone surrogate) visible instead of raising mid-message.
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(
         prog="pivtools-gui", description="Run the PIVTOOLs GUI."
     )

@@ -13,6 +13,8 @@
 - (j) dead helpers are gone.
 - 9   ``main`` reports ValueError / FileNotFoundError / InputsCorrupt as one line and
   exit 1; the traceback only under ``--debug`` / ``PIVTOOLS_DEBUG=1``.
+- ``main`` writes UTF-8 to a pipe or redirect, so a refusal holding Δt reaches a
+  log file as Δt whatever the console's code page.
 
 Usage:
     pytest unit-tests/test_calibration_cli_parity.py -v
@@ -20,6 +22,8 @@ Usage:
 
 from __future__ import annotations
 
+import os
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -441,6 +445,71 @@ def test_apply_stereo_refuses_a_model_without_dt_before_applying_any(
 
     assert str(refused.value) == f"apply-stereo: {cli.runio.DT_NOT_RESOLVED}"
     assert applied == []
+
+
+_UNIT_TESTS = Path(__file__).resolve().parent
+_REPO = _UNIT_TESTS.parent
+# Seconds allowed for a fresh interpreter to import the CLI and refuse.
+_SUBPROCESS_TIMEOUT_S = 120
+
+# Runs the real ``pivtools-cli apply-calibration --all-paths`` through ``cli.main`` on a
+# source whose one planned model records no dt; only the config and the apply planner
+# are stood in.
+_DT_REFUSAL_THROUGH_MAIN = """\
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pivtools_cli.calibration_cli as cal_cli
+from pivtools_cli import cli
+from test_calibration_cli_parity import _charuco_source, _FakeConfig
+
+source = _charuco_source(Path(sys.argv[1]))
+cal_cli.get_config = lambda: _FakeConfig(source)
+record = SimpleNamespace(sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={})
+cal_cli.runio.plan_apply_units = lambda *a, **k: [
+    {"record": record, "uncal": Path("u"), "out": Path("out"), "label": "camera 1"}
+]
+sys.argv = [
+    "pivtools-cli", "apply-calibration", "--all-paths", "--type-name", "instantaneous"
+]
+cli.main()
+"""
+
+
+@pytest.mark.parametrize(
+    "console_encoding",
+    [None, "cp1252"],
+    ids=["this-machines-pipe", "cp1252-console"],
+)
+def test_a_refusal_holding_dt_reaches_a_pipe_as_utf8(tmp_path, console_encoding):
+    """A pipe or redirect on Windows encodes with the ANSI code page, cp1252, which has
+    no Δ, so Python writes it as the six characters \\u0394. ``main`` writes UTF-8
+    whatever the code page, so the refusal reaches a log file as Δt. The cp1252 case
+    sets the code page explicitly, so the check holds on every OS."""
+    driver = tmp_path / "drive_main.py"
+    driver.write_text(_DT_REFUSAL_THROUGH_MAIN, encoding="utf-8")
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("PYTHONIOENCODING", "PYTHONUTF8")
+    }
+    env["PYTHONPATH"] = os.pathsep.join([str(_REPO), str(_UNIT_TESTS)])
+    if console_encoding is not None:
+        env["PYTHONIOENCODING"] = console_encoding
+
+    done = subprocess.run(
+        [sys.executable, str(driver), str(tmp_path)],
+        cwd=_REPO,
+        env=env,
+        capture_output=True,
+        timeout=_SUBPROCESS_TIMEOUT_S,
+    )
+
+    assert done.returncode == 1
+    printed = done.stderr.decode("utf-8").rstrip()
+    assert printed == f"apply-calibration: {cli.runio.DT_NOT_RESOLVED}"
+    assert "Δt" in printed
 
 
 def _stereo_apply_inputs(monkeypatch, interpolator_flag, **over):
