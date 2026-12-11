@@ -426,7 +426,9 @@ def test_joint_figures_full_suite(tmp_path):
     assert "dewarp_dots.png" in names  # >2 cameras: agreement scatter
     for cam in (1, 2, 3):
         assert f"reprojection_cam{cam}.png" in names
-        assert f"detection_cam{cam}_00.png" in names  # one overlay per (cam, view)
+        assert (
+            f"detection_cam{cam}_01.png" in names
+        )  # one overlay per (cam, image from 1)
         assert f"dewarp_cam{cam}.png" in names  # >2 cameras: per-camera dewarp panels
 
 

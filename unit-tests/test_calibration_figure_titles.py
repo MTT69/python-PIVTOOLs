@@ -1,8 +1,10 @@
 """A calibration proof figure names each image as the Calibration tab does.
 
 The tab numbers a camera's calibration images from 1 ("camera 1 image 1"). The proof
-figures take the same numbers, never the 0-based position of the image in the list the
-fit read, and a title separates what it shows from its counts with a colon, not a dash.
+figures take the same numbers in their titles and in their file names
+(``detection_cam1_01.png`` is image 1), never the 0-based position of the image in the
+list the fit read, and a title separates what it shows from its counts with a colon, not
+a dash.
 """
 
 from __future__ import annotations
@@ -24,11 +26,16 @@ from test_calibration_joint import (  # noqa: E402  (sibling-test reuse)
 )
 
 from pivtools_gui.calibration import figures as FIG  # noqa: E402
-from pivtools_gui.calibration.joint import run_joint  # noqa: E402
+from pivtools_gui.calibration.joint import (  # noqa: E402
+    run_joint,
+    run_joint_polynomial,
+)
 
 EM_DASH = "—"
 # Two of a camera's images, by their 0-based position in the list the fit read.
 USED_VIEWS = (0, 3)
+# The joint polynomial fit's datum image, by its 0-based position in that list.
+DATUM_VIEW = 1
 
 
 @pytest.fixture
@@ -113,8 +120,8 @@ def test_the_joint_figures_name_each_image_by_its_camera_and_number_from_1(
 
     assert titles, "no detection figure drawn"
     for name, title in titles.items():
-        camera, view = re.fullmatch(r"detection_cam(\d+)_(\d+)\.png", name).groups()
-        assert title == f"camera {int(camera)} image {int(view) + 1}", name
+        camera, image = re.fullmatch(r"detection_cam(\d+)_(\d\d)\.png", name).groups()
+        assert title == f"camera {int(camera)} image {int(image)}", name
 
 
 @pytest.mark.parametrize("prefix", ["", "cam2_"])
@@ -151,7 +158,10 @@ def test_the_single_camera_figures_name_each_image_by_its_camera_and_number_from
         prefix=prefix,
     )
 
-    assert list(titles.values()) == ["camera 2 image 1", "camera 2 image 4"]
+    assert titles == {
+        f"{prefix}detection_01.png": "camera 2 image 1",
+        f"{prefix}detection_04.png": "camera 2 image 4",
+    }
 
 
 def test_the_stepped_figures_name_each_image_by_its_camera_and_number_from_1(
@@ -185,4 +195,44 @@ def test_the_stepped_figures_name_each_image_by_its_camera_and_number_from_1(
         datum_detection=dets[0],
     )
 
-    assert list(titles.values()) == ["camera 2 image 1", "camera 2 image 4"]
+    assert titles == {
+        "detection_01.png": "camera 2 image 1",
+        "detection_04.png": "camera 2 image 4",
+    }
+
+
+def test_the_joint_polynomial_detection_figures_number_the_datum_image_from_1(
+    tmp_path, monkeypatch
+):
+    titles = _detection_titles(monkeypatch)
+    _skip(
+        monkeypatch,
+        "write_polynomial_fit_figure",
+        "write_dewarp_single_poly",
+        "write_dewarp_dots_poly",
+    )
+    detections, gi, _ = _dataset(seed=7, flat=True)
+    polys = run_joint_polynomial(
+        detections,
+        gi,
+        SPACING,
+        cameras=[1, 2, 3],
+        datum_view=DATUM_VIEW,
+        origin_mm=(0.0, 0.0),
+        image_size_by_cam=_IMG_SIZES,
+    )
+
+    FIG.write_joint_polynomial_figures(
+        tmp_path,
+        models_by_cam=polys,
+        detections_by_cam=detections,
+        global_index=gi,
+        spacing=SPACING,
+        origin_mm=(0.0, 0.0),
+        datum_view=DATUM_VIEW,
+        image_loader=_gradient_image,
+    )
+
+    assert sorted(titles) == [
+        f"detection_cam{camera}_{DATUM_VIEW + 1:02d}.png" for camera in (1, 2, 3)
+    ]

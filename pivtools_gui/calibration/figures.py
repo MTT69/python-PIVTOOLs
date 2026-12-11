@@ -1423,7 +1423,7 @@ def write_mono_figures(
     datum_pos = pose_indices.index(datum_index) if datum_index in pose_indices else 0
 
     for i, d in used:
-        out = figd / f"{prefix}detection_{i:02d}.png"
+        out = figd / f"{prefix}detection_{i + 1:02d}.png"
         with _named_if_unwritable(unwritten, out.name):
             write_detection_figure(images[i], d, out, title=_image_name(camera, i))
     out = figd / f"{prefix}world_frame.png"
@@ -1598,7 +1598,7 @@ def write_stepped_figures(
 
     if images is not None:
         for pose_idx, det in zip(used_pose_indices, used_detections, strict=True):
-            out = figd / f"{prefix}detection_{pose_idx:02d}.png"
+            out = figd / f"{prefix}detection_{pose_idx + 1:02d}.png"
             with _named_if_unwritable(unwritten, out.name):
                 write_detection_figure(
                     images[pose_idx], det, out, title=_image_name(camera, pose_idx)
@@ -1965,7 +1965,7 @@ def write_joint_figures(
             if image_loader is not None:
                 img = image_loader(cam, v)
                 if img is not None:
-                    out = figd / f"detection_cam{cam}_{v:02d}.png"
+                    out = figd / f"detection_cam{cam}_{v + 1:02d}.png"
                     with _named_if_unwritable(unwritten, out.name):
                         write_detection_figure(img, det, out, title=_image_name(cam, v))
         if objs:
@@ -2124,7 +2124,7 @@ def write_joint_polynomial_figures(
         if image_loader is not None:
             img = image_loader(cam, datum_view)
             if img is not None:
-                out = figd / f"detection_cam{cam}_{datum_view:02d}.png"
+                out = figd / f"detection_cam{cam}_{datum_view + 1:02d}.png"
                 with _named_if_unwritable(unwritten, out.name):
                     write_detection_figure(img, det, out, title=f"cam{cam} datum")
                 # A lone camera has no agreement scatter, so it still gets its own dewarped-board

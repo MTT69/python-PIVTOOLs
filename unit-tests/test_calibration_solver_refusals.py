@@ -123,27 +123,38 @@ K_ANY = np.array([[1000.0, 0.0, 320.0], [0.0, 1000.0, 240.0], [0.0, 0.0, 1.0]])
 IMAGE_SIZE = (640, 480)
 
 
-def _opencv_error() -> cv2.error:
-    """A real ``cv2.error`` (OpenCV's own exception, with its ``err`` description)."""
-    try:
-        cv2.calibrateCamera(
-            [THREE_POINTS_OBJ.astype(np.float32)],
-            [THREE_POINTS_IMG.astype(np.float32)],
-            IMAGE_SIZE,
-            None,
-            None,
-        )
-    except cv2.error as exc:
-        return exc
-    raise AssertionError("calibrateCamera accepted three points")
-
-
-# Captured once, before any test replaces calibrateCamera.
-OPENCV_ERROR = _opencv_error()
+# OpenCV's own calibrateCamera, kept before any test replaces it.
+REAL_CALIBRATE_CAMERA = cv2.calibrateCamera
 
 
 def _raises_opencv_error(*_args, **_kwargs):
-    raise OPENCV_ERROR
+    """Stand-in for an OpenCV solve: raises a real ``cv2.error`` (OpenCV's own exception,
+    with its ``err`` description), ``calibrateCamera`` refusing three points.
+
+    Raised fresh on every call: the bindings keep ``err``, ``file`` and ``line`` on the
+    ``cv2.error`` class, so a kept exception raised again would read back the last OpenCV
+    error's description, not its own."""
+    REAL_CALIBRATE_CAMERA(
+        [THREE_POINTS_OBJ.astype(np.float32)],
+        [THREE_POINTS_IMG.astype(np.float32)],
+        IMAGE_SIZE,
+        None,
+        None,
+    )
+    raise AssertionError("calibrateCamera accepted three points")
+
+
+def _opencv_error_as_raised() -> tuple[str, str, int]:
+    """OpenCV's description, source file and line of :func:`_raises_opencv_error`'s
+    error, read inside the ``except`` block."""
+    try:
+        _raises_opencv_error()
+    except cv2.error as exc:
+        return exc.err.strip(), exc.file, exc.line
+    raise AssertionError("_raises_opencv_error raised nothing")
+
+
+OPENCV_REASON, OPENCV_FILE, OPENCV_LINE = _opencv_error_as_raised()
 
 
 def test_a_pose_no_solvepnp_method_finds_is_refused_naming_the_camera(monkeypatch):
@@ -291,6 +302,40 @@ def test_a_pose_the_first_method_refuses_by_assertion_falls_back_with_a_warning(
     ) in caplog.text
 
 
+def test_the_fallback_warning_names_the_first_methods_reason_after_a_later_opencv_error(
+    monkeypatch, caplog
+):
+    """The warning carries the reason OpenCV gave when the first method refused, even
+    when another OpenCV error is raised before the pose is returned: the bindings keep
+    ``err`` on the ``cv2.error`` class, so a reason read off the kept exception later
+    would be the later error's."""
+    refused_reason = _opencv_reason(_sqpnp_on_a_line)
+    later_reason = _opencv_reason(_dlt_on_five_points)
+    assert refused_reason != later_reason
+
+    def _solve(*args, **kwargs):
+        if kwargs["flags"] != cv2.SOLVEPNP_ITERATIVE:
+            return _sqpnp_on_a_line()
+        with pytest.raises(cv2.error):
+            _dlt_on_five_points()
+        return REAL_SOLVE_PNP(*args, **kwargs)
+
+    monkeypatch.setattr(cv2, "solvePnP", _solve)
+    with caplog.at_level("WARNING", logger=POSE_LOGGER):
+        R, t = fit_pose(
+            TWO_LEVEL_OBJ,
+            _projected(TWO_LEVEL_OBJ),
+            K_ANY,
+            np.zeros(5),
+            planar=False,
+            camera=4,
+            view=2,
+        )
+    _assert_pose_is_the_truth(R, t)
+    assert f"SOLVEPNP_SQPNP refused the points ({refused_reason})" in caplog.text
+    assert later_reason not in caplog.text
+
+
 def test_a_pose_the_first_method_finds_none_of_falls_back_with_a_warning(
     monkeypatch, caplog
 ):
@@ -382,7 +427,7 @@ def test_a_mono_generate_opencv_refuses_answers_its_sentence(env, monkeypatch):
     assert r.status_code == 200
     body = r.get_json()
     assert body["success"] is False, body
-    assert "camera 1" in body["error"] and OPENCV_ERROR.err in body["error"]
+    assert "camera 1" in body["error"] and OPENCV_REASON in body["error"]
 
 
 def test_a_stereo_generate_opencv_refuses_answers_its_sentence(env, monkeypatch):
@@ -396,7 +441,7 @@ def test_a_stereo_generate_opencv_refuses_answers_its_sentence(env, monkeypatch)
     body = r.get_json()
     assert body["success"] is False, body
     assert "cameras 1 and 2" in body["error"]
-    assert OPENCV_ERROR.err in body["error"]
+    assert OPENCV_REASON in body["error"]
 
 
 SCALE_FACTOR_REQUEST = {
@@ -529,7 +574,7 @@ def test_a_seed_candidate_opencv_refuses_is_dropped_with_its_reason(
 
     seed = result.info["bootstrap"][1]
     assert seed.startswith(kept), seed
-    assert f"dropped {dropped}" in seed and OPENCV_ERROR.err.strip() in seed, seed
+    assert f"dropped {dropped}" in seed and OPENCV_REASON in seed, seed
 
 
 def test_a_joint_seed_opencv_refuses_both_ways_names_each_ones_reason(monkeypatch):
@@ -549,7 +594,7 @@ def test_a_joint_seed_opencv_refuses_both_ways_names_each_ones_reason(monkeypatc
     assert "camera 1" in msg
     assert "dropped calibrateCamera(union" in msg
     assert "dropped calibrateCameraRO" in msg
-    assert msg.count(OPENCV_ERROR.err.strip()) == 2, msg
+    assert msg.count(OPENCV_REASON) == 2, msg
 
 
 def test_a_dropped_seed_candidate_is_logged_with_opencvs_own_traceback(
@@ -572,8 +617,8 @@ def test_a_dropped_seed_candidate_is_logged_with_opencvs_own_traceback(
     assert dropped, caplog.text
     refusal = dropped[0].exc_info[1]
     assert isinstance(refusal, OpenCVRefusedError)
-    assert refusal.__cause__ is OPENCV_ERROR
-    assert OPENCV_ERROR.file in caplog.text and str(OPENCV_ERROR.line) in caplog.text
+    assert isinstance(refusal.__cause__, cv2.error)
+    assert OPENCV_FILE in caplog.text and str(OPENCV_LINE) in caplog.text
 
 
 def _pose_refused_on(calls_refused, refusal):
@@ -594,10 +639,16 @@ def _no_pose():
     return PoseNotFoundError("camera 1 pose: solvePnP found no pose (test)")
 
 
-def _opencv_pose_refusal():
-    exc = opencv_refusal(OPENCV_ERROR, "camera 1 pose (solvePnP, solvePnPRefineLM)")
-    exc.__cause__ = OPENCV_ERROR
-    return exc
+def _opencv_pose_refusal() -> OpenCVRefusedError:
+    """The refusal ``fit_pose`` raises when OpenCV rejects a pose, built inside the
+    ``except`` block as ``fit_pose`` builds it."""
+    try:
+        _raises_opencv_error()
+    except cv2.error as exc:
+        refusal = opencv_refusal(exc, "camera 1 pose (solvePnP, solvePnPRefineLM)")
+        refusal.__cause__ = exc
+        return refusal
+    raise AssertionError("_raises_opencv_error raised nothing")
 
 
 # Camera 1's union candidate is scored first: its first view's pose is the run's first.
@@ -608,7 +659,7 @@ FIRST_POSE_OF_THE_UNION_CANDIDATE = 1
     "refusal, reason",
     [
         (_no_pose, "found no pose (test)"),
-        (_opencv_pose_refusal, OPENCV_ERROR.err.strip()),
+        (_opencv_pose_refusal, OPENCV_REASON),
     ],
     ids=["no-pose", "opencv-refused"],
 )

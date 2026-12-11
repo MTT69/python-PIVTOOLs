@@ -699,6 +699,10 @@ def opencv_refusal(exc: cv2.error, solve: str) -> OpenCVRefusedError:
     ``cv2.error`` is not a ``ValueError``, so unconverted it reaches a generate route as
     a server fault although the user's views caused it. Raise the result ``from exc``.
 
+    Call it inside the ``except`` block that caught ``exc``: the bindings keep ``err``
+    and ``code`` on the ``cv2.error`` class, so a later OpenCV error overwrites what a
+    kept exception reads back.
+
     Args:
         exc: OpenCV's exception. Its ``err`` is OpenCV's own description of the fault;
             ``str(exc)`` adds the C++ source path and line.
