@@ -319,6 +319,52 @@ def test_detect_joint_refuses_only_the_camera_that_detected_nothing(
     assert "camera 1" not in msg
 
 
+def _detect_by_view(monkeypatch, *views_by_camera):
+    """The k-th view of the n-th camera detected gets ``views_by_camera[n][k]``."""
+    per_camera = iter(views_by_camera)
+
+    def _build_detector(board, params):
+        views = iter(next(per_camera))
+        return SimpleNamespace(detect=lambda img: next(views))
+
+    monkeypatch.setattr(cli, "build_detector", _build_detector)
+
+
+def test_detect_joint_names_untied_images_that_need_clicks_apart_from_unusable_ones(
+    tmp_path, monkeypatch, capsys
+):
+    _install(monkeypatch, _FakeConfig(camera_numbers=(1, 2)))
+    _preset_settings(tmp_path)
+    tie = J.pairing((1, 1), _datum_clicks(1), (2, 1), _datum_clicks(1))
+    for side in "ab":
+        del tie[side]["clicks"]["frame"]
+    _save_joint(tmp_path, "dotboard", pairings=[tie], skipped=[[2, 4]])
+    _stop_at_the_solve(monkeypatch, "dotboard")
+    detected = J.labelled(J.rig(1, (1,))[(1, 1)])
+    _detect_by_view(
+        monkeypatch,
+        [detected] * 4,
+        # tied, untied, refused, skipped
+        [J.needs_clicks(), J.needs_clicks(), J.refused(), J.needs_clicks()],
+    )
+    monkeypatch.setattr(
+        cli,
+        "_load_views",
+        lambda *a, **k: [np.zeros((8, 8), np.uint8) for _ in range(4)],
+    )
+
+    with pytest.raises(_Solved):
+        cli.detect_joint_command(_args(tmp_path))
+
+    lines = capsys.readouterr().out.splitlines()
+    unusable = [line for line in lines if "not usable" in line]
+    untied = [line for line in lines if "no tie or placement" in line]
+    assert len(unusable) == 1 and "camera 2 view 3 refused" in unusable[0]
+    assert "view 2" not in unusable[0] and "view 1" not in unusable[0]
+    assert len(untied) == 1 and "camera 2 view 2" in untied[0]
+    assert "view 1" not in untied[0] and "view 4" not in untied[0]
+
+
 def test_detect_joint_refuses_datum_clicks_made_on_another_image_before_detecting(
     tmp_path, monkeypatch
 ):

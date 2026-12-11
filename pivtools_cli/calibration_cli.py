@@ -89,6 +89,7 @@ from pivtools_gui.calibration.board_setup import (
 )
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
 from pivtools_gui.calibration.global_grid import placement_image
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
@@ -951,15 +952,12 @@ def detect_joint_command(args) -> "Path | List[Path]":
     # The images the saved clicks are read on (camera 1's datum image, each pairing's two
     # and each placed image), kept from the detection pass for the detection from their
     # clicks.
-    clicked_images = (
-        {(min(cameras), datum_frame)}
-        | {
-            (int(p[s]["camera"]), int(p[s]["frame"]))
-            for p in inputs.pairings
-            for s in "ab"
-        }
-        | {placement_image(p) for p in inputs.placements}
-    )
+    tied_images = {
+        (int(p[s]["camera"]), int(p[s]["frame"])) for p in inputs.pairings for s in "ab"
+    } | {placement_image(p) for p in inputs.placements}
+    if inputs.datum_clicks is not None:
+        tied_images.add((min(cameras), datum_frame))
+    clicked_images = tied_images | {(min(cameras), datum_frame)}
     kept: Dict[Tuple[int, int], np.ndarray] = {}
     for cam in cameras:
         detector = build_detector(board, params)
@@ -984,20 +982,36 @@ def detect_joint_command(args) -> "Path | List[Path]":
         nok = sum(1 for d in dets if d.success)
         print(f"[calibration] joint cam{cam}: {nok}/{len(dets)} views detected")
 
-    # Individual failed views are tolerated — they are dropped (never anchored on dotboard, skipped
-    # on ChArUco) and the solve uses the views that detected. Only a camera with no image the board
-    # labels or clicks can label is fatal (almost always a wrong path/format); report the dropped
-    # frames so they are not silent.
-    failed = [
-        f"camera {cam} view {v + 1} {d.status}: {d.reason}"
+    # Individual refused views are tolerated — they are dropped (never anchored on dotboard,
+    # skipped on ChArUco) and the solve uses the views that detected. Only a camera with no image
+    # the board labels or clicks can label is fatal (almost always a wrong path/format). Both kinds
+    # of image left out are reported so they are not silent: refused images are not usable, and an
+    # image that needs clicks is solved only through saved clicks (a tie, a placement or the datum
+    # clicks); a skipped image is the user's own choice and is not listed.
+    skipped = {(int(c), int(f)) for c, f in inputs.skipped}
+    refused = [
+        f"camera {cam} view {frame} {d.status}: {d.reason}"
         for cam in cameras
-        for v, d in enumerate(detections[cam])
-        if not d.success
+        for frame, d in enumerate(detections[cam], start=FIRST_CALIBRATION_FRAME)
+        if not d.success and d.status != NEEDS_CLICKS
     ]
-    if failed:
+    untied = [
+        f"camera {cam} view {frame}: {d.reason}"
+        for cam in cameras
+        for frame, d in enumerate(detections[cam], start=FIRST_CALIBRATION_FRAME)
+        if d.status == NEEDS_CLICKS
+        and (cam, frame) not in tied_images
+        and (cam, frame) not in skipped
+    ]
+    if refused:
         print(
-            f"[calibration] joint: dropping {len(failed)} view(s) that are not usable: "
-            + "; ".join(failed)
+            f"[calibration] joint: dropping {len(refused)} view(s) that are not usable: "
+            + "; ".join(refused)
+        )
+    if untied:
+        print(
+            f"[calibration] joint: {len(untied)} view(s) need clicks and have no tie or "
+            "placement, so they are not solved: " + "; ".join(untied)
         )
     blank = [cam for cam in cameras if detected_nothing(detections[cam])]
     if blank:

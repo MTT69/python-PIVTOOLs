@@ -9,8 +9,9 @@ than a quarter pitch is a far match. Labels identical to DaVis means both are ze
 lattice that has enough pairs to vote.
 
 Also here: reading a DaVis ``.im7`` view at native bit depth through the production
-calibration reader, DaVis's marks and world positions, and world-frame clicks on DaVis's
-marks for a view the board's fiducials cannot label.
+calibration reader, DaVis's marks and world positions, its bundle-refined board and pinhole
+calibration, and world-frame clicks on DaVis's marks for a view the board's fiducials cannot
+label.
 """
 
 from __future__ import annotations
@@ -262,19 +263,61 @@ def davis_clicks(world: np.ndarray, pitch: float) -> dict:
     }
 
 
+# One bundle-refined position per mark index: the same float in every view and camera of
+# the table (measured on Bailey: identical), so any difference means a different board.
+FITTED_BOARD_READ_TOL_MM = 1e-9
+
+
+def davis_fitted_board(table: Path) -> Dict[Tuple[int, int, int], np.ndarray]:
+    """DaVis's bundle-refined board: ``{Index (x, y, z): FittedWorldPos (mm)}``.
+
+    A bundled DaVis calibration refines the board's marks, and its per-view poses and its
+    FitError are on this board, not on the drawing's ``WorldPos``. Every view and camera of
+    the table lists the same fitted position for a mark; a table that does not is refused.
+    """
+    board: Dict[Tuple[int, int, int], np.ndarray] = {}
+    for cam in ET.parse(table).getroot().findall("Camera"):
+        for view in cam.findall("View"):
+            for m in view.findall("Mark"):
+                index = tuple(int(m.find("Index").get(k)) for k in "xyz")
+                xyz = np.array([float(m.find("FittedWorldPos").get(k)) for k in "xyz"])
+                seen = board.setdefault(index, xyz)
+                if np.abs(seen - xyz).max() > FITTED_BOARD_READ_TOL_MM:
+                    raise ValueError(
+                        f"{table}: mark {index} has two fitted positions, {seen} and {xyz}"
+                    )
+    return board
+
+
 @dataclass(frozen=True)
 class DavisPinholePose:
-    """One camera's pose at one view of a DaVis pinhole calibration: world -> camera,
-    ``x_cam = R @ x + T``, the world being that view's board frame (mm)."""
+    """One camera at one view of a DaVis pinhole calibration: world -> camera,
+    ``x_cam = R @ x + T``, the world being that view's bundle-refined board frame (mm, see
+    :func:`davis_fitted_board`), then OpenCV's pinhole ``K`` and ``dist`` (k1, k2, p1, p2, 0)
+    on normalised coordinates. ``fit_error_px`` is the camera's FitError RMS."""
 
     R: np.ndarray
     T: np.ndarray
     focal_px: float
+    K: np.ndarray
+    dist: np.ndarray
+    fit_error_px: float
 
     @property
     def centre(self) -> np.ndarray:
         """The camera centre in the view's board frame (mm)."""
         return -self.R.T @ self.T
+
+    def project(self, points: np.ndarray) -> np.ndarray:
+        """Pixels ``(N, 2)`` of board-frame points ``(N, 3)`` (mm) through this camera."""
+        px, _ = cv2.projectPoints(
+            np.ascontiguousarray(points, dtype=np.float64).reshape(-1, 3),
+            cv2.Rodrigues(self.R)[0],
+            self.T,
+            self.K,
+            self.dist,
+        )
+        return px.reshape(-1, 2)
 
 
 def _axis_rotation(axis: int, angle: float) -> np.ndarray:
@@ -295,6 +338,9 @@ def davis_pinhole_poses(
     way, a bundled rig's camera-to-camera pose is the same in every view (to 1e-9 mm on
     Bailey's six-view calibration), which no other order or sign gives.
     ``FocalLengthPixel`` is in mm despite its name; over ``SensorPixelSizeMm`` it is pixels.
+    ``PrincipalPoint`` is in pixels with RawPos's origin, and the radial and tangential
+    coefficients are OpenCV's on normalised coordinates: read this way, DaVis's marks
+    reproject from its fitted board at its FitError.
     """
     root = ET.parse(calibration_xml).getroot()
     out: Dict[int, Dict[int, DavisPinholePose]] = {}
@@ -322,7 +368,27 @@ def davis_pinhole_poses(
             focal = float(internal.find("FocalLengthPixel").get("x")) / float(
                 internal.find("SensorPixelSizeMm").get("Value")
             )
+            pp = internal.find("PrincipalPoint")
+            K = np.array(
+                [
+                    [focal, 0.0, float(pp.get("x"))],
+                    [0.0, focal, float(pp.get("y"))],
+                    [0.0, 0.0, 1.0],
+                ]
+            )
+            radial = internal.find("RadialDistortion")
+            tangential = internal.find("TangentialDistortion")
+            dist = np.array(
+                [
+                    float(radial.get("radialDistortionCoefficient1")),
+                    float(radial.get("radialDistortionCoefficient2")),
+                    float(tangential.get("tangentialDistortionCoefficient1")),
+                    float(tangential.get("tangentialDistortionCoefficient2")),
+                    0.0,
+                ]
+            )
+            fit_error = float(p.find("CommonParameters").find("FitError").get("RMS"))
             out.setdefault(view, {})[int(mapper.get("CameraIdentifier"))] = (
-                DavisPinholePose(R, T, focal)
+                DavisPinholePose(R, T, focal, K, dist, fit_error)
             )
     return out
