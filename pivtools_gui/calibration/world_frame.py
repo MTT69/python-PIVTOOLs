@@ -250,6 +250,20 @@ def frame_grid_index(
     return rounded.astype(np.int64)
 
 
+# Columns of a stepped board key (``stepped_board_keys``): index i, j, level, lattice number.
+STEPPED_KEY_LEVEL = 2
+STEPPED_KEY_LATTICE = 3
+
+
+def stepped_key_levels_and_lattices(keys: np.ndarray) -> Tuple[list, list]:
+    """Each dot's level and lattice name (``LATTICES``) from stepped board keys (N, 4)."""
+    keys = np.asarray(keys, dtype=np.int64)
+    return (
+        keys[:, STEPPED_KEY_LEVEL].tolist(),
+        [LATTICES[int(n)] for n in keys[:, STEPPED_KEY_LATTICE]],
+    )
+
+
 def stepped_board_keys(detection: DetectionResult) -> np.ndarray:
     """Each dot's drawing label as an integer key (N, 4): its index ``i``, ``j``, its
     ``level`` and its lattice's number in ``LATTICES`` order.
