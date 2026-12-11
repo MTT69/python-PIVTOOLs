@@ -430,6 +430,31 @@ def test_apply_stereo_resamples_with_the_sidecar_interpolator(source, monkeypatc
     assert _stereo_apply_kernel(monkeypatch, None) == "linear"
 
 
+@pytest.mark.parametrize(
+    "command, name",
+    [
+        ("detect_mono_command", "detect-charuco"),
+        ("detect_stereo_command", "detect-stereo"),
+    ],
+)
+def test_detect_refuses_a_datum_frame_past_the_views_before_reading_an_image(
+    source, monkeypatch, command, name
+):
+    """The settings' Datum view lies past the views the command detects: it is refused
+    with the GUI generate's sentence before any image is read, never an IndexError
+    after every view is detected."""
+    cs.save_settings(source, {"rig": {"datum_frame": 5}})
+    monkeypatch.setattr(
+        cli, "_load_views", lambda *a, **k: pytest.fail("an image was read")
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        getattr(cli, command)(_detect_args(camera=1))
+
+    sentence = cs.DATUM_FRAME_OUTSIDE_VIEWS.format(datum_frame=5, n_views=2)
+    assert str(refused.value) == f"{name}: {sentence}"
+
+
 STAMP_FAULT = "disk full"
 
 

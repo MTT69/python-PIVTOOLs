@@ -259,13 +259,25 @@ def _source(cfg: dict, override=None) -> Path:
     return get_config().get_calibration_source(int(cfg.get("source_idx", 0)))
 
 
-def _resolve_datum_index(cfg: Dict[str, Any]) -> int:
+def _resolve_datum_index(cfg: Dict[str, Any], n_views: int, command: str) -> int:
     """0-based datum view index from the sidecar's 1-based ``rig.datum_frame``.
 
     ``cfg`` is :func:`_settings_cfg`'s flat view of a checked sidecar (or the
     defaults template), where ``datum_frame`` is always an integer of at least 1.
+
+    Raises ``SystemExit`` with the GUI generate's sentence
+    (``cs.DATUM_FRAME_OUTSIDE_VIEWS``) when the datum frame is past the ``n_views``
+    the command detects, so it is refused before any image is read.
     """
-    return int(cfg["datum_frame"]) - 1
+    datum_frame = int(cfg["datum_frame"])
+    if datum_frame > n_views:
+        raise SystemExit(
+            f"{command}: "
+            + cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                datum_frame=datum_frame, n_views=n_views
+            )
+        )
+    return datum_frame - 1
 
 
 def init_settings_command(args):
@@ -557,7 +569,7 @@ def detect_mono_command(args):
     camera = int(args.camera if args.camera is not None else scfg["camera"])
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
-    datum_index = _resolve_datum_index(scfg)
+    datum_index = _resolve_datum_index(scfg, n_views, "detect-charuco")
     model_type = args.model_type or cs.planar_model_type(settings)
     knobs = _cli_fit_knobs(args, settings)
 
@@ -687,7 +699,7 @@ def detect_stereo_command(args):
     cam1, cam2 = int(pair[0]), int(pair[1])
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
-    datum_index = _resolve_datum_index(scfg)
+    datum_index = _resolve_datum_index(scfg, n_views, "detect-stereo")
     knobs = _cli_fit_knobs(args, settings)
 
     # Always re-solve, as the GUI does (see detect_mono_command).

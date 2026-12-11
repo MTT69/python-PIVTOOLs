@@ -341,6 +341,10 @@ one or two views of a plane the r^4 radial term is unconstrained and runs away
 STEREO_MODEL_TYPE = "pinhole"
 """The one model the Stereo tab fits; the sidecar stores no stereo model."""
 
+DATUM_FRAME_OUTSIDE_VIEWS = "datum frame {datum_frame} is outside 1..{n_views}"
+"""The refusal of a generate whose ``rig.datum_frame`` names no view of the
+``n_views`` it calibrates, the GUI's and the CLI's alike."""
+
 BOARD_BACKENDS = ("charuco", "dotboard", "stepped")
 """The detection backends a board picks, which also name the model folders."""
 

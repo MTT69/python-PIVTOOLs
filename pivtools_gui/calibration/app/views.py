@@ -2736,7 +2736,9 @@ def _generate_mono_camera(
     if not (0 <= datum_index < frame_total):
         return {
             "success": False,
-            "error": f"datum frame {datum_frame} is outside 1..{frame_total}",
+            "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                datum_frame=datum_frame, n_views=frame_total
+            ),
         }
     det_key = joint_det_key(
         board,
@@ -2950,7 +2952,9 @@ def generate_model():
                     jsonify(
                         {
                             "success": False,
-                            "error": f"datum frame {datum_frame} is outside 1..{frame_total}",
+                            "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                                datum_frame=datum_frame, n_views=frame_total
+                            ),
                         }
                     ),
                     200,

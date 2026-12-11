@@ -216,6 +216,23 @@ def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
 
 
 @pytest.mark.parametrize("stereo", [False, True])
+def test_a_datum_frame_past_the_views_is_refused_with_the_shared_sentence(env, stereo):
+    """The datum frame names no view of the set: refused with the sentence the CLI
+    detect commands give too."""
+    client, _base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    body = _gen(client, datum_frame=N_VIEWS + 1, **where).get_json()
+
+    assert body == {
+        "success": False,
+        "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+            datum_frame=N_VIEWS + 1, n_views=N_VIEWS
+        ),
+    }
+
+
+@pytest.mark.parametrize("stereo", [False, True])
 def test_a_model_that_does_not_name_its_datum_view_is_refused(env, stereo):
     client, base, _params = env
     assert _save_frame(client, stereo=stereo).get_json()["success"]
