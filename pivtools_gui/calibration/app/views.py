@@ -137,6 +137,7 @@ from pivtools_gui.calibration.inputs_store import (
 )
 from pivtools_gui.calibration.joint import (
     FLAT_KEY_WIDTH,
+    STEPPED_KEY_WIDTH,
     PoseDiversity,
     format_pose_diversity,
     pose_diversity_from_meta,
@@ -4841,6 +4842,15 @@ def joint_resolve_grid():
     for row in grid.images:
         det = grid.detections_by_cam[row.camera][row.frame - 1]
         placed = grid.index.get((row.camera, row.frame - 1))
+        key = None if placed is None else np.asarray(placed, dtype=int)
+        # A stepped board's two lattices share (i, j): each placed dot's level and lattice
+        # are answered beside its (i, j). A flat board's dots, and an image not placed,
+        # have none (null).
+        levels, lattices = (
+            WF.stepped_key_levels_and_lattices(key)
+            if key is not None and key.shape[1] == STEPPED_KEY_WIDTH
+            else (None, None)
+        )
         images.append(
             {
                 "camera": row.camera,
@@ -4851,13 +4861,11 @@ def joint_resolve_grid():
                 "moved_board": row.moved_board,
                 "n": row.n,
                 "points": np.asarray(det.image_points, dtype=float).tolist(),
-                # The viewer meshes an image by each dot's (i, j); a stepped board's key
-                # also carries the dot's level and lattice, which only the solve reads.
                 "global_index": (
-                    None
-                    if placed is None
-                    else np.asarray(placed, dtype=int)[:, :FLAT_KEY_WIDTH].tolist()
+                    None if key is None else key[:, :FLAT_KEY_WIDTH].tolist()
                 ),
+                "levels": levels,
+                "lattices": lattices,
                 "reason": row.reason or None,
                 "needs_tie": (row.camera, row.frame) in ties,
                 "candidates": [list(k) for k in ties.get((row.camera, row.frame), [])],
@@ -5956,6 +5964,8 @@ def joint_model():
             ),
             "excluded_views": [[c, f] for c, f in excluded],
             "images": _image_rows_payload(rows),
+            # Cameras whose k2 the solve held at 0 (few images, fit.fix_k2 set).
+            "k2_fixed_cameras": sorted(int(c) for c in jr.k2_fixed_cameras),
         }
     )
 
