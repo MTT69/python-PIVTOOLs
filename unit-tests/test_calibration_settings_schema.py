@@ -528,13 +528,13 @@ class _TwoSourceConfig(_RouteConfig):
         return self._sources[idx]
 
 
-def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
+def test_a_live_sequence_of_another_source_is_refused_without_reading_that_source(
     tmp_path, monkeypatch, client_for
 ):
     """The request names a good source; the detected sequence belongs to another
-    source whose settings.yaml is refused. The route reads that file itself (the
-    gate checked the request's source), and its refusal reaches the client as the
-    refused-file answer, not the route's own error."""
+    source whose settings.yaml is refused. A generate acts on the request's source
+    alone, so the sequence is refused as another source's and that file is never
+    read."""
     import time
     from types import SimpleNamespace
 
@@ -544,7 +544,7 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
     good = tmp_path / "good"
     good.mkdir()
     _write(good, _current_file())
-    refused, path = _refused_source(tmp_path)
+    refused, _path = _refused_source(tmp_path)
     client = client_for(good)
     config = _TwoSourceConfig(good, refused)
     monkeypatch.setattr(views, "get_config", lambda: config)
@@ -558,7 +558,7 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
             "frame_indices": [1],
             "datum_frame_idx": 1,
             "params": SimpleNamespace(board=lambda: "stepped"),
-            "source_idx": 1,
+            "source": refused,
         },
     )
     response = client.post(
@@ -570,14 +570,18 @@ def test_a_refused_file_of_a_sequences_own_source_answers_the_stepped_generate(
             "camera": 1,
         },
     )
-    _assert_refused_file_body(response, path)
+    assert response.status_code == 409, response.get_json()
+    assert response.get_json() == {
+        "success": False,
+        "error": stepped_views.SEQUENCE_OF_ANOTHER_SOURCE,
+    }
 
 
 def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source):
     """Generate, with figures, from a restored sequence of ``own_source`` (index 1),
-    whose frames hold no pixels. The request names a good source (index 0) and carries
-    dt; the route reads the sequence's own settings.yaml itself (its model type comes
-    from there) before it re-reads the frames for the figures."""
+    whose frames hold no pixels. The request names that source and carries dt; its
+    settings.yaml is read (the gate's check, then the model type) before the frames
+    are re-read for the figures."""
     import time
     from types import SimpleNamespace
 
@@ -600,7 +604,7 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
             "frame_indices": [1],
             "datum_frame_idx": 1,
             "params": SimpleNamespace(board=lambda: "stepped"),
-            "source_idx": 1,
+            "source": own_source,
             "image_format": None,
             "image_type": None,
             "images": {},
@@ -609,12 +613,12 @@ def _stepped_generate_with_figures(monkeypatch, client_for, tmp_path, own_source
     monkeypatch.setattr(
         stepped_views.job_manager,
         "create_job",
-        lambda *a, **k: pytest.fail("the figure reload refusal must stop the route"),
+        lambda *a, **k: pytest.fail("the settings refusal must stop the route"),
     )
     return client.post(
         "/backend/calibration/stepped/generate_model",
         json={
-            "source_path_idx": 0,
+            "source_path_idx": 1,
             "sequence_id": "seq",
             "method": "planar",
             "camera": 1,
@@ -665,13 +669,12 @@ def test_the_stepped_figure_reload_leaves_a_placeholder_for_an_unreadable_frame(
     entry = {
         "cameras": [1],
         "frame_indices": [3],
-        "source_idx": 0,
         "image_format": "calib%05d.tif",
         "image_type": "standard",
         "images": {},
     }
     with caplog.at_level(logging.WARNING, logger=stepped_views.logger.name):
-        stepped_views._reread_images(entry)
+        stepped_views._reread_images(entry, 0)
     assert entry["images"] == {1: [None]}
     assert "cam1 frame3 failed" in caplog.text
 

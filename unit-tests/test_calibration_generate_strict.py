@@ -165,6 +165,37 @@ def test_clicks_on_a_labelled_view_that_does_not_set_the_frame_are_refused(env):
     assert INP.load_inputs(_mono_dir(base)).clicks == {}
 
 
+@pytest.mark.parametrize("stereo", [False, True])
+def test_clicks_over_detections_made_with_other_settings_are_refused_as_stale(
+    env, stereo
+):
+    """The views were detected, then the settings changed (here the first frame's
+    number) without a new detection: a click save would splice a view detected under
+    the new settings into a set detected under the old ones, so it is refused as stale
+    and nothing is saved, as on the joint routes."""
+    client, base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+    detected = _post_views(client, **where)
+    assert detected["success"], detected
+    mdir = _stereo_dir(base) if stereo else _mono_dir(base)
+    before = INP.load_inputs(mdir)
+    cs.save_settings(base, {"image": {"zero_based_indexing": True}})
+
+    body = _save_frame(
+        client, stereo=stereo, detection_stamp=detected["detection_stamp"]
+    ).get_json()
+
+    assert body == {
+        "success": False,
+        "stale": True,
+        "error": V.JOINT_DETECTIONS_STALE.format(
+            what="the board, image format, image indexing or detector"
+        ),
+    }
+    after = INP.load_inputs(mdir)
+    assert after.detection_stamp == before.detection_stamp and after.clicks == {}
+
+
 @pytest.mark.parametrize("camera, frame", [(2, 1), (2, 3), (1, 3)])
 def test_a_stereo_pair_keeps_clicks_on_a_labelled_view_as_the_dots_it_is_tied_by(
     env, camera, frame
@@ -213,6 +244,23 @@ def test_the_model_names_the_view_its_world_frame_was_set_on(env, stereo):
     frame = _load_model(client, **query)["world_frame"]
     assert frame["image_used"] is True
     assert (frame["datum_frame"], frame["datum_camera"]) == (1, 1)
+
+
+@pytest.mark.parametrize("stereo", [False, True])
+def test_a_datum_frame_past_the_views_is_refused_with_the_shared_sentence(env, stereo):
+    """The datum frame names no view of the set: refused with the sentence the CLI
+    detect commands give too."""
+    client, _base, _params = env
+    where = {"method": "stereo", "camera_pair": [1, 2]} if stereo else {"camera": 1}
+
+    body = _gen(client, datum_frame=N_VIEWS + 1, **where).get_json()
+
+    assert body == {
+        "success": False,
+        "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+            datum_frame=N_VIEWS + 1, n_views=N_VIEWS
+        ),
+    }
 
 
 @pytest.mark.parametrize("stereo", [False, True])

@@ -30,8 +30,8 @@ from pivtools_gui.calibration.detection.dot_board import (
 
 def test_datum_frame_bridges_to_index():
     # The sidecar's 1-based rig.datum_frame -> the 0-based view index.
-    assert _resolve_datum_index({"datum_frame": 5}) == 4
-    assert _resolve_datum_index({"datum_frame": 1}) == 0
+    assert _resolve_datum_index({"datum_frame": 5}, 5, "detect-charuco") == 4
+    assert _resolve_datum_index({"datum_frame": 1}, 5, "detect-charuco") == 0
 
 
 # ---------------------------------------------------------------------------

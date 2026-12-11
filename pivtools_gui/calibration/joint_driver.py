@@ -98,6 +98,14 @@ DATUM_CLICKS_ON_ANOTHER_CAMERA = (
 LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
 # The boards the multi-camera calibration takes (the settings' board backends).
 JOINT_BOARDS = ("dotboard", "stepped", "charuco")
+# The lens model of the pinhole joint solve, the one pinhole it models (``joint.run_joint``
+# refuses any other): standard distortion and fx == fy, as DaVis. The GUI generate and the
+# CLI both solve with these, never the settings' single-camera fit knobs.
+JOINT_DISTORTION_MODEL = DistortionModel.STANDARD
+JOINT_FIX_ASPECT_RATIO = True
+# The board release of a GUI generate (every board dot's position and z released, as
+# DaVis does) and the CLI's default; the CLI's --board-release chooses another.
+JOINT_BOARD_RELEASE = "full3d"
 # The multi-camera polynomial maps one plane per camera; a stepped board's dots lie on two.
 STEPPED_POLYNOMIAL_REFUSED = (
     "the multi-camera polynomial maps one plane per camera, and a stepped board's dots lie "

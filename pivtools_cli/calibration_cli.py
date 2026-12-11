@@ -97,10 +97,14 @@ from pivtools_gui.calibration.inputs_store import (
     InputsRecord,
     joint_det_key,
     load_inputs_for_detection,
+    persist_generate_inputs,
     save_inputs,
     try_load_inputs,
 )
 from pivtools_gui.calibration.joint_driver import (
+    JOINT_BOARD_RELEASE,
+    JOINT_DISTORTION_MODEL,
+    JOINT_FIX_ASPECT_RATIO,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -137,6 +141,11 @@ def _view_frames(n_views: int) -> List[int]:
 _METHOD_HELP = (
     "calibration method, planar | stereo | scale_factor (default: calibration.active, "
     "which must then be set); the board comes from the source's settings.yaml"
+)
+_GLOBAL_FRAME_METHOD_HELP = (
+    "calibration method whose cameras the global frame chains, planar | scale_factor "
+    "(default: calibration.active, which must then be one of them); the board comes "
+    "from the source's settings.yaml"
 )
 
 # The boards the CLI detect and self-calibrate commands solve (the stepped board is
@@ -256,13 +265,25 @@ def _source(cfg: dict, override=None) -> Path:
     return get_config().get_calibration_source(int(cfg.get("source_idx", 0)))
 
 
-def _resolve_datum_index(cfg: Dict[str, Any]) -> int:
+def _resolve_datum_index(cfg: Dict[str, Any], n_views: int, command: str) -> int:
     """0-based datum view index from the sidecar's 1-based ``rig.datum_frame``.
 
     ``cfg`` is :func:`_settings_cfg`'s flat view of a checked sidecar (or the
     defaults template), where ``datum_frame`` is always an integer of at least 1.
+
+    Raises ``SystemExit`` with the GUI generate's sentence
+    (``cs.DATUM_FRAME_OUTSIDE_VIEWS``) when the datum frame is past the ``n_views``
+    the command detects, so it is refused before any image is read.
     """
-    return int(cfg["datum_frame"]) - 1
+    datum_frame = int(cfg["datum_frame"])
+    if datum_frame > n_views:
+        raise SystemExit(
+            f"{command}: "
+            + cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                datum_frame=datum_frame, n_views=n_views
+            )
+        )
+    return datum_frame - 1
 
 
 def init_settings_command(args):
@@ -323,6 +344,16 @@ def _print_figures_unwritten(figures_unwritten: Dict[str, str]) -> None:
     """Name each proof figure that could not be written; the calibration is saved."""
     for name, reason in figures_unwritten.items():
         print(f"[calibration] proof figure not written: {name}: {reason}")
+
+
+def _stamp_applied(unit: Dict[str, Any], pointer: Dict[str, object]) -> None:
+    """Stamp what applied into the unit's run config snapshot (``runio.stamp_unit``),
+    printing its warning when the stamp failed: the vectors are written, so the apply
+    goes on, and the console says the calibration used was not recorded, as the GUI's
+    apply job does."""
+    warning = runio.stamp_unit(unit, pointer)
+    if warning is not None:
+        print(f"[calibration] warning: {warning}")
 
 
 def _model_rms_str(cm) -> str:
@@ -541,10 +572,10 @@ def detect_mono_command(args):
     board = _sidecar_board(source, "detect-charuco")
     settings = _source_settings(source)
     scfg = _settings_cfg(source)
-    camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
+    camera = int(args.camera if args.camera is not None else scfg["camera"])
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
-    datum_index = _resolve_datum_index(scfg)
+    datum_index = _resolve_datum_index(scfg, n_views, "detect-charuco")
     model_type = args.model_type or cs.planar_model_type(settings)
     knobs = _cli_fit_knobs(args, settings)
 
@@ -600,10 +631,9 @@ def detect_mono_command(args):
         )
     )
     # The world frame: the datum clicks the GUI saved, else its typed origin_mm.
+    datum_frame = _view_frames(n_views)[datum_index]
     frame_clicks, origin_mm = (
-        stored.frame_inputs(camera, _view_frames(n_views)[datum_index])
-        if stored
-        else (None, None)
+        stored.frame_inputs(camera, datum_frame) if stored else (None, None)
     )
 
     calr = Calibrator(
@@ -625,25 +655,30 @@ def detect_mono_command(args):
         figures_unwritten=figures_unwritten,
     )
     rec.stamp_datum_view(
-        record.board_meta,
-        datum_frame=_view_frames(n_views)[datum_index],
-        datum_camera=camera,
+        record.board_meta, datum_frame=datum_frame, datum_camera=camera
     )
     record.board_meta["dt"] = gen_dt
     if image_format:
         record.board_meta["image_format"] = str(image_format)
-    path = rec.save_mono(record, model_dir)
     isz = record.camera_model.image_size
-    save_inputs(
+    # The detections first, as the GUI generate writes them: a world frame saved from
+    # the GUI while this solved refuses the write, and no model is saved.
+    persist_generate_inputs(
         model_dir,
-        path_type="mono",
-        board_type=board,
-        detections={camera: list(dets)},
-        image_size_by_cam={camera: (int(isz[0]), int(isz[1]))},
-        det_key=det_key,
-        board_params=rec.geometry_meta(board, params),
+        camera,
+        datum_frame,
+        (frame_clicks, origin_mm),
+        {
+            "path_type": "mono",
+            "board_type": board,
+            "detections": {camera: list(dets)},
+            "image_size_by_cam": {camera: (int(isz[0]), int(isz[1]))},
+            "det_key": det_key,
+            "board_params": rec.geometry_meta(board, params),
+        },
         replace_unreadable=force,
     )
+    path = rec.save_mono(record, model_dir)
     figmsg = f" figures->{fig_dir}" if fig_dir else ""
     print(
         f"[calibration] {board} cam{camera} {_model_rms_str(record.camera_model)} "
@@ -668,13 +703,13 @@ def detect_stereo_command(args):
     board = _sidecar_board(source, "detect-stereo")
     settings = _source_settings(source)
     scfg = _settings_cfg(source)
-    pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
+    pair = args.camera_pair or scfg["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
     image_format = _image_format_cli(args, scfg, source)
     n_views = _n_views_cli(args, scfg, source)
-    datum_index = _resolve_datum_index(scfg)
+    datum_index = _resolve_datum_index(scfg, n_views, "detect-stereo")
     knobs = _cli_fit_knobs(args, settings)
 
     # Always re-solve, as the GUI does (see detect_mono_command).
@@ -752,10 +787,9 @@ def detect_stereo_command(args):
         **knobs,
     )
     # The world frame: camera 1's datum clicks the GUI saved, else its typed origin_mm.
+    datum_frame = frames[datum_index]
     frame_clicks, origin_mm = (
-        stored.frame_inputs(cam1, _view_frames(n_views)[datum_index])
-        if stored
-        else (None, None)
+        stored.frame_inputs(cam1, datum_frame) if stored else (None, None)
     )
     figures_unwritten: Dict[str, str] = {}
     record = sc.run_stereo(
@@ -775,28 +809,36 @@ def detect_stereo_command(args):
         view_clicks2=[records.get(cam2, {}).get(f) for f in frames],
         figures_unwritten=figures_unwritten,
     )
-    rec.stamp_datum_view(
-        record.board_meta,
-        datum_frame=_view_frames(n_views)[datum_index],
-        datum_camera=cam1,
-    )
+    rec.stamp_datum_view(record.board_meta, datum_frame=datum_frame, datum_camera=cam1)
     record.board_meta["dt"] = gen_dt
     if image_format:
         record.board_meta["image_format"] = str(image_format)
-    path = rec.save_stereo(record, model_dir)
-    save_inputs(
+    # The detections first, as the GUI generate writes them (see detect_mono_command).
+    persist_generate_inputs(
         model_dir,
-        path_type="stereo",
-        board_type=board,
-        detections={cam1: list(det1), cam2: list(det2)},
-        image_size_by_cam={
-            cam1: (int(record.model1.image_size[0]), int(record.model1.image_size[1])),
-            cam2: (int(record.model2.image_size[0]), int(record.model2.image_size[1])),
+        cam1,
+        datum_frame,
+        (frame_clicks, origin_mm),
+        {
+            "path_type": "stereo",
+            "board_type": board,
+            "detections": {cam1: list(det1), cam2: list(det2)},
+            "image_size_by_cam": {
+                cam1: (
+                    int(record.model1.image_size[0]),
+                    int(record.model1.image_size[1]),
+                ),
+                cam2: (
+                    int(record.model2.image_size[0]),
+                    int(record.model2.image_size[1]),
+                ),
+            },
+            "det_key": det_key,
+            "board_params": rec.geometry_meta(board, params),
         },
-        det_key=det_key,
-        board_params=rec.geometry_meta(board, params),
         replace_unreadable=force,
     )
+    path = rec.save_stereo(record, model_dir)
     ang = np.degrees(np.arccos(np.clip((np.trace(record.R_stereo) - 1) / 2, -1, 1)))
     print(
         f"[calibration] stereo {board} cam{cam1}-cam{cam2} "
@@ -863,12 +905,13 @@ def detect_joint_command(args) -> "Path | List[Path]":
     of the labelling, refuse the solve.
     Then, by ``model_type``:
 
-    - ``pinhole`` (default): the joint solve — per-camera intrinsics + ONE released board + all
+    - ``pinhole``: the joint solve — per-camera intrinsics + ONE released board + all
       poses in a single shared frame — written as one unified ``JointRecord`` at the rig-level
       ``joint_<board>/model`` dir. The DaVis pinhole only (standard distortion, fx==fy, k3=0).
     - ``polynomial``: a per-camera single-plane polynomial on the datum view, fitted against the
       SHARED global frame (no released board, no bundle), written as per-camera mono records.
 
+    The model type is ``--model-type``, else the source's ``methods.planar.model_type``.
     The cameras are ``--cameras``, else the config's. Geometry (spacing) is required,
     never defaulted.
     """
@@ -910,7 +953,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
         raise SystemExit(
             f"detect-joint: model_type must be pinhole|polynomial, got {model_type!r}"
         )
-    board_release = args.board_release or "full3d"
+    board_release = args.board_release or JOINT_BOARD_RELEASE
     if board_release not in ("full3d", "z_only", "none"):
         raise SystemExit(
             f"detect-joint: board_release must be full3d|z_only|none, got {board_release!r}"
@@ -920,19 +963,6 @@ def detect_joint_command(args) -> "Path | List[Path]":
     if n_views < 1:
         raise SystemExit("detect-joint: n_views must be >= 1")
     image_format = _image_format_cli(args, scfg, source)
-    # Distortion / fixed-aspect bind the pinhole bundle only; the polynomial map has no K/dist.
-    dm = DistortionModel(args.distortion or scfg.get("distortion_model", "standard"))
-    fix_aspect = bool(scfg.get("fix_aspect_ratio", True))
-    if model_type == "pinhole":
-        if dm != DistortionModel.STANDARD:
-            raise SystemExit(
-                f"detect-joint: the pinhole joint solve is the DaVis pinhole only "
-                f"(distortion_model: standard); got {dm.value}"
-            )
-        if not fix_aspect:
-            raise SystemExit(
-                "detect-joint: the pinhole joint solve requires fix_aspect_ratio: true (fx==fy)"
-            )
     # Geometry source order: CLI args > the source's existing sidecar (the GUI wizard wrote it
     # next to the clicks this command already reads) > config. So a config without geometry still
     # solves a previously-set-up joint rig.
@@ -1062,8 +1092,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
             dt=gen_dt,
             board_release=board_release,
             cameras=cameras,
-            distortion_model=dm,
-            fix_aspect_ratio=fix_aspect,
+            # The GUI generate's lens model; it binds the pinhole bundle only.
+            distortion_model=JOINT_DISTORTION_MODEL,
+            fix_aspect_ratio=JOINT_FIX_ASPECT_RATIO,
             few_view_fix_k2=cs.fit_knobs(settings)["few_view_fix_k2"],
             n_views=n_views,
             board_params=params,
@@ -1192,7 +1223,7 @@ def apply_calibration_command(args):
         total += len(written)
         # The run's archived config was written before this calibration was chosen —
         # stamp what actually applied over the stale pointer.
-        runio.stamp_unit(u, applied_pointer)
+        _stamp_applied(u, applied_pointer)
         print(
             f"[calibration] applied {board} {u['label']} -> {len(written)} frame(s) in {u['out']}"
         )
@@ -1323,7 +1354,7 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
         total += len(written)
         # The run's archived config was written before this calibration was chosen —
         # stamp what actually applied over the stale pointer.
-        runio.stamp_unit(u, applied_pointer)
+        _stamp_applied(u, applied_pointer)
         print(
             f"[calibration] stereo 3C {u['label']} -> {len(written)} frame(s) in {u['out']}, "
             f"{n_skipped} skipped (reconstructed pass absent in one or both cameras)"
@@ -1337,15 +1368,13 @@ def self_calibrate_command(args):
     source = _source(cfg, args.source)
     board = _sidecar_board(source, "self-calibrate")
     scfg = _settings_cfg(source)
-    pair = args.camera_pair or scfg.get("camera_pair") or [1, 2]
+    pair = args.camera_pair or scfg["camera_pair"]
     if isinstance(pair, str):
         pair = [int(x) for x in pair.split(",")]
     cam1, cam2 = int(pair[0]), int(pair[1])
     base_idx = int(args.base_path_idx if args.base_path_idx is not None else 0)
     n_images = int(
-        args.n_images
-        if args.n_images is not None
-        else scfg.get("self_cal_n_images") or 20
+        args.n_images if args.n_images is not None else scfg["self_cal_n_images"]
     )
     window_size = int(args.window_size if args.window_size is not None else 64)
     overlap = float(args.overlap if args.overlap is not None else 50.0)
@@ -1420,7 +1449,7 @@ def scale_factor_command(args):
     # Read as stored: an image-less scale factor needs no image key; the image branch
     # below requires them.
     scfg = _stored_settings_cfg(source)
-    camera = int(args.camera if args.camera is not None else scfg.get("camera") or 1)
+    camera = int(args.camera if args.camera is not None else scfg["camera"])
     # The axes default to the source's stored pair, so the CLI and the GUI build the
     # same frame for the same source.
     stored_axes = scfg["scale_factor"]
@@ -1691,12 +1720,6 @@ def register_calibration_subparsers(subparsers):
         "in the shared global frame",
     )
     p.add_argument(
-        "--distortion",
-        default=None,
-        choices=["standard"],
-        help="the pinhole joint solve is the DaVis pinhole only (standard)",
-    )
-    p.add_argument(
         "--board-release",
         default=None,
         choices=["full3d", "z_only", "none"],
@@ -1783,7 +1806,7 @@ def register_calibration_subparsers(subparsers):
         choices=INTERPOLATORS,
         help="stereo cam2 resample kernel (default: rig.interpolator in the source's "
         "settings.yaml, which apply-stereo always needs: it also gives the camera "
-        "pair and the model type)",
+        "pair)",
     )
     p.add_argument(
         "--uncalibrated-dir-cam1",
@@ -1860,16 +1883,31 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--source", default=None, help="calibration source dir (model saved here)"
     )
-    p.add_argument("--camera", type=int, default=None)
-    p.add_argument("--image-format", default=None)
     p.add_argument(
-        "--frame", type=int, default=None, help="1-based frame for the proof figure"
+        "--camera",
+        type=int,
+        default=None,
+        help="camera the model is for (default: rig.camera in the source's "
+        "settings.yaml)",
+    )
+    p.add_argument(
+        "--image-format",
+        default=None,
+        help="calibration image filename pattern of the proof-figure frame "
+        "(default: image.image_format in the source's settings.yaml)",
+    )
+    p.add_argument(
+        "--frame",
+        type=int,
+        default=None,
+        help="1-based frame the proof figure is drawn on (default 1); unused with "
+        "--no-image",
     )
     p.add_argument(
         "--no-image",
         action="store_true",
-        help="skip loading a frame entirely (no proof figure) — for sources with "
-        "no calibration images on disk",
+        help="load no frame and draw no proof figure, for a source with no "
+        "calibration images on disk",
     )
     p.add_argument(
         "--px-per-mm", type=float, required=True, help="pixels per millimetre"
@@ -1923,7 +1961,7 @@ def register_calibration_subparsers(subparsers):
         choices=[
             m for m in CALIBRATION_ACTIVE_METHODS if m != STEREO_CALIBRATION_METHOD
         ],
-        help=_METHOD_HELP,
+        help=_GLOBAL_FRAME_METHOD_HELP,
     )
     p.add_argument(
         "--model-type",

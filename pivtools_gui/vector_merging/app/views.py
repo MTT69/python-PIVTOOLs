@@ -120,6 +120,14 @@ def merge_one_frame():
             type_name=type_name,
         )
 
+        # Cameras in different frames, or holding a viewer preview, are refused by
+        # name before anything is written; the list they share is recorded on the
+        # merged files.
+        try:
+            applied = merger.transform_list_to_merge(merger.camera_data_dirs())
+        except ValueError as e:
+            return jsonify({"error": str(e)}), 400
+
         # Find valid runs
         valid_runs, total_runs = merger.find_valid_runs()
 
@@ -137,12 +145,12 @@ def merge_one_frame():
             return jsonify({"error": f"Failed to merge frame {frame_idx}"}), 500
 
         # Save the result
-        merger.save_frame_result(frame_idx, merged_runs, total_runs)
+        merger.save_frame_result(frame_idx, merged_runs, total_runs, applied)
 
         # Save coordinates — always overwrite, since the camera set or vector
         # type may have changed since a previous single-frame run (stale
         # coordinates.mat would otherwise silently mismatch the merged grid).
-        merger.save_coordinates(merged_runs, total_runs)
+        merger.save_coordinates(merged_runs, total_runs, applied)
 
         return jsonify(
             {
