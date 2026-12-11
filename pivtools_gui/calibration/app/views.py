@@ -1410,8 +1410,8 @@ def _require_meta(meta: dict, key: str, what: str):
     """
     if not isinstance(meta, dict) or meta.get(key) is None:
         raise ValueError(
-            f"{what}: board_meta has no {key!r} (written by an older build) -- "
-            "regenerate the model"
+            f"{what}: missing board_meta field {key!r}: it was written by an older "
+            "build; regenerate the model"
         )
     return meta[key]
 
@@ -5884,17 +5884,19 @@ def joint_generate_status(job_id):
 JOINT_POLYNOMIAL_UNREADABLE = (
     "camera {camera}'s polynomial record could not be read: {why}"
 )
+# The refusals of a saved joint model open on its file: the GUI shows each after "The
+# saved joint model cannot be used:".
 JOINT_CAMERA_RMS_NOT_FINITE = (
-    "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
-    "not a number: generate the joint model again"
-)
-JOINT_RMS_NOT_FINITE = (
-    "the saved joint model {path} holds its reprojection RMS as {value}, not a number: "
+    "{path} holds camera {camera}'s reprojection RMS as {value}, not a number: "
     "generate the joint model again"
 )
+JOINT_RMS_NOT_FINITE = (
+    "{path} holds its reprojection RMS as {value}, not a number: generate the joint "
+    "model again"
+)
 JOINT_CAMERAS_DIFFER = (
-    "the saved joint model {path} was solved over cameras {solved}, not the requested "
-    "{requested}: generate the joint model again for these cameras"
+    "{path} was solved over cameras {solved}, not the requested {requested}: generate "
+    "the joint model again for these cameras"
 )
 
 

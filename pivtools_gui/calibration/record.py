@@ -545,7 +545,7 @@ def _scalar(v):
 def _missing_field(path: Path, key: str) -> ValueError:
     """The error every forward-only reader raises for an always-written field that is absent."""
     return ValueError(
-        f"{path}: missing field {key!r} — written by an older build; regenerate it"
+        f"{path}: missing field {key!r}: it was written by an older build; regenerate it"
     )
 
 

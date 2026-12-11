@@ -105,8 +105,8 @@ def test_a_saved_joint_record_whose_pose_diversity_lacks_a_field_is_stale(
     with pytest.raises(ValueError) as err:
         REC.load_joint(path)
     assert str(err.value) == (
-        f"{path}: missing field 'pose_diversity.{field}' — written by an older build; "
-        "regenerate it"
+        f"{path}: missing field 'pose_diversity.{field}': it was written by an older "
+        "build; regenerate it"
     )
 
 
@@ -116,7 +116,7 @@ def test_a_saved_joint_record_with_an_empty_pose_diversity_is_stale(tmp_path):
     with pytest.raises(ValueError) as err:
         REC.load_joint(path)
     assert str(err.value) == (
-        f"{path}: missing field 'pose_diversity' — written by an older build; "
+        f"{path}: missing field 'pose_diversity': it was written by an older build; "
         "regenerate it"
     )
 

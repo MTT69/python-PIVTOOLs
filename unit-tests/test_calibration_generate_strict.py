@@ -1286,7 +1286,10 @@ def test_joint_model_without_excluded_views_is_stale(tmp_path, monkeypatch):
     model = _joint_model(client)
 
     assert model["exists"] is True
-    assert "excluded_views" in model["error"]
+    assert model["error"] == (
+        f"{rec.resolve_joint_path(model_dir, 'pinhole')}: missing board_meta field "
+        "'excluded_views': it was written by an older build; regenerate the model"
+    )
 
 
 # ---------------------------------------------------------------------------
