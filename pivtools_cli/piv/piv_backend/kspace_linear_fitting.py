@@ -1,15 +1,15 @@
 """
 Closed-form (GSL-free) k-space transfer-function fitting for ensemble PIV.
 
-DORMANT — NOT SELECTABLE IN PRODUCTION since 2026-07-21. The
+DORMANT — NOT SELECTABLE IN PRODUCTION. The
 ``ensemble_piv.fit_method: kspace_linear`` option and its dispatch in
 ``single_pass_accumulator`` were removed (the batched-LM fitter,
 ``kspace_lm_fitting``, is the only production path). This module is kept as a
 reference implementation of the closed-form recipe (floor_mode='joint',
 weight_mode='refc', shape_mode='gauss') and is exercised only by its unit
 tests (``test_kspace_fitting.py``, ``test_ensemble_options.py``) and the
-manual_tools/kspace research scripts. Was production-selectable
-2026-07-10 → 2026-07-21.
+manual_tools/kspace research scripts. It was production-selectable before the
+batched-LM fitter replaced it.
 
 This is the *de-janked* fitter: single stage, no beta, no nonlinear solver. It is a
 drop-in replacement for ``fit_windows_kspace`` (same positional signature and the same

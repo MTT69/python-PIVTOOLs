@@ -245,16 +245,16 @@ def test_fronto_parallel_solve_never_returns_a_healthy_looking_unflagged_fit():
     """A fronto-parallel rig cannot fix the focal length, and the solve must not hide it.
 
     The danger is a fit whose rms looks healthy while its intrinsics are wrong and no flag
-    says so. Older OpenCV returned exactly such a self-consistent wrong fit (measured
-    2026-08-26, seed 3: fx 145 % off at 0.3 px rms) that only the degenerate flag exposed.
+    says so. Older OpenCV returned exactly such a self-consistent wrong fit (seed 3: fx
+    145 % off at 0.3 px rms) that only the degenerate flag exposed.
 
     OpenCV >= 4.14 lands this rig differently from run to run, because its parallel solve
-    is not bit-reproducible (measured 2026-12-02, true fx 1300): mostly a view with the
+    is not bit-reproducible (true fx 1300): mostly a view with the
     board behind the camera, which the pose-diversity check refuses naming the view; on
     some runs a fit returned at 3.6 to 109 px rms with fx from -51 to 100513, sometimes
     flagged degenerate and sometimes not. A fit with a non-positive focal length is now
-    refused naming the camera (the principal point is asked to be finite only: one seen
-    on 2026-12-03 at cx -220 px is returned, bad or flagged). Every outcome is one of the
+    refused naming the camera (the principal point is asked to be finite only: a fit
+    with cx at -220 px is returned, bad or flagged). Every outcome is one of the
     two refusals or a fit that is visibly bad or flagged, and that is what this pins. That the flag fires on
     fronto-parallel poses is pinned on hand-built poses by
     ``test_fronto_parallel_fires_low_tilt_and_azimuth_is_nan`` and

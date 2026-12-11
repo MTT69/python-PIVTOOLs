@@ -1188,7 +1188,7 @@ def _decode_mono10p(raw: bytes, width: int, height: int) -> np.ndarray:
     by its bit offset and masked to 10 bits -- the same memory-access trick as
     :func:`decode_mono12p`, four overlapping windows at stride 5 instead of two
     at stride 3. Verified bit-exact against lvpyio 1.3.1 on the 1984x1264
-    MiniShaker streams of a real five-camera recording (2026-08-24).
+    MiniShaker streams of a real five-camera recording.
 
     Raises:
         ValueError: If the pixel count is not a multiple of 4. Guarded here
@@ -1239,8 +1239,7 @@ def _decode_mono10pmsb(raw: bytes, width: int, height: int) -> np.ndarray:
     :func:`_decode_mono10p`, same four windows at stride 5. ``>u2`` pins the byte
     order whatever the host. This is the encoding of the NTNU Imager MX PIV
     cameras. Verified bit-exact against lvpyio 1.3.1 on 16 real 5120x5120 NTNU
-    frames and on every single-bit and every pixel-pair input (2026-11-14 and
-    2026-11-16 research).
+    frames and on every single-bit and every pixel-pair input.
 
     Raises:
         ValueError: If the pixel count is not a multiple of 4, for the reason

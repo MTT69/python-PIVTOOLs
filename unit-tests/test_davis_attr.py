@@ -1,7 +1,7 @@
 """The DaVis ``.attr`` byte format: parse, encode, refuse.
 
 Evidence: the layout decoded from real DaVis files and checked against lvpyio
-1.3.1 (2026-11-17). The committed fixtures under ``fixtures/davis_attr/`` are real DaVis 10.2.1 and
+1.3.1. The committed fixtures under ``fixtures/davis_attr/`` are real DaVis 10.2.1 and
 11.4.0.91 files cut to one or two images at the byte level
 (``make_davis_attr_fixture.py``), so the round trip below runs on DaVis's own
 bytes, not on bytes this module's encoder wrote.

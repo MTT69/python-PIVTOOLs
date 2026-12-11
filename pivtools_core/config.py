@@ -1273,7 +1273,7 @@ class Config:
 
             g_i = sum(I_i * ref) / sum(ref**2)
 
-        (gain-only, no offset — the model validated on Cam4 2026-07-27).
+        (gain-only, no offset — the model validated on real Cam4 data).
         Each frame is then divided by its scalar gain at the head of the
         filter pipeline, before pixel-mask zeroing and all configured
         filters, in both the ensemble and instantaneous pipelines. Removes
@@ -1583,7 +1583,7 @@ class Config:
         when use_camera_subfolders is True.
         """
         # normalise_source_path: a pasted path with a stray leading space reaches
-        # mkdir as ' C:\...' and Windows rejects it (WinError 123, seen 2026-08-28);
+        # mkdir as ' C:\...' and Windows rejects it (WinError 123);
         # surrounding quotes from a shell paste are stripped the same way.
         from .image_handling.path_utils import normalise_source_path
 
@@ -1761,7 +1761,7 @@ class Config:
         Auto-detect the Dask per-worker memory limit from system resources.
         Results are cached to avoid repeated detection.
 
-        Scope note (2026-07-27): this used to derive ``dask_workers_per_node``
+        Scope note: this used to derive ``dask_workers_per_node``
         from ``os.cpu_count()`` and pin ``omp_threads`` to 2. It no longer
         touches either — both now always come from ``processing:`` in the
         config. The thread budget a run spends is ``dask_workers_per_node *
@@ -1796,8 +1796,8 @@ class Config:
         dask_memory_limit = f"{memory_per_worker_gb:.2f}GB"
 
         logging.warning(
-            "auto_compute_params now sizes dask_memory_limit ONLY (changed "
-            "2026-07-27). dask_workers_per_node and omp_threads come from "
+            "auto_compute_params now sizes dask_memory_limit ONLY. "
+            "dask_workers_per_node and omp_threads come from "
             "processing: — if this config relied on them being auto-detected, "
             "set them explicitly, or the run uses the defaults (%d worker(s), "
             "%s threads).",
@@ -2115,10 +2115,10 @@ class Config:
         A stale ``fit_method: gaussian`` or ``kspace_linear`` is refused when
         the config is read rather than silently falling back — 'kspace_linear'
         (the closed-form fitter in ``kspace_linear_fitting.py``) was retired
-        from production selection on 2026-07-21; the module and its unit tests
+        from production selection; the module and its unit tests
         remain as a reference implementation. The former ``kspace_kurtosis``
         toggle was removed with the two-stage/GSL designs (kurtosis rejected
-        in THOSE implementations; the 2026-07-17 bake-off validated quartic
+        in THOSE implementations; a fitter bake-off validated quartic
         terms in the joint LM, now available via ``kspace_shape``). A stale
         knob in an old workspace config is an unknown key, refused at read.
         """
@@ -2172,7 +2172,7 @@ class Config:
           tail-seeded. Correct for every background method (the window-mean
           DC hole is included exactly when the bg method contains
           'window_mean') and both correlation chains (std and single).
-        - 'flat': the pre-2026-07-24 model att = 1 - N0/F_ref on a
+        - 'flat': the earlier model att = 1 - N0/F_ref on a
           byte-identical code path — for reproducing older runs only.
         """
         return self.data["ensemble_piv"]["kspace_floor"]
@@ -2257,7 +2257,7 @@ class Config:
           'window_mean' at the fitter (the per-pair window mean only ever
           zeroes the DC bin there), but with no per-pair machinery and, in
           single mode, no A-mask aperture smear. Intended for clean or
-          gain-normalised data (2026-07-27 bg-method investigation).
+          gain-normalised data (found by the background-method investigation).
 
         'correlation' and 'image' are mathematically equivalent for stationary
         brightness but differ under drift; 'window_mean' is the per-pair
@@ -2329,7 +2329,7 @@ class Config:
         pass types, at finalize time in SinglePassAccumulator.finalize_pass.
         When False (default) the planes keep the linear pair-count tent
         R(lag)*E(lag) — Westerweel-faithful, no plane-level 1/E division.
-        When True the pre-2026-07-27 behaviour is restored: AA/BB divided by
+        When True the earlier behaviour is restored: AA/BB divided by
         their auto envelope, AB by its true (possibly asymmetric) envelope.
 
         The coloured noise floor follows this toggle automatically: when the
@@ -2337,7 +2337,7 @@ class Config:
         floor describes undivided planes (its internal 1/env_auto becomes a
         no-op). The plane sidecar records the state in 'env_divided'.
 
-        Rationale (2026-07-27, clean synthetic): in single mode the divide
+        Rationale (clean synthetic): in single mode the divide
         spreads the autos' off-trend DC bin into the low-k fit bins
         (ring-1 T hole), which the LM fit levers into a large stress
         under-read; leaving the planes undivided removes the hole with only

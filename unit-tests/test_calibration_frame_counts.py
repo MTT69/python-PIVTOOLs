@@ -1,4 +1,4 @@
-"""Calibration view counts never guess (2026-10-18, plan Phase A).
+"""Calibration view counts never guess.
 
 ``get_calibration_frame_count`` returns a ``FrameCount(n, source)`` read from the
 images themselves -- a file glob, the ``.set`` index or the ``.cine`` header -- or

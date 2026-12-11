@@ -5,7 +5,7 @@ planar + stereo — plus the world-frame resolver, distortion recovery, 3C
 reconstruction, the file-IO apply path, and the ChArUco-Y regression.
 
 No synthetic dotboard accuracy track: the renderer rounded dot centres to
-integer pixels and limited the detector it tested (removed 2026-08-28).
+integer pixels and limited the detector it tested, so it was removed.
 Dotboard accuracy is checked on a real board with a known setup.
 
 The SIG dotboard + 3C track lives in test_calibration_sig.py (skipped if the SIG
@@ -227,7 +227,7 @@ def test_charuco_stereo_recovery(stereo_render):
     assert ang < 0.3
     assert float(np.linalg.norm(rec.T_stereo)) == pytest.approx(50.0, abs=1.0)
     # The vector, not just its length: a permuted or sign-flipped baseline axis has
-    # the same norm and the same relative angle (review 2026-08-26).
+    # the same norm and the same relative angle.
     np.testing.assert_allclose(
         np.asarray(rec.T_stereo).reshape(3),
         1000.0 * np.asarray(stereo_render["T_stereo"]).reshape(3),  # render is in m

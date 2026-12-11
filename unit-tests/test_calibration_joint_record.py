@@ -178,7 +178,7 @@ def test_a_joint_record_whose_rms_is_not_a_number_is_not_written(tmp_path, value
 
 
 def test_joint_record_rejects_foreign_contract_version(tmp_path):
-    """The stamp is compared on load (it was write-only until 2026-08-26)."""
+    """The stamp is compared on load, not only written."""
     rec = _joint_record()
     rec.contract_version = 999  # save_joint stamps the record's value verbatim
     p = REC.save_joint(rec, tmp_path)

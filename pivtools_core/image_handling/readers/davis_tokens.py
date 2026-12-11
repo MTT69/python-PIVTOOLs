@@ -2,7 +2,7 @@
 
 DaVis codes a run of 16-bit values as a stream of tokens that update a running
 value. The grammar was measured against LaVision's lvpyio 1.3.1, which is the
-oracle (measured 2026-11-16/17)::
+oracle::
 
     int8 byte (not 0x7f/0x80/0x81)  signed delta added to the running value
     0x80 lo hi                      one absolute 16-bit little-endian value

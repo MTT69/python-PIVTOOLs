@@ -6,8 +6,8 @@ camera, "3" for a single-frame one). StreamSet.xml binds each file to a frame
 stream or to the whole image, never ``N``. With labels the cameras come from
 them; without, from the stream shapes (``test_set_stream_split.py``).
 
-Evidence: the attribute files of real recordings decoded and compared with lvpyio
-(17 Nov 2026). Real fixtures: ``fixtures/davis_attr/`` (NTNU PIV plus PLIF
+Evidence: the attribute files of real recordings decoded and compared with lvpyio.
+Real fixtures: ``fixtures/davis_attr/`` (NTNU PIV plus PLIF
 sample, DaVis 10.2.1; ``Recording_Date=261030_Time=145749``, DaVis 11.4.0.91,
 camera keys on images 1..501 of 900, flagged ``SetIsSuspicious``), each with
 lvpyio 1.3.1's attributes as the ground truth.

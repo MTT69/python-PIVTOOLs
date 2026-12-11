@@ -921,7 +921,7 @@ def _log_dropped_seed(cam: int, label: str, why: ValueError) -> None:
 #
 # A low reprojection rms is NOT evidence that the intrinsics are identifiable. Measured on the
 # unit-test 3-camera charuco rig (12 views, 0.3 px noise, figures/debug/
-# synth3cam_fx-error_fronto-vs-tilted-standoff.png, 2026-08-26): a board that never tilts gives
+# synth3cam_fx-error_fronto-vs-tilted-standoff.png): a board that never tilts gives
 # ~1000 % fx error at exactly the tilted reference's 0.4 px rms, and sliding it +-20 % in
 # standoff does not help (each view adds one unknown Z_v and one equation fx/Z_v). Under a
 # released board (``full3d``) one untilted camera drags every camera's fx off by ~14 % even when
@@ -947,7 +947,7 @@ _DEGENERATE_DEPTH_RATIO = (
 )
 # A view whose rms exceeds this multiple of its camera's median view rms is flagged. On the
 # reference set the settled views fit at 0.5-0.8 px and three views shot before the rig
-# settled fit at 1.1-1.6 px (validation/pre_change/README.md, 2026-08-26).
+# settled fit at 1.1-1.6 px (validation/pre_change/README.md).
 _VIEW_RMS_OUTLIER_FACTOR = 2.0
 
 
@@ -1017,8 +1017,8 @@ def _circular_range_deg(angles_deg: Sequence[float], period: float = 360.0) -> f
 
     ``{10, 350}`` spans 20 deg, not 340. One angle spans 0. With ``period=180`` the angles
     are tilt AXES: a board hinged forward (azimuth 0) and back (azimuth 180) is one axis and
-    spans 0, which is what the single-axis detector needs (measured on the reference set,
-    2026-08-26: azimuth spread 178 deg but anisotropy 0.06 -- one hinge leaned both ways).
+    spans 0, which is what the single-axis detector needs (on the reference set the
+    azimuth spread is 178 deg but the anisotropy 0.06: one hinge leaned both ways).
     """
     a = np.sort(np.mod(np.asarray(angles_deg, dtype=np.float64), period))
     if a.size < 2:

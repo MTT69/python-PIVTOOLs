@@ -78,8 +78,8 @@ def stereo_model_dir_for_source(source: Path, cam1: int, cam2: int, board: str) 
     """Rig-level dir for a stereo pair calibrated with ``board``.
 
     The pair is canonicalised (ascending) so ``(2, 1)`` and ``(1, 2)`` resolve to ONE
-    record rather than silently forking two calibrations of the same physical pair
-    (review 2026-08-26). The record itself still stores ``cam1``/``cam2`` in the order
+    record rather than silently forking two calibrations of the same physical pair.
+    The record itself still stores ``cam1``/``cam2`` in the order
     the solve used.
 
     The board is part of the path, as for mono (``Cam{N}/{board}_planar``) and joint
@@ -447,9 +447,8 @@ def _scale_factor_from(obj, path: Path) -> ScaleFactorModel:
 def _check_contract(mat: dict, path: Path) -> int:
     """Compare a record's stamped ``contract_version`` with ``CONTRACT_VERSION``.
 
-    Until 2026-08-26 the stamp was written and read but never compared, so the
-    module's promise that a stale model can never be silently misread was not
-    implemented. A missing stamp or an older version is an ``OutdatedRecordError``
+    The comparison keeps the module's promise that a stale model is never silently
+    misread. A missing stamp or an older version is an ``OutdatedRecordError``
     (recalibrate); a newer version was written by a newer PIVTOOLs and says so.
     """
     if "contract_version" not in mat:
