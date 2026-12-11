@@ -305,7 +305,7 @@ def test_a_joint_pinhole_model_with_an_empty_pose_diversity_is_refused_as_stale(
 
     assert (body["exists"], body["error"]) == (
         True,
-        f"{path}: missing field 'pose_diversity' — written by an older build; "
+        f"{path}: missing field 'pose_diversity': it was written by an older build; "
         "regenerate it",
     )
 
@@ -529,6 +529,8 @@ def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
         True,
         V.JOINT_CAMERA_RMS_NOT_FINITE.format(path=path, camera=2, value=value),
     )
+    # It follows the GUI's "The saved joint model cannot be used:", so it opens on the file.
+    assert body["error"].startswith(f"{path} holds camera 2's reprojection RMS")
 
 
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
@@ -547,6 +549,7 @@ def test_a_joint_pinhole_model_whose_rms_is_not_a_number_is_refused(joint_env, v
         True,
         V.JOINT_RMS_NOT_FINITE.format(path=path, value=value),
     )
+    assert body["error"].startswith(f"{path} holds its reprojection RMS")
 
 
 @pytest.mark.parametrize("cameras", ["1", "1,2,3"])
@@ -572,6 +575,7 @@ def test_a_joint_pinhole_model_of_other_cameras_is_not_answered_as_these(
         ),
         **_NO_INPUTS,
     }
+    assert body["error"].startswith(f"{path} was solved over cameras [1, 2]")
 
 
 @pytest.mark.parametrize("cameras", ["x", "1,0"])
