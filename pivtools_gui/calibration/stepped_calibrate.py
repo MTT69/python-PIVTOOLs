@@ -74,7 +74,7 @@ MULTI_VIEW_MIN_VIEWS = 3
 # max(_GATE_FLOOR_PX, _GATE_MEDIAN_FACTOR * median residual) is removed and the fit
 # repeated, at most _GATE_ROUNDS times. The floor keeps a tight sub-pixel fit from
 # shedding its own tail (a 0.4 px RMS board has a p99 near 1.5 px, all real dots);
-# the factor scales the limit up on noisier boards. Zefanya cam2 (2026-10-22): three
+# the factor scales the limit up on noisier boards. On camera 2 of the zefanya set three
 # two-tone edge dots at 10.7 / 14.7 / 3.1 px against a next-worst 1.9 px dragged fx
 # by 0.9% and the principal point by ~100 px; the gate removes those three and
 # nothing else, and a 1 px limit would have stripped a whole edge row instead.

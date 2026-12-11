@@ -583,7 +583,7 @@ class _JointBA:
             for name, col in self._intr_col[cam].items():
                 add(col, jc[:, _INTRINSIC_JAC_COLS[name]].sum(axis=1))
             # NumPy 2.2.6 on arm64 Apple Accelerate raises spurious divide/invalid/overflow FP
-            # status flags on these finite matmuls (measured 2026-10-21 on the Merle joint solve:
+            # status flags on these finite matmuls (measured on the merle set's joint solve:
             # 300 jac calls, all warned, every product finite). Silence the flags, then check
             # finiteness explicitly so a real non-finite product still fails loudly.
             with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
