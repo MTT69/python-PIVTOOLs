@@ -233,7 +233,8 @@ class JointRecord:
     # Pose-diversity diagnostic as the flat parallel-array dict from
     # ``joint.pose_diversity_to_meta`` (inflate with ``joint.pose_diversity_from_meta``).
     # A solve output, so a typed field rather than ``board_meta`` (which leaks into every
-    # per-camera MonoRecord). Always written; a record without the variable is stale and
+    # per-camera MonoRecord). Always written and never empty (``save_joint`` refuses an
+    # empty one); a record without the variable, or with it empty, is stale and
     # ``load_joint`` raises. Never default a missing field inside a present block.
     pose_diversity: Dict[str, Any] = field(default_factory=dict)
     # Cameras whose k2 the solve held at 0 (few labelled images and fit.fix_k2 set).
@@ -922,6 +923,10 @@ JOINT_RMS_NOT_FINITE = (
     "the joint model holds its reprojection RMS as {value}, not a number, so it is not "
     "saved"
 )
+# Every joint solve measures how varied its board poses were (joint.pose_diversity).
+JOINT_POSE_DIVERSITY_MISSING = (
+    "the joint model holds no pose-diversity diagnostic, so it is not saved"
+)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -1178,7 +1183,8 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
     Refuses (``ValueError``, nothing written) a camera with no reprojection RMS
     (:data:`JOINT_CAMERA_RMS_MISSING`), or one that is not finite
     (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite
-    (:data:`JOINT_RMS_NOT_FINITE`).
+    (:data:`JOINT_RMS_NOT_FINITE`), and a record with no pose-diversity diagnostic
+    (:data:`JOINT_POSE_DIVERSITY_MISSING`).
     """
     cams = [int(c) for c in record.cameras]
     for c in cams:
@@ -1189,6 +1195,8 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
             raise ValueError(JOINT_CAMERA_RMS_NOT_FINITE.format(camera=c, value=rms))
     if not math.isfinite(float(record.rms_px)):
         raise ValueError(JOINT_RMS_NOT_FINITE.format(value=float(record.rms_px)))
+    if not record.pose_diversity:
+        raise ValueError(JOINT_POSE_DIVERSITY_MISSING)
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     path = model_dir / f"joint_model_{record.model_type}.mat"
@@ -1267,6 +1275,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
             f"{len(xyz)} board points; the file is damaged, please recalibrate"
         )
     board = {tuple(int(v) for v in i): xyz[n] for n, i in enumerate(idx)}
+    pose_diversity = _meta_from(_require(mat, "pose_diversity", path))
+    if not pose_diversity:
+        raise _missing_field(path, "pose_diversity")
     return JointRecord(
         cameras=cams,
         board_type=str(_scalar(_require(mat, "board_type", path))),
@@ -1278,7 +1289,7 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
         per_camera_rms=per_cam_rms,
         rms_px=float(_scalar(_require(mat, "rms_px", path))),
         board_meta=_meta_from(_require(mat, "board_meta", path)),
-        pose_diversity=_meta_from(_require(mat, "pose_diversity", path)),
+        pose_diversity=pose_diversity,
         k2_fixed_cameras=[
             int(c)
             for c in np.asarray(

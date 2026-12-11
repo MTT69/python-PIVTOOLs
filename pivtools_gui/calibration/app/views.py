@@ -5619,8 +5619,9 @@ def joint_placement_remove():
 def _pose_diversity_payload(pd: Optional[PoseDiversity]) -> Optional[dict]:
     """JSON-safe view of the pose-diversity diagnostic, or ``None`` when absent.
 
-    ``None`` means the record predates the diagnostic (or the solve is polynomial, which has
-    no poses) -- the frontend shows nothing rather than a fabricated all-clear. NaN metrics
+    ``None`` only for a polynomial solve, which has no poses: every pinhole joint record
+    carries the diagnostic (``record.load_joint`` refuses one without it as stale), so the
+    frontend shows nothing for a polynomial rather than a fabricated all-clear. NaN metrics
     (azimuth/anisotropy below two tilted views) go through ``_finite_or_none``.
     """
     if pd is None:
@@ -6103,11 +6104,9 @@ def joint_model():
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
             "geometry": geometry,
-            # None when the record predates the diagnostic -- never a default all-clear.
+            # Every joint record carries it (load_joint refuses one without it as stale).
             "pose_diversity": _pose_diversity_payload(
                 pose_diversity_from_meta(jr.pose_diversity)
-                if jr.pose_diversity
-                else None
             ),
             "excluded_views": [[c, f] for c, f in excluded],
             "images": rows,
