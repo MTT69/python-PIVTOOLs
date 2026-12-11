@@ -469,30 +469,6 @@ def test_a_joint_model_request_for_a_type_it_does_not_serve_is_refused(
     )
 
 
-def test_a_settings_model_type_the_joint_model_does_not_serve_is_named(
-    joint_env, monkeypatch
-):
-    """The settings' planar type on a stepped board is the 3D polynomial, which no joint
-    model is: the answer says so, never the pinhole record."""
-    client, base = joint_env
-    _save_joint(
-        rec.joint_model_dir_for_source(base, "charuco"),
-        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
-    )
-    monkeypatch.setattr(V, "_stored_model_type", lambda *a, **k: "polynomial3d")
-
-    status, body = _joint_query(client)
-
-    assert status == 200, body
-    assert body == {
-        "exists": False,
-        "error": V.JOINT_STORED_MODEL_TYPE_REFUSED.format(
-            known="pinhole, polynomial", value="polynomial3d"
-        ),
-        **_NO_INPUTS,
-    }
-
-
 @pytest.mark.parametrize("cameras", ["1,2", "2,1"])
 def test_a_joint_pinhole_model_of_the_requested_cameras_is_answered(joint_env, cameras):
     client, base = joint_env

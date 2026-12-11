@@ -550,6 +550,59 @@ def test_a_custom_stepped_board_is_labelled_by_clicks_and_ties_and_solved(
     assert abs(S.refined_step_mm(record.board) - S.STEP_MM) < STEP_TOL_MM
 
 
+# The sentence the GUI shows beside the model choice on a stepped rig, word for word.
+STEPPED_RIG_PINHOLE_ONLY = (
+    "A stepped board on two or more cameras is calibrated with the pinhole model only: "
+    "the multi-camera polynomial maps one plane per camera, and a stepped board's dots "
+    "lie on two levels."
+)
+
+
+def _stepped_polynomial(tmp_path, monkeypatch):
+    """The stepped rig served with the settings' planar model left at the polynomial."""
+    stepped = _serve(
+        tmp_path,
+        monkeypatch,
+        SteppedRig(),
+        S.detect_clicked,
+        boards.preset_board(S.PRESET),
+    )
+    cs.save_settings(tmp_path, {"methods": {"planar": {"model_type": "polynomial"}}})
+    return stepped
+
+
+def test_a_stepped_rig_set_to_the_polynomial_answers_no_model_and_no_error(
+    tmp_path, monkeypatch
+):
+    """Nothing is saved: the reply says no model, with the saved inputs, and no refusal
+    (the polynomial a stepped board's single camera fits is not a multi-camera model)."""
+    stepped = _stepped_polynomial(tmp_path, monkeypatch)
+
+    body = _model(stepped)
+
+    assert body == {
+        "exists": False,
+        "datum_clicks": None,
+        "origin_mm": None,
+        "pairings": [],
+        "skipped": [],
+        "placements": [],
+        "inputs_error": None,
+    }
+
+
+def test_a_stepped_rig_set_to_the_polynomial_is_refused_by_the_rule_the_gui_shows(
+    tmp_path, monkeypatch
+):
+    stepped = _stepped_polynomial(tmp_path, monkeypatch)
+    _detect(stepped)
+
+    status, started = _post(stepped, "generate")
+
+    assert status == 200
+    assert started == {"success": False, "error": STEPPED_RIG_PINHOLE_ONLY}
+
+
 # ---------------------------------------------------------------------------
 # resolve_grid
 # ---------------------------------------------------------------------------

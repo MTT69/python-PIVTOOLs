@@ -1394,6 +1394,23 @@ def test_a_planar_polynomial_is_three_dimensional_on_a_stepped_board(
     assert cs.planar_model_type(settings) == resolved
 
 
+@pytest.mark.parametrize("stored", ["pinhole", "polynomial"])
+@pytest.mark.parametrize(
+    "board",
+    ["lavision-309-15-3", _custom_dot(pitch_mm=5.0), _charuco(squares_h=5)],
+)
+def test_the_multi_camera_model_is_the_stored_planar_type_on_every_board(stored, board):
+    """The multi-camera polynomial is one 2D polynomial per camera on any board, so the
+    stored type is read as stored, never as the single-camera 3D polynomial."""
+    from pivtools_gui.calibration import boards
+
+    if isinstance(board, str):
+        board = boards.preset_board(board)
+    settings = _with_board(board)
+    settings["methods"]["planar"]["model_type"] = stored
+    assert cs.joint_model_type(settings) == stored
+
+
 def test_fix_k2_and_use_release_object_are_templated():
     fit = cs.default_settings()["fit"]
     assert fit["fix_k2"] is True

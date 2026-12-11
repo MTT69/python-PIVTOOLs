@@ -424,6 +424,17 @@ def planar_model_type(settings: Dict[str, Any]) -> str:
     return stored
 
 
+def joint_model_type(settings: Dict[str, Any]) -> str:
+    """The model the Planar tab fits on a rig of two or more cameras:
+    ``methods.planar.model_type`` as stored, ``pinhole`` or ``polynomial``, on any board.
+
+    Unlike :func:`planar_model_type`, never the 3D polynomial: the multi-camera
+    polynomial is one 2D polynomial per camera, so a stepped board takes the pinhole
+    only and the multi-camera solve refuses the polynomial there by name.
+    """
+    return settings["methods"]["planar"]["model_type"]
+
+
 def fit_knobs(settings: Dict[str, Any]) -> Dict[str, Any]:
     """The pinhole fit knobs, read from a settings dict.
 
