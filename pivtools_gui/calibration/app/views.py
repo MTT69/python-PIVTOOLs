@@ -145,7 +145,10 @@ from pivtools_gui.calibration.joint import (
     pose_diversity_from_meta,
 )
 from pivtools_gui.calibration.joint_driver import (
+    JOINT_BOARD_RELEASE,
     JOINT_BOARDS,
+    JOINT_DISTORTION_MODEL,
+    JOINT_FIX_ASPECT_RATIO,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -325,9 +328,6 @@ def _joint_inputs_dir(source_idx: int, board: str) -> Path:
     """
     return rec.joint_model_dir_for_source(_source_path(source_idx), board)
 
-
-# The GUI offers exactly one model — the DaVis PinholeOpenCV (k1,k2,p1,p2).
-_MODEL = DistortionModel.STANDARD
 
 # frame_total_source labels for a view count the user set rather than one counted
 # from the images (those carry the loader's FrameCount.source).
@@ -4400,9 +4400,6 @@ JOINT_GENERATE_FIELDS_NOT_READ = (
     "board_release",
     "dt",
 )
-# The board release of a generate (every board dot's position and z released, as DaVis
-# does); the CLI's --board-release chooses another.
-JOINT_BOARD_RELEASE = "full3d"
 # The refusals of the routes that save the joint inputs, each one plain sentence.
 JOINT_NOT_DETECTED = (
     "the rig's images are not detected yet (or the detections are not saved): detect "
@@ -5779,8 +5776,8 @@ def joint_generate():
                 dt=gen_dt,
                 board_release=JOINT_BOARD_RELEASE,
                 cameras=s.cameras,
-                distortion_model=_MODEL,
-                fix_aspect_ratio=True,
+                distortion_model=JOINT_DISTORTION_MODEL,
+                fix_aspect_ratio=JOINT_FIX_ASPECT_RATIO,
                 few_view_fix_k2=_fit_knobs(s.source_idx)["few_view_fix_k2"],
                 n_views=s.n_views,
                 figure_dir=figure_dir,

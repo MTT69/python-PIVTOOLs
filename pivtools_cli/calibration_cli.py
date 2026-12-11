@@ -101,6 +101,9 @@ from pivtools_gui.calibration.inputs_store import (
     try_load_inputs,
 )
 from pivtools_gui.calibration.joint_driver import (
+    JOINT_BOARD_RELEASE,
+    JOINT_DISTORTION_MODEL,
+    JOINT_FIX_ASPECT_RATIO,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -910,7 +913,7 @@ def detect_joint_command(args) -> "Path | List[Path]":
         raise SystemExit(
             f"detect-joint: model_type must be pinhole|polynomial, got {model_type!r}"
         )
-    board_release = args.board_release or "full3d"
+    board_release = args.board_release or JOINT_BOARD_RELEASE
     if board_release not in ("full3d", "z_only", "none"):
         raise SystemExit(
             f"detect-joint: board_release must be full3d|z_only|none, got {board_release!r}"
@@ -920,19 +923,6 @@ def detect_joint_command(args) -> "Path | List[Path]":
     if n_views < 1:
         raise SystemExit("detect-joint: n_views must be >= 1")
     image_format = _image_format_cli(args, scfg, source)
-    # Distortion / fixed-aspect bind the pinhole bundle only; the polynomial map has no K/dist.
-    dm = DistortionModel(args.distortion or scfg.get("distortion_model", "standard"))
-    fix_aspect = bool(scfg.get("fix_aspect_ratio", True))
-    if model_type == "pinhole":
-        if dm != DistortionModel.STANDARD:
-            raise SystemExit(
-                f"detect-joint: the pinhole joint solve is the DaVis pinhole only "
-                f"(distortion_model: standard); got {dm.value}"
-            )
-        if not fix_aspect:
-            raise SystemExit(
-                "detect-joint: the pinhole joint solve requires fix_aspect_ratio: true (fx==fy)"
-            )
     # Geometry source order: CLI args > the source's existing sidecar (the GUI wizard wrote it
     # next to the clicks this command already reads) > config. So a config without geometry still
     # solves a previously-set-up joint rig.
@@ -1062,8 +1052,9 @@ def detect_joint_command(args) -> "Path | List[Path]":
             dt=gen_dt,
             board_release=board_release,
             cameras=cameras,
-            distortion_model=dm,
-            fix_aspect_ratio=fix_aspect,
+            # The GUI generate's lens model; it binds the pinhole bundle only.
+            distortion_model=JOINT_DISTORTION_MODEL,
+            fix_aspect_ratio=JOINT_FIX_ASPECT_RATIO,
             few_view_fix_k2=cs.fit_knobs(settings)["few_view_fix_k2"],
             n_views=n_views,
             board_params=params,
@@ -1686,12 +1677,6 @@ def register_calibration_subparsers(subparsers):
         choices=["pinhole", "polynomial"],
         help="pinhole joint bundle (shared released board) or per-camera polynomial "
         "in the shared global frame",
-    )
-    p.add_argument(
-        "--distortion",
-        default=None,
-        choices=["standard"],
-        help="the pinhole joint solve is the DaVis pinhole only (standard)",
     )
     p.add_argument(
         "--board-release",

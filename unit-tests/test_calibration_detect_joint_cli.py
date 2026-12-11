@@ -28,6 +28,9 @@ from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.joint_driver import (
     DATUM_CLICKS_ON_ANOTHER_CAMERA,
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
+    JOINT_BOARD_RELEASE,
+    JOINT_DISTORTION_MODEL,
+    JOINT_FIX_ASPECT_RATIO,
 )
 
 # ---------------------------------------------------------------------------
@@ -77,7 +80,6 @@ def _args(source, **overrides):
         image_format=None,
         n_views=None,
         model_type=None,
-        distortion=None,
         board_release=None,
         force=False,
     )
@@ -116,23 +118,12 @@ def test_no_flag_names_the_datum(flag):
         parser.parse_args(["detect-joint", flag, "1"])
 
 
-# The model-fidelity guards (these fire before any image is loaded, so no source is needed).
-
-
-def test_detect_joint_rejects_non_standard_distortion(tmp_path, monkeypatch):
-    cfg = _FakeConfig()
-    _install(monkeypatch, cfg)
-    _write_settings(tmp_path, fit={"distortion_model": "rational"})
-    with pytest.raises(SystemExit, match="DaVis pinhole only"):
-        cli.detect_joint_command(_args(tmp_path, cameras="1,2", model_type="pinhole"))
-
-
-def test_detect_joint_requires_fixed_aspect(tmp_path, monkeypatch):
-    cfg = _FakeConfig()
-    _install(monkeypatch, cfg)
-    _write_settings(tmp_path, fit={"fix_aspect_ratio": False})
-    with pytest.raises(SystemExit, match="fix_aspect_ratio"):
-        cli.detect_joint_command(_args(tmp_path, cameras="1,2", model_type="pinhole"))
+def test_no_distortion_flag_on_detect_joint():
+    """The joint solve's lens model is fixed (the GUI's), so no flag names one."""
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    with pytest.raises(SystemExit):
+        parser.parse_args(["detect-joint", "--distortion", "standard"])
 
 
 def test_detect_joint_rejects_bad_board_release(tmp_path, monkeypatch):
@@ -222,6 +213,28 @@ def test_detect_joint_solves_with_the_stored_typed_origin(tmp_path, monkeypatch)
         cli.detect_joint_command(_args(tmp_path, cameras="1,2"))
 
     assert solved.value.args[0]["inputs"].origin_mm == TYPED_ORIGIN
+
+
+def test_detect_joint_solves_with_the_guis_lens_model_and_board_release_whatever_the_fit_block(
+    tmp_path, monkeypatch
+):
+    """The joint generate in the GUI fits the one pinhole the joint solve models (standard
+    distortion, fx == fy) and releases the whole board; the CLI applies the same, so a
+    settings file whose single-camera fit asks for another lens still solves the rig, as
+    in the GUI."""
+    _install(monkeypatch, _FakeConfig())
+    _write_settings(
+        tmp_path, fit={"distortion_model": "rational", "fix_aspect_ratio": False}
+    )
+    _stop_at_the_solve(monkeypatch, "charuco")
+
+    with pytest.raises(_Solved) as solved:
+        cli.detect_joint_command(_args(tmp_path, cameras="1,2", model_type="pinhole"))
+
+    handed = solved.value.args[0]
+    assert handed["distortion_model"] == JOINT_DISTORTION_MODEL
+    assert handed["fix_aspect_ratio"] is JOINT_FIX_ASPECT_RATIO
+    assert handed["board_release"] == JOINT_BOARD_RELEASE
 
 
 def test_detect_joint_solves_with_the_saved_datum_pairings_and_skips_on_the_config_cameras(
