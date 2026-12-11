@@ -24,6 +24,7 @@ from pivtools_core.coordinate_utils import (
     read_grid_permutation,
 )
 from pivtools_core.run_manifest import UnfinishedRunError
+from pivtools_gui.transforms.transform_operations import APPLIED_KEY
 
 _NUM_FRAME_PAIRS = 10
 
@@ -370,3 +371,27 @@ def test_a_file_without_a_layout_record_is_not_given_one(env):
 
     assert r.status_code == 200, r.get_json()
     assert GRID_PERMUTATION_VARIABLE not in scipy.io.loadmat(str(coords_path))
+
+
+def test_a_damaged_transform_record_is_refused_naming_the_file(env):
+    """The list a transform recorded on the coordinates is written back as read, so
+    one that is no list of transformations stops the rewrite, naming the file it is
+    in."""
+    client, base = env
+    coords_path = _inst_coords_path(base)
+    _write_coords(coords_path, [_grid()])
+    mat = scipy.io.loadmat(str(coords_path))
+    scipy.io.savemat(
+        str(coords_path),
+        {"coordinates": mat["coordinates"], APPLIED_KEY: np.array([1.0, 2.0])},
+    )
+    before = coords_path.read_bytes()
+
+    r = client.post(
+        "/calibration/set_datum",
+        json={"base_path_idx": 0, **_location(), "x_offset": 1.0},
+    )
+
+    assert r.status_code == 500
+    assert f"{coords_path}: {APPLIED_KEY} must be a list" in r.get_json()["error"]
+    assert coords_path.read_bytes() == before

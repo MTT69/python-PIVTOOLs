@@ -32,6 +32,7 @@ from pivtools_core.config_schema import ConfigRefused, template_document
 from pivtools_core.transform_rules import TRANSFORMS_RULES_VERSION_KEY
 from pivtools_gui.transforms import VectorTransformProcessor
 from pivtools_gui.transforms import transform_operations as TO
+from pivtools_gui.transforms import transform_production as TP
 from pivtools_gui.transforms.transform_operations import (
     PENDING_KEY,
     TRANSFORM_RULES_KEY,
@@ -477,20 +478,30 @@ def test_older_coordinates_are_refused_naming_the_frame_holding_the_transform(tr
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "content, error",
-    [(None, "FileNotFoundError"), (b"not a mat file", "MatReadError")],
-)
-def test_a_frame_that_cannot_be_read_is_refused_naming_why(tree, content, error):
+def test_a_missing_frame_is_refused_naming_why(tree):
     path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
-    if content is None:
-        path.unlink()
-    else:
-        path.write_bytes(content)
+    path.unlink()
 
     outcome = TO.process_frame_worker(path, ["flip_ud"], True)
 
-    assert outcome.refused.startswith(f"{error}: ")
+    assert outcome.refused.startswith("FileNotFoundError: ")
+    assert outcome.already_transformed is False
+
+
+# scipy raises no single error for a file that is not a .mat file: these contents
+# give MatReadError and IndexError (scipy 1.16).
+@pytest.mark.parametrize(
+    "content, error",
+    [(b"not a mat file", "MatReadError"), (b"this is not a mat file", "IndexError")],
+)
+def test_a_frame_that_is_no_mat_file_is_refused_naming_it(tree, content, error):
+    path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
+    path.write_bytes(content)
+
+    outcome = TO.process_frame_worker(path, ["flip_ud"], True)
+
+    assert outcome.refused is not None
+    assert f"{path}: cannot be read as a .mat file ({error}: " in outcome.refused
     assert outcome.already_transformed is False
 
 
@@ -507,3 +518,23 @@ def test_a_fault_transforming_a_frame_is_raised_not_reported_as_a_refusal(
     with pytest.raises(TypeError, match="a fault in the transform"):
         TO.process_frame_worker(path, ["flip_ud"], True)
     assert path.read_bytes() == before
+
+
+def test_a_fault_transforming_a_tree_is_raised_not_reported_as_a_refusal(
+    tree, monkeypatch
+):
+    """The command line's tree reports refusals (a file it cannot read or write, a
+    refusal by name) as a failed tree; any other fault is raised with its
+    traceback, and nothing is written."""
+
+    def _fault(coords, run, transformation):
+        raise TypeError("a fault in the coordinates")
+
+    monkeypatch.setattr(TP, "apply_transformation_to_coordinates", _fault)
+    before = _snapshot(tree)
+
+    with pytest.raises(TypeError, match="a fault in the coordinates"):
+        TransformProcessor(
+            base_dir=tree, camera_transforms={1: ["flip_ud"]}
+        ).process_camera(1)
+    assert _snapshot(tree) == before

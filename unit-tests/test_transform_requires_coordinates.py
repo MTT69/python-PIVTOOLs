@@ -160,3 +160,28 @@ def test_the_cli_refuses_a_camera(tree, break_it):
     assert not res["success"]
     assert str(path) in res["error"]
     assert _snapshot(tree) == before
+
+
+@pytest.mark.parametrize("kind", ["instantaneous", "ensemble"])
+def test_the_cli_refuses_a_tree_with_coordinates_and_no_vector_files(tree, kind):
+    """Coordinates turned alone, with no vectors to turn with them, would be out of
+    step with the vectors written later: the tree is refused by name before
+    coordinates.mat is touched."""
+    data_dir = _cam_dir(tree, 1).parent / kind
+    if kind == "ensemble":
+        data_dir.mkdir()
+        (data_dir / "coordinates.mat").write_bytes(
+            (_cam_dir(tree, 1) / "coordinates.mat").read_bytes()
+        )
+    else:
+        for k in range(1, N_FRAMES + 1):
+            (data_dir / (VECTOR_FORMAT % k)).unlink()
+    before = _snapshot(tree)
+
+    res = TransformProcessor(
+        base_dir=tree, camera_transforms={1: ["rotate_90_cw"]}, type_name=kind
+    ).process_camera(1)
+
+    assert not res["success"], res
+    assert str(data_dir) in res["error"] and "no vector files" in res["error"]
+    assert _snapshot(tree) == before

@@ -346,7 +346,7 @@ def test_the_transform_route_answers_a_refused_list_with_the_config_refusal(run)
     mat = load_mat_for_transform(frame)
     mat["pending_transformations"] = [REFUSED_OPERATION]
     stamp_transform_rules(mat, [])
-    save_mat_from_transform(frame, mat_dict_to_saveable(mat))
+    save_mat_from_transform(frame, mat_dict_to_saveable(mat, frame))
     before = _bytes_of(cam1, base)
     app = Flask(__name__)
     register_json_error_handlers(app)
@@ -399,7 +399,7 @@ def _write_pending(data_dir: Path, value) -> None:
     mat = load_mat_for_transform(frame)
     stamp_transform_rules(mat, [])
     saveable = mat_dict_to_saveable(
-        {k: v for k, v in mat.items() if k != "pending_transformations"}
+        {k: v for k, v in mat.items() if k != "pending_transformations"}, frame
     )
     saveable["pending_transformations"] = value
     scipy.io.savemat(str(frame), saveable, oned_as="row")

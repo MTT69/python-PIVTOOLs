@@ -293,8 +293,10 @@ class VectorTransformProcessor:
             stamp_transform_rules(
                 coords_mat, read_applied_transformations(coords_mat, coords_file)
             )
-            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-            save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat, mat_file))
+            save_mat_from_transform(
+                coords_file, coords_mat_to_saveable(coords_mat, coords_file)
+            )
 
             return {
                 "success": True,
@@ -365,8 +367,10 @@ class VectorTransformProcessor:
             config.save()
 
             # Save back (convert structs to proper format)
-            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat))
-            save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+            save_mat_from_transform(mat_file, mat_dict_to_saveable(mat, mat_file))
+            save_mat_from_transform(
+                coords_file, coords_mat_to_saveable(coords_mat, coords_file)
+            )
 
             return {"success": True, "has_original": False}
 
