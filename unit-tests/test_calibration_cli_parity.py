@@ -776,6 +776,58 @@ def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
     )
 
 
+def _command_helps(command: str) -> dict:
+    """``{flag: help}`` of one calibration command, as ``--help`` prints it."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    subparsers = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    return {
+        flag: a.help
+        for a in subparsers.choices[command]._actions
+        for flag in a.option_strings
+    }
+
+
+def test_global_frame_method_help_lists_only_the_methods_it_takes():
+    """global-frame chains planar or scale-factor cameras: its --method help names
+    those, not the stereo method argparse refuses."""
+    helps = _command_helps("global-frame")
+
+    assert "stereo" not in helps["--method"]
+    assert "planar | scale_factor" in helps["--method"]
+
+
+def test_apply_stereo_interpolator_help_names_only_what_the_settings_give():
+    """The stereo model type is --model-type, else pinhole; the settings file gives the
+    pair and the kernel, so the help says only that."""
+    help_text = _command_helps("apply-stereo")["--interpolator"]
+
+    assert "model type" not in help_text
+    assert "camera pair" in help_text
+
+
+def test_every_scale_factor_flag_has_its_own_help():
+    """Each flag says what it does, so --frame's help does not read as --no-image's."""
+    helps = _command_helps("scale-factor")
+
+    assert all(helps[flag] for flag in helps), {
+        flag: text for flag, text in helps.items() if not text
+    }
+    assert "--no-image" in helps["--frame"]
+
+
+def test_detect_joint_docstring_names_the_settings_model_type_as_the_default():
+    """--model-type defaults to the source's methods.planar.model_type, not pinhole."""
+    doc = cli.detect_joint_command.__doc__
+
+    assert "(default)" not in doc
+    assert "methods.planar.model_type" in doc
+
+
 def _global_frame_args(**over) -> SimpleNamespace:
     base = dict(source=None, method=None, model_type=None)
     base.update(over)
@@ -886,7 +938,7 @@ def test_the_interpolator_flag_takes_every_kernel_the_settings_file_takes():
     assert action.help == (
         "stereo cam2 resample kernel (default: rig.interpolator in the source's "
         "settings.yaml, which apply-stereo always needs: it also gives the camera "
-        "pair and the model type)"
+        "pair)"
     )
 
 

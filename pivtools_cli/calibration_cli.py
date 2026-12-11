@@ -142,6 +142,11 @@ _METHOD_HELP = (
     "calibration method, planar | stereo | scale_factor (default: calibration.active, "
     "which must then be set); the board comes from the source's settings.yaml"
 )
+_GLOBAL_FRAME_METHOD_HELP = (
+    "calibration method whose cameras the global frame chains, planar | scale_factor "
+    "(default: calibration.active, which must then be one of them); the board comes "
+    "from the source's settings.yaml"
+)
 
 # The boards the CLI detect and self-calibrate commands solve (the stepped board is
 # calibrated through the GUI's stepped flow).
@@ -900,12 +905,13 @@ def detect_joint_command(args) -> "Path | List[Path]":
     of the labelling, refuse the solve.
     Then, by ``model_type``:
 
-    - ``pinhole`` (default): the joint solve — per-camera intrinsics + ONE released board + all
+    - ``pinhole``: the joint solve — per-camera intrinsics + ONE released board + all
       poses in a single shared frame — written as one unified ``JointRecord`` at the rig-level
       ``joint_<board>/model`` dir. The DaVis pinhole only (standard distortion, fx==fy, k3=0).
     - ``polynomial``: a per-camera single-plane polynomial on the datum view, fitted against the
       SHARED global frame (no released board, no bundle), written as per-camera mono records.
 
+    The model type is ``--model-type``, else the source's ``methods.planar.model_type``.
     The cameras are ``--cameras``, else the config's. Geometry (spacing) is required,
     never defaulted.
     """
@@ -1797,7 +1803,7 @@ def register_calibration_subparsers(subparsers):
         choices=INTERPOLATORS,
         help="stereo cam2 resample kernel (default: rig.interpolator in the source's "
         "settings.yaml, which apply-stereo always needs: it also gives the camera "
-        "pair and the model type)",
+        "pair)",
     )
     p.add_argument(
         "--uncalibrated-dir-cam1",
@@ -1874,16 +1880,31 @@ def register_calibration_subparsers(subparsers):
     p.add_argument(
         "--source", default=None, help="calibration source dir (model saved here)"
     )
-    p.add_argument("--camera", type=int, default=None)
-    p.add_argument("--image-format", default=None)
     p.add_argument(
-        "--frame", type=int, default=None, help="1-based frame for the proof figure"
+        "--camera",
+        type=int,
+        default=None,
+        help="camera the model is for (default: rig.camera in the source's "
+        "settings.yaml)",
+    )
+    p.add_argument(
+        "--image-format",
+        default=None,
+        help="calibration image filename pattern of the proof-figure frame "
+        "(default: image.image_format in the source's settings.yaml)",
+    )
+    p.add_argument(
+        "--frame",
+        type=int,
+        default=None,
+        help="1-based frame the proof figure is drawn on (default 1); unused with "
+        "--no-image",
     )
     p.add_argument(
         "--no-image",
         action="store_true",
-        help="skip loading a frame entirely (no proof figure) — for sources with "
-        "no calibration images on disk",
+        help="load no frame and draw no proof figure, for a source with no "
+        "calibration images on disk",
     )
     p.add_argument(
         "--px-per-mm", type=float, required=True, help="pixels per millimetre"
@@ -1937,7 +1958,7 @@ def register_calibration_subparsers(subparsers):
         choices=[
             m for m in CALIBRATION_ACTIVE_METHODS if m != STEREO_CALIBRATION_METHOD
         ],
-        help=_METHOD_HELP,
+        help=_GLOBAL_FRAME_METHOD_HELP,
     )
     p.add_argument(
         "--model-type",
