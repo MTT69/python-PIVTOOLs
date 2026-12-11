@@ -1204,12 +1204,9 @@ def apply_calibration_command(args):
     )
     _require_units(units, "apply-calibration")
     applied_pointer = runio.build_applied_pointer(source, board, False)
+    dts = _resolve_unit_dts(units, args.dt, "apply-calibration")
     total = 0
-    for u in units:
-        # dt: --dt override > model-stamped. No config source and no silent 1.0
-        # fallback — velocity scales with dt, so an unresolved dt raises. Per
-        # unit, so a multi-camera rig uses each camera's own stamped dt.
-        dt = runio.resolve_dt(args.dt, u["record"].board_meta.get("dt"))
+    for u, dt in zip(units, dts, strict=True):
         written = runio.calibrate_mono_run(
             u["record"], u["uncal"], u["out"], dt, z, tx, ty, vector_glob=vector_glob
         )
@@ -1221,6 +1218,27 @@ def apply_calibration_command(args):
             f"[calibration] applied {board} {u['label']} -> {len(written)} frame(s) in {u['out']}"
         )
     return total
+
+
+def _resolve_unit_dts(
+    units: List[Dict[str, Any]], explicit_dt: Optional[float], command: str
+) -> List[float]:
+    """Each planned unit's dt: ``--dt``, else the dt its model records
+    (``runio.resolve_dt``). Per unit, so a rig whose cameras record different dt applies
+    each its own. All are resolved before any unit is applied, as the GUI's apply does,
+    so a model without dt refuses the run before another unit's output is written.
+
+    Raises:
+        SystemExit: A unit's dt is neither given nor recorded, or is not a finite number
+            above 0, with the refusal's sentence after ``command``.
+    """
+    try:
+        return [
+            runio.resolve_dt(explicit_dt, u["record"].board_meta.get("dt"))
+            for u in units
+        ]
+    except ValueError as exc:
+        raise SystemExit(f"{command}: {exc}") from None
 
 
 def _require_units(units: List[Dict[str, Any]], command: str) -> None:
@@ -1327,10 +1345,9 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
     ty = float(args.tilt_y) if args.tilt_y is not None else rec0.sc_tilt_y
     vector_glob = vector_glob_from_format(config.vector_format)
     applied_pointer = runio.build_applied_pointer(source, board, True)
+    dts = _resolve_unit_dts(units, args.dt, command)
     total = 0
-    for u in units:
-        # dt: --dt override > model-stamped (stereo records stamp dt at generate).
-        dt = runio.resolve_dt(args.dt, u["record"].board_meta.get("dt"))
+    for u, dt in zip(units, dts, strict=True):
         written, n_skipped = runio.reconstruct_stereo_run(
             u["record"],
             u["uncal1"],
