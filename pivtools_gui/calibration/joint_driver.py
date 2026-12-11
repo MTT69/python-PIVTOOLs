@@ -111,6 +111,14 @@ STEPPED_POLYNOMIAL_REFUSED = (
     "the multi-camera polynomial maps one plane per camera, and a stepped board's dots lie "
     "on two levels; use the pinhole model for a stepped board"
 )
+# The multi-camera polynomial fits each camera on its own datum image, so a camera whose
+# datum image the labelling left out has nothing to fit on (the labelling refuses this
+# only for the lowest camera, whose datum image sets the world frame).
+POLYNOMIAL_DATUM_UNLABELLED = (
+    "camera {camera} image {frame}, the datum image, is not labelled, and the polynomial "
+    "model fits each camera on its own datum image; pair that image with a labelled one, "
+    "or choose a Datum view every camera has labelled"
+)
 # A camera none of whose images is placed by the labelling has nothing to calibrate it, so
 # the solve is refused rather than calibrating the rest of the rig without it.
 CAMERA_NOT_PLACED = (
@@ -367,8 +375,9 @@ def run_joint_from_inputs(
     camera/board mismatch. The datum-view requirement differs
     by model: the pinhole solve is a rigid rig and needs only a connected chain of shared
     views across the cameras (a camera may miss the datum view -- traverse rigs), whereas the
-    polynomial solve fits each camera on its own datum image and raises for a camera that
-    missed it. Callers translate ``ValueError`` to their own error surface (CLI
+    polynomial solve fits each camera on its own datum image, and a camera whose datum
+    image is not labelled is refused before the solve
+    (:data:`POLYNOMIAL_DATUM_UNLABELLED`). Callers translate ``ValueError`` to their own error surface (CLI
     ``SystemExit`` / route JSON). Every record saved carries the per-image rows
     (:func:`image_rows`, ``record.format_image_rows``): the joint record all of them, each
     polynomial record its camera's. ``few_view_fix_k2`` is the stored ``fit.fix_k2``: the
@@ -414,6 +423,12 @@ def run_joint_from_inputs(
     if grid.errors:
         raise ValueError(LABELS_REFUSED.format(errors="; ".join(grid.errors)))
     _check_every_camera_placed(grid, detections_by_cam, cams)
+    if model_type == "polynomial":
+        for cam in cams:
+            if (cam, int(datum_frame) - 1) not in grid.index:
+                raise ValueError(
+                    POLYNOMIAL_DATUM_UNLABELLED.format(camera=cam, frame=datum_frame)
+                )
     # With no refusal the datum set the frame (resolve_joint_grid names every reason it
     # cannot). Its typed or clicked origin is baked into the global index and the poses.
     origin_mm = (float(grid.frame.origin_mm[0]), float(grid.frame.origin_mm[1]))

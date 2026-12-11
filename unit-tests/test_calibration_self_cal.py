@@ -676,7 +676,7 @@ def _patch_self_cal(monkeypatch, write_figures) -> list:
     return loops
 
 
-def _run(figure_dir):
+def _run(figure_dir, figures_unwritten=None):
     image = np.zeros(LOADER_SHAPE, np.float32)
     return SC.run(
         _stereo_record(),
@@ -684,17 +684,53 @@ def _run(figure_dir):
         [image],
         world_bounds=WORLD_BOUNDS,
         figure_dir=figure_dir,
+        figures_unwritten={} if figures_unwritten is None else figures_unwritten,
     )
 
 
 def test_the_figures_are_written_to_the_figure_folder(monkeypatch, tmp_path):
     written = []
-    _patch_self_cal(monkeypatch, lambda *a, **k: written.append(k["figure_dir"]))
+
+    def write_figures(*args, **kwargs):
+        written.append(kwargs["figure_dir"])
+        return {}
+
+    _patch_self_cal(monkeypatch, write_figures)
 
     result = _run(tmp_path / "figures")
 
     assert written == [tmp_path / "figures"]
     assert result.z_offset == 0.1
+
+
+def test_each_figure_the_writer_could_not_write_reaches_the_caller(
+    monkeypatch, tmp_path
+):
+    refused = {"fig1_convergence.png": "PermissionError: [Errno 13] denied"}
+    _patch_self_cal(monkeypatch, lambda *a, **k: dict(refused))
+    unwritten: dict = {}
+
+    _run(tmp_path / "figures", unwritten)
+
+    assert unwritten == refused
+
+
+def test_a_figure_folder_without_a_dict_to_name_unwritten_figures_is_refused(
+    monkeypatch, tmp_path
+):
+    loops = _patch_self_cal(monkeypatch, lambda *a, **k: {})
+    image = np.zeros(LOADER_SHAPE, np.float32)
+
+    with pytest.raises(ValueError, match="figure_dir is given without"):
+        SC.run(
+            _stereo_record(),
+            [image],
+            [image],
+            world_bounds=WORLD_BOUNDS,
+            figure_dir=tmp_path / "figures",
+        )
+
+    assert loops == []
 
 
 def test_a_fault_in_the_figure_writer_reaches_the_caller(monkeypatch, tmp_path):
@@ -727,3 +763,44 @@ def test_an_unwritable_figure_folder_is_refused_before_the_correlation_loop(
 
     assert "a_file" in str(caught.value)
     assert loops == []
+
+
+def test_the_self_cal_job_names_each_figure_it_could_not_write(monkeypatch, tmp_path):
+    """The job's result carries the figures the writer could not write, as every other
+    calibration job's does, so the GUI can name them."""
+    import types
+
+    from fixtures.backend_app import backend_client
+    from test_calibration_stereo_pair_order import (
+        _FakeConfig,
+        _save_reversed,
+        _SyncThread,
+    )
+
+    import pivtools_gui.calibration.app.views as V
+
+    refused = {"fig1_convergence.png": "PermissionError: [Errno 13] denied"}
+
+    def correlate_and_draw(*args, figures_unwritten, **kwargs):
+        figures_unwritten.update(refused)
+        result = _FakeResult(z=0.0, tx=0.0, ty=0.0, conv=True, rms=0.2, n=3)
+        result.history = []
+        return result
+
+    _save_reversed(tmp_path)
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    monkeypatch.setattr(V.c2sc, "load_particle_pairs", lambda *a: ([], []))
+    monkeypatch.setattr(V.c2sc, "run", correlate_and_draw)
+    monkeypatch.setattr(V.c2sc, "rebake_record", lambda *a: None)
+    monkeypatch.setattr(V.c2sc, "baked_block", lambda result, prev, **k: prev)
+    monkeypatch.setattr(V, "threading", types.SimpleNamespace(Thread=_SyncThread))
+    client = backend_client(V.calibration_bp)
+
+    start = client.post(
+        "/calibration/self_cal/run",
+        json={"source_path_idx": 0, "method": "stereo", "camera_pair": [1, 2]},
+    ).get_json()
+    status = client.get(f"/calibration/self_cal/status/{start['job_id']}").get_json()
+
+    assert status["status"] == "completed", status
+    assert status["figures_unwritten"] == refused

@@ -625,6 +625,20 @@ def test_the_bundle_jacobian_matches_finite_differences_with_k2_held_on_one_came
     assert rel.max() < JAC_REL_TOL, f"column {rel.argmax()}: {rel.max():.2e}"
 
 
+def test_the_bundle_names_a_datum_outside_its_grid_by_its_image_number():
+    with pytest.raises(ValueError) as err:
+        _JointBA(
+            np.zeros((1, 3)),
+            [(1, 0, 0, 0.0, 0.0)],
+            [1],
+            [(1, 0)],
+            [],
+            "none",
+            datum_view=1,
+        )
+    assert str(err.value) == "_JointBA: the datum image 2 is not in the grid"
+
+
 def test_the_bundle_refuses_a_held_k2_whose_seed_is_not_zero():
     """A camera that holds k2 at 0 is seeded with k2 = 0; any other seed is a broken
     first lens estimate and is refused rather than silently zeroed."""

@@ -19,7 +19,10 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import scipy.io
 from fixtures.backend_app import backend_client
+from fixtures.stale import rewrite_mat
+from test_calibration_joint_diversity import _BOARD, _rig, pose_diversity
 from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling reuse)
 
 import pivtools_cli.calibration_cli as c2
@@ -27,6 +30,7 @@ import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import PolynomialModel
+from pivtools_gui.calibration.joint import pose_diversity_to_meta
 from pivtools_gui.calibration.pipeline import build_scale_factor_record
 
 
@@ -242,7 +246,9 @@ _NO_INPUTS = {
 }
 
 
-def _save_joint(model_dir: Path, meta: dict, per_camera_rms=None) -> Path:
+def _save_joint(
+    model_dir: Path, meta: dict, per_camera_rms=None, pose_diversity=None
+) -> Path:
     record = rec.JointRecord(
         world_frame=rec.WorldFrame(mode="image"),
         cameras=[1, 2],
@@ -253,9 +259,15 @@ def _save_joint(model_dir: Path, meta: dict, per_camera_rms=None) -> Path:
         per_camera_rms=per_camera_rms or {1: 0.2, 2: 0.2},
         rms_px=0.2,
         board_meta=dict(meta),
-        pose_diversity={"n_views": np.array([3, 3])},
+        pose_diversity=pose_diversity or {"n_views": np.array([3, 3])},
     )
     return rec.save_joint(record, model_dir)
+
+
+def _measured_pose_diversity() -> dict:
+    """The pose-diversity block a solve of cameras 1 and 2 over three tilted views writes."""
+    specs = {c: [(20.0, 90.0 * i, 700.0 + 40 * i) for i in range(3)] for c in (1, 2)}
+    return pose_diversity_to_meta(pose_diversity(_BOARD, *_rig(specs)))
 
 
 def _joint_model(client, model_type: str) -> dict:
@@ -272,6 +284,44 @@ def joint_env(env, monkeypatch):
     monkeypatch.setattr(V, "pose_diversity_from_meta", lambda meta: meta)
     monkeypatch.setattr(V, "_pose_diversity_payload", lambda pd: None)
     return env
+
+
+def test_a_joint_pinhole_model_always_answers_its_pose_diversity(env, monkeypatch):
+    """Every joint solve measures its pose diversity, so the reply always carries it."""
+    monkeypatch.setattr(V, "_request_board", lambda get: ("charuco", False))
+    client, base = env
+    _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+        pose_diversity=_measured_pose_diversity(),
+    )
+
+    body = _joint_model(client, "pinhole")
+
+    assert body["exists"] is True
+    assert body["pose_diversity"]["cameras"] == [1, 2]
+    assert set(body["pose_diversity"]["view_rms_px"]) == {
+        f"{c}-{v}" for c in (1, 2) for v in range(3)
+    }
+
+
+def test_a_joint_pinhole_model_with_an_empty_pose_diversity_is_refused_as_stale(
+    joint_env,
+):
+    client, base = joint_env
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+    rewrite_mat(path, replace={"pose_diversity": {"_empty": 0}})
+
+    body = _joint_model(client, "pinhole")
+
+    assert (body["exists"], body["error"]) == (
+        False,
+        f"{path}: missing field 'pose_diversity' — written by an older build; "
+        "regenerate it",
+    )
 
 
 def test_a_joint_model_answers_its_board_geometry(joint_env):
@@ -490,6 +540,15 @@ def test_a_joint_pinhole_model_answers_each_cameras_rms_and_size_in_per_camera_o
     assert "per_camera_rms" not in body and "image_sizes" not in body
 
 
+def _store_camera_rms(path, camera_row: int, value: float) -> None:
+    """Rewrite the saved joint model with ``value`` as the RMS of its camera at
+    ``camera_row``, as a damaged file or another writer would hold it: the writer
+    itself refuses a residual that is not a number."""
+    models = scipy.io.loadmat(str(path))["camera_models"]
+    models[0, camera_row]["cam_rms"] = np.array([[value]])
+    rewrite_mat(path, replace={"camera_models": models})
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
 def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
     joint_env, value
@@ -499,14 +558,32 @@ def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
     path = _save_joint(
         rec.joint_model_dir_for_source(base, "charuco"),
         {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
-        per_camera_rms={1: 0.2, 2: value},
     )
+    _store_camera_rms(path, 1, value)
 
     body = _joint_model(client, "pinhole")
 
     assert (body["exists"], body["error"]) == (
         False,
         V.JOINT_CAMERA_RMS_NOT_FINITE.format(path=path, camera=2, value=value),
+    )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_pinhole_model_whose_rms_is_not_a_number_is_refused(joint_env, value):
+    """Never answered as a rig with no residual: the record is named."""
+    client, base = joint_env
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+    rewrite_mat(path, replace={"rms_px": np.array([[value]])})
+
+    body = _joint_model(client, "pinhole")
+
+    assert (body["exists"], body["error"]) == (
+        False,
+        V.JOINT_RMS_NOT_FINITE.format(path=path, value=value),
     )
 
 

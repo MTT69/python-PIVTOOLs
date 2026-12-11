@@ -356,6 +356,23 @@ def test_a_view_with_too_few_dots_to_pose_is_refused_by_camera_and_image():
     )
 
 
+def test_a_datum_outside_the_grid_is_refused_by_camera_and_image():
+    detections, gi, _ = _dataset(seed=11)
+    with pytest.raises(ValueError) as err:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            1,
+            _N_VIEWS,
+            board_release="none",
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(err.value) == (
+        f"joint: the datum, camera 1 image {_N_VIEWS + 1}, is not in the resolved grid"
+    )
+
+
 def test_joint_validates_expected_cameras():
     """A camera expected but absent from the resolved grid fails loudly, not as a quiet subset."""
     detections, gi, _ = _dataset(seed=12)
@@ -411,6 +428,46 @@ def test_joint_figures_full_suite(tmp_path):
         assert f"reprojection_cam{cam}.png" in names
         assert f"detection_cam{cam}_00.png" in names  # one overlay per (cam, view)
         assert f"dewarp_cam{cam}.png" in names  # >2 cameras: per-camera dewarp panels
+
+
+def test_a_camera_with_no_datum_image_is_named_with_the_image_counted_from_one(
+    tmp_path,
+):
+    from loguru import logger
+
+    from pivtools_gui.calibration import figures
+
+    detections, gi, _ = _dataset(seed=0)
+    res = run_joint(
+        detections,
+        gi,
+        SPACING,
+        datum_camera=1,
+        datum_view=2,
+        board_release="none",
+        image_size_by_cam=_IMG_SIZES,
+    )
+    messages: list[str] = []
+    sink = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        figures.write_joint_figures(
+            tmp_path / "figures",
+            result=res,
+            detections_by_cam=detections,
+            global_index=gi,
+            spacing=SPACING,
+            board_type="dotboard",
+            datum_view=2,
+            image_loader=lambda cam, view: (
+                None if cam == 2 else _gradient_image(cam, view)
+            ),
+        )
+    finally:
+        logger.remove(sink)
+    assert (
+        "joint figures: cameras [2] have no image for the datum image 3; their dewarp "
+        "proof figure is skipped" in "".join(messages)
+    )
 
 
 def test_joint_figures_geometry_only_without_images(tmp_path):

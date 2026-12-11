@@ -5615,8 +5615,9 @@ def joint_placement_remove():
 def _pose_diversity_payload(pd: Optional[PoseDiversity]) -> Optional[dict]:
     """JSON-safe view of the pose-diversity diagnostic, or ``None`` when absent.
 
-    ``None`` means the record predates the diagnostic (or the solve is polynomial, which has
-    no poses) -- the frontend shows nothing rather than a fabricated all-clear. NaN metrics
+    ``None`` only for a polynomial solve, which has no poses: every pinhole joint record
+    carries the diagnostic (``record.load_joint`` refuses one without it as stale), so the
+    frontend shows nothing for a polynomial rather than a fabricated all-clear. NaN metrics
     (azimuth/anisotropy below two tilted views) go through ``_finite_or_none``.
     """
     if pd is None:
@@ -5854,6 +5855,10 @@ JOINT_CAMERA_RMS_NOT_FINITE = (
     "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
     "not a number: generate the joint model again"
 )
+JOINT_RMS_NOT_FINITE = (
+    "the saved joint model {path} holds its reprojection RMS as {value}, not a number: "
+    "generate the joint model again"
+)
 JOINT_CAMERAS_DIFFER = (
     "the saved joint model {path} was solved over cameras {solved}, not the requested "
     "{requested}: generate the joint model again for these cameras"
@@ -5891,7 +5896,8 @@ def joint_model():
     record without them was made by an older PIVTOOLs and answers its refusal as
     ``error``. A pinhole model answers each camera's RMS and image size in
     ``per_camera``; a camera whose RMS is missing or not finite is refused by name
-    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`).
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite is refused
+    (:data:`JOINT_RMS_NOT_FINITE`).
 
     The model type is the request's ``model_type``, else the settings' planar type: a
     joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
@@ -6023,6 +6029,14 @@ def joint_model():
     # the world/board frame (C = -R^T t); rotation is the world->camera orientation as Tait-Bryan
     # euler angles in degrees (cv2.RQDecomp3x3, the same convention DaVis reports). Focal length is
     # px only — mm would need the sensor pixel size, which the model does not store.
+    rig_rms = float(jr.rms_px)
+    if not math.isfinite(rig_rms):
+        return answer(
+            {
+                "exists": False,
+                "error": JOINT_RMS_NOT_FINITE.format(path=jp, value=rig_rms),
+            }
+        )
     per_camera = {}
     positions = {}
     for c in jr.cameras:
@@ -6072,7 +6086,7 @@ def joint_model():
             "model_type": "pinhole",
             "board": jr.board_type,
             "cameras": [int(c) for c in jr.cameras],
-            "rms_px": float(jr.rms_px),
+            "rms_px": rig_rms,
             "spacing_mm": float(jr.spacing_mm),
             "board_release": jr.board_release,
             # Required keys: a joint record without them is stale and must be re-solved.
@@ -6086,11 +6100,9 @@ def joint_model():
             "per_camera": per_camera,
             "baselines_mm": baselines_mm,
             "geometry": geometry,
-            # None when the record predates the diagnostic -- never a default all-clear.
+            # Every joint record carries it (load_joint refuses one without it as stale).
             "pose_diversity": _pose_diversity_payload(
                 pose_diversity_from_meta(jr.pose_diversity)
-                if jr.pose_diversity
-                else None
             ),
             "excluded_views": [[c, f] for c, f in excluded],
             "images": rows,
@@ -6330,6 +6342,7 @@ def self_cal_run():
                 full_cfg, base_idx, cam1, cam2, n_images, apply_filters
             )
             job_manager.update_job(job_id, progress=25, stage="self_calibrating")
+            figures_unwritten: Dict[str, str] = {}
             result = c2sc.run(
                 record,
                 imgs1,
@@ -6337,6 +6350,7 @@ def self_cal_run():
                 window_size=window_size,
                 overlap=overlap,
                 figure_dir=figdir,
+                figures_unwritten=figures_unwritten,
             )
             # The previous block holds the map already baked into the poses; read it
             # before the rebake so this run's increment composes onto it.
@@ -6377,6 +6391,7 @@ def self_cal_run():
                 final_rms_disparity=_finite_or_none(result.final_rms_disparity),
                 history=history,
                 figures=_list_figures(figdir),
+                figures_unwritten=figures_unwritten,
             )
         except Exception as exc:
             # The job's top level: it fails, recording the fault's type and message as

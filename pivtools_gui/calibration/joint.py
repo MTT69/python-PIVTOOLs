@@ -411,7 +411,9 @@ class _JointBA:
         self.view_keys = list(view_keys)
         self.views = sorted({v for _, v in self.view_keys})
         if datum_view not in self.views:
-            raise ValueError(f"_JointBA: datum view {datum_view} is not in the grid")
+            raise ValueError(
+                f"_JointBA: the datum image {datum_view + 1} is not in the grid"
+            )
         self.datum_view = datum_view
         self.free_views = [v for v in self.views if v != datum_view]
         self.fview_index = {v: i for i, v in enumerate(self.free_views)}
@@ -1447,7 +1449,8 @@ def run_joint(
     view_keys = sorted(global_index.keys())
     if (datum_camera, datum_view) not in view_keys:
         raise ValueError(
-            f"joint: datum ({datum_camera},{datum_view}) not in the resolved grid"
+            f"joint: the datum, camera {datum_camera} image {datum_view + 1}, is not "
+            "in the resolved grid"
         )
     # Every camera need NOT observe the datum view (that is what lets a traverse chain solve);
     # what the rigid rig needs is one connected chain of shared views across all cameras.

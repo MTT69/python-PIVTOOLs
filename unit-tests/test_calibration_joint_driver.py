@@ -19,6 +19,7 @@ from fixtures import joint_views as J
 
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import global_grid as GG
+from pivtools_gui.calibration import joint_driver as JD
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.detection.charuco import CharucoParams
 from pivtools_gui.calibration.joint_driver import (
@@ -26,6 +27,7 @@ from pivtools_gui.calibration.joint_driver import (
     DATUM_CLICKS_ON_ANOTHER_CAMERA,
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
     LABELS_REFUSED,
+    POLYNOMIAL_DATUM_UNLABELLED,
     JointInputs,
     clicked_detector,
     image_rows,
@@ -215,6 +217,33 @@ def test_each_polynomial_record_carries_its_cameras_rows(tmp_path, truth_clicks)
         assert rows[0]["rms_mm"] == result.per_camera_rms[camera]
         assert all(r["rms_mm"] is None for r in rows[1:])
         assert all(r["rms_px"] is None for r in rows)
+
+
+def test_a_polynomial_camera_whose_datum_image_is_unlabelled_is_refused_naming_the_image(
+    tmp_path, truth_clicks, monkeypatch
+):
+    """The polynomial fits each camera on its own datum image. Camera 2's image 3 needs
+    clicks and is not paired, so with image 3 as the Datum view camera 2 has nothing to
+    fit on: the run is refused naming the image counted from 1, before the solve."""
+    imgs, dets, _ = _rig_with_one_image_needing_clicks()
+
+    def _never(*_args, **_kwargs):
+        raise AssertionError("the polynomial solve ran")
+
+    monkeypatch.setattr(JD, "run_joint_polynomial", _never)
+    with pytest.raises(ValueError) as refusal:
+        _run(
+            tmp_path,
+            imgs,
+            dets,
+            JointInputs(),
+            model_type="polynomial",
+            datum_frame=3,
+        )
+
+    assert str(refusal.value) == POLYNOMIAL_DATUM_UNLABELLED.format(camera=2, frame=3)
+    assert str(refusal.value).startswith("camera 2 image 3, the datum image, ")
+    assert not rec.mono_model_dir_for_source(tmp_path, 1, "dotboard").exists()
 
 
 def test_a_refused_labelling_solves_and_saves_nothing(tmp_path, truth_clicks):

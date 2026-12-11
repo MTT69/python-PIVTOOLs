@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from fixtures.stale import rewrite_mat
 from test_calibration_joint_diversity import _BOARD, _rig, pose_diversity
 
 from pivtools_gui.calibration import record as REC
@@ -42,6 +43,17 @@ def _joint_record():
         per_camera_rms={1: 0.18, 2: 0.21},
         rms_px=0.20,
         board_meta={"n_union": 4, "converged": 1},
+        pose_diversity=pose_diversity_to_meta(
+            pose_diversity(
+                _BOARD,
+                *_rig(
+                    {
+                        c: [(20.0, 90.0 * i, 700.0 + 40 * i) for i in range(3)]
+                        for c in (1, 2)
+                    }
+                ),
+            )
+        ),
     )
 
 
@@ -60,7 +72,27 @@ def test_joint_record_roundtrip(tmp_path):
     for k, v in rec.board.items():
         np.testing.assert_allclose(r2.board[k], v)
     np.testing.assert_allclose(r2.world_frame.origin_mm, [5.0, -3.0])
-    assert r2.pose_diversity == {}  # no diagnostic saved -> {} back, not zeros
+    assert pose_diversity_from_meta(r2.pose_diversity).cameras == [1, 2]
+
+
+def test_a_joint_record_without_its_pose_diversity_is_not_written(tmp_path):
+    rec = _joint_record()
+    rec.pose_diversity = {}
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_POSE_DIVERSITY_MISSING
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_saved_joint_record_with_an_empty_pose_diversity_is_stale(tmp_path):
+    path = REC.save_joint(_joint_record(), tmp_path)
+    rewrite_mat(path, replace={"pose_diversity": {"_empty": 0}})
+    with pytest.raises(ValueError) as err:
+        REC.load_joint(path)
+    assert str(err.value) == (
+        f"{path}: missing field 'pose_diversity' — written by an older build; "
+        "regenerate it"
+    )
 
 
 @pytest.mark.parametrize("n_cams", [1, 2])
@@ -84,6 +116,39 @@ def test_joint_record_pose_diversity_roundtrip(tmp_path, n_cams):
     assert back.view_rms_px == pytest.approx(pd.view_rms_px)
     assert back.tilt_deg_median == pytest.approx(pd.tilt_deg_median)
     assert back.tilt_floor_deg == pd.tilt_floor_deg
+
+
+def test_a_joint_record_without_a_cameras_rms_is_not_written(tmp_path):
+    rec = _joint_record()
+    rec.per_camera_rms = {1: 0.18}
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_CAMERA_RMS_MISSING.format(camera=2)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_record_whose_camera_rms_is_not_a_number_is_not_written(
+    tmp_path, value
+):
+    rec = _joint_record()
+    rec.per_camera_rms = {1: 0.18, 2: value}
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_CAMERA_RMS_NOT_FINITE.format(
+        camera=2, value=value
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_record_whose_rms_is_not_a_number_is_not_written(tmp_path, value):
+    rec = _joint_record()
+    rec.rms_px = value
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_RMS_NOT_FINITE.format(value=value)
+    assert list(tmp_path.iterdir()) == []
 
 
 def test_joint_record_rejects_foreign_contract_version(tmp_path):
