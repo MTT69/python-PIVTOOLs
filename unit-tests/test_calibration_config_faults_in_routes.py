@@ -98,12 +98,13 @@ def _saved_stepped_sequence(monkeypatch) -> None:
 
 
 def _live_stepped_sequence(monkeypatch) -> None:
-    """A detected stepped sequence in the session cache, its images not held."""
+    """A detected stepped sequence of the stepped source in the session cache, its
+    images not held."""
     entry = {
         "cameras": [1],
         "frame_indices": [1],
         "datum_frame_idx": 1,
-        "source_idx": STEPPED_SOURCE,
+        "source": S.get_config().get_calibration_source(STEPPED_SOURCE),
         "params": SimpleNamespace(board="stepped"),
         "detections": {1: [SimpleNamespace(status=OK)]},
         "images": {},

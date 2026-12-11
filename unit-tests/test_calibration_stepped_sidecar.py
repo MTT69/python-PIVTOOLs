@@ -60,7 +60,6 @@ def _entry(params):
         "cameras": [1, 2],
         "frame_indices": [1, 2, 3],
         "datum_frame_idx": 1,
-        "source_idx": 0,
         "params": params,
         "image_format": None,
         "image_type": None,
@@ -96,6 +95,14 @@ def test_sequence_sidecar_round_trip(tmp_path):
     seq = side.coords["sequence"]
     assert seq["frame_indices"] == [1, 2, 3]
     assert seq["datum_frame_idx"] == 1
+    # The file lives in its source's folder: it names no index into the source list.
+    assert set(seq) == {
+        "frame_indices",
+        "datum_frame_idx",
+        "cameras",
+        "image_format",
+        "image_type",
+    }
     assert side.board_params["dot_spacing_mm"] == params.dot_spacing_mm
     assert side.board_params["step_height_mm"] == params.board["step_mm"]
 

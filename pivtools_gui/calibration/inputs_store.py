@@ -813,6 +813,48 @@ def update_inputs(
     return written
 
 
+FRAME_CHANGED_WHILE_SOLVING = (
+    "the world-frame clicks in {path} changed while this model was being solved (saved "
+    "from another tab or the CLI) -- nothing was saved; generate again"
+)
+
+
+def persist_generate_inputs(
+    model_dir,
+    camera: int,
+    datum_frame: int,
+    used: Tuple[Any, Any],
+    fields: Dict[str, Any],
+    *,
+    replace_unreadable: bool = False,
+) -> str:
+    """Write a generate's detections into the sidecar under its lock, before the model is
+    saved, and return the ``detection_stamp`` of the detection set written.
+
+    The GUI generate routes and the CLI detect commands both write through here. The
+    world-frame inputs are the click route's and are never written here. When the ones
+    saved now (``camera``'s clicks on ``datum_frame`` and the typed origin,
+    :meth:`InputsRecord.frame_inputs`) differ from those the solve read (``used``: saved
+    from another tab or the CLI meanwhile), ``ValueError``
+    (:data:`FRAME_CHANGED_WHILE_SOLVING`) is raised and nothing is written, so the caller
+    saves no model carrying a frame the sidecar no longer holds. ``replace_unreadable``
+    is :func:`update_inputs`' (a fresh detection replacing a sidecar made by an older
+    PIVTOOLs or damaged).
+    """
+    model_dir = Path(model_dir)
+
+    def _mutate(prev: Optional[InputsRecord]) -> Dict[str, Any]:
+        saved = prev.frame_inputs(camera, datum_frame) if prev else (None, None)
+        if saved != tuple(used):
+            raise ValueError(
+                FRAME_CHANGED_WHILE_SOLVING.format(path=inputs_path(model_dir))
+            )
+        return dict(fields)
+
+    written = update_inputs(model_dir, _mutate, replace_unreadable=replace_unreadable)
+    return cast(InputsRecord, written).detection_stamp
+
+
 def save_typed_origin_mm(
     model_dir,
     origin_mm: Any,

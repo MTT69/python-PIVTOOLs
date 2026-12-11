@@ -430,6 +430,91 @@ def test_apply_stereo_resamples_with_the_sidecar_interpolator(source, monkeypatc
     assert _stereo_apply_kernel(monkeypatch, None) == "linear"
 
 
+@pytest.mark.parametrize(
+    "command, name",
+    [
+        ("detect_mono_command", "detect-charuco"),
+        ("detect_stereo_command", "detect-stereo"),
+    ],
+)
+def test_detect_refuses_a_datum_frame_past_the_views_before_reading_an_image(
+    source, monkeypatch, command, name
+):
+    """The settings' Datum view lies past the views the command detects: it is refused
+    with the GUI generate's sentence before any image is read, never an IndexError
+    after every view is detected."""
+    cs.save_settings(source, {"rig": {"datum_frame": 5}})
+    monkeypatch.setattr(
+        cli, "_load_views", lambda *a, **k: pytest.fail("an image was read")
+    )
+
+    with pytest.raises(SystemExit) as refused:
+        getattr(cli, command)(_detect_args(camera=1))
+
+    sentence = cs.DATUM_FRAME_OUTSIDE_VIEWS.format(datum_frame=5, n_views=2)
+    assert str(refused.value) == f"{name}: {sentence}"
+
+
+STAMP_FAULT = "disk full"
+
+
+def _unstamped_unit(tmp_path: Path) -> dict:
+    """One planned apply unit of a run whose config snapshot cannot be stamped."""
+    return {
+        "record": SimpleNamespace(
+            sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
+        ),
+        "base": tmp_path / "run",
+        "uncal": Path("u"),
+        "uncal1": Path("u1"),
+        "uncal2": Path("u2"),
+        "out": Path("out"),
+        "label": "run",
+    }
+
+
+def _stamp_fails(monkeypatch, unit: dict) -> None:
+    monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [unit])
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+
+    def _fail(base, pointer):
+        raise OSError(STAMP_FAULT)
+
+    monkeypatch.setattr(cli.runio, "stamp_applied_calibration", _fail)
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_apply_prints_that_the_calibration_used_was_not_recorded(
+    source, tmp_path, monkeypatch, capsys, stereo
+):
+    """The vectors are written but the run's config snapshot could not be stamped: the
+    CLI prints the warning the GUI shows in its apply job, rather than dropping it."""
+    unit = _unstamped_unit(tmp_path)
+    _stamp_fails(monkeypatch, unit)
+    if stereo:
+        cs.save_settings(source, {"rig": {"interpolator": "linear"}})
+        monkeypatch.setattr(
+            cli.runio, "reconstruct_stereo_run", lambda *a, **k: ([], 0)
+        )
+        cli.apply_stereo_command(
+            _apply_args(
+                camera_pair=None,
+                interpolator=None,
+                uncalibrated_dir_cam1=None,
+                uncalibrated_dir_cam2=None,
+            )
+        )
+    else:
+        monkeypatch.setattr(cli.runio, "calibrate_mono_run", lambda *a, **k: [])
+        cli.apply_calibration_command(_apply_args(method="planar"))
+
+    warning = (
+        f"run: vectors written, but the calibration used was not recorded in the "
+        f"run's config snapshot under {unit['base']} ({STAMP_FAULT})"
+    )
+    assert f"[calibration] warning: {warning}" in capsys.readouterr().out.splitlines()
+
+
 def test_apply_stereo_interpolator_flag_wins_over_the_sidecar(source, monkeypatch):
     cs.save_settings(source, {"rig": {"interpolator": "linear"}})
     assert _stereo_apply_kernel(monkeypatch, "cubic") == "cubic"
@@ -691,6 +776,58 @@ def test_apply_calibration_camera_help_says_where_the_camera_comes_from():
     )
 
 
+def _command_helps(command: str) -> dict:
+    """``{flag: help}`` of one calibration command, as ``--help`` prints it."""
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    cli.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    subparsers = next(
+        a for a in parser._actions if isinstance(a, argparse._SubParsersAction)
+    )
+    return {
+        flag: a.help
+        for a in subparsers.choices[command]._actions
+        for flag in a.option_strings
+    }
+
+
+def test_global_frame_method_help_lists_only_the_methods_it_takes():
+    """global-frame chains planar or scale-factor cameras: its --method help names
+    those, not the stereo method argparse refuses."""
+    helps = _command_helps("global-frame")
+
+    assert "stereo" not in helps["--method"]
+    assert "planar | scale_factor" in helps["--method"]
+
+
+def test_apply_stereo_interpolator_help_names_only_what_the_settings_give():
+    """The stereo model type is --model-type, else pinhole; the settings file gives the
+    pair and the kernel, so the help says only that."""
+    help_text = _command_helps("apply-stereo")["--interpolator"]
+
+    assert "model type" not in help_text
+    assert "camera pair" in help_text
+
+
+def test_every_scale_factor_flag_has_its_own_help():
+    """Each flag says what it does, so --frame's help does not read as --no-image's."""
+    helps = _command_helps("scale-factor")
+
+    assert all(helps[flag] for flag in helps), {
+        flag: text for flag, text in helps.items() if not text
+    }
+    assert "--no-image" in helps["--frame"]
+
+
+def test_detect_joint_docstring_names_the_settings_model_type_as_the_default():
+    """--model-type defaults to the source's methods.planar.model_type, not pinhole."""
+    doc = cli.detect_joint_command.__doc__
+
+    assert "(default)" not in doc
+    assert "methods.planar.model_type" in doc
+
+
 def _global_frame_args(**over) -> SimpleNamespace:
     base = dict(source=None, method=None, model_type=None)
     base.update(over)
@@ -801,7 +938,7 @@ def test_the_interpolator_flag_takes_every_kernel_the_settings_file_takes():
     assert action.help == (
         "stereo cam2 resample kernel (default: rig.interpolator in the source's "
         "settings.yaml, which apply-stereo always needs: it also gives the camera "
-        "pair and the model type)"
+        "pair)"
     )
 
 
@@ -1080,6 +1217,48 @@ def test_the_cli_record_names_the_view_its_world_frame_was_set_on(
 
     geometry = saved[0].board_meta["geometry"]
     assert (geometry["datum_frame"], geometry["datum_camera"]) == (2, 1)
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_a_frame_saved_while_the_cli_solves_refuses_before_the_model_is_written(
+    tmp_path, monkeypatch, stereo
+):
+    """The GUI saves a typed origin while the CLI solves: the CLI writes its detections
+    first, as the GUI generate does, and that write refuses, so no model carries a
+    world frame the saved inputs no longer hold."""
+    from pivtools_gui.calibration.inputs_store import save_inputs
+
+    src = _dotboard_stereo_source(tmp_path)
+    monkeypatch.setattr(cli, "get_config", lambda: _FakeConfig(src))
+    saved: list = []
+    if stereo:
+        _stub_stereo_solve(monkeypatch, [])
+        mdir = cli.rec.stereo_model_dir_for_source(src, 1, 2, "dotboard")
+        monkeypatch.setattr(
+            cli.rec, "save_stereo", lambda r, d: saved.append(r) or Path(d) / "s.mat"
+        )
+        solver, method = "StereoCalibrator", "run_stereo"
+    else:
+        _stub_mono_solve(monkeypatch, saved)
+        mdir = cli.rec.mono_model_dir_for_source(src, 1, "dotboard")
+        solver, method = "Calibrator", "run_mono"
+    stub = getattr(cli, solver)
+
+    class _GuiSavesMeanwhile(stub):
+        def solve(self, *a, **kwargs):
+            save_inputs(
+                mdir, path_type="mono", board_type="dotboard", origin_mm=[3.0, 4.0]
+            )
+            return getattr(stub, method)(self, *a, **kwargs)
+
+    setattr(_GuiSavesMeanwhile, method, _GuiSavesMeanwhile.solve)
+    monkeypatch.setattr(cli, solver, _GuiSavesMeanwhile)
+    command = cli.detect_stereo_command if stereo else cli.detect_mono_command
+
+    with pytest.raises(ValueError, match="changed while this model was being solved"):
+        command(_detect_args(camera=1))
+
+    assert saved == []
 
 
 def test_main_reports_inputs_read_error(monkeypatch, capsys):

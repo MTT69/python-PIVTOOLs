@@ -129,6 +129,7 @@ from pivtools_gui.calibration.inputs_store import (
     NewerInputsError,
     joint_det_key,
     load_inputs_for_detection,
+    persist_generate_inputs,
     save_inputs,
     save_typed_origin_mm,
     try_load_inputs,
@@ -142,7 +143,10 @@ from pivtools_gui.calibration.joint import (
     pose_diversity_from_meta,
 )
 from pivtools_gui.calibration.joint_driver import (
+    JOINT_BOARD_RELEASE,
     JOINT_BOARDS,
+    JOINT_DISTORTION_MODEL,
+    JOINT_FIX_ASPECT_RATIO,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -327,9 +331,6 @@ def _joint_inputs_dir(source_idx: int, board: str) -> Path:
     """
     return rec.joint_model_dir_for_source(_source_path(source_idx), board)
 
-
-# The GUI offers exactly one model — the DaVis PinholeOpenCV (k1,k2,p1,p2).
-_MODEL = DistortionModel.STANDARD
 
 # frame_total_source labels for a view count the user set rather than one counted
 # from the images (those carry the loader's FrameCount.source).
@@ -604,7 +605,9 @@ def _settings_for(get: Callable[[str], Any]) -> dict:
 
 
 def _rig(get: Callable[[str], Any]) -> dict:
-    return _settings_for(get).get("rig") or {}
+    """The ``rig`` block of the source's settings (checked, or the defaults template):
+    every key of the block is present."""
+    return _settings_for(get)["rig"]
 
 
 def _sidecar_rig(get: Callable[[str], Any]) -> dict:
@@ -1024,7 +1027,7 @@ def _datum_frame(get: Callable[[str], Any]) -> int:
     """
     v = get("datum_frame")
     if v in (None, ""):
-        return int(_rig(get).get("datum_frame") or 1)
+        return int(_rig(get)["datum_frame"])
     return _whole_number(v, "datum_frame", 1)
 
 
@@ -2518,6 +2521,23 @@ def clicks_save():
     changed = stamp_refusal(side, request_stamp)
     if changed is not None:
         return jsonify(_clicks_not_saved(ClickSave(None, changed, stale=True)))
+    # Saved detections the current settings did not make: each clicked view below is
+    # detected under the current ones, and splicing it into that set would mix views
+    # detected under two settings. Checked here only: new detections under the lock
+    # carry a new stamp, which save_clicks checks there.
+    if side is not None and side.detections:
+        current_key = joint_det_key(
+            board,
+            frame_total,
+            image_format,
+            infer_image_type(image_format),
+            cameras,
+            params,
+            zero_based=_zero_based(source_idx),
+        )
+        if side.det_key != current_key:
+            stale = _stale_detections_text(side, cameras, frame_total)
+            return jsonify(_clicks_not_saved(ClickSave(None, stale, stale=True)))
 
     views: Dict[str, Dict[str, dict]] = {}
     stored: Dict[int, Dict[int, Optional[dict]]] = {}
@@ -2633,31 +2653,6 @@ def _frame_inputs(side: Any, camera: int, datum_frame: int) -> Tuple[Any, Any]:
     return side.frame_inputs(camera, datum_frame) if side else (None, None)
 
 
-def _persist_generate_inputs(
-    model_dir: Path, camera: int, datum_frame: int, used: Tuple[Any, Any], fields: dict
-) -> str:
-    """Write a generate's detections into the sidecar under its lock, and return the
-    ``detection_stamp`` of the detection set written.
-
-    The world-frame inputs are the click route's and are never written here. When the
-    ones saved now differ from those the solve read (``used``, from
-    :func:`_frame_inputs`: saved from another tab or the CLI meanwhile) the generate is
-    refused before the model is saved, since the model would carry a frame the sidecar no
-    longer holds.
-    """
-
-    def _mutate(prev) -> dict:
-        if _frame_inputs(prev, camera, datum_frame) != used:
-            raise ValueError(
-                f"the world-frame clicks in {model_dir / 'inputs.mat'} changed while this "
-                "model was being solved (saved from another tab or the CLI) -- nothing was "
-                "saved; re-run Generate"
-            )
-        return dict(fields)
-
-    return update_inputs(model_dir, _mutate).detection_stamp
-
-
 REQUEST_MODEL_TYPE_REFUSED = (
     "the request names a model_type, and a planar fit's model is read from the "
     "calibration source's settings.yaml (methods.planar.model_type)"
@@ -2736,7 +2731,9 @@ def _generate_mono_camera(
     if not (0 <= datum_index < frame_total):
         return {
             "success": False,
-            "error": f"datum frame {datum_frame} is outside 1..{frame_total}",
+            "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                datum_frame=datum_frame, n_views=frame_total
+            ),
         }
     det_key = joint_det_key(
         board,
@@ -2805,7 +2802,7 @@ def _generate_mono_camera(
     if image_format:
         record.board_meta["image_format"] = str(image_format)
     isz = record.camera_model.image_size
-    detection_stamp = _persist_generate_inputs(
+    detection_stamp = persist_generate_inputs(
         model_dir,
         camera,
         datum_frame,
@@ -2950,7 +2947,9 @@ def generate_model():
                     jsonify(
                         {
                             "success": False,
-                            "error": f"datum frame {datum_frame} is outside 1..{frame_total}",
+                            "error": cs.DATUM_FRAME_OUTSIDE_VIEWS.format(
+                                datum_frame=datum_frame, n_views=frame_total
+                            ),
                         }
                     ),
                     200,
@@ -3044,7 +3043,7 @@ def generate_model():
             record.board_meta["dt"] = gen_dt
             if image_format:
                 record.board_meta["image_format"] = str(image_format)
-            detection_stamp = _persist_generate_inputs(
+            detection_stamp = persist_generate_inputs(
                 model_dir,
                 cam1,
                 datum_frame,
@@ -4423,9 +4422,6 @@ JOINT_GENERATE_FIELDS_NOT_READ = (
     "board_release",
     "dt",
 )
-# The board release of a generate (every board dot's position and z released, as DaVis
-# does); the CLI's --board-release chooses another.
-JOINT_BOARD_RELEASE = "full3d"
 # The refusals of the routes that save the joint inputs, each one plain sentence.
 JOINT_NOT_DETECTED = (
     "the rig's images are not detected yet (or the detections are not saved): detect "
@@ -5802,8 +5798,8 @@ def joint_generate():
                 dt=gen_dt,
                 board_release=JOINT_BOARD_RELEASE,
                 cameras=s.cameras,
-                distortion_model=_MODEL,
-                fix_aspect_ratio=True,
+                distortion_model=JOINT_DISTORTION_MODEL,
+                fix_aspect_ratio=JOINT_FIX_ASPECT_RATIO,
                 few_view_fix_k2=_fit_knobs(s.source_idx)["few_view_fix_k2"],
                 n_views=s.n_views,
                 figure_dir=figure_dir,
