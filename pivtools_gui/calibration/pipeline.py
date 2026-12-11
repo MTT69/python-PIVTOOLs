@@ -239,7 +239,13 @@ class Calibrator:
         )
 
         R, t = fit_pose(
-            world_pts, datum.image_points, K, dist, planar=True, camera=camera
+            world_pts,
+            datum.image_points,
+            K,
+            dist,
+            planar=True,
+            camera=camera,
+            view=datum_index + 1,
         )
 
         cam = CameraModel(

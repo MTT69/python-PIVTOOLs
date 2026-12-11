@@ -677,7 +677,7 @@ def _seed_reproj(
             continue
         obj = nominal[rows].astype(np.float64)
         img = det_of[(cam, v)].image_points
-        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam)
+        R, t = fit_pose(obj, img, K, dist, planar=True, camera=cam, view=v + 1)
         proj, _ = cv2.projectPoints(
             obj, cv2.Rodrigues(R)[0], np.asarray(t).reshape(3), K, dist
         )
@@ -1505,6 +1505,7 @@ def run_joint(
             dist_by_cam[k[0]],
             planar=True,
             camera=k[0],
+            view=k[1] + 1,
         )
         pose_by_view[k] = (R, t)
 
@@ -1586,6 +1587,7 @@ def run_joint(
                     dist_by_cam[k[0]],
                     planar=False,
                     camera=k[0],
+                    view=k[1] + 1,
                 )
                 pose_by_view[k] = (R, t)
 

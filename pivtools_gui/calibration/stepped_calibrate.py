@@ -562,7 +562,13 @@ def calibrate_stepped_mono(
 
     # ---- Datum pose in the world frame (SQPNP, both levels non-coplanar) ----
     R, t = fit_pose(
-        apply_frame(wf, datum_obj), datum_img, K, dist, planar=False, camera=camera
+        apply_frame(wf, datum_obj),
+        datum_img,
+        K,
+        dist,
+        planar=False,
+        camera=camera,
+        view=datum_index + 1,
     )
     cam = CameraModel(
         K=K,
