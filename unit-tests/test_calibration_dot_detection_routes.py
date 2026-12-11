@@ -54,6 +54,7 @@ def views():
 
 class _FakeConfig:
     camera_count = 1
+    camera_numbers = [1]
 
     def __init__(self, base):
         self._base = base

@@ -126,6 +126,8 @@ class _PlanarConfig:
     """A config naming one calibration source, ``source``, with the planar method
     active: the route reads no config.yaml of the machine running the test."""
 
+    camera_numbers = [1]
+
     def __init__(self, source: Path):
         self._source = source
         self.calibration = {"active": "planar"}

@@ -147,6 +147,7 @@ from pivtools_gui.calibration.joint_driver import (
     JOINT_BOARDS,
     JOINT_DISTORTION_MODEL,
     JOINT_FIX_ASPECT_RATIO,
+    JOINT_MIN_CAMERAS,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -232,6 +233,40 @@ def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Pat
         cam1, cam2 = _require_camera_pair(get)
         return rec.stereo_model_dir_for_source(source, cam1, cam2, board)
     return rec.mono_model_dir_for_source(source, camera, board)
+
+
+def _is_multi_camera_rig(get: Callable[[str], Any]) -> bool:
+    """Whether a request acts on a multi-camera rig: a request not on the stereo
+    method, on a config of :data:`JOINT_MIN_CAMERAS` or more cameras. The GUI's rule
+    (``isJointRig``): its Planar tab calibrates such a rig through the joint routes, all
+    cameras at once, and keeps its clicks in the joint inputs."""
+    return (
+        not _request_stereo(get)
+        and len(get_config().camera_numbers) >= JOINT_MIN_CAMERAS
+    )
+
+
+def _datum_click_records(
+    get: Callable[[str], Any], board: str, camera: int, frame: int
+) -> Tuple[Dict[int, dict], Optional[str]]:
+    """The click records a datum detect labels ``camera``'s views from, ``{frame:
+    record}``, and why stored ones were not used (None otherwise).
+
+    On a multi-camera rig (:func:`_is_multi_camera_rig`) they are the joint inputs'
+    datum clicks, read only on the camera and image they were clicked on (the rig's
+    resolve says where they were clicked when that is another image); a camera's
+    single-camera inputs are not the rig's. Otherwise they are the camera's records in
+    the sidecar :func:`_clicks_model_dir` names.
+    """
+    if not _is_multi_camera_rig(get):
+        records, ignored = _detection_clicks(_clicks_model_dir(get, board, camera))
+        return records.get(camera, {}), ignored
+    source = _source_path(_source_idx(get))
+    side, why = load_inputs_for_detection(rec.joint_model_dir_for_source(source, board))
+    if why is not None:
+        return {}, STORED_CLICKS_NOT_USED.format(why=why)
+    clicks, _clicked_elsewhere = JointInputs.of(side).datum_clicks_at(camera, frame)
+    return ({} if clicks is None else {int(frame): clicks}), None
 
 
 def _detection_clicks(
@@ -1765,8 +1800,10 @@ def detect_datum():
 
     A datum that needs clicks and has a click record stored for its frame
     (``/calibration/clicks/save``; the pair's sidecar for the stereo method with
-    ``camera_pair``, else the camera's mono sidecar) is labelled from it. A sidecar made by an older
-    PIVTOOLs or damaged does not block the detection: it runs without stored clicks and
+    ``camera_pair``, the joint inputs' datum clicks on a multi-camera rig
+    (:func:`_datum_click_records`), else the camera's mono sidecar) is labelled from it.
+    A sidecar made by an older PIVTOOLs or damaged does not block the detection: it
+    runs without stored clicks and
     ``clicks_ignored`` says why (None otherwise). A labelled or needs-clicks datum is
     cached for ``snap_fiducial``. Any other outcome (a refused datum, an unreadable image
     or board, unreadable stored clicks) drops the camera's earlier datum, so no snap uses
@@ -1797,7 +1834,7 @@ def detect_datum():
     image_format = _request_text(data.get, "image_format")
     image_type = _request_text(data.get, "image_type")
     try:
-        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
+        records, ignored = _datum_click_records(data.get, board, camera, frame)
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the clicks
     except ValueError as exc:
@@ -1817,7 +1854,7 @@ def detect_datum():
         return jsonify({"success": False, "error": str(exc)}), 400
 
     (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
+        params, [detector.detect(img)], [int(frame)], [img], records
     )
     h, w = np.asarray(img).shape[:2]
     out = {

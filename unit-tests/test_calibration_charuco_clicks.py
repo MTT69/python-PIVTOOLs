@@ -148,6 +148,7 @@ class _FakeConfig:
     def __init__(self, base, camera_count=1):
         self._base = base
         self.camera_count = camera_count
+        self.camera_numbers = list(range(1, camera_count + 1))
         self.calibration = {"active": "planar"}
 
     def get_calibration_source(self, idx):

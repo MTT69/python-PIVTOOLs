@@ -98,6 +98,9 @@ DATUM_CLICKS_ON_ANOTHER_CAMERA = (
 LABELS_REFUSED = "the multi-camera labels are refused, so nothing is solved: {errors}"
 # The boards the multi-camera calibration takes (the settings' board backends).
 JOINT_BOARDS = ("dotboard", "stepped", "charuco")
+# The cameras a config needs for its Planar calibration to be a multi-camera rig,
+# calibrated through the joint routes, all cameras at once (the GUI's isJointRig).
+JOINT_MIN_CAMERAS = 2
 # The lens model of the pinhole joint solve, the one pinhole it models (``joint.run_joint``
 # refuses any other): standard distortion and fx == fy, as DaVis. The GUI generate and the
 # CLI both solve with these, never the settings' single-camera fit knobs.
