@@ -812,7 +812,7 @@ ENSEMBLE_PIV = Block(
         "kspace_floor": _name(
             KSPACE_FLOORS,
             "coloured",
-            doc="coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)",
+            doc="coloured (analytic N0*P(k;f) pipeline floor) | flat (the constant floor of earlier versions)",
         ),
         "envelope_divide": Field(
             "bool",
