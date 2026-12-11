@@ -8,6 +8,7 @@ config:
     - slot: 1
       serial: SIM1
       view_rotation: none
+      save_region: null
   timing:
     light: led
     trigger: daq
@@ -27,6 +28,7 @@ config:
     run_name: tr_bayer_clean
     n: 3
     mode: stream
+    roi_reduction: false
   mics:
     chosen: []
     labels: []
@@ -34,8 +36,8 @@ config:
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-12-01T14:26:17.703098+00:00'
-stopped_at: '2026-12-01T14:26:17.871962+00:00'
+started_at: '2026-12-09T16:42:18.562850+00:00'
+stopped_at: '2026-12-09T16:42:18.730088+00:00'
 trigger: daq
 simulated: true
 dark: null

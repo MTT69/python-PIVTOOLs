@@ -8,9 +8,11 @@ config:
     - slot: 1
       serial: SIM1
       view_rotation: none
+      save_region: null
     - slot: 2
       serial: SIM2
       view_rotation: none
+      save_region: null
   timing:
     light: led
     trigger: daq
@@ -30,6 +32,7 @@ config:
     run_name: df_2cam_unequal_drops
     n: 3
     mode: stream
+    roi_reduction: false
   mics:
     chosen: []
     labels: []
@@ -37,8 +40,8 @@ config:
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-12-01T14:26:17.878091+00:00'
-stopped_at: '2026-12-01T14:26:18.050449+00:00'
+started_at: '2026-12-09T16:42:18.735850+00:00'
+stopped_at: '2026-12-09T16:42:18.909534+00:00'
 trigger: daq
 simulated: true
 dark: null

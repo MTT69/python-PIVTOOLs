@@ -1,0 +1,47 @@
+config:
+  daq:
+    name: null
+    timeout_s: 3.0
+  cameras:
+    model: jai_go
+    slots:
+    - slot: 1
+      serial: SIM1
+      view_rotation: none
+      save_region:
+        x0: 3
+        y0: 1
+        x1: 68
+        y1: 65
+  timing:
+    light: led
+    trigger: daq
+    exposure_us: 800.0
+    dt_us: 200.0
+    led_pulse_us: 50.0
+    rate_hz: 25.0
+  live:
+    resolution: full
+    colormap: gray
+    auto_contrast: true
+    contrast_method: particle
+    crosshair: false
+    view: cameras
+  record:
+    project_dir: fixture
+    run_name: tr_bayer_crop
+    n: 2
+    mode: stream
+    roi_reduction: true
+  mics:
+    chosen: []
+    labels: []
+    record_s: 10.0
+pattern:
+  mode: time_resolved
+  rate_hz: 25.0
+started_at: '2026-12-09T16:42:23.093244+00:00'
+stopped_at: '2026-12-09T16:42:23.221533+00:00'
+trigger: daq
+simulated: true
+dark: null

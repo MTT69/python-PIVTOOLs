@@ -1,0 +1,49 @@
+config:
+  daq:
+    name: null
+    timeout_s: 3.0
+  cameras:
+    model: cx25
+    slots:
+    - slot: 1
+      serial: SIM1
+      view_rotation: none
+      save_region:
+        x0: 2
+        y0: 1
+        x1: 68
+        y1: 65
+  timing:
+    light: led
+    trigger: daq
+    exposure_us: 800.0
+    dt_us: 200.0
+    led_pulse_us: 50.0
+    rate_hz: 25.0
+  live:
+    resolution: full
+    colormap: gray
+    auto_contrast: true
+    contrast_method: particle
+    crosshair: false
+    view: cameras
+  record:
+    project_dir: fixture
+    run_name: df_crop_dark
+    n: 1
+    mode: stream
+    roi_reduction: true
+  mics:
+    chosen: []
+    labels: []
+    record_s: 10.0
+pattern:
+  mode: double_frame
+  rate_hz: 25.0
+started_at: '2026-12-09T16:42:22.992860+00:00'
+stopped_at: '2026-12-09T16:42:23.082052+00:00'
+trigger: daq
+simulated: true
+dark:
+  id: dark_20261117_120000
+  path: dark
