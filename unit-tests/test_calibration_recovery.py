@@ -198,6 +198,7 @@ def test_charuco_y_not_inverted(charuco_planar):
         rec.camera_model.dist,
         planar=True,
         camera=1,
+        view=1,
     )
     cam = CameraModel(
         rec.camera_model.K, rec.camera_model.dist, R, t, rec.camera_model.image_size

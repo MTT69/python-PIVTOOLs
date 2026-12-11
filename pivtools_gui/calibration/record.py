@@ -146,9 +146,12 @@ class WorldFrame:
         world = rotation @ (p - origin_board_mm) + (origin_mm[0], origin_mm[1], 0)
 
     ``rotation`` is a proper signed permutation (det +1) taking the board frame's axes to
-    the world's, so the world frame is right-handed, and its +Z = +X x +Y points toward
-    camera 1. The board frame is the board drawing's own (DaVis's world frame for a
-    LaVision plate; for ChArUco x along the corner columns, y up the printed board).
+    the world's, so the world frame is right-handed. Its +Z = +X x +Y is the board's own
+    +Z: on a dot board it leaves the front face, as in DaVis, so it points toward camera 1
+    when camera 1 sees the front face and away from it when camera 1 sees the back; on a
+    ChArUco board it leaves the printed face, toward camera 1. The board frame is the board
+    drawing's own (DaVis's world frame for a LaVision plate; for ChArUco x along the corner
+    columns, y up the printed board).
 
     ``mode`` names the source: ``clicks`` (origin, +X, +Y clicked on camera 1's datum
     view), ``fiducials`` (the drawing's frame, read from a preset's fiducials), ``image``

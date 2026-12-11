@@ -326,6 +326,36 @@ def test_joint_requires_image_size():
         )
 
 
+def test_a_view_with_too_few_dots_to_pose_is_refused_by_camera_and_image():
+    """A view whose labelled dots cannot place the board is refused in a plain
+    sentence before OpenCV is asked for its pose."""
+    detections, gi, _ = _dataset(seed=11)
+    three = detections[3][2]
+    detections[3][2] = DetectionResult(
+        success=True,
+        board_type="dotboard",
+        image_points=three.image_points[:3],
+        board_local_points=three.board_local_points[:3],
+        grid_indices=three.grid_indices[:3],
+        spacing_mm=SPACING,
+    )
+    gi[(3, 2)] = gi[(3, 2)][:3]
+    with pytest.raises(ValueError) as err:
+        run_joint(
+            detections,
+            gi,
+            SPACING,
+            1,
+            0,
+            board_release="none",
+            image_size_by_cam=_IMG_SIZES,
+        )
+    assert str(err.value) == (
+        "camera 3 image 3 has 3 labelled dots; placing the board in an image needs at "
+        "least 4, so leave this image out or label more of its dots"
+    )
+
+
 def test_joint_validates_expected_cameras():
     """A camera expected but absent from the resolved grid fails loudly, not as a quiet subset."""
     detections, gi, _ = _dataset(seed=12)

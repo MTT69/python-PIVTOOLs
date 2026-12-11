@@ -21,7 +21,8 @@ FIXTURE = (
     / "fixtures"
     / "calibration_acceptance_baseline.json"
 )
-# Andre: 3 projects x 2 cameras; Zefanya 2 cameras; Bailey 2 cameras; Merle 3 cameras.
+# The data volume's andre: 3 projects x 2 cameras; zefanya 2 cameras; bailey_calibration
+# 2 cameras; merle 3 cameras.
 EXPECTED_SETS = {
     "andre_x-50_c1",
     "andre_x-50_c2",

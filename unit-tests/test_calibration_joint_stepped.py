@@ -17,6 +17,7 @@ import dataclasses
 import cv2
 import numpy as np
 import pytest
+from dot_board_render import render_board_at
 from fixtures import joint_flat_golden as FLAT
 from fixtures import joint_views as J
 from fixtures import joint_views_stepped as S
@@ -26,7 +27,13 @@ from scipy.io import loadmat, savemat
 from pivtools_core.config_schema.board_preset import LATTICES
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration import world_frame as WF
 from pivtools_gui.calibration.boards import load_preset
+from pivtools_gui.calibration.detection.dot_board import (
+    BACK_SIDE,
+    FRONT_SIDE,
+    DotBoardDetector,
+)
 from pivtools_gui.calibration.detection.dots import OK
 from pivtools_gui.calibration.global_grid import resolve_joint_grid
 from pivtools_gui.calibration.joint import (
@@ -304,6 +311,82 @@ def test_two_images_placing_one_dot_at_two_positions_are_refused():
 
     with pytest.raises(ValueError, match="placed 0.5 mm apart by two images"):
         _solve(grid)
+
+
+# A front view of the two-sided preset at a 650 mm standoff (image x along the board's x,
+# image y down it), and the three dots a placement clicks on its near level: an origin, the
+# dot one pitch along +X and the dot one pitch up the board.
+FACE_ON = np.diag([1.0, -1.0, -1.0])
+FACE_STANDOFF_MM = 650.0
+PLACED_ORIGIN, PLACED_X, PLACED_UP = (12, 9), (13, 9), (12, 8)
+
+
+def _face_on_render(dx_mm: float, seed: int):
+    """The preset's front face rendered by a camera ``dx_mm`` along the board's x."""
+    centre = np.array([dx_mm, 0.0, FACE_STANDOFF_MM])
+    return render_board_at(
+        S.BOARD,
+        size=S.IMAGE_SIZE,
+        K=S.K,
+        R=FACE_ON,
+        t=-FACE_ON @ centre,
+        seed=seed,
+    )
+
+
+def _near_level_px(render, ij) -> list:
+    hit = np.flatnonzero(
+        (render.lattice == "A")
+        & (render.index[:, 0] == ij[0])
+        & (render.index[:, 1] == ij[1])
+    )
+    return [float(v) for v in render.px[hit[0]]]
+
+
+@pytest.mark.parametrize(
+    "y_dot, side_placed",
+    [
+        (PLACED_UP, FRONT_SIDE),
+        # +Y clicked one pitch down the board: the clicks turn clockwise on the image.
+        ((PLACED_UP[0], 2 * PLACED_ORIGIN[1] - PLACED_UP[1]), BACK_SIDE),
+    ],
+)
+def test_a_mirror_turned_placement_on_a_two_sided_board_is_placed_as_its_other_face(
+    y_dot, side_placed
+):
+    """A camera may see the back face of a two-sided stepped board, so a click set that
+    turns clockwise on a front view is read as the back face and placed there with no
+    refusal; the wrong face shows only in the solve's reprojection rms."""
+    datum, placed = _face_on_render(-30.0, seed=1), _face_on_render(30.0, seed=2)
+    datum_det = DotBoardDetector(S.PARAMS).detect(datum.image)
+    request = {
+        "origin": {"px": _near_level_px(placed, PLACED_ORIGIN), "level": 0},
+        "x_axis": {"px": _near_level_px(placed, PLACED_X)},
+        "y_axis": {"px": _near_level_px(placed, y_dot)},
+        "origin_mm": None,
+    }
+    placed_det = CR.detect_clicked(placed.image, S.BOARD, request)
+    ox, oy = S.BOARD["origin_index"]
+    placement = {
+        "camera": 2,
+        "frame": 1,
+        "clicks": CR.clicked_record(request, placed_det),
+        "index": [PLACED_ORIGIN[0] - ox, oy - PLACED_ORIGIN[1]],
+    }
+
+    grid = resolve_joint_grid(
+        {1: [datum_det], 2: [placed_det]},
+        S.PARAMS,
+        1,
+        None,
+        None,
+        [],
+        [],
+        placements=[placement],
+    )
+
+    assert (datum_det.status, grid.errors) == (OK, [])
+    assert WF.side_seen(grid.detections_by_cam[2][0], S.PARAMS) == side_placed
 
 
 def test_the_polynomial_model_is_refused_on_a_stepped_board(tmp_path):

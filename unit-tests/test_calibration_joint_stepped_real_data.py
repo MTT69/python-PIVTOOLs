@@ -8,14 +8,15 @@ Stereo tab's stepped pair calibration of the same images
 (``stepped_calibrate.calibrate_stepped_stereo``) and, where DaVis calibrated a pinhole, with
 DaVis's ``Calibration.xml``: second calibrations, not truth.
 
-* Andre's three runs (309-15-3): one image per camera, the cameras on opposite faces
+* The three ``andre`` runs (309-15-3): one image per camera, the cameras on opposite faces
   (transmission), so no dot is seen twice and the board stays at its drawing.
-* Zefanya (309-15-3): one image per camera, both cameras on the front face.
+* ``zefanya`` (309-15-3): one image per camera, both cameras on the front face.
 * Type 11: six positions, the cameras on opposite faces; three images per camera are
   labelled by the fiducials (the others are refused or need clicks).
 
 Both solves run with a new source's ``fit.fix_k2``: a camera with fewer than three labelled
-images holds k2 at 0 (Andre's and Zefanya's cameras), one with three or more fits it.
+images holds k2 at 0 (the ``andre`` and ``zefanya`` cameras), one with three or more fits
+it.
 """
 
 from __future__ import annotations
@@ -144,7 +145,7 @@ def test_the_multi_camera_solve_fits_each_camera_at_least_as_well_as_the_stereo_
         )
 
 
-# The cameras that hold k2 at 0: Andre's and Zefanya's have one labelled image each,
+# The cameras that hold k2 at 0: the ``andre`` and ``zefanya`` ones have one labelled image each,
 # Type 11's three each.
 K2_HELD = {
     ANDRE_X0_2: [1, 2],
@@ -169,8 +170,8 @@ def test_the_multi_camera_solve_holds_k2_on_the_cameras_with_few_images(
 
 # A gap's size against the multi-camera solve's own uncertainty: the Mahalanobis distance
 # of the difference under the covariance of camera 2's position from the bundle's Jacobian
-# (measured by a probe; the solve's 1-sigma is 0.6 to 2.7 mm per axis on Andre's runs, 1.5
-# to 5.0 mm on Zefanya's, about 7.5 mm on Type 11's).
+# (measured by a probe; the solve's 1-sigma is 0.6 to 2.7 mm per axis on the ``andre``
+# runs, 1.5 to 5.0 mm on ``zefanya``, about 7.5 mm on Type 11).
 
 
 def _position_gap(run: Run, measured_mm: float, sigmas: float):
@@ -229,7 +230,7 @@ def _davis_gap(run: Run, measured_mm: float, sigmas: float):
     )
 
 
-# Andre's x25 run was calibrated by DaVis with a polynomial, which places no camera.
+# The ``andre`` x25 run was calibrated by DaVis with a polynomial, which places no camera.
 @pytest.mark.parametrize(
     "run",
     [

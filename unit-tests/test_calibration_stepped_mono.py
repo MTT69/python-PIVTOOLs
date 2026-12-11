@@ -21,8 +21,10 @@ from fixtures.impossible_solves import (
     NON_FINITE_K2,
     corrupt_pinhole_solves,
 )
+from loguru import logger
 
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration import stepped_calibrate as SC
 from pivtools_gui.calibration.camera_model import (
     CameraModel,
     ImpossibleIntrinsicsError,
@@ -361,6 +363,44 @@ def test_a_datum_that_is_not_ok_is_refused_with_its_reason():
         )
 
 
+def test_an_unusable_datum_is_named_by_its_image_number_counted_from_one():
+    dets = [v.detection for v in _front()]
+    dets[1] = _needs_clicks(dets[1])
+    with pytest.raises(ValueError) as err:
+        calibrate_stepped_mono(
+            detections=dets, board=S.board(), image_size=S.SIZE, datum_index=1
+        )
+    assert str(err.value) == (
+        "cam1: the datum view (image 2) cannot anchor the board frame: its detection "
+        "is needs_clicks: fiducials not found: click"
+    )
+
+
+def _warnings(solve) -> str:
+    """Every warning ``solve()`` logs, joined."""
+    messages: list[str] = []
+    sink = logger.add(messages.append, level="WARNING", format="{message}")
+    try:
+        solve()
+    finally:
+        logger.remove(sink)
+    return "".join(messages)
+
+
+def test_a_skipped_view_is_named_by_its_image_number_counted_from_one():
+    dets = [v.detection for v in _front()]
+    dets[2] = _needs_clicks(dets[2])
+    logged = _warnings(
+        lambda: calibrate_stepped_mono(
+            detections=dets, board=S.board(), image_size=S.SIZE
+        )
+    )
+    assert (
+        "cam1 image 3: skipped, its detection is needs_clicks: fiducials not found: "
+        "click" in logged
+    )
+
+
 def test_a_datum_showing_one_level_is_refused():
     d = _front()[0].detection
     keep = np.asarray(d.level) == 0
@@ -382,14 +422,42 @@ def test_the_gate_removes_shifted_dots_and_reports_them():
     d = views[1].detection
     shifted = dataclasses.replace(d, image_points=d.image_points.copy())
     shifted.image_points[[5, 40, 80], 0] += GATE_SHIFT_PX
-    gated = calibrate_stepped_mono(
-        detections=[views[0].detection, shifted, views[2].detection],
-        board=S.board(),
-        image_size=S.SIZE,
+    solved = []
+    logged = _warnings(
+        lambda: solved.append(
+            calibrate_stepped_mono(
+                detections=[views[0].detection, shifted, views[2].detection],
+                board=S.board(),
+                image_size=S.SIZE,
+            )
+        )
     )
+    (gated,) = solved
     assert clean.board_meta["n_gated_points"] == 0
     assert gated.board_meta["n_gated_points"] == 3
     assert gated.camera_model.rms == pytest.approx(clean.camera_model.rms, abs=0.01)
+    # each removed dot is named by its image, counted from 1 as the GUI shows it
+    x, y = shifted.image_points[5]
+    assert f"image 2 ({x:.1f}, {y:.1f})" in logged
+
+
+def test_a_view_the_gate_leaves_too_few_dots_is_named_by_its_image_number(
+    monkeypatch,
+):
+    views = _front()
+    d = views[1].detection
+    shifted = dataclasses.replace(d, image_points=d.image_points.copy())
+    shifted.image_points[[5, 40, 80], 0] += GATE_SHIFT_PX
+    # Every view now holds fewer dots than a view must keep, so the first one checked,
+    # the datum (the third image), is refused.
+    monkeypatch.setattr(SC, "_GATE_MIN_VIEW_POINTS", 10**6)
+    with pytest.raises(RuntimeError, match=r"^cam1 image 3: only \d+ dots within"):
+        calibrate_stepped_mono(
+            detections=[views[0].detection, shifted, views[2].detection],
+            board=S.board(),
+            image_size=S.SIZE,
+            datum_index=2,
+        )
 
 
 def test_the_record_round_trips(tmp_path):
