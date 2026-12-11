@@ -6346,6 +6346,7 @@ def self_cal_run():
                 full_cfg, base_idx, cam1, cam2, n_images, apply_filters
             )
             job_manager.update_job(job_id, progress=25, stage="self_calibrating")
+            figures_unwritten: Dict[str, str] = {}
             result = c2sc.run(
                 record,
                 imgs1,
@@ -6353,6 +6354,7 @@ def self_cal_run():
                 window_size=window_size,
                 overlap=overlap,
                 figure_dir=figdir,
+                figures_unwritten=figures_unwritten,
             )
             # The previous block holds the map already baked into the poses; read it
             # before the rebake so this run's increment composes onto it.
@@ -6393,6 +6395,7 @@ def self_cal_run():
                 final_rms_disparity=_finite_or_none(result.final_rms_disparity),
                 history=history,
                 figures=_list_figures(figdir),
+                figures_unwritten=figures_unwritten,
             )
         except Exception as exc:
             # The job's top level: it fails, recording the fault's type and message as

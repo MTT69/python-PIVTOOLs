@@ -17,6 +17,7 @@ import math
 import numpy as np
 import pytest
 
+from pivtools_gui.calibration import figures as FIGS
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration import self_cal as SC
 from pivtools_gui.calibration.camera_model import CameraModel
@@ -142,6 +143,70 @@ def recovery():
         world_bounds=WORLD_BOUNDS,
     )
     return record, result, imgs1, imgs2
+
+
+# What write_self_cal_figures writes from a converged run with particle images.
+SELF_CAL_OUTPUTS = {
+    "fig1_convergence.png",
+    "fig2_disparity_before_after.png",
+    "fig3_disparity_histograms.png",
+    "fig4_overlay_before_after.png",
+    "fig5_correlation_probes.png",
+    "fig6_forward_model.png",
+    "fig7_zoom_before_after.png",
+    "correlation_planes.mat",
+}
+
+
+def _write_figures(recovery, figure_dir):
+    _, result, imgs1, imgs2 = recovery
+    m1, m2 = _stereo_models()
+    cam1, cam2 = SC.pinhole_from_model(m1), SC.pinhole_from_model(m2)
+    return FIGS.write_self_cal_figures(
+        result,
+        cam1,
+        cam2,
+        imgs1,
+        imgs2,
+        world_bounds=WORLD_BOUNDS,
+        mm_per_pixel=SC.estimate_pixel_scale(cam1, cam2, WORLD_BOUNDS),
+        figure_dir=figure_dir,
+    )
+
+
+def test_every_self_cal_figure_is_written(tmp_path, recovery):
+    unwritten = _write_figures(recovery, tmp_path)
+
+    assert unwritten == {}
+    assert {p.name for p in tmp_path.iterdir()} == SELF_CAL_OUTPUTS
+
+
+def test_a_self_cal_figure_that_cannot_be_written_is_named_and_the_rest_are_written(
+    tmp_path, recovery
+):
+    """A folder where the figure goes stands for a disk that refuses the file: the
+    figure is named with the reason, never skipped in a log line only."""
+    (tmp_path / "fig1_convergence.png").mkdir()
+
+    unwritten = _write_figures(recovery, tmp_path)
+
+    assert list(unwritten) == ["fig1_convergence.png"]
+    assert unwritten["fig1_convergence.png"].split(":")[0] in (
+        "PermissionError",
+        "IsADirectoryError",
+    )
+    assert {p.name for p in tmp_path.iterdir() if p.is_file()} == (
+        SELF_CAL_OUTPUTS - {"fig1_convergence.png"}
+    )
+
+
+def test_a_self_cal_figure_folder_that_cannot_be_made_is_named_once(tmp_path, recovery):
+    blocker = tmp_path / "a_file"
+    blocker.write_text("not a folder")
+
+    unwritten = _write_figures(recovery, blocker / "figures")
+
+    assert list(unwritten) == [str(blocker / "figures")]
 
 
 def test_z_offset_recovered(recovery):

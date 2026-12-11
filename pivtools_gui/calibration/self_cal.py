@@ -26,7 +26,7 @@ from __future__ import annotations
 import logging
 import tempfile
 from pathlib import Path
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import cv2
 import numpy as np
@@ -276,21 +276,27 @@ def run(
     quality_threshold: float = 0.3,
     world_bounds: Optional[Tuple[float, float, float, float]] = None,
     figure_dir: Optional[Path] = None,
+    figures_unwritten: Optional[Dict[str, str]] = None,
 ) -> SelfCalibrationResult:
     """Run self-calibration for a calibration stereo record.
 
     Builds ``PinholeCamera`` objects from the record's two models, computes the
     dewarp world bounds (or uses ``world_bounds`` if given) + pixel scale, runs the
     iterative Wieneke loop, and (when ``figure_dir`` is given) writes the diagnostic
-    figures there. Raises a clear error if the ``libbulkxcorr2d`` C extension is
-    unavailable.
+    figures there, adding each one that could not be written to ``figures_unwritten``
+    (``{"<file>": "<Type>: <message>"}``), which must then be given. Raises a clear
+    error if the ``libbulkxcorr2d`` C extension is unavailable.
 
     Raises:
         OSError: ``figure_dir`` cannot be made or written to, raised before the
             correlation loop so no fit is lost to it; the message names the folder.
-        Any error of the figure writer, as raised: a figure that fails is never
+        ValueError: ``figure_dir`` is given without ``figures_unwritten``.
+        Any other error of the figure writer, as raised: a figure that fails is never
             logged and passed over.
     """
+    from . import figures as c2figs
+
+    c2figs.require_figures_unwritten(figure_dir, figures_unwritten)
     try:
         _load_xcorr_library()
     except Exception as e:
@@ -325,10 +331,8 @@ def run(
     )
 
     if figure_dir is not None:
-        from . import figures as c2figs
-
         mm_per_pixel = estimate_pixel_scale(cam1, cam2, bounds)
-        c2figs.write_self_cal_figures(
+        unwritten = c2figs.write_self_cal_figures(
             result,
             cam1,
             cam2,
@@ -340,6 +344,7 @@ def run(
             cam1_num=int(record.cam1),
             cam2_num=int(record.cam2),
         )
+        figures_unwritten.update(unwritten)
 
     return result
 

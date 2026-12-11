@@ -23,7 +23,6 @@ from __future__ import annotations
 
 import itertools
 import math
-import traceback
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Dict, Iterator, List, Optional, Sequence, Tuple
@@ -2179,26 +2178,32 @@ def write_self_cal_figures(
     figure_dir,
     cam1_num: int = 1,
     cam2_num: int = 2,
-) -> Path:
-    """Write the six self-calibration diagnostic PNGs + ``correlation_planes.mat``.
+) -> Dict[str, str]:
+    """Write the seven self-calibration diagnostic PNGs + ``correlation_planes.mat``.
 
     ``cam1``/``cam2`` are ``PinholeCamera`` objects. Figures land in ``figure_dir``
     (inside the calibration source folder), so the existing figure-serving endpoints
-    surface them and they travel with the dataset. Each figure swallows its own
-    exception so a single failure never aborts the rest.
+    surface them and they travel with the dataset. Returns each output that could not
+    be written, ``{"<file>": "<Type>: <message>"}`` (the folder's path once when the
+    folder cannot be made); the rest are still written. Any other error is a fault of
+    the code and propagates, as does a result with no iteration (``ValueError``).
     """
     from pivtools_gui.stereo_reconstruction.self_calibration import (
         compute_dewarp_maps,
         dewarp_image,
     )
 
-    out_dir = Path(figure_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    unwritten: Dict[str, str] = {}
+    out_dir = _figure_folder(figure_dir, unwritten)
+    if out_dir is None:
+        return unwritten
 
     hist = result.history
     if not hist:
-        logger.warning("self-cal: no iteration history — skipping figures")
-        return out_dir
+        raise ValueError(
+            "self-cal figures: the result holds no iteration, so there is nothing "
+            "to draw"
+        )
 
     # ----- fig1: convergence history -----
     iters = [h.iteration for h in hist]
@@ -2262,7 +2267,8 @@ def write_self_cal_figures(
         table[0, j].set_facecolor("#d0d0d0")
 
     fig.tight_layout()
-    fig.savefig(str(out_dir / "fig1_convergence.png"), dpi=150, bbox_inches="tight")
+    with _named_if_unwritable(unwritten, "fig1_convergence.png"):
+        fig.savefig(str(out_dir / "fig1_convergence.png"), dpi=150, bbox_inches="tight")
     plt.close(fig)
 
     # ----- fig2 + fig3: disparity field before/after + histograms -----
@@ -2307,11 +2313,12 @@ def write_self_cal_figures(
             ax.set_xlabel("Window X")
             ax.set_ylabel("Window Y")
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig2_disparity_before_after.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig2_disparity_before_after.png"):
+            fig.savefig(
+                str(out_dir / "fig2_disparity_before_after.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
         # Mean/std of finite values — what self-cal minimises (mean → 0) and the
@@ -2377,11 +2384,12 @@ def write_self_cal_figures(
         ax2.legend(fontsize=9)
         ax2.axvline(0, color="k", ls="-", alpha=0.3)
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig3_disparity_histograms.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig3_disparity_histograms.png"):
+            fig.savefig(
+                str(out_dir / "fig3_disparity_histograms.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
     # ----- fig4: dewarped red/cyan overlay before/after -----
@@ -2437,248 +2445,243 @@ def write_self_cal_figures(
         )
         ax2.set_xlabel("X (mm)")
         fig.tight_layout()
-        fig.savefig(
-            str(out_dir / "fig4_overlay_before_after.png"),
-            dpi=150,
-            bbox_inches="tight",
-        )
+        with _named_if_unwritable(unwritten, "fig4_overlay_before_after.png"):
+            fig.savefig(
+                str(out_dir / "fig4_overlay_before_after.png"),
+                dpi=150,
+                bbox_inches="tight",
+            )
         plt.close(fig)
 
         # ----- fig7: zoom windows so individual particles are resolvable -----
         # fig4 is too coarse to see particles on a large board. Crop the same dewarped
         # rasters at 5 world locations (corners + centre) and show each as a
         # before|after red/cyan pair so the alignment improvement is visible per spot.
-        try:
-            zoom_px = 100  # window size in dewarped-raster pixels (user-specified)
-            half = zoom_px // 2
-            mx = (x_max - x_min) * 0.15
-            my = (y_max - y_min) * 0.15
-            cx_mm, cy_mm = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
-            locs_mm = [
-                ("centre", cx_mm, cy_mm),
-                ("lower-left", x_min + mx, y_min + my),
-                ("lower-right", x_max - mx, y_min + my),
-                ("upper-left", x_min + mx, y_max - my),
-                ("upper-right", x_max - mx, y_max - my),
-            ]
-            ny_r, nx_r = dw1b.shape[:2]
+        zoom_px = 100  # window size in dewarped-raster pixels (user-specified)
+        half = zoom_px // 2
+        mx = (x_max - x_min) * 0.15
+        my = (y_max - y_min) * 0.15
+        cx_mm, cy_mm = (x_min + x_max) / 2.0, (y_min + y_max) / 2.0
+        locs_mm = [
+            ("centre", cx_mm, cy_mm),
+            ("lower-left", x_min + mx, y_min + my),
+            ("lower-right", x_max - mx, y_min + my),
+            ("upper-left", x_min + mx, y_max - my),
+            ("upper-right", x_max - mx, y_max - my),
+        ]
+        ny_r, nx_r = dw1b.shape[:2]
 
-            def _crop4(cx_px, cy_px):
-                x0, y0 = int(round(cx_px)) - half, int(round(cy_px)) - half
-                x1, y1 = x0 + zoom_px, y0 + zoom_px
-                xa, xb = max(0, x0), min(nx_r, x1)
-                ya, yb = max(0, y0), min(ny_r, y1)
-                if xb - xa < 4 or yb - ya < 4:
-                    return None
-                sl = (slice(ya, yb), slice(xa, xb))
-                return dw1b[sl], dw2b[sl], dw1a[sl], dw2a[sl]
+        def _crop4(cx_px, cy_px):
+            x0, y0 = int(round(cx_px)) - half, int(round(cy_px)) - half
+            x1, y1 = x0 + zoom_px, y0 + zoom_px
+            xa, xb = max(0, x0), min(nx_r, x1)
+            ya, yb = max(0, y0), min(ny_r, y1)
+            if xb - xa < 4 or yb - ya < 4:
+                return None
+            sl = (slice(ya, yb), slice(xa, xb))
+            return dw1b[sl], dw2b[sl], dw1a[sl], dw2a[sl]
 
-            n = len(locs_mm)
-            figz, axz = plt.subplots(n, 2, figsize=(7, 3.0 * n), squeeze=False)
-            figz.suptitle(
-                f"Self-cal zoom (red=cam{cam1_num}, cyan=cam{cam2_num}; "
-                f"sharp overlap = aligned), {zoom_px}px windows",
-                fontsize=12,
-                fontweight="bold",
-            )
-            for row, (name, xw, yw) in enumerate(locs_mm):
-                cx_px = (xw - x_min) / mm_per_pixel
-                cy_px = (yw - y_min) / mm_per_pixel
-                crops = _crop4(cx_px, cy_px)
-                if crops is None:
-                    for col in range(2):
-                        axz[row][col].text(
-                            0.5,
-                            0.5,
-                            "out of bounds",
-                            ha="center",
-                            va="center",
-                            transform=axz[row][col].transAxes,
-                            color="red",
-                            fontsize=9,
-                        )
-                        axz[row][col].set_xticks([])
-                        axz[row][col].set_yticks([])
-                    continue
-                c1b, c2b, c1a, c2a = crops
-                axz[row][0].imshow(_rc(c1b, c2b), origin="lower")
-                axz[row][1].imshow(_rc(c1a, c2a), origin="lower")
-                axz[row][0].set_ylabel(f"{name}\n({xw:.0f}, {yw:.0f}) mm", fontsize=8)
-                if row == 0:
-                    axz[row][0].set_title("BEFORE", fontsize=10)
-                    axz[row][1].set_title("AFTER", fontsize=10)
+        n = len(locs_mm)
+        figz, axz = plt.subplots(n, 2, figsize=(7, 3.0 * n), squeeze=False)
+        figz.suptitle(
+            f"Self-cal zoom (red=cam{cam1_num}, cyan=cam{cam2_num}; "
+            f"sharp overlap = aligned), {zoom_px}px windows",
+            fontsize=12,
+            fontweight="bold",
+        )
+        for row, (name, xw, yw) in enumerate(locs_mm):
+            cx_px = (xw - x_min) / mm_per_pixel
+            cy_px = (yw - y_min) / mm_per_pixel
+            crops = _crop4(cx_px, cy_px)
+            if crops is None:
                 for col in range(2):
+                    axz[row][col].text(
+                        0.5,
+                        0.5,
+                        "out of bounds",
+                        ha="center",
+                        va="center",
+                        transform=axz[row][col].transAxes,
+                        color="red",
+                        fontsize=9,
+                    )
                     axz[row][col].set_xticks([])
                     axz[row][col].set_yticks([])
-            figz.tight_layout(rect=[0, 0, 1, 0.97])
+                continue
+            c1b, c2b, c1a, c2a = crops
+            axz[row][0].imshow(_rc(c1b, c2b), origin="lower")
+            axz[row][1].imshow(_rc(c1a, c2a), origin="lower")
+            axz[row][0].set_ylabel(f"{name}\n({xw:.0f}, {yw:.0f}) mm", fontsize=8)
+            if row == 0:
+                axz[row][0].set_title("BEFORE", fontsize=10)
+                axz[row][1].set_title("AFTER", fontsize=10)
+            for col in range(2):
+                axz[row][col].set_xticks([])
+                axz[row][col].set_yticks([])
+        figz.tight_layout(rect=[0, 0, 1, 0.97])
+        with _named_if_unwritable(unwritten, "fig7_zoom_before_after.png"):
             figz.savefig(
                 str(out_dir / "fig7_zoom_before_after.png"),
                 dpi=150,
                 bbox_inches="tight",
             )
-            plt.close(figz)
-        except Exception:
-            logger.warning(f"self-cal zoom figure failed: {traceback.format_exc()}")
+        plt.close(figz)
 
         # ----- fig5: BEFORE vs AFTER correlation planes at 6 world positions -----
         # Pulls correlation planes directly from the C-library output stored in the
         # result (corr_first_iter = iter 1 = before; corr_last_iter = final = after).
         # No Python recomputation — the planes shown are pixel-exact what self-cal
         # optimised on. Each probe snaps to the nearest C-library window centre.
-        try:
-            if (
-                result.corr_first_iter is None
-                or result.corr_last_iter is None
-                or result.win_ctrs_x is None
-                or result.win_ctrs_y is None
-                or result.window_size_used is None
-            ):
-                raise RuntimeError(
-                    "correlation planes missing from SelfCalibrationResult"
+        if (
+            result.corr_first_iter is None
+            or result.corr_last_iter is None
+            or result.win_ctrs_x is None
+            or result.win_ctrs_y is None
+            or result.window_size_used is None
+        ):
+            raise RuntimeError("correlation planes missing from SelfCalibrationResult")
+
+        corr_before = result.corr_first_iter
+        corr_after = result.corr_last_iter
+        win_ctrs_x = np.asarray(result.win_ctrs_x, dtype=np.float32)
+        win_ctrs_y = np.asarray(result.win_ctrs_y, dtype=np.float32)
+        ws_full = int(result.window_size_used)
+
+        crop = min(64, ws_full)
+        c0 = (ws_full - crop) // 2
+        c1 = c0 + crop
+
+        x_min, x_max, y_min, y_max = world_bounds
+        mx = (x_max - x_min) * 0.15
+        my = (y_max - y_min) * 0.15
+        xs_probe = np.linspace(x_min + mx, x_max - mx, 3)
+        ys_probe = np.linspace(y_min + my, y_max - my, 2)
+
+        img1_a = dewarp_image(images_cam1[0], m1a[0], m1a[1])
+        img2_a = dewarp_image(images_cam2[0], m2a[0], m2a[1])
+        out_h, out_w = img1_a.shape
+
+        W_thumb = 64
+        half_thumb = W_thumb // 2
+
+        def _stretch(im, lo_pct=2.0, hi_pct=99.5):
+            lo = float(np.percentile(im, lo_pct))
+            hi = float(np.percentile(im, hi_pct))
+            if hi - lo < 1e-6:
+                hi = lo + 1.0
+            return np.clip((im - lo) / (hi - lo), 0, 1)
+
+        n_iters = len(result.history)
+        crop_label = f" (display crop: {crop}×{crop})" if crop < ws_full else ""
+
+        fig, axes = plt.subplots(2, 15, figsize=(32, 7))
+        fig.suptitle(
+            f"Correlation planes BEFORE vs AFTER self-cal — "
+            f"cam{cam1_num} vs cam{cam2_num} (z={result.z_offset:.4f} mm, "
+            f"tx={math.degrees(result.tilt_x):+.4f}°, "
+            f"ty={math.degrees(result.tilt_y):+.4f}°)\n"
+            f"per position: cam{cam1_num} f0 | cam{cam2_num} f0 | "
+            f"R/G overlay | corr BEFORE (iter 1) | "
+            f"corr AFTER (iter {n_iters}) — "
+            f"C library window: {ws_full}×{ws_full}{crop_label}",
+            fontsize=11,
+            fontweight="bold",
+        )
+
+        for row, y_t in enumerate(ys_probe[::-1]):
+            for col, x_t in enumerate(xs_probe):
+                base_col = col * 5
+
+                probe_px_x = (x_t - x_min) / mm_per_pixel
+                probe_px_y = (y_t - y_min) / mm_per_pixel
+                ix = int(np.argmin(np.abs(win_ctrs_x - probe_px_x)))
+                iy = int(np.argmin(np.abs(win_ctrs_y - probe_px_y)))
+                snap_px_x = float(win_ctrs_x[ix])
+                snap_px_y = float(win_ctrs_y[iy])
+                snap_mm_x = x_min + snap_px_x * mm_per_pixel
+                snap_mm_y = y_min + snap_px_y * mm_per_pixel
+
+                cx_p = int(round(snap_px_x))
+                cy_p = int(round(snap_px_y))
+                x0 = cx_p - half_thumb
+                x1 = cx_p + half_thumb
+                y0 = cy_p - half_thumb
+                y1 = cy_p + half_thumb
+                if x0 < 0 or y0 < 0 or x1 > out_w or y1 > out_h:
+                    for k in range(5):
+                        axes[row, base_col + k].axis("off")
+                    continue
+
+                s1 = _stretch(img1_a[y0:y1, x0:x1])
+                s2 = _stretch(img2_a[y0:y1, x0:x1])
+                axes[row, base_col + 0].imshow(
+                    s1,
+                    origin="lower",
+                    cmap="inferno",
+                    vmin=0,
+                    vmax=1,
+                )
+                axes[row, base_col + 0].set_title(
+                    f"({snap_mm_x:+.0f},{snap_mm_y:+.0f}) c{cam1_num} f0",
+                    fontsize=9,
+                )
+                axes[row, base_col + 1].imshow(
+                    s2,
+                    origin="lower",
+                    cmap="inferno",
+                    vmin=0,
+                    vmax=1,
+                )
+                axes[row, base_col + 1].set_title(f"c{cam2_num} f0", fontsize=9)
+                rgb = np.zeros((W_thumb, W_thumb, 3), dtype=np.float32)
+                rgb[..., 0] = s1
+                rgb[..., 1] = s2
+                axes[row, base_col + 2].imshow(rgb, origin="lower")
+                axes[row, base_col + 2].set_title(
+                    f"R=c{cam1_num}, G=c{cam2_num}",
+                    fontsize=9,
                 )
 
-            corr_before = result.corr_first_iter
-            corr_after = result.corr_last_iter
-            win_ctrs_x = np.asarray(result.win_ctrs_x, dtype=np.float32)
-            win_ctrs_y = np.asarray(result.win_ctrs_y, dtype=np.float32)
-            ws_full = int(result.window_size_used)
+                plane_before = corr_before[iy, ix, c0:c1, c0:c1]
+                plane_after = corr_after[iy, ix, c0:c1, c0:c1]
+                vmax_b = float(np.max(plane_before))
+                vmax_a = float(np.max(plane_after))
 
-            crop = min(64, ws_full)
-            c0 = (ws_full - crop) // 2
-            c1 = c0 + crop
+                axes[row, base_col + 3].imshow(
+                    plane_before,
+                    origin="lower",
+                    cmap="viridis",
+                    vmin=float(np.min(plane_before)),
+                    vmax=vmax_b,
+                )
+                axes[row, base_col + 3].set_title(
+                    f"BEFORE iter 1\npeak={vmax_b:.3g}",
+                    fontsize=8,
+                )
+                axes[row, base_col + 4].imshow(
+                    plane_after,
+                    origin="lower",
+                    cmap="viridis",
+                    vmin=float(np.min(plane_after)),
+                    vmax=vmax_a,
+                )
+                axes[row, base_col + 4].set_title(
+                    f"AFTER iter {n_iters}\npeak={vmax_a:.3g}",
+                    fontsize=8,
+                )
 
-            x_min, x_max, y_min, y_max = world_bounds
-            mx = (x_max - x_min) * 0.15
-            my = (y_max - y_min) * 0.15
-            xs_probe = np.linspace(x_min + mx, x_max - mx, 3)
-            ys_probe = np.linspace(y_min + my, y_max - my, 2)
+                for k in range(5):
+                    axes[row, base_col + k].set_xticks([])
+                    axes[row, base_col + k].set_yticks([])
 
-            img1_a = dewarp_image(images_cam1[0], m1a[0], m1a[1])
-            img2_a = dewarp_image(images_cam2[0], m2a[0], m2a[1])
-            out_h, out_w = img1_a.shape
-
-            W_thumb = 64
-            half_thumb = W_thumb // 2
-
-            def _stretch(im, lo_pct=2.0, hi_pct=99.5):
-                lo = float(np.percentile(im, lo_pct))
-                hi = float(np.percentile(im, hi_pct))
-                if hi - lo < 1e-6:
-                    hi = lo + 1.0
-                return np.clip((im - lo) / (hi - lo), 0, 1)
-
-            n_iters = len(result.history)
-            crop_label = f" (display crop: {crop}×{crop})" if crop < ws_full else ""
-
-            fig, axes = plt.subplots(2, 15, figsize=(32, 7))
-            fig.suptitle(
-                f"Correlation planes BEFORE vs AFTER self-cal — "
-                f"cam{cam1_num} vs cam{cam2_num} (z={result.z_offset:.4f} mm, "
-                f"tx={math.degrees(result.tilt_x):+.4f}°, "
-                f"ty={math.degrees(result.tilt_y):+.4f}°)\n"
-                f"per position: cam{cam1_num} f0 | cam{cam2_num} f0 | "
-                f"R/G overlay | corr BEFORE (iter 1) | "
-                f"corr AFTER (iter {n_iters}) — "
-                f"C library window: {ws_full}×{ws_full}{crop_label}",
-                fontsize=11,
-                fontweight="bold",
-            )
-
-            for row, y_t in enumerate(ys_probe[::-1]):
-                for col, x_t in enumerate(xs_probe):
-                    base_col = col * 5
-
-                    probe_px_x = (x_t - x_min) / mm_per_pixel
-                    probe_px_y = (y_t - y_min) / mm_per_pixel
-                    ix = int(np.argmin(np.abs(win_ctrs_x - probe_px_x)))
-                    iy = int(np.argmin(np.abs(win_ctrs_y - probe_px_y)))
-                    snap_px_x = float(win_ctrs_x[ix])
-                    snap_px_y = float(win_ctrs_y[iy])
-                    snap_mm_x = x_min + snap_px_x * mm_per_pixel
-                    snap_mm_y = y_min + snap_px_y * mm_per_pixel
-
-                    cx_p = int(round(snap_px_x))
-                    cy_p = int(round(snap_px_y))
-                    x0 = cx_p - half_thumb
-                    x1 = cx_p + half_thumb
-                    y0 = cy_p - half_thumb
-                    y1 = cy_p + half_thumb
-                    if x0 < 0 or y0 < 0 or x1 > out_w or y1 > out_h:
-                        for k in range(5):
-                            axes[row, base_col + k].axis("off")
-                        continue
-
-                    s1 = _stretch(img1_a[y0:y1, x0:x1])
-                    s2 = _stretch(img2_a[y0:y1, x0:x1])
-                    axes[row, base_col + 0].imshow(
-                        s1,
-                        origin="lower",
-                        cmap="inferno",
-                        vmin=0,
-                        vmax=1,
-                    )
-                    axes[row, base_col + 0].set_title(
-                        f"({snap_mm_x:+.0f},{snap_mm_y:+.0f}) c{cam1_num} f0",
-                        fontsize=9,
-                    )
-                    axes[row, base_col + 1].imshow(
-                        s2,
-                        origin="lower",
-                        cmap="inferno",
-                        vmin=0,
-                        vmax=1,
-                    )
-                    axes[row, base_col + 1].set_title(f"c{cam2_num} f0", fontsize=9)
-                    rgb = np.zeros((W_thumb, W_thumb, 3), dtype=np.float32)
-                    rgb[..., 0] = s1
-                    rgb[..., 1] = s2
-                    axes[row, base_col + 2].imshow(rgb, origin="lower")
-                    axes[row, base_col + 2].set_title(
-                        f"R=c{cam1_num}, G=c{cam2_num}",
-                        fontsize=9,
-                    )
-
-                    plane_before = corr_before[iy, ix, c0:c1, c0:c1]
-                    plane_after = corr_after[iy, ix, c0:c1, c0:c1]
-                    vmax_b = float(np.max(plane_before))
-                    vmax_a = float(np.max(plane_after))
-
-                    axes[row, base_col + 3].imshow(
-                        plane_before,
-                        origin="lower",
-                        cmap="viridis",
-                        vmin=float(np.min(plane_before)),
-                        vmax=vmax_b,
-                    )
-                    axes[row, base_col + 3].set_title(
-                        f"BEFORE iter 1\npeak={vmax_b:.3g}",
-                        fontsize=8,
-                    )
-                    axes[row, base_col + 4].imshow(
-                        plane_after,
-                        origin="lower",
-                        cmap="viridis",
-                        vmin=float(np.min(plane_after)),
-                        vmax=vmax_a,
-                    )
-                    axes[row, base_col + 4].set_title(
-                        f"AFTER iter {n_iters}\npeak={vmax_a:.3g}",
-                        fontsize=8,
-                    )
-
-                    for k in range(5):
-                        axes[row, base_col + k].set_xticks([])
-                        axes[row, base_col + k].set_yticks([])
-
-            fig.tight_layout()
+        fig.tight_layout()
+        with _named_if_unwritable(unwritten, "fig5_correlation_probes.png"):
             fig.savefig(
                 str(out_dir / "fig5_correlation_probes.png"),
                 dpi=150,
                 bbox_inches="tight",
             )
-            plt.close(fig)
-        except Exception as e:
-            logger.warning(f"self-cal fig5_correlation_probes failed: {e}")
+        plt.close(fig)
 
     # ----- fig6: forward-model decomposition -----
     # Forward-predict the iter-1 BEFORE disparity field from iter-1's recovered
@@ -2693,136 +2696,121 @@ def write_self_cal_figures(
         and result.disp_direction is not None
         and result.history
     ):
-        try:
-            dx_o = result.dx_before
-            dy_o = result.dy_before
-            Xm = result.grid_x_mm
-            Ym = result.grid_y_mm
-            dpm = float(result.disp_px_per_mm)
-            ddir = np.asarray(result.disp_direction, dtype=np.float64)
+        dx_o = result.dx_before
+        dy_o = result.dy_before
+        Xm = result.grid_x_mm
+        Ym = result.grid_y_mm
+        dpm = float(result.disp_px_per_mm)
+        ddir = np.asarray(result.disp_direction, dtype=np.float64)
 
-            h1 = result.history[0]
-            z_i1 = float(h1.cumulative_z)
-            tx_i1 = float(h1.cumulative_tilt_x)
-            ty_i1 = float(h1.cumulative_tilt_y)
+        h1 = result.history[0]
+        z_i1 = float(h1.cumulative_z)
+        tx_i1 = float(h1.cumulative_tilt_x)
+        ty_i1 = float(h1.cumulative_tilt_y)
 
-            disp_mag_pred = dpm * (z_i1 + math.tan(ty_i1) * Xm + math.tan(tx_i1) * Ym)
-            dx_pred = disp_mag_pred * ddir[0]
-            dy_pred = disp_mag_pred * ddir[1]
-            dx_res = dx_o - dx_pred
-            dy_res = dy_o - dy_pred
+        disp_mag_pred = dpm * (z_i1 + math.tan(ty_i1) * Xm + math.tan(tx_i1) * Ym)
+        dx_pred = disp_mag_pred * ddir[0]
+        dy_pred = disp_mag_pred * ddir[1]
+        dx_res = dx_o - dx_pred
+        dy_res = dy_o - dy_pred
 
-            finite_obs = dy_o[np.isfinite(dy_o)]
-            v = (
-                float(np.nanpercentile(np.abs(finite_obs), 98))
-                if finite_obs.size
-                else 1.0
+        finite_obs = dy_o[np.isfinite(dy_o)]
+        v = float(np.nanpercentile(np.abs(finite_obs), 98)) if finite_obs.size else 1.0
+        if v < 0.1:
+            v = 0.1
+
+        def _stats(a):
+            finite = a[np.isfinite(a)]
+            if finite.size == 0:
+                return 0.0, 0.0
+            return float(np.mean(finite)), float(np.std(finite))
+
+        dy_o_m, dy_o_s = _stats(dy_o)
+        dy_p_m, dy_p_s = _stats(dy_pred)
+        dy_r_m, dy_r_s = _stats(dy_res)
+        dx_o_m, dx_o_s = _stats(dx_o)
+        dx_p_m, dx_p_s = _stats(dx_pred)
+        dx_r_m, dx_r_s = _stats(dx_res)
+
+        fig, axes = plt.subplots(2, 3, figsize=(18, 10))
+        fig.suptitle(
+            "Forward-Model Decomposition — "
+            f"cam{cam1_num} vs cam{cam2_num}\n"
+            f"Iter-1 fit: dz={z_i1:+.4f} mm, "
+            f"dtx={math.degrees(tx_i1):+.4f}°, "
+            f"dty={math.degrees(ty_i1):+.4f}° | "
+            f"sensitivity={dpm:.2f} px/mm, "
+            f"direction=({ddir[0]:+.3f}, {ddir[1]:+.3f}) | "
+            f"Final converged: z={result.z_offset:+.4f} mm, "
+            f"tx={math.degrees(result.tilt_x):+.4f}°, "
+            f"ty={math.degrees(result.tilt_y):+.4f}°\n"
+            "PREDICTED is the linear fit through iter-1 OBSERVED, "
+            "so RESIDUAL = observation - fit = noise floor.",
+            fontsize=11,
+            fontweight="bold",
+        )
+
+        panels = [
+            ("dy OBSERVED (iter 1)", dy_o, dy_o_m, dy_o_s),
+            ("dy PREDICTED from (z,tx,ty)", dy_pred, dy_p_m, dy_p_s),
+            ("dy RESIDUAL = obs − pred", dy_res, dy_r_m, dy_r_s),
+        ]
+        for i, (title, fld, mean_v, std_v) in enumerate(panels):
+            im = axes[0, i].imshow(fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower")
+            axes[0, i].set_title(
+                f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
             )
-            if v < 0.1:
-                v = 0.1
+            axes[0, i].set_xlabel("Window X")
+            axes[0, i].set_ylabel("Window Y")
+            plt.colorbar(im, ax=axes[0, i], shrink=0.8)
 
-            def _stats(a):
-                finite = a[np.isfinite(a)]
-                if finite.size == 0:
-                    return 0.0, 0.0
-                return float(np.mean(finite)), float(np.std(finite))
-
-            dy_o_m, dy_o_s = _stats(dy_o)
-            dy_p_m, dy_p_s = _stats(dy_pred)
-            dy_r_m, dy_r_s = _stats(dy_res)
-            dx_o_m, dx_o_s = _stats(dx_o)
-            dx_p_m, dx_p_s = _stats(dx_pred)
-            dx_r_m, dx_r_s = _stats(dx_res)
-
-            fig, axes = plt.subplots(2, 3, figsize=(18, 10))
-            fig.suptitle(
-                "Forward-Model Decomposition — "
-                f"cam{cam1_num} vs cam{cam2_num}\n"
-                f"Iter-1 fit: dz={z_i1:+.4f} mm, "
-                f"dtx={math.degrees(tx_i1):+.4f}°, "
-                f"dty={math.degrees(ty_i1):+.4f}° | "
-                f"sensitivity={dpm:.2f} px/mm, "
-                f"direction=({ddir[0]:+.3f}, {ddir[1]:+.3f}) | "
-                f"Final converged: z={result.z_offset:+.4f} mm, "
-                f"tx={math.degrees(result.tilt_x):+.4f}°, "
-                f"ty={math.degrees(result.tilt_y):+.4f}°\n"
-                "PREDICTED is the linear fit through iter-1 OBSERVED, "
-                "so RESIDUAL = observation - fit = noise floor.",
-                fontsize=11,
-                fontweight="bold",
+        panels_x = [
+            ("dx OBSERVED (iter 1)", dx_o, dx_o_m, dx_o_s),
+            ("dx PREDICTED", dx_pred, dx_p_m, dx_p_s),
+            ("dx RESIDUAL", dx_res, dx_r_m, dx_r_s),
+        ]
+        for i, (title, fld, mean_v, std_v) in enumerate(panels_x):
+            im = axes[1, i].imshow(fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower")
+            axes[1, i].set_title(
+                f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
             )
+            axes[1, i].set_xlabel("Window X")
+            axes[1, i].set_ylabel("Window Y")
+            plt.colorbar(im, ax=axes[1, i], shrink=0.8)
 
-            panels = [
-                ("dy OBSERVED (iter 1)", dy_o, dy_o_m, dy_o_s),
-                ("dy PREDICTED from (z,tx,ty)", dy_pred, dy_p_m, dy_p_s),
-                ("dy RESIDUAL = obs − pred", dy_res, dy_r_m, dy_r_s),
-            ]
-            for i, (title, fld, mean_v, std_v) in enumerate(panels):
-                im = axes[0, i].imshow(
-                    fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower"
-                )
-                axes[0, i].set_title(
-                    f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
-                )
-                axes[0, i].set_xlabel("Window X")
-                axes[0, i].set_ylabel("Window Y")
-                plt.colorbar(im, ax=axes[0, i], shrink=0.8)
-
-            panels_x = [
-                ("dx OBSERVED (iter 1)", dx_o, dx_o_m, dx_o_s),
-                ("dx PREDICTED", dx_pred, dx_p_m, dx_p_s),
-                ("dx RESIDUAL", dx_res, dx_r_m, dx_r_s),
-            ]
-            for i, (title, fld, mean_v, std_v) in enumerate(panels_x):
-                im = axes[1, i].imshow(
-                    fld, cmap="RdBu_r", vmin=-v, vmax=v, origin="lower"
-                )
-                axes[1, i].set_title(
-                    f"{title}\nμ={mean_v:+.3f} px, σ={std_v:.2f} px", fontsize=11
-                )
-                axes[1, i].set_xlabel("Window X")
-                axes[1, i].set_ylabel("Window Y")
-                plt.colorbar(im, ax=axes[1, i], shrink=0.8)
-
-            fig.tight_layout()
+        fig.tight_layout()
+        with _named_if_unwritable(unwritten, "fig6_forward_model.png"):
             fig.savefig(
                 str(out_dir / "fig6_forward_model.png"), dpi=150, bbox_inches="tight"
             )
-            plt.close(fig)
-        except Exception as e:
-            logger.warning(f"self-cal fig6_forward_model failed: {e}")
+        plt.close(fig)
 
     # ----- correlation_planes.mat (first + last iteration C-correlator output) -----
-    try:
-        from scipy.io import savemat
+    from scipy.io import savemat
 
-        if result.corr_first_iter is not None and result.corr_last_iter is not None:
-            mat_data = {
-                "corr_first_iter": result.corr_first_iter.astype(np.float32),
-                "corr_last_iter": result.corr_last_iter.astype(np.float32),
-                "win_ctrs_x": np.asarray(result.win_ctrs_x, dtype=np.float32),
-                "win_ctrs_y": np.asarray(result.win_ctrs_y, dtype=np.float32),
-                "n_win_x": np.int32(result.n_win_x or 0),
-                "n_win_y": np.int32(result.n_win_y or 0),
-                "window_size": np.int32(result.window_size_used or 0),
-                "mm_per_pixel": np.float64(result.mm_per_pixel or 0.0),
-                "world_bounds": np.asarray(world_bounds, dtype=np.float64),
-                "z_offset_final": np.float64(result.z_offset),
-                "tilt_x_final": np.float64(result.tilt_x),
-                "tilt_y_final": np.float64(result.tilt_y),
-                "n_iterations": np.int32(result.n_iterations),
-            }
-            if result.grid_x_mm is not None:
-                mat_data["grid_x_mm"] = np.asarray(result.grid_x_mm, dtype=np.float32)
-            if result.grid_y_mm is not None:
-                mat_data["grid_y_mm"] = np.asarray(result.grid_y_mm, dtype=np.float32)
-            savemat(
-                str(out_dir / "correlation_planes.mat"), mat_data, do_compression=True
-            )
-        else:
-            logger.warning("self-cal: no correlation planes captured — skipping .mat")
-    except Exception as e:
-        logger.warning(f"self-cal: failed to save correlation_planes.mat: {e}")
+    if result.corr_first_iter is None or result.corr_last_iter is None:
+        raise RuntimeError("correlation planes missing from SelfCalibrationResult")
+    mat_data = {
+        "corr_first_iter": result.corr_first_iter.astype(np.float32),
+        "corr_last_iter": result.corr_last_iter.astype(np.float32),
+        "win_ctrs_x": np.asarray(result.win_ctrs_x, dtype=np.float32),
+        "win_ctrs_y": np.asarray(result.win_ctrs_y, dtype=np.float32),
+        "n_win_x": np.int32(result.n_win_x or 0),
+        "n_win_y": np.int32(result.n_win_y or 0),
+        "window_size": np.int32(result.window_size_used or 0),
+        "mm_per_pixel": np.float64(result.mm_per_pixel or 0.0),
+        "world_bounds": np.asarray(world_bounds, dtype=np.float64),
+        "z_offset_final": np.float64(result.z_offset),
+        "tilt_x_final": np.float64(result.tilt_x),
+        "tilt_y_final": np.float64(result.tilt_y),
+        "n_iterations": np.int32(result.n_iterations),
+    }
+    if result.grid_x_mm is not None:
+        mat_data["grid_x_mm"] = np.asarray(result.grid_x_mm, dtype=np.float32)
+    if result.grid_y_mm is not None:
+        mat_data["grid_y_mm"] = np.asarray(result.grid_y_mm, dtype=np.float32)
+    with _named_if_unwritable(unwritten, "correlation_planes.mat"):
+        savemat(str(out_dir / "correlation_planes.mat"), mat_data, do_compression=True)
 
     logger.info(f"self-cal: saved figures to {out_dir}")
-    return out_dir
+    return unwritten

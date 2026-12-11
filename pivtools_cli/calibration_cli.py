@@ -1368,6 +1368,7 @@ def self_calibrate_command(args):
     imgs1, imgs2 = c2sc.load_particle_pairs(
         config, base_idx, cam1, cam2, n_images, apply_filters
     )
+    figures_unwritten: Dict[str, str] = {}
     result = c2sc.run(
         record,
         imgs1,
@@ -1375,6 +1376,7 @@ def self_calibrate_command(args):
         window_size=window_size,
         overlap=overlap,
         figure_dir=figdir,
+        figures_unwritten=figures_unwritten,
     )
     # The previous block holds the map already baked into the poses; read it before
     # the rebake so this run's increment composes onto it.
@@ -1400,6 +1402,7 @@ def self_calibrate_command(args):
         f"rms={result.final_rms_disparity:.4f}px converged={result.converged} "
         f"({result.n_iterations} iters) -> {path}"
     )
+    _print_figures_unwritten(figures_unwritten)
     return path
 
 
