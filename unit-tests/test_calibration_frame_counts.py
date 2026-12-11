@@ -398,8 +398,10 @@ def test_pair_frame_total_mismatch_raises(counts):
     counts[2] = FrameCount(9, "files")
     with pytest.raises(ValueError) as err:
         V._pair_frame_total(_getter(), [1, 2], 0)
-    msg = str(err.value)
-    assert "Camera 1 has 10 views" in msg and "camera 2 has 9" in msg
+    assert str(err.value) == (
+        "Camera 1 has 10 views, camera 2 has 9. Calibration pairs views by index, so "
+        "the counts must match."
+    )
 
 
 def test_pair_frame_total_explicit_request_not_compared(counts):
