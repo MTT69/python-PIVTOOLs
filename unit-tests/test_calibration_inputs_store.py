@@ -332,7 +332,7 @@ def test_large_diagnostics_array_is_dropped_not_stored(tmp_path):
     )  # None-valued diagnostics are dropped (not stored as null)
 
 
-# A concurrent-writers/readers stress test lived here until 2026-07-29. It failed
+# A concurrent-writers/readers stress test lived here. It failed
 # on ~every full-suite run on Windows with a PermissionError inside save_inputs
 # (os.replace onto a file a reader holds open) — a REAL, still-open concurrency
 # limitation of the store on Windows, not a test bug. It was removed as a

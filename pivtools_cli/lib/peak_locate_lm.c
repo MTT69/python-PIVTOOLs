@@ -10,13 +10,13 @@
  *
  * Supports 3-point, 4-DOF, 5-DOF, and 6-DOF Gaussian fits for PIV analysis
  *
- * FAILURE SEMANTICS (2026-07-06): a FAILED LM fit (Cholesky breakdown,
+ * FAILURE SEMANTICS: a FAILED LM fit (Cholesky breakdown,
  * max_iter exhausted without converging, or stagnation with a large residual)
  * writes the same NaN sentinel as a failed peak search: peak_loc row/col =
  * NaN, height = 0, std_dev = 0. Previously all LM exits wrote finite
  * last-best params, indistinguishable from convergence. Normal-equation
  * accumulation, the Cholesky solve, AND the residual sum / improvement
- * statistic (2026-07-13) are double internally (params/data stay float —
+ * statistic are double internally (params/data stay float —
  * the residual must be double because tol=1e-6 on a difference of two
  * nearly-equal float sums is below float32's resolution).
  *
@@ -417,7 +417,7 @@ static int lm_gauss4_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
-	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
+	/* residual/improvement in DOUBLE: summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
 	 * dust and NaN'd ~4% of good windows. */
@@ -474,7 +474,7 @@ static int lm_gauss4_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	   (see LM_ACCEPT_RESID_FRAC — exit path alone cannot classify failure). */
 	if(!fit_ok)
 		fit_ok = (residual <= LM_ACCEPT_RESID_FRAC * A * A * (float)(N[0] * N[1]));
-	/* Degenerate-solution guard (the ONLY post-exit guard, 2026-07-13): a
+	/* Degenerate-solution guard (the ONLY post-exit guard): a
 	   width sitting ON a step-clamp bound means the optimizer converged into
 	   the constraint wall (delta spike / ever-widening blob), not onto a
 	   peak. Anything else that converges becomes a vector — rejection of
@@ -513,7 +513,7 @@ static int lm_gauss5_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
-	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
+	/* residual/improvement in DOUBLE: summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
 	 * dust and NaN'd ~4% of good windows. */
@@ -617,7 +617,7 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
-	/* residual/improvement in DOUBLE (2026-07-13): summed float squares and
+	/* residual/improvement in DOUBLE: summed float squares and
 	 * the difference of two nearly-equal sums cannot resolve tol=1e-6 in
 	 * float32 (~8x FLT_EPSILON) — convergence became a coin flip on last-ulp
 	 * dust and NaN'd ~4% of good windows. */

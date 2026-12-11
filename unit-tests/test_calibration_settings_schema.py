@@ -6,7 +6,7 @@ its type, allowed names and range. A refused file is refused at read and before 
 save; a refused save writes nothing. The refusal is a ``ConfigRefused`` naming the
 sidecar file, which the GUI answers as a CONFIG_REFUSED body and the CLI prints.
 
-The accepted and refused shapes below are the shapes found on disk on 27 Nov 2026:
+The accepted and refused shapes below are the shapes found on disk:
 the current writer's file, a file written before the start index was removed and
 the use-images toggle added, a stepped stereo file with its few-view k2 switch, and
 the blank file ``init-settings`` and the run import write.
@@ -83,7 +83,7 @@ def test_the_dot_grid_walks_neighbour_count_is_not_a_setting(tmp_path):
 
 
 def test_file_from_before_the_start_index_removal_is_refused(tmp_path):
-    """Written before 18 Oct: carries image.start_index, lacks the use-images toggle."""
+    """An older writer's file: carries image.start_index, lacks the use-images toggle."""
     src = _source(tmp_path)
     doc = _current_file()
     doc["image"] = {
@@ -1119,7 +1119,7 @@ def test_the_reset_route_leaves_a_file_that_reads(tmp_path, client_for):
 # Schema 2: a file from an older PIVTOOLs is refused with one sentence
 # ---------------------------------------------------------------------------
 
-# A schema-1 settings.yaml as the 27 Nov 2026 writer wrote it: board geometry in the
+# A schema-1 settings.yaml as its writer wrote it: board geometry in the
 # per-board method blocks, fix_k2 and use_release_object untemplated.
 _SCHEMA_1_FILE = {
     "schema_version": 1,

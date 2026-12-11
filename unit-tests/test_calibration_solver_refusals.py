@@ -41,6 +41,7 @@ from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import joint as J
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.camera_model import (
+    MIN_VIEW_POINTS,
     ImpossibleIntrinsicsError,
     OpenCVRefusedError,
     PoseNotFoundError,
@@ -179,6 +180,45 @@ def _projected(obj: np.ndarray) -> np.ndarray:
 
 # OpenCV's own solvePnP, kept before any test replaces it.
 REAL_SOLVE_PNP = cv2.solvePnP
+
+
+def _planar_views(first_view_points: int) -> tuple:
+    """Four planar views of twelve dots each, the first cut to ``first_view_points``."""
+    rng = np.random.default_rng(0)
+    objs, imgs = [], []
+    for v in range(4):
+        obj = np.column_stack(
+            [rng.uniform(-50, 50, 12), rng.uniform(-50, 50, 12), np.zeros(12)]
+        )
+        rvec = np.array([0.2 * v - 0.3, 0.15 * (v % 2) - 0.1, 0.05])
+        px, _ = cv2.projectPoints(obj, rvec, POSE_TVEC, K_ANY, None)
+        if v == 0:
+            obj, px = obj[:first_view_points], px[:first_view_points]
+        objs.append(obj.astype(np.float32))
+        imgs.append(px.reshape(-1, 1, 2).astype(np.float32))
+    return objs, imgs
+
+
+@pytest.mark.parametrize("solve", ["pose", "intrinsics"])
+def test_opencv_needs_the_minimum_view_points_to_place_or_calibrate_a_view(solve):
+    """The one per-view minimum the solves share: OpenCV's pose solvers and its camera
+    calibration both refuse a view with fewer points, and take one with that many."""
+    objs, imgs = _planar_views(MIN_VIEW_POINTS)
+    short_objs, short_imgs = _planar_views(MIN_VIEW_POINTS - 1)
+    if solve == "pose":
+        REAL_SOLVE_PNP(objs[0], imgs[0], K_ANY, None, flags=cv2.SOLVEPNP_IPPE)
+        with pytest.raises(cv2.error):
+            REAL_SOLVE_PNP(
+                short_objs[0], short_imgs[0], K_ANY, None, flags=cv2.SOLVEPNP_IPPE
+            )
+    else:
+        flags = cv2.CALIB_FIX_K3 | cv2.CALIB_FIX_ASPECT_RATIO
+        cv2.calibrateCamera(objs, imgs, (1280, 1024), None, None, flags=flags)
+        with pytest.raises(cv2.error) as err:
+            cv2.calibrateCamera(
+                short_objs, short_imgs, (1280, 1024), None, None, flags=flags
+            )
+        assert err.value.err == "The number of points in the view #0 is < 4"
 
 
 def _sqpnp_on_a_line():

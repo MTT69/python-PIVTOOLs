@@ -940,8 +940,8 @@ def _load_one(
     Detection callers pass ``normalize_uint8=False``: the dotboard detector works in
     float32 and the ChArUco / stepped detectors scale to uint8 themselves, so the
     native 12/16-bit frame is what they must see (the CLI already does this; an
-    8-bit min-max collapse of a retro-reflective board lost 89 of 129 dots,
-    2026-10-20). The display endpoints that drive the auto-contrast slider also
+    8-bit min-max collapse of a retro-reflective board lost 89 of its 129 dots). The
+    display endpoints that drive the auto-contrast slider also
     need the native depth so ``get_display_contrast_stats`` sees the real range.
     The uint8 default remains for the 8-bit preview routes.
     """
@@ -6129,7 +6129,7 @@ def joint_model():
             "board_release": jr.board_release,
             # Required keys: a joint record without them is stale and must be re-solved.
             # No defaults -- a fabricated 0.0 agreement or converged=False reads as a
-            # verdict the solve never gave (review 2026-08-26).
+            # verdict the solve never gave.
             "converged": bool(meta["converged"]),
             "cross_camera_board_agreement_mm": float(
                 meta["cross_camera_board_agreement_mm"]

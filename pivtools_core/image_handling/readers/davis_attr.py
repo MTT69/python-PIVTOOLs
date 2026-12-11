@@ -8,7 +8,7 @@ shapes. Every byte the parser accepts is decoded into a typed value or checked
 against a fixed expectation; anything else raises :class:`AttrFormatError`
 naming the file, the byte offset and what was found.
 
-File layout (decoded 2026-11-16 from DaVis 10.2.1 and 11.4.0.91 recordings and
+File layout (decoded from DaVis 10.2.1 and 11.4.0.91 recordings and
 checked against lvpyio 1.3.1)::
 
     offset 0      header, HEADER_SIZE bytes: u32 version (== 1), then zeros

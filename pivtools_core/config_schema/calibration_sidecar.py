@@ -135,7 +135,7 @@ SCALE_FACTOR_AXIS_PAIRS = (
 CHARUCO_MIN_SQUARES = 2
 
 START_INDEX_HINT = (
-    "delete it: calibration frames are numbered 1..N (removed 18 Oct 2026); "
+    "delete it: calibration frames are numbered 1..N; "
     "set image.zero_based_indexing: true when the first file is numbered 0"
 )
 

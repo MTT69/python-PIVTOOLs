@@ -41,7 +41,7 @@ PACK_UNCOMPRESSED = 0
 # DaVis token stream (grammar in davis_tokens): a 3-byte preamble before frame 0
 # only, then int8 deltas, 0x80 / 0x7f absolutes and 0x81 nibble runs, with the
 # running value carried across frames. Equal to lvpyio 1.3.1 on every frame of
-# all 28 real pack-1 files (64 frames, measured 2026-11-17).
+# all 28 real pack-1 files (64 frames).
 PACK_RLE = 1
 PACK_ZLIB = 2
 # Refused by name. Its layout for widths not divisible by 4 is measured
@@ -53,21 +53,21 @@ PACK_FIXED_12BIT = 3
 # compressed-size (version 1, one block per frame, is described at
 # IM7_VERSION_PER_FRAME). The version-0 layout was
 # reverse-engineered and verified bit-exact against LaVision's own lvpyio on
-# merle + andre-x25 calibration frames (2026-06-12).
+# merle + andre-x25 calibration frames.
 PACK_LZ4 = 20
 
-# Image_Header_7 version. Of 34,509 real .im7 headers on four drives (drive
-# survey, 2026-11-16) every one is version 0 or 1, and all 10 version-1 files
+# Image_Header_7 version. Of 34,509 real .im7 headers on four drives (a drive
+# survey) every one is version 0 or 1, and all 10 version-1 files
 # are pack 20 with 8 frames (DaVis "Subtract sliding minimum" output).
 # A version-0 file may carry one DaVis mask, which this reader neither applies
 # nor checks: footer int64 slot 5 (the last 256 bytes) points just past the
 # attribute records to an int32 2, an int32 size and a zlib stream of H x W uint8
 # (1 = valid). Measured on all 10 real ones, single-frame pack-1 calibration
 # images in one DaVis project's Properties/Calibration and Calibration History
-# folders, 24-53 % masked, equal to lvpyio's frame.masks[0] (2026-11-17).
+# folders, 24-53 % masked, equal to lvpyio's frame.masks[0].
 # They are ignored, not refused.
 IM7_VERSION_BUFFER = 0
-# Version 1, pack 20, measured byte for byte on the real files (2026-11-17):
+# Version 1, pack 20, measured byte for byte on the real files:
 # per frame an int64 compressed size and one LZ4 block; a table of size_f int64
 # frame offsets; the attribute records; per frame an int32 20, an int64 size and
 # an LZ4 block of an H x W uint8 mask (1 = valid, all 1 in every real file); a
@@ -77,7 +77,7 @@ IM7_VERSION_BUFFER = 0
 IM7_VERSION_PER_FRAME = 1
 # Planes per frame (header size_z) of a camera image. Every camera and PIV .im7
 # on the four surveyed drives has 1; the only size_z 2 files are DaVis's float
-# dewarped-image output (measured on real recordings, 2026-11-16). A camera read refuses any
+# dewarped-image output (measured on real recordings). A camera read refuses any
 # other value, as a .ims read refuses header word 14 (planes) other than 0.
 IM7_CAMERA_PLANES = 1
 # The version-1 footer: the last 256 bytes, whose int64 slots 0, 1 and 7 hold
@@ -106,7 +106,7 @@ IEH_SCALE_Z = 3
 IEH_SCALE_I = 4
 IEH_COMMENT = 5
 IEH_ATTRIBUTE = 6
-# Highest record type seen in real files: a 2026-10-23 survey of 398 DaVis .im7
+# Highest record type seen in real files: a survey of 398 DaVis .im7
 # files (pack types 0, 2, 20) found types 0-6, 8, 9 and 11-13, with the first
 # record always IEH_SCALE_X. _read_attributes rejects anything outside 1..13 so
 # a decoder that stopped at the wrong byte fails instead of parsing pixel bytes.
@@ -537,7 +537,7 @@ def _zlib_block_bytes(f, header: IM7Header) -> int:
     DaVis writes pack_type 2 in two layouts, both a sequence of int32-size-
     prefixed zlib blocks: one block per row (the ReadIM7 reference layout), or
     one block per frame (DaVis dark images, ``Transformer*-dark.im7`` at
-    1248x1680, found 2026-10-23). The first block tells them apart: inflating at
+    1248x1680). The first block tells them apart: inflating at
     most ``row_bytes + 1`` bytes of it yields exactly ``row_bytes`` for a per-row
     file and more for a per-frame one. Per-frame blocks are verified on
     single-frame files only; every block's inflated size is checked on read, so

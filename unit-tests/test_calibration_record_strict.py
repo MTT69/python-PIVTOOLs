@@ -51,6 +51,7 @@ _RECORD_FIELDS = [
     ("stereo_poly", "T_stereo"),
     ("joint", "board_meta"),
     ("joint", "pose_diversity"),
+    *[("joint", ("pose_diversity", key)) for key in REC.POSE_DIVERSITY_KEYS],
     ("joint", ("camera_models", "cam_rms")),
 ] + [
     (kind, ("world_frame", name))

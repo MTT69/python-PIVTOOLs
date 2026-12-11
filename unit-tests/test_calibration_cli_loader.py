@@ -77,8 +77,8 @@ def test_load_one_standard_png_roundtrips(tmp_path):
 
 # ---------------------------------------------------------------------------
 # pack_type 20 (LZ4) — hermetic regression for the reverse-engineered decoder.
-# Real-data proof: bit-exact vs LaVision lvpyio on merle + andre x25 frames
-# (2026-06-12); this test pins the container layout so it cannot regress.
+# Real-data proof: bit-exact vs LaVision lvpyio on merle + andre x25 frames;
+# this test pins the container layout so it cannot regress.
 # ---------------------------------------------------------------------------
 
 
@@ -441,7 +441,7 @@ def test_packtype1_byte_delta_roundtrip(tmp_path):
 
 def test_packtype1_0x7f_absolute_run(tmp_path):
     """0x7f n introduces n 16-bit LE absolutes (Bailey 2048x2048 calibration
-    images, verified bit-exact vs lvpyio 1.3.1, 2026-10-23). Read as a +127
+    images, verified bit-exact vs lvpyio 1.3.1). Read as a +127
     delta, every later byte desynced and the image slid sideways row by row."""
     payload = bytes(
         [
@@ -533,7 +533,7 @@ def test_pack20_trailing_pixel_bytes_fail_visibly(tmp_path):
 
 # ---------------------------------------------------------------------------
 # pack_type 2 (zlib): DaVis writes one int32-size-prefixed block per row, or one
-# per frame (DaVis dark images Transformer*-dark.im7, 1248x1680, 2026-10-23;
+# per frame (DaVis dark images Transformer*-dark.im7, 1248x1680;
 # the reader refused them with "Decompressed row size 4193280 != expected 2496").
 # ---------------------------------------------------------------------------
 

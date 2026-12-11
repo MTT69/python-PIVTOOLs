@@ -134,7 +134,7 @@ def save_corr_plane_dump(
         ),
         "pk_origin_note": (
             "plane peak pixel = (pk_loc_y_raw + H//2, pk_loc_x_raw + W//2); "
-            "planes are RAW (what the peak search saw — since 2026-07-13 the "
+            "planes are RAW (what the peak search saw — the "
             "loss-of-correlation compensation is applied only to the 5x5 fit "
             "patch inside the fitter); all-zero plane = window skipped "
             "(masked/out of bounds)"

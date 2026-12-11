@@ -817,7 +817,7 @@ ENSEMBLE_PIV = Block(
         "envelope_divide": Field(
             "bool",
             template=False,
-            doc="divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)",
+            doc="divide AA/BB/AB by the pair-count envelope",
         ),
         "skip_background_subtraction": Field("bool", template=False),
         "image_warp_interpolation": _warp(

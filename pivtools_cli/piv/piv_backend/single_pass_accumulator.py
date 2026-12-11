@@ -90,7 +90,7 @@ def _linear_pair_envelope(
     ``corr_size`` (the stored plane size), with zero lag at ``corr_size // 2`` — the
     same convention as the C correlator's central extraction and the k-space fitter's
     fftshift centre. Validated <1% against the production C path
-    (manual_tools/kspace/envelope_probe_empirical.py, 2026-07-06).
+    (manual_tools/kspace/envelope_probe_empirical.py).
     """
     wa = np.asarray(weight_a, dtype=np.float64)
     wb = np.asarray(weight_b, dtype=np.float64)
@@ -135,7 +135,7 @@ def _zero_plane_means(
     other bin (DFT orthogonality). Must run BEFORE the envelope divide: the
     divide is a k-space convolution that spreads any DC-bin anomaly (per-pair
     scatter, flicker residual κ·R_bg) into the low-k fit bins — the ring/comb
-    artifacts of the 2026-07-27 bg-method investigation.
+    artifacts the background-method investigation found.
     """
     planes = flat.reshape(n_windows, corr_size[0], corr_size[1])
     planes = planes - planes.mean(axis=(1, 2), keepdims=True)
@@ -859,7 +859,7 @@ class SinglePassAccumulator:
 
             # Envelope divide: remove the window-overlap (pair-count) envelope from the
             # coherent planes before fitting (Westerweel loss-of-correlation). Every
-            # plane is divided by its own TRUE envelope (2026-07-13; replaces the old
+            # plane is divided by its own TRUE envelope (this replaces the old
             # plateau-only single-mode design of env_ab = 1 + plateau guard):
             #   std    — all three planes share E = W ⋆ W: divide AA, BB and AB.
             #   single — autos carry the sum-window envelope B ⋆ B; AB carries the
@@ -868,7 +868,7 @@ class SinglePassAccumulator:
             # Safe only because the pedestal is removed before this divide — either
             # per pair at source (window_mean in C) or at finalize (the '+dc_zero'
             # DC-bin zero in Step 4b above; ordering load-bearing). A surviving
-            # pedestal is amplified by the divide into the 2026-07-08 "bowl" that
+            # pedestal is amplified by the divide into a low-k "bowl" that
             # diverges the LM fit. The weights used here must match cpu_ensemble.py
             # (singlepix/bsingle) so E equals the actual attenuation the C
             # correlator applied.
@@ -951,7 +951,7 @@ class SinglePassAccumulator:
                 # The AB peak scales with the correlated overlap = particle_area (N_A),
                 # while norm_factors = sqrt(AA·BB) scales with sum_area (N_sum), so the
                 # correction is the full ratio N_sum/N_A. The zero-displacement null
-                # (single_mode_T_null.py, 2026-07-22) measured the sqrt version's
+                # (single_mode_T_null.py) measured the sqrt version's
                 # residual plateau at exactly sqrt(particle_area/sum_area).
                 ab_scale_correction = sum_area / particle_area
                 logging.debug(
@@ -974,7 +974,7 @@ class SinglePassAccumulator:
 
         # The pre-norm plane buffers survive only through these views once
         # R_*_ensemble is rebound — delete them or a full plane-set stays
-        # resident until function return (measured 2026-07-28).
+        # resident until function return.
         del AA_3d, BB_3d, AB_3d, AA_3d_norm, BB_3d_norm, AB_3d_norm
         del AA_peaks, BB_peaks, norm_factors_3d
 

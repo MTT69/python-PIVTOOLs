@@ -38,6 +38,7 @@ from loguru import logger
 from pivtools_core.calibration_settings import fix_k2_applies
 
 from .camera_model import (
+    MIN_VIEW_POINTS,
     CameraModel,
     DistortionModel,
     fit_polynomial3d,
@@ -145,7 +146,7 @@ def fit_pinhole(
     init_imgs = []
     for obj, img in zip(obj_views, img_views, strict=True):
         mask = np.abs(obj[:, 2] - z_for_init) < _SEED_LEVEL_TOL_MM
-        if mask.sum() < 4:
+        if mask.sum() < MIN_VIEW_POINTS:
             continue
         obj_z0 = np.column_stack(
             [obj[mask, 0], obj[mask, 1], np.zeros(mask.sum())]

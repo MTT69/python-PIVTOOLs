@@ -166,8 +166,8 @@ STEPPED_KEYS = {
 }
 
 # same_side cam 2 pixels for the default 3-pose set (seed 42, 1.3 MP), poses x dots
-# (0, 220, 440 peak; 441, 840 trough), regenerated 2026-10-22 when the trough moved
-# to z = +step.  Pins that the plate thickness leaves the same_side render untouched.
+# (0, 220, 440 peak; 441, 840 trough), with the trough at z = +step.  Pins that the
+# plate thickness leaves the same_side render untouched.
 SAME_SIDE_CAM2_REF_IDX = [0, 220, 440, 441, 840]
 SAME_SIDE_CAM2_REF_PX = [
     [

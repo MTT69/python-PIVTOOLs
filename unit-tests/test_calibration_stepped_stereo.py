@@ -34,8 +34,8 @@ VELOCITY_TOL_MM = 0.005
 # and no calibration resolves W there; the 3C check covers points whose lines of sight cross at least this much.
 MIN_LINE_ANGLE_DEG = 10.0
 # OpenCV 4.14 runs its solves on several threads, so two fits of the same views agree only to rounding of the
-# summation order: measured 2 Dec 2026 over 14 repeat fits of the same-side rig in two processes (20 threads), the
-# largest relative difference of T_stereo or K was 4e-10. The tolerance sits 25 times above that. Rotations are compared
+# summation order: over 14 repeat fits of the same-side rig in two processes (20 threads), the largest relative
+# difference of T_stereo or K is 4e-10. The tolerance sits 25 times above that. Rotations are compared
 # element by element: the angle from arccos of the trace cannot resolve below sqrt(2 eps) rad, about 1.2e-6 deg.
 PARALLEL_SOLVE_REL_TOL = 1e-8
 # Two solves whose world frames differ by a translation fit the same views, so they project a board point to the

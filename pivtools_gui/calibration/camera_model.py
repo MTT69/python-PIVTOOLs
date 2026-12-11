@@ -33,6 +33,9 @@ log = logging.getLogger(__name__)
 
 # OpenCV LM termination: match the existing stereo calibration code.
 CRITERIA = (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 1000, 1e-5)
+# The fewest points in one view OpenCV solves: its pose solvers and calibrateCamera
+# both refuse a view with fewer.
+MIN_VIEW_POINTS = 4
 
 
 class DistortionModel(str, Enum):

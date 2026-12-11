@@ -163,7 +163,7 @@ ensemble_piv:
   kspace_shape: gaussian
   # coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)
   kspace_floor: coloured
-  # divide AA/BB/AB by the pair-count envelope (true = pre-2026-07-27 behaviour)
+  # divide AA/BB/AB by the pair-count envelope
   envelope_divide: false
   skip_background_subtraction: false
   # cubic | lanczos3 | lanczos4 (image warp kernel; the noise floor uses the same taps)

@@ -3,7 +3,7 @@
 Generate synthetic ChArUco stereo calibration images with known ground-truth
 camera and inter-camera parameters for stereo calibration recovery tests.
 
-The dotboard renderer that lived here was removed on 2026-08-28: it rounded
+The dotboard renderer that lived here was removed: it rounded
 every dot centre to an integer pixel and drew aliased discs, so it limited
 the detector it was meant to test (0.29 px quantisation, a 1.8 mm stereo
 baseline bias). Dotboard accuracy is checked on a real board with a known

@@ -95,7 +95,7 @@ def test_stale_calibration_keys_are_refused_at_read(tmp_path):
 def test_calibration_source_path_is_stripped(tmp_path):
     """A pasted path with stray whitespace resolves to the clean path.
 
-    On 2026-08-28 a leading space in the GUI source field reached
+    A leading space in the GUI source field once reached
     ``save_settings`` as ``' C:\...\calibration'`` and ``mkdir`` raised
     WinError 123 (a name starting with a space) on every settings autosave.
     """

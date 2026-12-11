@@ -16,6 +16,7 @@ from typing import Callable, Dict, Optional, Sequence, Tuple, Union
 import numpy as np
 import scipy.io
 
+from fixtures.pose_diversity import pose_diversity_meta
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as REC
 from pivtools_gui.calibration.camera_model import CameraModel, Polynomial3DModel
@@ -286,7 +287,7 @@ def _joint(model_dir: Path) -> Path:
         per_camera_rms={1: 0.18, 2: 0.21},
         rms_px=0.2,
         board_meta={"n_union": 3, "converged": 1, "dt": 1e-4},
-        pose_diversity={"n_views": np.array([3, 3])},
+        pose_diversity=pose_diversity_meta((1, 2)),
     )
     return REC.save_joint(rec, model_dir)
 

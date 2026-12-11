@@ -78,8 +78,8 @@ def stereo_model_dir_for_source(source: Path, cam1: int, cam2: int, board: str) 
     """Rig-level dir for a stereo pair calibrated with ``board``.
 
     The pair is canonicalised (ascending) so ``(2, 1)`` and ``(1, 2)`` resolve to ONE
-    record rather than silently forking two calibrations of the same physical pair
-    (review 2026-08-26). The record itself still stores ``cam1``/``cam2`` in the order
+    record rather than silently forking two calibrations of the same physical pair.
+    The record itself still stores ``cam1``/``cam2`` in the order
     the solve used.
 
     The board is part of the path, as for mono (``Cam{N}/{board}_planar``) and joint
@@ -233,9 +233,10 @@ class JointRecord:
     # Pose-diversity diagnostic as the flat parallel-array dict from
     # ``joint.pose_diversity_to_meta`` (inflate with ``joint.pose_diversity_from_meta``).
     # A solve output, so a typed field rather than ``board_meta`` (which leaks into every
-    # per-camera MonoRecord). Always written and never empty (``save_joint`` refuses an
-    # empty one); a record without the variable, or with it empty, is stale and
-    # ``load_joint`` raises. Never default a missing field inside a present block.
+    # per-camera MonoRecord). Always written with every field of
+    # :data:`POSE_DIVERSITY_KEYS` (``save_joint`` refuses one without); a record without
+    # the variable, or missing a field of it, is stale and ``load_joint`` raises naming
+    # it. Never default a missing field inside a present block.
     pose_diversity: Dict[str, Any] = field(default_factory=dict)
     # Cameras whose k2 the solve held at 0 (few labelled images and fit.fix_k2 set).
     # Always written; a record without the variable is stale and ``load_joint`` raises.
@@ -484,9 +485,8 @@ def _scale_factor_from(obj, path: Path) -> ScaleFactorModel:
 def _check_contract(mat: dict, path: Path) -> int:
     """Compare a record's stamped ``contract_version`` with ``CONTRACT_VERSION``.
 
-    Until 2026-08-26 the stamp was written and read but never compared, so the
-    module's promise that a stale model can never be silently misread was not
-    implemented. A missing stamp or an older version is an ``OutdatedRecordError``
+    The comparison keeps the module's promise that a stale model is never silently
+    misread. A missing stamp or an older version is an ``OutdatedRecordError``
     (recalibrate); a newer version was written by a newer PIVTOOLs and says so.
     """
     if "contract_version" not in mat:
@@ -965,6 +965,42 @@ JOINT_RMS_NOT_FINITE = (
 JOINT_POSE_DIVERSITY_MISSING = (
     "the joint model holds no pose-diversity diagnostic, so it is not saved"
 )
+JOINT_POSE_DIVERSITY_INCOMPLETE = (
+    "the joint model's pose-diversity diagnostic has no {field}, so it is not saved"
+)
+# The pose-diversity block's per-camera fields (``joint.pose_diversity_to_meta`` writes
+# each as a (1, C) array ordered by the block's ``cameras``).
+POSE_DIVERSITY_CAMERA_FIELDS = (
+    "n_views",
+    "n_views_tilt_above_floor",
+    "tilt_deg_min",
+    "tilt_deg_median",
+    "tilt_deg_max",
+    "tilt_azimuth_spread_deg",
+    "tilt_anisotropy",
+    "standoff_mm_min",
+    "standoff_mm_median",
+    "standoff_mm_max",
+    "standoff_range_fraction",
+    "depth_ratio_max",
+    "flag_low_tilt",
+    "flag_single_azimuth",
+    "flag_constant_standoff",
+    "view_rms_median_px",
+)
+# Every field of the pose-diversity block: the rig's, each camera's, and the per-view
+# rows (``view_cam``/``view_index`` key the view each row is).
+POSE_DIVERSITY_KEYS = (
+    "cameras",
+    "tilt_floor_deg",
+    "board_planarity_rms_mm",
+    "degenerate",
+    *POSE_DIVERSITY_CAMERA_FIELDS,
+    "view_cam",
+    "view_index",
+    "view_rms_px",
+    "view_flagged",
+)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -1222,7 +1258,8 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
     (:data:`JOINT_CAMERA_RMS_MISSING`), or one that is not finite
     (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite
     (:data:`JOINT_RMS_NOT_FINITE`), and a record with no pose-diversity diagnostic
-    (:data:`JOINT_POSE_DIVERSITY_MISSING`).
+    (:data:`JOINT_POSE_DIVERSITY_MISSING`) or one missing a field of
+    :data:`POSE_DIVERSITY_KEYS` (:data:`JOINT_POSE_DIVERSITY_INCOMPLETE`).
     """
     cams = [int(c) for c in record.cameras]
     for c in cams:
@@ -1235,6 +1272,9 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         raise ValueError(JOINT_RMS_NOT_FINITE.format(value=float(record.rms_px)))
     if not record.pose_diversity:
         raise ValueError(JOINT_POSE_DIVERSITY_MISSING)
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in record.pose_diversity:
+            raise ValueError(JOINT_POSE_DIVERSITY_INCOMPLETE.format(field=key))
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     path = model_dir / f"joint_model_{record.model_type}.mat"
@@ -1258,9 +1298,6 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "world_frame": _world_frame_to_dict(record.world_frame),
         "spacing_mm": float(record.spacing_mm),
         "board_release": str(record.board_release),
-        "per_camera_rms": np.asarray(
-            [record.per_camera_rms[c] for c in cams], dtype=np.float64
-        ).reshape(1, -1),
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),
         "pose_diversity": _meta_to_dict(record.pose_diversity),
@@ -1316,6 +1353,9 @@ def load_joint(path: Path, model_type: Optional[str] = None) -> JointRecord:
     pose_diversity = _meta_from(_require(mat, "pose_diversity", path))
     if not pose_diversity:
         raise _missing_field(path, "pose_diversity")
+    for key in POSE_DIVERSITY_KEYS:
+        if key not in pose_diversity:
+            raise _missing_field(path, f"pose_diversity.{key}")
     return JointRecord(
         cameras=cams,
         board_type=str(_scalar(_require(mat, "board_type", path))),

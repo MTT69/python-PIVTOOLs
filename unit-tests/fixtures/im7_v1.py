@@ -1,7 +1,7 @@
 """Synthetic DaVis .im7 version-1 pack-20 files, and the committed lvpyio fixture.
 
 Layout, measured byte for byte on ``G:\\MyProjects4\\gF_Ramp_experiment\\60deg_3000\\
-SubOverTimeMin_sl=all\\B00003.im7`` (2026-11-17), with the frame-offset table
+SubOverTimeMin_sl=all\\B00003.im7``, with the frame-offset table
 checked on all 10 real version-1 files:
 
   header        256 B Image_Header_7, version 1, pack 20. Bytes 30..43 are the

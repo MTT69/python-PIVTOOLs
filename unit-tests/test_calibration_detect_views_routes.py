@@ -1,4 +1,4 @@
-"""Detection-cache honesty for the GUI calibration routes (2026-09-01).
+"""Detection-cache honesty for the GUI calibration routes.
 
 Drives the REAL Flask handlers with ``get_config``, image loading and the board
 detector mocked, against a tmp workspace:

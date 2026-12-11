@@ -7,7 +7,7 @@ per step, in sensor coordinates; then at most one geometry. A 90 degree geometry
 makes the stream read as (W, H) of its index header, so every caller sizes
 buffers and splits cameras on the OUTPUT shape.
 
-Evidence: synthetic and real recordings read with lvpyio 1.3.1 (2026-11-16).
+Evidence: synthetic and real recordings read with lvpyio 1.3.1.
 The committed oracle ``fixtures/lavision_transformers/lvpyio_oracle.npz`` holds
 the exact bytes lvpyio read and its frames (``make_oracle.py`` regenerates it).
 """
