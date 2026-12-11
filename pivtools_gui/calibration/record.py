@@ -909,6 +909,19 @@ JOINT_MODEL_TYPES = ("pinhole",)
 # A joint board's dot key widths: a flat board's (X, Y) world-grid index, a stepped board's
 # drawing label (i, j, level, lattice number).
 JOINT_BOARD_KEY_WIDTHS = (2, 4)
+# A joint solve gives every camera, and the rig, a finite reprojection RMS; a record
+# without one is not written, so no reader meets a camera with no residual.
+JOINT_CAMERA_RMS_MISSING = (
+    "the joint model holds no reprojection RMS for camera {camera}, so it is not saved"
+)
+JOINT_CAMERA_RMS_NOT_FINITE = (
+    "the joint model holds camera {camera}'s reprojection RMS as {value}, not a number, "
+    "so it is not saved"
+)
+JOINT_RMS_NOT_FINITE = (
+    "the joint model holds its reprojection RMS as {value}, not a number, so it is not "
+    "saved"
+)
 
 
 def resolve_joint_path(model_dir: Path, model_type: Optional[str] = None) -> Path:
@@ -1160,16 +1173,30 @@ def record_pair(record: StereoRecord, requested: Sequence[int]) -> Tuple[int, in
 
 
 def save_joint(record: JointRecord, model_dir: Path) -> Path:
-    """Write a unified joint multi-camera record to ``<model_dir>/joint_model_{type}.mat``."""
+    """Write a unified joint multi-camera record to ``<model_dir>/joint_model_{type}.mat``.
+
+    Refuses (``ValueError``, nothing written) a camera with no reprojection RMS
+    (:data:`JOINT_CAMERA_RMS_MISSING`), or one that is not finite
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite
+    (:data:`JOINT_RMS_NOT_FINITE`).
+    """
+    cams = [int(c) for c in record.cameras]
+    for c in cams:
+        if c not in record.per_camera_rms:
+            raise ValueError(JOINT_CAMERA_RMS_MISSING.format(camera=c))
+        rms = float(record.per_camera_rms[c])
+        if not math.isfinite(rms):
+            raise ValueError(JOINT_CAMERA_RMS_NOT_FINITE.format(camera=c, value=rms))
+    if not math.isfinite(float(record.rms_px)):
+        raise ValueError(JOINT_RMS_NOT_FINITE.format(value=float(record.rms_px)))
     model_dir = Path(model_dir)
     model_dir.mkdir(parents=True, exist_ok=True)
     path = model_dir / f"joint_model_{record.model_type}.mat"
-    cams = [int(c) for c in record.cameras]
     cam_models = []
     for c in cams:
         d = _camera_to_dict(record.models[c])
         d["camera"] = int(c)
-        d["cam_rms"] = float(record.per_camera_rms.get(c, record.models[c].rms))
+        d["cam_rms"] = float(record.per_camera_rms[c])
         cam_models.append(d)
     keys = sorted(record.board)
     data = {
@@ -1186,7 +1213,7 @@ def save_joint(record: JointRecord, model_dir: Path) -> Path:
         "spacing_mm": float(record.spacing_mm),
         "board_release": str(record.board_release),
         "per_camera_rms": np.asarray(
-            [record.per_camera_rms.get(c, np.nan) for c in cams], dtype=np.float64
+            [record.per_camera_rms[c] for c in cams], dtype=np.float64
         ).reshape(1, -1),
         "rms_px": float(record.rms_px),
         "board_meta": _meta_to_dict(record.board_meta),

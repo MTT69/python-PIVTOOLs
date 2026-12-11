@@ -86,6 +86,39 @@ def test_joint_record_pose_diversity_roundtrip(tmp_path, n_cams):
     assert back.tilt_floor_deg == pd.tilt_floor_deg
 
 
+def test_a_joint_record_without_a_cameras_rms_is_not_written(tmp_path):
+    rec = _joint_record()
+    rec.per_camera_rms = {1: 0.18}
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_CAMERA_RMS_MISSING.format(camera=2)
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_record_whose_camera_rms_is_not_a_number_is_not_written(
+    tmp_path, value
+):
+    rec = _joint_record()
+    rec.per_camera_rms = {1: 0.18, 2: value}
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_CAMERA_RMS_NOT_FINITE.format(
+        camera=2, value=value
+    )
+    assert list(tmp_path.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_record_whose_rms_is_not_a_number_is_not_written(tmp_path, value):
+    rec = _joint_record()
+    rec.rms_px = value
+    with pytest.raises(ValueError) as err:
+        REC.save_joint(rec, tmp_path)
+    assert str(err.value) == REC.JOINT_RMS_NOT_FINITE.format(value=value)
+    assert list(tmp_path.iterdir()) == []
+
+
 def test_joint_record_rejects_foreign_contract_version(tmp_path):
     """The stamp is compared on load (it was write-only until 2026-08-26)."""
     rec = _joint_record()

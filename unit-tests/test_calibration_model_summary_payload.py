@@ -19,7 +19,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+import scipy.io
 from fixtures.backend_app import backend_client
+from fixtures.stale import rewrite_mat
 from test_charuco_record_opencv_stamp import _pinhole  # noqa: E402  (sibling reuse)
 
 import pivtools_cli.calibration_cli as c2
@@ -490,6 +492,15 @@ def test_a_joint_pinhole_model_answers_each_cameras_rms_and_size_in_per_camera_o
     assert "per_camera_rms" not in body and "image_sizes" not in body
 
 
+def _store_camera_rms(path, camera_row: int, value: float) -> None:
+    """Rewrite the saved joint model with ``value`` as the RMS of its camera at
+    ``camera_row``, as a damaged file or another writer would hold it: the writer
+    itself refuses a residual that is not a number."""
+    models = scipy.io.loadmat(str(path))["camera_models"]
+    models[0, camera_row]["cam_rms"] = np.array([[value]])
+    rewrite_mat(path, replace={"camera_models": models})
+
+
 @pytest.mark.parametrize("value", [float("nan"), float("inf")])
 def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
     joint_env, value
@@ -499,14 +510,32 @@ def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
     path = _save_joint(
         rec.joint_model_dir_for_source(base, "charuco"),
         {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
-        per_camera_rms={1: 0.2, 2: value},
     )
+    _store_camera_rms(path, 1, value)
 
     body = _joint_model(client, "pinhole")
 
     assert (body["exists"], body["error"]) == (
         False,
         V.JOINT_CAMERA_RMS_NOT_FINITE.format(path=path, camera=2, value=value),
+    )
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf")])
+def test_a_joint_pinhole_model_whose_rms_is_not_a_number_is_refused(joint_env, value):
+    """Never answered as a rig with no residual: the record is named."""
+    client, base = joint_env
+    path = _save_joint(
+        rec.joint_model_dir_for_source(base, "charuco"),
+        {**_JOINT_META, "geometry": _JOINT_GEOMETRY},
+    )
+    rewrite_mat(path, replace={"rms_px": np.array([[value]])})
+
+    body = _joint_model(client, "pinhole")
+
+    assert (body["exists"], body["error"]) == (
+        False,
+        V.JOINT_RMS_NOT_FINITE.format(path=path, value=value),
     )
 
 

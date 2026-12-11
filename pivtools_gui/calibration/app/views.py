@@ -5858,6 +5858,10 @@ JOINT_CAMERA_RMS_NOT_FINITE = (
     "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
     "not a number: generate the joint model again"
 )
+JOINT_RMS_NOT_FINITE = (
+    "the saved joint model {path} holds its reprojection RMS as {value}, not a number: "
+    "generate the joint model again"
+)
 JOINT_CAMERAS_DIFFER = (
     "the saved joint model {path} was solved over cameras {solved}, not the requested "
     "{requested}: generate the joint model again for these cameras"
@@ -5895,7 +5899,8 @@ def joint_model():
     record without them was made by an older PIVTOOLs and answers its refusal as
     ``error``. A pinhole model answers each camera's RMS and image size in
     ``per_camera``; a camera whose RMS is missing or not finite is refused by name
-    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`).
+    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite is refused
+    (:data:`JOINT_RMS_NOT_FINITE`).
 
     The model type is the request's ``model_type``, else the settings' planar type: a
     joint model is one of :data:`PLANAR_MODEL_TYPES`, and any other type is refused by
@@ -6027,6 +6032,14 @@ def joint_model():
     # the world/board frame (C = -R^T t); rotation is the world->camera orientation as Tait-Bryan
     # euler angles in degrees (cv2.RQDecomp3x3, the same convention DaVis reports). Focal length is
     # px only — mm would need the sensor pixel size, which the model does not store.
+    rig_rms = float(jr.rms_px)
+    if not math.isfinite(rig_rms):
+        return answer(
+            {
+                "exists": False,
+                "error": JOINT_RMS_NOT_FINITE.format(path=jp, value=rig_rms),
+            }
+        )
     per_camera = {}
     positions = {}
     for c in jr.cameras:
@@ -6076,7 +6089,7 @@ def joint_model():
             "model_type": "pinhole",
             "board": jr.board_type,
             "cameras": [int(c) for c in jr.cameras],
-            "rms_px": float(jr.rms_px),
+            "rms_px": rig_rms,
             "spacing_mm": float(jr.spacing_mm),
             "board_release": jr.board_release,
             # Required keys: a joint record without them is stale and must be re-solved.
