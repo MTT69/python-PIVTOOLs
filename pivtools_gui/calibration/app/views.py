@@ -5881,6 +5881,9 @@ def joint_generate_status(job_id):
     return _job_status_response(job_id)
 
 
+JOINT_POLYNOMIAL_UNREADABLE = (
+    "camera {camera}'s polynomial record could not be read: {why}"
+)
 JOINT_CAMERA_RMS_NOT_FINITE = (
     "the saved joint model {path} holds camera {camera}'s reprojection RMS as {value}, "
     "not a number: generate the joint model again"
@@ -5920,14 +5923,19 @@ def joint_model():
     ``origin_mm``, ``pairings``, ``skipped`` and ``placements``, with or without a model,
     and ``inputs_error``: null when they were read, else the reason a joint inputs.mat
     could not be (made by another PIVTOOLs, damaged, unread), with none answered. The
-    inputs and the model are separate files, so the model is answered either way. A model that exists answers ``exists: true``, its
-    summary, ``geometry`` and ``images``: the per-image rows its records saved
-    (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
-    record without them was made by an older PIVTOOLs and answers its refusal as
-    ``error``. A pinhole model answers each camera's RMS and image size in
-    ``per_camera``; a camera whose RMS is missing or not finite is refused by name
-    (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), and a rig RMS that is not finite is refused
-    (:data:`JOINT_RMS_NOT_FINITE`).
+    inputs and the model are separate files, so the model is answered either way.
+
+    ``exists`` says whether a model file is saved: ``false`` only when none is. A saved
+    model answers its summary, ``geometry`` and ``images``: the per-image rows its records
+    saved (``joint_driver.image_rows``; a polynomial's, each camera's record's in turn). A
+    saved model that cannot be shown answers ``exists: true`` and ``error``, the reason in
+    a clause that reads after the GUI's "The saved joint model cannot be used:": a record
+    made by an older PIVTOOLs or unreadable (a polynomial camera's,
+    :data:`JOINT_POLYNOMIAL_UNREADABLE`), one without its rows or geometry, a pinhole
+    camera whose RMS is missing or not finite (:data:`JOINT_CAMERA_RMS_NOT_FINITE`), a
+    rig RMS that is not finite (:data:`JOINT_RMS_NOT_FINITE`), or a pinhole solved over
+    other cameras than the request's (:data:`JOINT_CAMERAS_DIFFER`). A pinhole model
+    answers each camera's RMS and image size in ``per_camera``.
 
     The model type is the request's ``model_type``, else the settings' planar type as
     stored (``cs.joint_model_type``): a joint model is one of :data:`PLANAR_MODEL_TYPES`,
@@ -5937,7 +5945,7 @@ def joint_model():
     choice), so the polynomial there answers ``exists: false`` with no ``error``, as any
     model not saved does. The request's ``cameras`` names the cameras
     shown: the per-camera polynomial records to load, or the cameras the pinhole record
-    must have been solved over (another set answers ``exists: false`` with the reason).
+    must have been solved over.
     """
     get = request.args.get
     requested_type = _request_text(get, "model_type")
@@ -5963,6 +5971,10 @@ def joint_model():
     def answer(body: Dict[str, Any]):
         return jsonify({**body, **inputs}), 200
 
+    def refused(error: str):
+        # A model file is saved but cannot be shown: it exists, and the reply says why.
+        return answer({"exists": True, "error": error})
+
     if model_type == "polynomial" and board == "stepped":
         return answer({"exists": False})
 
@@ -5986,11 +5998,8 @@ def joint_model():
                 missing.append(int(cam))
                 continue
             except (ValueError, OSError) as exc:
-                return answer(
-                    {
-                        "exists": False,
-                        "error": f"polynomial record for camera {cam} unreadable: {exc}",
-                    }
+                return refused(
+                    JOINT_POLYNOMIAL_UNREADABLE.format(camera=int(cam), why=exc)
                 )
             try:
                 excluded += rec.parse_excluded_views(
@@ -5999,7 +6008,7 @@ def joint_model():
                 camera_geometry = _geometry_payload(mono.board_meta, mpath)
                 rows += rec.parse_image_rows(mono.board_meta, mpath)
             except ValueError as exc:
-                return answer({"exists": False, "error": str(exc)})
+                return refused(str(exc))
             if geom is None:
                 geom = camera_geometry
             # Full coefficient summary (coeffs_x/y, normalisation, mm RMS) so the results card can
@@ -6031,16 +6040,13 @@ def joint_model():
     except ValueError as exc:
         # Present but refused (made by an older PIVTOOLs, a stale contract, unreadable):
         # the user needs the refusal's sentence, not a silent "no model".
-        return answer({"exists": False, "error": str(exc)})
+        return refused(str(exc))
     solved = sorted(int(c) for c in jr.cameras)
     if requested_cameras and sorted(requested_cameras) != solved:
-        return answer(
-            {
-                "exists": False,
-                "error": JOINT_CAMERAS_DIFFER.format(
-                    path=jp, solved=solved, requested=sorted(requested_cameras)
-                ),
-            }
+        return refused(
+            JOINT_CAMERAS_DIFFER.format(
+                path=jp, solved=solved, requested=sorted(requested_cameras)
+            )
         )
     meta = jr.board_meta or {}
     try:
@@ -6050,7 +6056,7 @@ def joint_model():
         geometry = _geometry_payload(meta, jp)
         rows = rec.parse_image_rows(meta, jp)
     except ValueError as exc:
-        return answer({"exists": False, "error": str(exc)})
+        return refused(str(exc))
 
     # Per-camera intrinsics + extrinsics for the results panel. Position is the camera centre in
     # the world/board frame (C = -R^T t); rotation is the world->camera orientation as Tait-Bryan
@@ -6058,12 +6064,7 @@ def joint_model():
     # px only — mm would need the sensor pixel size, which the model does not store.
     rig_rms = float(jr.rms_px)
     if not math.isfinite(rig_rms):
-        return answer(
-            {
-                "exists": False,
-                "error": JOINT_RMS_NOT_FINITE.format(path=jp, value=rig_rms),
-            }
-        )
+        return refused(JOINT_RMS_NOT_FINITE.format(path=jp, value=rig_rms))
     per_camera = {}
     positions = {}
     for c in jr.cameras:
@@ -6071,13 +6072,8 @@ def joint_model():
         # named, never shown as a camera with no residual.
         rms = float(jr.per_camera_rms.get(c, float("nan")))
         if not math.isfinite(rms):
-            return answer(
-                {
-                    "exists": False,
-                    "error": JOINT_CAMERA_RMS_NOT_FINITE.format(
-                        path=jp, camera=int(c), value=rms
-                    ),
-                }
+            return refused(
+                JOINT_CAMERA_RMS_NOT_FINITE.format(path=jp, camera=int(c), value=rms)
             )
         m = jr.models[c]
         K = np.asarray(m.K, dtype=np.float64)

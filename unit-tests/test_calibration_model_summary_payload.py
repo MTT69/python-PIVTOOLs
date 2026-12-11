@@ -304,7 +304,7 @@ def test_a_joint_pinhole_model_with_an_empty_pose_diversity_is_refused_as_stale(
     body = _joint_model(client, "pinhole")
 
     assert (body["exists"], body["error"]) == (
-        False,
+        True,
         f"{path}: missing field 'pose_diversity' — written by an older build; "
         "regenerate it",
     )
@@ -330,7 +330,7 @@ def test_a_joint_model_without_its_board_geometry_is_refused(joint_env):
 
     m = _joint_model(client, "pinhole")
 
-    assert m["exists"] is False
+    assert m["exists"] is True
     assert m["error"] == rec.GEOMETRY_NOT_RECORDED.format(path=path)
 
 
@@ -345,7 +345,7 @@ def test_a_joint_model_without_its_image_rows_is_refused(joint_env):
 
     m = _joint_model(client, "pinhole")
 
-    assert m["exists"] is False
+    assert m["exists"] is True
     assert m["error"] == rec.IMAGE_ROWS_MISSING.format(path=path)
 
 
@@ -389,7 +389,7 @@ def test_a_joint_model_whose_rows_hold_a_residual_that_is_not_a_number_is_refuse
     m = _joint_model(client, "pinhole")
 
     assert (m["exists"], m["error"]) == (
-        False,
+        True,
         rec.IMAGE_ROWS_MALFORMED.format(
             path=path,
             why=rec.IMAGE_ROW_RESIDUAL_NOT_FINITE.format(
@@ -431,7 +431,7 @@ def test_a_joint_polynomial_camera_without_its_board_geometry_is_refused(joint_e
 
     m = _joint_model(client, "polynomial")
 
-    assert m["exists"] is False
+    assert m["exists"] is True
     assert rec.GEOMETRY_NOT_RECORDED.format(path=path) in m["error"]
 
 
@@ -526,7 +526,7 @@ def test_a_joint_pinhole_model_whose_camera_rms_is_not_a_number_is_refused(
     body = _joint_model(client, "pinhole")
 
     assert (body["exists"], body["error"]) == (
-        False,
+        True,
         V.JOINT_CAMERA_RMS_NOT_FINITE.format(path=path, camera=2, value=value),
     )
 
@@ -544,7 +544,7 @@ def test_a_joint_pinhole_model_whose_rms_is_not_a_number_is_refused(joint_env, v
     body = _joint_model(client, "pinhole")
 
     assert (body["exists"], body["error"]) == (
-        False,
+        True,
         V.JOINT_RMS_NOT_FINITE.format(path=path, value=value),
     )
 
@@ -566,7 +566,7 @@ def test_a_joint_pinhole_model_of_other_cameras_is_not_answered_as_these(
     assert status == 200, body
     requested = [int(c) for c in cameras.split(",")]
     assert body == {
-        "exists": False,
+        "exists": True,
         "error": V.JOINT_CAMERAS_DIFFER.format(
             path=path, solved=[1, 2], requested=requested
         ),

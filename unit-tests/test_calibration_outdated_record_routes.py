@@ -82,7 +82,7 @@ def test_joint_model_made_by_an_old_opencv_reports_the_refusal(
     model_dir = REC.joint_model_dir_for_source(tmp_path, "charuco")
     _old_opencv_save(_save_joint, model_dir, monkeypatch)
     out = _joint_model(client)
-    assert out["exists"] is False
+    assert out["exists"] is True
     assert REFUSAL in out["error"]
 
 
@@ -94,7 +94,7 @@ def test_joint_model_refused_for_another_reason_reports_it(
     # Written under a newer coordinate contract than this build reads.
     monkeypatch.setattr(REC, "CONTRACT_VERSION", REC.CONTRACT_VERSION - 1)
     out = _joint_model(client)
-    assert out["exists"] is False
+    assert out["exists"] is True
     assert "newer PIVTOOLs" in out["error"]
 
 
