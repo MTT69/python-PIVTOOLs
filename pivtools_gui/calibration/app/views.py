@@ -147,6 +147,7 @@ from pivtools_gui.calibration.joint_driver import (
     JOINT_BOARDS,
     JOINT_DISTORTION_MODEL,
     JOINT_FIX_ASPECT_RATIO,
+    JOINT_MIN_CAMERAS,
     JointInputs,
     clicked_detector,
     detected_nothing,
@@ -232,6 +233,40 @@ def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Pat
         cam1, cam2 = _require_camera_pair(get)
         return rec.stereo_model_dir_for_source(source, cam1, cam2, board)
     return rec.mono_model_dir_for_source(source, camera, board)
+
+
+def _is_multi_camera_rig(get: Callable[[str], Any]) -> bool:
+    """Whether a request acts on a multi-camera rig: a request not on the stereo
+    method, on a config of :data:`JOINT_MIN_CAMERAS` or more cameras. The GUI's rule
+    (``isJointRig``): its Planar tab calibrates such a rig through the joint routes, all
+    cameras at once, and keeps its clicks in the joint inputs."""
+    return (
+        not _request_stereo(get)
+        and len(get_config().camera_numbers) >= JOINT_MIN_CAMERAS
+    )
+
+
+def _datum_click_records(
+    get: Callable[[str], Any], board: str, camera: int, frame: int
+) -> Tuple[Dict[int, dict], Optional[str]]:
+    """The click records a datum detect labels ``camera``'s views from, ``{frame:
+    record}``, and why stored ones were not used (None otherwise).
+
+    On a multi-camera rig (:func:`_is_multi_camera_rig`) they are the joint inputs'
+    datum clicks, read only on the camera and image they were clicked on (the rig's
+    resolve says where they were clicked when that is another image); a camera's
+    single-camera inputs are not the rig's. Otherwise they are the camera's records in
+    the sidecar :func:`_clicks_model_dir` names.
+    """
+    if not _is_multi_camera_rig(get):
+        records, ignored = _detection_clicks(_clicks_model_dir(get, board, camera))
+        return records.get(camera, {}), ignored
+    source = _source_path(_source_idx(get))
+    side, why = load_inputs_for_detection(rec.joint_model_dir_for_source(source, board))
+    if why is not None:
+        return {}, STORED_CLICKS_NOT_USED.format(why=why)
+    clicks, _clicked_elsewhere = JointInputs.of(side).datum_clicks_at(camera, frame)
+    return ({} if clicks is None else {int(frame): clicks}), None
 
 
 def _detection_clicks(
@@ -1765,8 +1800,10 @@ def detect_datum():
 
     A datum that needs clicks and has a click record stored for its frame
     (``/calibration/clicks/save``; the pair's sidecar for the stereo method with
-    ``camera_pair``, else the camera's mono sidecar) is labelled from it. A sidecar made by an older
-    PIVTOOLs or damaged does not block the detection: it runs without stored clicks and
+    ``camera_pair``, the joint inputs' datum clicks on a multi-camera rig
+    (:func:`_datum_click_records`), else the camera's mono sidecar) is labelled from it.
+    A sidecar made by an older PIVTOOLs or damaged does not block the detection: it
+    runs without stored clicks and
     ``clicks_ignored`` says why (None otherwise). A labelled or needs-clicks datum is
     cached for ``snap_fiducial``. Any other outcome (a refused datum, an unreadable image
     or board, unreadable stored clicks) drops the camera's earlier datum, so no snap uses
@@ -1797,7 +1834,7 @@ def detect_datum():
     image_format = _request_text(data.get, "image_format")
     image_type = _request_text(data.get, "image_type")
     try:
-        records, ignored = _detection_clicks(_clicks_model_dir(data.get, board, camera))
+        records, ignored = _datum_click_records(data.get, board, camera, frame)
     except APP_ANSWERED_CONFIG_ERRORS:
         raise  # the config's to fix, answered by the app: not the clicks
     except ValueError as exc:
@@ -1817,7 +1854,7 @@ def detect_datum():
         return jsonify({"success": False, "error": str(exc)}), 400
 
     (det,) = CR.with_stored_clicks(
-        params, [detector.detect(img)], [int(frame)], [img], records.get(camera, {})
+        params, [detector.detect(img)], [int(frame)], [img], records
     )
     h, w = np.asarray(img).shape[:2]
     out = {
@@ -6136,14 +6173,6 @@ def _stereo_locators(get: Callable[[str], Any]):
     return source, cam1, cam2, board, model_dir, figdir
 
 
-# A self-calibration request's defaults when it sends none: the particle image pairs
-# correlated, the correlation window side (px) and the window overlap (%), as the GUI's
-# self-calibration panel starts.
-SELF_CAL_N_IMAGES = 20
-SELF_CAL_WINDOW_SIZE = 64
-SELF_CAL_OVERLAP_PCT = 50.0
-
-
 def _require_positive_int(value: Any, field: str) -> int:
     """``value`` as a positive int, else ``ValueError`` naming ``field``.
 
@@ -6160,46 +6189,75 @@ def _require_positive_int(value: Any, field: str) -> int:
     return n
 
 
+# The fields of a stored self-calibration block the GUI is answered with: every block this
+# code writes (``self_cal.baked_block``) carries each of them.
+SELF_CAL_REPORTED_FIELDS = (
+    "fitted_z_offset",
+    "fitted_tilt_x",
+    "fitted_tilt_y",
+    "baked",
+    "converged",
+    "final_rms_disparity",
+    "n_iterations",
+    "n_images",
+    "window_size",
+    "overlap",
+    "source",
+    "n_bakes",
+)
+# A stored block without one of them was not written by this PIVTOOLs: its extrinsics may
+# hold a bake it does not describe, so the remedy is a new model, as prev_cumulative says.
+SELF_CAL_BLOCK_STALE = (
+    "the stored self-calibration lacks {fields}, which this PIVTOOLs writes with every "
+    "self-calibration: it is stale; regenerate the stereo model and re-run "
+    "self-calibration"
+)
+
+
 def _self_cal_payload(record) -> dict:
     """The saved self_cal block, shaped for the GUI (radians + degrees).
 
-    For a baked record the applied z_offset/tilt are zero (the correction lives in the
-    extrinsics); the recovered sheet is surfaced from the fitted_* provenance fields
-    (the TOTAL over all bakes, in the original clicked frame) so the GUI still shows
-    what self-cal found. Legacy (pre-bake) records fall back to the
-    applied fields.
+    The applied z_offset/tilt of a baked block are zero (the correction lives in the
+    extrinsics); the recovered sheet is answered from the fitted_* fields (the TOTAL over
+    all bakes, in the original clicked frame) so the GUI shows what self-cal found. A
+    stored value that is not finite (a diverged self-cal) is answered null.
+
+    Raises:
+        ValueError: The block lacks a field of :data:`SELF_CAL_REPORTED_FIELDS`
+            (:data:`SELF_CAL_BLOCK_STALE`, naming each), or a stored count is not a
+            positive integer.
     """
     import math as _m
 
     sc = record.self_cal or {}
     if not sc:
         return {"has_self_calibration": False}
-    z = float(sc.get("fitted_z_offset", sc.get("z_offset", 0.0)))
-    tx = float(sc.get("fitted_tilt_x", sc.get("tilt_x", 0.0)))
-    ty = float(sc.get("fitted_tilt_y", sc.get("tilt_y", 0.0)))
-    # Non-finite floats (a diverged self-cal) would make jsonify emit bare NaN/Infinity —
-    # invalid JSON that the frontend poll silently rejects (a hang). Send null instead.
+    missing = [k for k in SELF_CAL_REPORTED_FIELDS if k not in sc]
+    if missing:
+        raise ValueError(SELF_CAL_BLOCK_STALE.format(fields=", ".join(missing)))
+    z = float(sc["fitted_z_offset"])
+    tx = float(sc["fitted_tilt_x"])
+    ty = float(sc["fitted_tilt_y"])
+    # Non-finite floats would make jsonify emit bare NaN/Infinity, invalid JSON the
+    # frontend poll rejects (a hang): they are answered null.
     return {
         "has_self_calibration": True,
-        "baked": bool(int(sc.get("baked", 0))),
+        "baked": bool(int(sc["baked"])),
         "z_offset": _finite_or_none(z),
         "tilt_x": _finite_or_none(tx),
         "tilt_y": _finite_or_none(ty),
         "tilt_x_deg": _finite_or_none(_m.degrees(tx)),
         "tilt_y_deg": _finite_or_none(_m.degrees(ty)),
-        "converged": bool(int(sc.get("converged", 0))),
-        "final_rms_disparity": _finite_or_none(sc.get("final_rms_disparity", 0.0)),
+        "converged": bool(int(sc["converged"])),
+        "final_rms_disparity": _finite_or_none(sc["final_rms_disparity"]),
         "n_iterations": _require_positive_int(
-            sc.get("n_iterations"), "self_cal.n_iterations"
+            sc["n_iterations"], "self_cal.n_iterations"
         ),
-        "n_images": _require_positive_int(sc.get("n_images"), "self_cal.n_images"),
-        "window_size": _require_positive_int(
-            sc.get("window_size"), "self_cal.window_size"
-        ),
-        "overlap": _finite_or_none(sc.get("overlap", 0.0)),
-        "source": str(sc.get("source", "auto")),
-        # How many bakes the total spans; null when the block predates the counter.
-        "n_bakes": int(sc["n_bakes"]) if "n_bakes" in sc else None,
+        "n_images": _require_positive_int(sc["n_images"], "self_cal.n_images"),
+        "window_size": _require_positive_int(sc["window_size"], "self_cal.window_size"),
+        "overlap": _finite_or_none(sc["overlap"]),
+        "source": str(sc["source"]),
+        "n_bakes": int(sc["n_bakes"]),
     }
 
 
@@ -6238,7 +6296,8 @@ def self_cal_result():
     try:
         payload = _self_cal_payload(record)
     except ValueError as exc:
-        # A stored block with a missing/zero count is stale: say so, never fake a 0.
+        # A stored block missing a field this code writes, or with a count that is not
+        # positive, is stale: say so, never answer a stand-in.
         return (
             jsonify(
                 {
@@ -6266,12 +6325,18 @@ def self_cal_run():
     """
     data = request.get_json() or {}
     full_cfg = get_config()
-    base_idx = _whole_number(data.get("base_path_idx", 0), "base_path_idx", 0)
-    n_images = _whole_number(data.get("n_images", SELF_CAL_N_IMAGES), "n_images", 1)
-    window_size = _whole_number(
-        data.get("window_size", SELF_CAL_WINDOW_SIZE), "window_size", 1
+    # A field the request leaves out takes the self-calibration's default, the one the
+    # CLI's flags take too (c2sc.SELF_CAL_*).
+    base_idx = _whole_number(
+        data.get("base_path_idx", c2sc.SELF_CAL_BASE_PATH_IDX), "base_path_idx", 0
     )
-    overlap = _request_number(data.get, "overlap", SELF_CAL_OVERLAP_PCT)
+    n_images = _whole_number(
+        data.get("n_images", c2sc.SELF_CAL_N_IMAGES), "n_images", 1
+    )
+    window_size = _whole_number(
+        data.get("window_size", c2sc.SELF_CAL_WINDOW_SIZE), "window_size", 1
+    )
+    overlap = _request_number(data.get, "overlap", c2sc.SELF_CAL_OVERLAP_PCT)
     apply_filters = _request_flag(data, "apply_filters", True)
     try:
         source, req1, req2, board, model_dir, figdir = _stereo_locators(data.get)

@@ -49,6 +49,7 @@ N_VIEWS = len(TILTS)
 
 class _FakeConfig:
     camera_count = 2
+    camera_numbers = [1, 2]
 
     def __init__(self, base):
         self._base = base

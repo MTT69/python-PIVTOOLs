@@ -40,6 +40,7 @@ N_VIEWS = len(TILTS)
 
 class _FakeConfig:
     camera_count = 1
+    camera_numbers = [1]
 
     def __init__(self, base):
         self._base = base
@@ -288,6 +289,99 @@ def test_a_clicked_datum_is_labelled_on_detect_and_snap_reports_the_dots_label(
     assert s["snapped"] is True and s["status"] == "ok"
     assert [s["grid_col"], s["grid_row"]] == [5, 0]
     assert (s["lattice"], s["level"]) == ("A", 0)
+
+
+class _RigConfig(_FakeConfig):
+    """A multi-camera rig: two cameras in the config, so the Planar tab calibrates them
+    together through the joint routes."""
+
+    camera_count = 2
+    camera_numbers = [1, 2]
+
+
+def _clicked_record(client, renders) -> dict:
+    """Camera 1's world-frame click record on view 1, as the click save labels it."""
+    saved = _save(client, {"1": {"1": _world_clicks(renders[0])}}).get_json()
+    return saved["views"]["1"]["1"]["record"]
+
+
+def _joint_dir(base):
+    return rec.joint_model_dir_for_source(base, "dotboard")
+
+
+def _save_joint_datum(base, record, camera=1, frame=1):
+    INP.save_inputs(
+        _joint_dir(base),
+        path_type="joint",
+        board_type="dotboard",
+        datum_clicks={**record, "camera": camera, "frame": frame},
+    )
+
+
+def test_a_rigs_datum_is_labelled_from_the_joint_datum_clicks(
+    env, renders, tmp_path, monkeypatch
+):
+    """On a multi-camera rig the datum clicks live in the joint inputs, so the datum
+    detect labels the view from them, as a single camera's detect does from its own."""
+    client, mdir = env
+    record = _clicked_record(client, renders)
+    INP.inputs_path(mdir).unlink()
+    _save_joint_datum(tmp_path, record)
+    monkeypatch.setattr(V, "get_config", lambda: _RigConfig(tmp_path))
+
+    datum = _detect_datum(client)
+
+    assert (datum["status"], datum["clicks_ignored"]) == ("ok", None), datum
+
+
+@pytest.mark.parametrize("leftover", ["clicked", "damaged"])
+def test_a_rigs_datum_never_reads_the_cameras_single_camera_inputs(
+    env, renders, tmp_path, monkeypatch, leftover
+):
+    """A single-camera inputs.mat left in the camera's folder is not the rig's: it
+    neither labels the rig's datum nor is reported as clicks not used."""
+    client, mdir = env
+    _clicked_record(client, renders)
+    if leftover == "damaged":
+        INP.inputs_path(mdir).write_bytes(b"not a MAT-file")
+    monkeypatch.setattr(V, "get_config", lambda: _RigConfig(tmp_path))
+
+    datum = _detect_datum(client)
+
+    assert (datum["status"], datum["clicks_ignored"]) == ("needs_clicks", None), datum
+
+
+@pytest.mark.parametrize("camera, frame", [(2, 1), (1, 2)])
+def test_a_rigs_datum_clicks_label_only_the_image_they_were_clicked_on(
+    env, renders, tmp_path, monkeypatch, camera, frame
+):
+    """Datum clicks saved on another camera or another image of the rig label nothing
+    here: the rig's resolve says where they were clicked."""
+    client, mdir = env
+    record = _clicked_record(client, renders)
+    INP.inputs_path(mdir).unlink()
+    _save_joint_datum(tmp_path, record, camera=camera, frame=frame)
+    monkeypatch.setattr(V, "get_config", lambda: _RigConfig(tmp_path))
+
+    datum = _detect_datum(client)
+
+    assert (datum["status"], datum["clicks_ignored"]) == ("needs_clicks", None), datum
+
+
+def test_a_rigs_damaged_joint_inputs_are_reported_as_clicks_not_used(
+    env, tmp_path, monkeypatch
+):
+    client, _ = env
+    path = INP.inputs_path(_joint_dir(tmp_path))
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"not a MAT-file")
+    monkeypatch.setattr(V, "get_config", lambda: _RigConfig(tmp_path))
+
+    datum = _detect_datum(client)
+
+    assert datum["status"] == "needs_clicks", datum
+    assert datum["clicks_ignored"].startswith(INP.STORED_CLICKS_NOT_USED.format(why=""))
+    assert str(path) in datum["clicks_ignored"]
 
 
 class _SolveSeen(ValueError):

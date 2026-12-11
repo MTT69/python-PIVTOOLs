@@ -605,13 +605,29 @@ def _detect_datum(client, **extra):
     return r
 
 
+class _OneCameraConfig(_FakeConfig):
+    """One camera: its Planar tab calibrates it alone, from its own inputs.mat (on two or
+    more cameras it is a multi-camera rig, whose datum clicks are the joint inputs')."""
+
+    camera_count = 1
+    camera_numbers = [1]
+
+
+@pytest.fixture
+def one_camera(env, monkeypatch):
+    """``env`` on a one-camera config."""
+    _client, base, _params = env
+    monkeypatch.setattr(V, "get_config", lambda: _OneCameraConfig(base))
+    return env
+
+
 def _snap(client, **extra):
     body = {"source_path_idx": 0, "datum_frame": 1, **extra}
     return client.post("/calibration/snap_fiducial", json=body)
 
 
-def test_snap_fiducial_requires_the_click(env):
-    client, _base, _params = env
+def test_snap_fiducial_requires_the_click(one_camera):
+    client, _base, _params = one_camera
     _detect_datum(client)
 
     r = _snap(client, camera=1, click_y=10.0)
@@ -619,8 +635,8 @@ def test_snap_fiducial_requires_the_click(env):
     assert r.status_code == 400 and "click_x" in r.get_json()["error"]
 
 
-def test_snap_fiducial_snaps_the_click_on_the_named_camera(env):
-    client, _base, _params = env
+def test_snap_fiducial_snaps_the_click_on_the_named_camera(one_camera):
+    client, _base, _params = one_camera
     datum = _detect_datum(client)
     px = datum["image_points"][0]
 
@@ -630,8 +646,8 @@ def test_snap_fiducial_snaps_the_click_on_the_named_camera(env):
     assert r.get_json()["snapped_x"] == pytest.approx(px[0])
 
 
-def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(env):
-    client, _base, _params = env
+def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(one_camera):
+    client, _base, _params = one_camera
     datum = _detect_datum(client)
     px = datum["image_points"][0]
 
@@ -641,8 +657,8 @@ def test_snap_fiducial_without_a_camera_is_refused_not_read_as_the_rigs(env):
     assert r.get_json() == {"error": V.CAMERA_REQUIRED.format(field="camera")}
 
 
-def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(env):
-    client, _base, _params = env
+def test_snap_fiducial_refuses_a_datum_detected_for_another_frame(one_camera):
+    client, _base, _params = one_camera
     _detect_datum(client, datum_frame=1)
 
     r = _snap(client, camera=1, datum_frame=2, click_x=10.0, click_y=10.0)
@@ -665,11 +681,11 @@ def test_two_cameras_keep_separate_datum_detections(env):
 
 @pytest.mark.parametrize("failure", ["refused", "unreadable"])
 def test_a_datum_detect_that_fails_drops_the_cameras_earlier_datum(
-    env, monkeypatch, failure
+    one_camera, monkeypatch, failure
 ):
     """Snap must never use a datum detected before a later detect of the same datum
     failed: the image may have changed in between."""
-    client, _base, _params = env
+    client, _base, _params = one_camera
     datum = _detect_datum(client)
     px = datum["image_points"][0]
     assert _snap(client, camera=1, click_x=px[0], click_y=px[1]).status_code == 200

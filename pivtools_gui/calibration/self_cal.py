@@ -45,6 +45,15 @@ from .record import StereoRecord
 
 logger = logging.getLogger(__name__)
 
+# A self-calibration's defaults when the GUI request or the CLI command gives none:
+# the PIV base path whose particle images are correlated, the image pairs
+# correlated (the GUI route's; the CLI's is the settings' rig.self_cal_n_images),
+# the correlation window side (px) and the window overlap (%).
+SELF_CAL_BASE_PATH_IDX = 0
+SELF_CAL_N_IMAGES = 20
+SELF_CAL_WINDOW_SIZE = 64
+SELF_CAL_OVERLAP_PCT = 50.0
+
 
 # ---------------------------------------------------------------------------
 # Model bridge + dewarp world bounds
@@ -269,8 +278,8 @@ def run(
     images_cam1: List[np.ndarray],
     images_cam2: List[np.ndarray],
     *,
-    window_size: int = 64,
-    overlap: float = 50.0,
+    window_size: int = SELF_CAL_WINDOW_SIZE,
+    overlap: float = SELF_CAL_OVERLAP_PCT,
     max_iterations: int = 10,
     convergence_threshold: float = 0.1,
     quality_threshold: float = 0.3,
