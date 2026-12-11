@@ -155,7 +155,7 @@ SITES: Dict[str, Site] = {
         "POST",
         "/calibration/detect_datum",
         {**_DETECT, "datum_frame": 1},
-        (V, "_clicks_model_dir"),
+        (V, "_datum_click_records"),
     ),
     "detect_views board": Site(
         "POST", "/calibration/detect_views", _DETECT, (V, "_resolve_board")

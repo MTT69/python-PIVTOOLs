@@ -142,10 +142,10 @@ def test_self_calibrate_cli_loads_images_in_record_order(tmp_path, monkeypatch):
     args = types.SimpleNamespace(
         source=str(tmp_path),
         camera_pair=[1, 2],
-        base_path_idx=None,
+        base_path_idx=SC.SELF_CAL_BASE_PATH_IDX,
         n_images=None,
-        window_size=None,
-        overlap=None,
+        window_size=SC.SELF_CAL_WINDOW_SIZE,
+        overlap=SC.SELF_CAL_OVERLAP_PCT,
         no_filters=False,
         no_figures=True,
         model_type=None,
@@ -182,3 +182,84 @@ def test_model_summary_reports_record_camera_order(tmp_path, monkeypatch):
     assert (data["cam1"], data["cam2"]) == (2, 1)
     assert data["rms_cam1"] == pytest.approx(0.21)
     assert data["rms_cam2"] == pytest.approx(0.37)
+
+
+# ---------------------------------------------------------------------------
+# Self-calibration: one source for each default the request leaves out
+# ---------------------------------------------------------------------------
+
+# Values no copy of the shipped defaults (window 64 px, overlap 50 %, the first base path)
+# could produce, so a run passing them read the shared constant.
+_ODD_DEFAULTS = {
+    "SELF_CAL_WINDOW_SIZE": 48,
+    "SELF_CAL_OVERLAP_PCT": 25.0,
+    "SELF_CAL_BASE_PATH_IDX": 1,
+}
+
+
+class _RunCaptured(Exception):
+    """Raised by the patched self-calibration once it has seen what it was given."""
+
+
+def _capture_self_cal(monkeypatch) -> dict:
+    """Patch the shared defaults to :data:`_ODD_DEFAULTS` and the self-calibration to
+    record the base path, window and overlap a run hands it, then stop."""
+    for name, value in _ODD_DEFAULTS.items():
+        monkeypatch.setattr(SC, name, value, raising=False)
+    seen: dict = {}
+    monkeypatch.setattr(SC, "check_self_cal_source", lambda cfg, base_idx: None)
+
+    def _load(full_cfg, base_idx, cam1, cam2, n_images, apply_filters):
+        seen["base_idx"] = base_idx
+        return [None], [None]
+
+    def _run(record, imgs1, imgs2, *, window_size, overlap, figure_dir=None, **kw):
+        seen.update(window_size=window_size, overlap=overlap)
+        raise _RunCaptured
+
+    monkeypatch.setattr(SC, "load_particle_pairs", _load)
+    monkeypatch.setattr(SC, "run", _run)
+    return seen
+
+
+def test_self_calibrate_cli_defaults_are_the_shared_self_cal_defaults(
+    tmp_path, monkeypatch
+):
+    """With no --base-path-idx, --window-size or --overlap the CLI runs on the defaults
+    the GUI route uses, read from one place."""
+    import argparse
+
+    _save_reversed(tmp_path)
+    monkeypatch.setattr(CLI, "get_config", lambda: _FakeConfig(tmp_path))
+    seen = _capture_self_cal(monkeypatch)
+    parser = argparse.ArgumentParser()
+    CLI.register_calibration_subparsers(parser.add_subparsers(dest="command"))
+    args = parser.parse_args(
+        ["self-calibrate", "--source", str(tmp_path), "--no-figures"]
+    )
+
+    with pytest.raises(_RunCaptured):
+        CLI.self_calibrate_command(args)
+
+    assert seen == {"base_idx": 1, "window_size": 48, "overlap": 25.0}
+
+
+def test_self_cal_route_defaults_are_the_shared_self_cal_defaults(
+    tmp_path, monkeypatch
+):
+    """A self-calibration request without a base path, window or overlap runs on the
+    shared defaults, as the CLI does."""
+    _save_reversed(tmp_path)
+    monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
+    seen = _capture_self_cal(monkeypatch)
+    monkeypatch.setattr(V, "threading", types.SimpleNamespace(Thread=_SyncThread))
+    app = Flask(__name__)
+    app.register_blueprint(V.calibration_bp)
+
+    resp = app.test_client().post(
+        "/calibration/self_cal/run",
+        json={"source_path_idx": 0, "camera_pair": [1, 2]},
+    )
+
+    assert resp.get_json()["success"] is True
+    assert seen == {"base_idx": 1, "window_size": 48, "overlap": 25.0}
