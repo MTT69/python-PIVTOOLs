@@ -254,11 +254,15 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
                 "n",
                 "points",
                 "global_index",
+                "levels",
+                "lattices",
                 "reason",
                 "needs_tie",
                 "candidates",
             ]
         )
+        # A flat board's dots are on one level: no level or lattice per dot.
+        assert (row["levels"], row["lattices"]) == (None, None)
         if key != (2, 2):
             assert row["labelled_by"] == GG.LABELLED_BY_FIDUCIALS
             assert len(row["global_index"]) == len(row["points"]) == row["n"]
@@ -319,6 +323,7 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
     model = _model(client)
     assert model["exists"] is True
     assert model["images"] == job["images"]
+    assert model["k2_fixed_cameras"] == []
     assert model["skipped"] == [[2, 3]]
     assert [(p["a"]["camera"], p["a"]["frame"]) for p in model["pairings"]] == [(1, 2)]
     assert model["datum_clicks"]["frame"] == DATUM_FRAME
@@ -406,8 +411,8 @@ def test_datum_clicks_are_stored_with_their_camera_and_never_read_on_another(
 
 
 def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monkeypatch):
-    """The viewer meshes each image by (i, j) pairs; a stepped dot's lattice and level stay
-    with the solve, which the job runs on the stepped board's own record."""
+    """The viewer meshes each image by (i, j) pairs with each dot's level and lattice beside
+    them (the two lattices share (i, j)); the job runs on the stepped board's own record."""
     rig = SteppedRig()
     stepped = _serve(
         tmp_path, monkeypatch, rig, S.detect_clicked, boards.preset_board(S.PRESET)
@@ -417,7 +422,10 @@ def test_a_stepped_rig_is_labelled_and_solved_through_the_routes(tmp_path, monke
 
     assert body["errors"] == []
     for (camera, frame), row in _by_image(body).items():
-        assert row["global_index"] == rig.images[(camera, frame)].ij.tolist()
+        truth = rig.images[(camera, frame)]
+        assert row["global_index"] == truth.ij.tolist()
+        assert row["levels"] == truth.level.tolist()
+        assert row["lattices"] == truth.lattice.tolist()
 
     status, started = _post(stepped, "generate")
     assert status == 200 and started["success"], started
@@ -449,6 +457,7 @@ def test_the_routes_solve_holds_k2_as_the_stored_fit_setting_says(
     record = rec.load_joint(rec.joint_model_dir_for_source(tmp_path, "stepped"))
     assert record.k2_fixed_cameras == held
     assert (float(record.models[2].dist.reshape(-1)[1]) == 0.0) is fix_k2
+    assert _model(stepped)["k2_fixed_cameras"] == held
 
 
 # Custom stepped board clicks: the datum's on the near level (lattice A), camera 2's ties
@@ -1108,6 +1117,8 @@ def test_a_polynomial_model_answers_every_cameras_rows(client, rig, tmp_path):
 
     model = _model(client)
     assert model["exists"] is True and model["model_type"] == "polynomial"
+    # A polynomial has no k2.
+    assert "k2_fixed_cameras" not in model
     assert [(r["camera"], r["frame"]) for r in model["images"]] == [
         (c, f) for c in CAMERAS for f in range(1, N_FRAMES + 1)
     ]
