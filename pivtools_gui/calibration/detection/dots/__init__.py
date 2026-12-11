@@ -9,10 +9,11 @@ from .api import (
     detect_dots,
 )
 
-DETECTOR_VERSION = 8
+DETECTOR_VERSION = 9
 """Version of what dot detection returns, folded into every detection cache key
 (``inputs_store.joint_det_key``) so a stored detection from another version is
-re-detected, never reused. 8: the consistency check keeps a mark its neighbours predict
+re-detected, never reused. 9: a board with a triangle and a square is labelled by the
+triangle's direction. 8: the consistency check keeps a mark its neighbours predict
 to within 0.1 px. 7: each detection names what labelled its dots
 (``DetectionResult.anchored_by``). 6: each dot's board-local millimetres are in the board frame
 (DaVis's world frame for a LaVision plate: y up the board, origin on the drawing's origin

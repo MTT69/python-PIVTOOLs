@@ -25,11 +25,12 @@ BOARDS_DIR = REPO / "pivtools_gui" / "calibration" / "boards"
 SHIPPED = {
     "lavision-309-15-3": ("LaVision 309-15-3", "stepped"),
     "lavision-type-11": ("LaVision Type 11", "stepped"),
+    "lavision-type-7": ("LaVision Type 7", "stepped"),
     "lavision-qr7-560-21.2": ("QR7-560-21.2 (2)", "flat"),
 }
 
 
-def test_lists_the_three_shipped_presets_with_id_name_and_kind():
+def test_lists_the_shipped_presets_with_id_name_and_kind():
     listed = {p["id"]: (p["name"], p["kind"]) for p in boards.list_presets()}
     assert listed == SHIPPED
 

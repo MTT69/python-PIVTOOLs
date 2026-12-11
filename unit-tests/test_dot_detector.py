@@ -81,17 +81,76 @@ def test_stepped_preset_is_anchored_by_its_rings_with_both_levels_right():
     _check_against_truth(det, r)
 
 
-def test_stepped_preset_without_rings_is_anchored_by_its_between_site_fiducials():
-    board = _board("lavision-type-11")
-    r = render_board(board, size=(1400, 1300), seed=3)
+# Camera tilts about x, y and the viewing axis (degrees) for the boards read by their triangle and square. Square-on the
+# two levels' predictions of a fiducial all but coincide, so parallax cannot say which level it is on; the quarter and
+# half turns check that nothing depends on the board being upright in the image.
+FIDUCIAL_TILTS = {
+    "square_on": (0.0, 0.0, 0.0),
+    "tilted": (12.0, -15.0, 4.0),
+    "tilted_other_way": (-10.0, 14.0, -3.0),
+    "quarter_turn": (3.0, 4.0, 90.0),
+    "upside_down": (-4.0, 3.0, 178.0),
+}
+
+
+@pytest.mark.parametrize("tilt", FIDUCIAL_TILTS)
+@pytest.mark.parametrize("side", ["front", "back"])
+@pytest.mark.parametrize("name", ["lavision-type-11", "lavision-type-7"])
+def test_a_board_is_labelled_by_its_triangle_and_square(name, side, tilt):
+    board = _board(name)
+    r = render_board(
+        board, size=(1800, 1700), tilt_deg=FIDUCIAL_TILTS[tilt], side=side, seed=3
+    )
     det = detect_dots(r.image, board)
     assert det.status == OK, det.reason
-    assert (
-        det.info["anchored_by"] == "between_site_fiducials"
-        and det.info["side"] == "front"
-    )
+    assert det.info["anchored_by"] == "between_site_fiducials"
+    assert det.info["side"] == side
     assert set(det.level.tolist()) == {0, 1}
     _check_against_truth(det, r)
+
+
+def _between_dots(r, a: tuple[int, int], b: tuple[int, int], lattice: str):
+    """Pixel midway between two neighbouring dots of a lattice in a render."""
+    return 0.5 * (_px(r, a, lattice) + _px(r, b, lattice))
+
+
+def test_a_speck_where_the_square_should_be_is_not_taken_for_it():
+    """The square is painted out and a bright speck a tenth of its area put in its place: the triangle alone cannot
+    label the board, so the view asks for clicks."""
+    board = _board("lavision-type-11")
+    r = render_board(board, size=(1800, 1700), tilt_deg=(0.0, 0.0, 0.0), seed=3)
+    x, y = np.round(_between_dots(r, (4, 4), (5, 4), "B")).astype(int)
+    half = 25  # px: the square is about 27 px wide here
+    img = r.image.copy()
+    background = np.median(img[y - half - 10 : y - half, x - half : x + half])
+    img[y - half : y + half + 1, x - half : x + half + 1] = background
+    img[y - 2 : y + 3, x - 2 : x + 3] = img.max()
+    img = cv2.GaussianBlur(img, (0, 0), 1.0)
+
+    det = detect_dots(img, board)
+
+    assert det.status == NEEDS_CLICKS, (det.status, det.info.get("side"))
+
+
+def test_a_board_whose_parallax_contradicts_its_fiducials_asks_for_clicks():
+    """The drawing says the triangle's level is the near one on the front; this plate has it on the far one."""
+    board = _board("lavision-type-11")
+    r = render_board({**board, "step_mm": -board["step_mm"]}, size=(1800, 1700), seed=3)
+
+    det = detect_dots(r.image, board)
+
+    assert det.status == NEEDS_CLICKS
+    assert "parallax" in det.reason
+
+
+def test_a_drawing_without_a_pitch_asks_for_clicks_instead_of_reading_fiducials():
+    """A drawing may leave its spacing out, because three clicks label its dots alone."""
+    board = _board("lavision-type-11")
+    r = render_board(board, size=(1400, 1300), seed=3)
+
+    det = detect_dots(r.image, {**board, "pitch_mm": None})
+
+    assert det.status == NEEDS_CLICKS, (det.status, det.reason)
 
 
 def _custom_board(stepped: bool) -> dict:

@@ -6,7 +6,9 @@ the drawing indices are laid out as seen from the front. Each mark is rendered b
 SUPERSAMPLE x SUPERSAMPLE sub-pixels, each sub-pixel centre is mapped back to its level's plane through that
 plane's homography, and the mark's coverage of the pixel is the fraction of sub-pixels inside it. Dots are discs,
 open-circle fiducials are annuli of the dot's outer diameter, and between-site fiducials are a triangle or a
-rectangle centred on their drawing position. The image is then blurred by a Gaussian, given Gaussian noise and
+square drawn as on the real LaVision Type 11 and Type 7 plates: the middle of the mark's extent is on its drawing
+position, and the triangle's tip points along its row of dots, to drawing +i on the front and -i on the back (always to
+the right for a camera that sees the board upright). The image is then blurred by a Gaussian, given Gaussian noise and
 quantised. The truth of a dot is the exact projection of its circle centre.
 
 Pixel convention: (0, 0) is the centre of the top-left pixel, x right, y down (the detector's).
@@ -29,13 +31,9 @@ SUPERSAMPLE = (
     6  # sub-pixels per pixel side: coverage quantised to 1/36, far below the noise
 )
 RING_HOLE_RATIO = 0.45  # hole diameter / outer diameter of an open-circle fiducial
-TRIANGLE_SIDE_PER_PITCH = (
-    0.4  # between-site triangle: side length as a fraction of the pitch
-)
-RECTANGLE_PER_PITCH = (
-    0.4,
-    0.2,
-)  # between-site rectangle: width, height as fractions of the pitch
+# Sizes of the between-site fiducials, fractions of the pitch, measured on real Type 11 and Type 7 views.
+TRIANGLE_SIDE_PER_PITCH = 0.23
+RECTANGLE_PER_PITCH = (0.2, 0.2)  # width, height
 FOCAL_PER_WIDTH = 1.2  # focal length / image width (about a 45 degree field of view)
 FOOTPRINT_SAMPLES = (
     32  # outline points projected to bound a mark's footprint in the image
@@ -331,10 +329,10 @@ def _render(
                 RECTANGLE_PER_PITCH[1] * pitch / 2,
             )
             inside = (np.abs(bx) <= w) & (np.abs(by) <= h)
-        else:  # equilateral triangle, centroid on the drawing position: apex at by = -2h/3, base at by = h/3
-            s = TRIANGLE_SIDE_PER_PITCH * pitch
-            h = s * np.sqrt(3) / 2
-            inside = (by <= h / 3) & (np.abs(bx) <= (by + 2 * h / 3) / np.sqrt(3))
+        else:  # equilateral triangle, middle of its extent on the drawing position, tip to the camera's right
+            h = TRIANGLE_SIDE_PER_PITCH * pitch * np.sqrt(3) / 2
+            along = mirror * bx
+            inside = (along >= -h / 2) & (np.abs(by) <= (h / 2 - along) / np.sqrt(3))
         frac = inside.reshape(y1 - y0, SUPERSAMPLE, x1 - x0, SUPERSAMPLE).mean(
             axis=(1, 3)
         )

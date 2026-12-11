@@ -9,7 +9,8 @@ later PIVTOOLs ships a corrected one. The dot detector takes the loaded mapping 
 
 The geometry of each shipped drawing (pitch, step, lattice offsets, fiducial
 positions, missing marks) was checked against DaVis's world positions for the same
-plates to 0.0000 mm.
+plates to 0.0000 mm, except the Type 7. Its front face was checked against our own images
+of the plate with a steel rule beside it; its back face is as DaVis's plate file has it.
 """
 
 from __future__ import annotations
@@ -35,7 +36,12 @@ __all__ = [
 PRESETS_DIR = Path(__file__).resolve().parent
 """The folder holding the preset files (package data)."""
 
-SHIPPED_PRESETS = ("lavision-309-15-3", "lavision-type-11", "lavision-qr7-560-21.2")
+SHIPPED_PRESETS = (
+    "lavision-309-15-3",
+    "lavision-type-11",
+    "lavision-type-7",
+    "lavision-qr7-560-21.2",
+)
 """Every shipped preset id, in the order the GUI lists them."""
 
 

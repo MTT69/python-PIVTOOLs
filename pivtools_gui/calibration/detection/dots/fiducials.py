@@ -2,21 +2,23 @@
 
 A board drawing (the preset YAML dict) lists per side its levels: lattice letter, offset, size, fiducials and
 missing sites. Open circles (rings) sit on mark sites and anchor the indices by exhaustive hypothesis enumeration
-against the drawing. A drawing without rings (Type 11) anchors by between-site fiducials: a triangle, rectangle or
-cross between two sites, told apart by central symmetry.
+against the drawing. A drawing without rings (the LaVision Type 11 and Type 7 plates) anchors by its between-site
+fiducials, a triangle and a square between two dots of a row: the triangle's direction and the side of it the square
+is on fix the axes, the level and the face.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import dataclass
 
 import cv2
 import numpy as np
 from scipy.spatial import cKDTree
 
 from pivtools_core.config_schema.board_preset import (
+    BACK_SIDE,
     FRONT_SIDE,
-    LATTICE_A,
     drawing_problems,
 )
 
@@ -26,7 +28,7 @@ from .lattice import ACCEPT_FRAC
 
 # Fewest fiducials that may anchor a view. One mark leaves the whole dihedral family of maps onto every drawing mark
 # of its form, which only absence evidence can cut, and that is only as good as the ring test; two fix the map up to
-# the drawing's own symmetries, which the absence rule resolves. Applies to rings and between-site fiducials alike.
+# the drawing's own symmetries, which the absence rule resolves. A triangle and a square are two as well.
 MIN_FIDUCIALS = 2
 CORE_FRAC = 0.25  # centre region (fraction of the mark radius) read for the ring test
 RIM_BAND = (
@@ -47,7 +49,19 @@ TRIANGLE_OFFSET = (
 SYMMETRY_DIRECTIONS = (
     64  # 2.8 deg step; the triangle offset changes by under 1 % over half a step
 )
+# Direction the triangle's tip points along its row of dots, in drawing index axes (i, j), on each side of the plate.
+# LaVision's plate file gives the triangle's place and not its direction, so this is measured: to +i on the front and -i
+# on the back, hence to the right for any camera that sees the plate upright, within 1.7 deg on 24 real views (Type 11
+# front and back, Type 7 front).
+TRIANGLE_TIP = {FRONT_SIDE: (1.0, 0.0), BACK_SIDE: (-1.0, 0.0)}
+TRIANGLE_PERIOD_DEG = (
+    120.0  # an equilateral triangle looks the same every third of a turn
+)
+# Largest angle between the triangle's measured and drawn directions. The four quarter turns and the mirrored face that
+# also put the triangle and the square on their places turn it by 30 or 60 deg, so this is the midpoint to the nearest.
+TRIANGLE_DIRECTION_TOL_DEG = 15.0
 MIDPOINT = 0.5  # midpoint between the two hypotheses of a two-class decision
+MIN_FIDUCIAL_RADIUS = 0.5  # a region smaller than a disc of half the dots' radius is a speck, not a printed mark
 RING_INNER = 0.5  # centre disc of the dot-contrast sample, outline radii
 RING_LINE = (
     0.7,
@@ -77,6 +91,31 @@ Label = tuple[tuple[int, int], str, int]
 """A mark's drawing label: (index, lattice name, level)."""
 Level = tuple[str, np.ndarray, list, int | None, int | None, list]
 """One level of a drawing side: (lattice, offset in pitches, fiducials, nx, ny, missing)."""
+
+
+@dataclass(frozen=True)
+class BetweenSiteMark:
+    """A mark read at the midpoint of two neighbouring dots of one level class."""
+
+    form: str  # "asym" (a triangle) or "sym" (a square, a rectangle or a cross)
+    direction: np.ndarray  # one of the triangle's three tip directions, unit vector in the class's index axes
+
+
+@dataclass(frozen=True)
+class DrawnFiducial:
+    """A between-site fiducial of the drawing, in doubled board coordinates (a lattice A dot of index i is at 2 i)."""
+
+    u: tuple[int, int]
+    level: int
+    lattice_u: tuple[int, int]  # doubled offset of its level's lattice
+
+
+@dataclass(frozen=True)
+class DrawnPair:
+    """The triangle and the square of one side of a drawing."""
+
+    triangle: DrawnFiducial
+    square: DrawnFiducial
 
 
 def is_number(v) -> bool:
@@ -390,25 +429,55 @@ def _symmetry_offset(xy: np.ndarray) -> float:
     return best
 
 
-def _form_seen(form: str, level: int) -> str:
-    """A groove wall can hide part of a far-level mark, so a far-level mark between sites counts only as 'mark'."""
-    return "mark" if level > 0 and form in ("sym", "asym") else form
+def _tip_direction(xy: np.ndarray) -> np.ndarray:
+    """Unit vector along one of the three tips of a triangular region.
+
+    The third angular moment of a shape with three-fold symmetry has three times the angle of its tips.
+    """
+    d = xy - xy.mean(axis=0)
+    angle = np.angle(np.mean((d[:, 0] + 1j * d[:, 1]) ** 3)) / 3.0
+    return np.array([np.cos(angle), np.sin(angle)])
 
 
-def drawing_between_site_facts(board: dict) -> dict:
-    """Per side {U: (form seen, level)} in doubled board coordinates (A index i -> 2 i, B index i -> 2 i + 1; a half
-    index such as 5.5 lands on an odd U, between two sites)."""
-    sides = {}
+def _direction_error_deg(direction: np.ndarray, tip: tuple[float, float]) -> float:
+    """Angle from a triangle's nearest tip to `tip`, degrees (0 to half of TRIANGLE_PERIOD_DEG)."""
+    half = TRIANGLE_PERIOD_DEG / 2.0
+    turn = np.degrees(
+        np.arctan2(direction[1], direction[0]) - np.arctan2(tip[1], tip[0])
+    )
+    return float(abs((turn + half) % TRIANGLE_PERIOD_DEG - half))
+
+
+def drawing_pairs(board: dict) -> dict[str, DrawnPair]:
+    """The triangle and square of every side that draws exactly one of each between its dots.
+
+    Positions come from each level's own offset_mm: LaVision puts lattice B half a pitch to either side of lattice A
+    (plus on Type 11, minus on Type 7). A drawing without a pitch has no positions, so no pairs.
+    """
+    pitch = board.get("pitch_mm")
+    if not pitch:
+        return {}
+    pairs = {}
     for side, sd in board["sides"].items():
-        spec = {}
+        drawn: dict[str, list[DrawnFiducial]] = {"asym": [], "sym": []}
         for li, level in enumerate(sd["levels"]):
-            par = 0 if level["lattice"] == LATTICE_A else 1
+            off = 2.0 * np.array(level.get("offset_mm") or (0.0, 0.0), float) / pitch
             for f in level.get("fiducials") or []:
-                u = tuple(int(round(2 * c + par)) for c in f["index"])
-                spec[u] = (_form_seen(FORM_CLASS[f["form"]], li), li)
-        if spec:
-            sides[side] = spec
-    return sides
+                form = FORM_CLASS[f["form"]]
+                if form not in drawn:
+                    continue
+                u = np.round(2.0 * np.array(f["index"], float) + off).astype(int)
+                lattice_u = np.round(off).astype(int)
+                drawn[form].append(
+                    DrawnFiducial(
+                        (int(u[0]), int(u[1])),
+                        li,
+                        (int(lattice_u[0]), int(lattice_u[1])),
+                    )
+                )
+        if len(drawn["asym"]) == 1 and len(drawn["sym"]) == 1:
+            pairs[side] = DrawnPair(drawn["asym"][0], drawn["sym"][0])
+    return pairs
 
 
 def drawing_has_rings(board: dict) -> bool:
@@ -429,18 +498,20 @@ def _between_site_marks(
     polarity: int,
     lattice_rows: set,
     c_dot: float,
-) -> tuple[dict[tuple[int, int], tuple[str, float]], set[tuple[int, int]]]:
-    """Between-site marks of one level class: ({U: (form, px from prediction)}, U positions tested).
+) -> dict[tuple[int, int], BetweenSiteMark]:
+    """Between-site marks of one level class, {U: mark}, with U the half-site in doubled plate coordinates.
 
     class_marks maps the level's own integer index (m, n) to its mark. At the half-site of every labelled neighbour
     pair the nearest isolated candidate within the acceptance radius is read: its contrast must exceed MIDPOINT of
     the dots' median centre contrast c_dot; its pixels (the connected region beyond the midpoint between the
-    surroundings and its own level, not touching the window edge) are mapped to board units by the local homography,
-    and the form is 'asym' when the symmetry offset exceeds half of the triangle's 1/6.
+    surroundings and its own level, not touching the window edge, not a speck) are mapped to board units by the local
+    homography. The drawing places a mark by the middle of its extent along the board's axes (a triangle's centroid is a
+    sixth of its height from there), so that middle must be within half a dot radius of the half-site. The form is 'asym'
+    when the symmetry offset exceeds half of the triangle's 1/6.
     """
     pts = {k: m.params[:2] for k, m in class_marks.items()}
     tree = cKDTree(c.pos)
-    out, tested = {}, set()
+    out = {}
     half_keys = sorted(
         {
             (m, n, dm, dn)
@@ -459,7 +530,6 @@ def _between_site_marks(
             continue
         q = apply_h(H, np.array([[m + dm / 2, n + dn / 2]]))[0]
         u = (2 * m + dm + cls, 2 * n + dn + cls)
-        tested.add(u)
         cap = ACCEPT_FRAC * _min_spacing(J)
         near = [
             j
@@ -489,63 +559,67 @@ def _between_site_marks(
         reg = lab == lab[cy, cx]
         if reg[0, :].any() or reg[-1, :].any() or reg[:, 0].any() or reg[:, -1].any():
             continue  # not an isolated mark inside the half-site window
+        r_dot = float(np.median([_outline_radius(class_marks[k]) for k in keys]))
+        if reg.sum() < np.pi * (MIN_FIDUCIAL_RADIUS * r_dot) ** 2:
+            continue
         yy, xx = np.nonzero(reg)
         bxy = apply_h(np.linalg.inv(H), np.c_[xx + x0, yy + y0].astype(float))
         form = "asym" if _symmetry_offset(bxy) > TRIANGLE_OFFSET / 2 else "sym"
-        centroid = np.array([xx.mean() + x0, yy.mean() + y0])
-        dist = float(np.hypot(*(centroid - q)))
-        r_dot = float(np.median([_outline_radius(class_marks[k]) for k in keys]))
-        if dist > MIDPOINT * r_dot:
+        middle = apply_h(H, 0.5 * (bxy.min(axis=0) + bxy.max(axis=0))[None])[0]
+        if np.hypot(*(middle - q)) > MIDPOINT * r_dot:
             continue
-        out[u] = (form, dist)
-    return out, tested
+        out[u] = BetweenSiteMark(form, _tip_direction(bxy))
+    return out
 
 
-def _anchor_between(obs: dict, tested: set, sides: dict, handed: float) -> list:
-    """The (side, g, t) with U_board = g U_obs + t that best explain what was seen.
+def _placements(
+    marks: dict[int, dict[tuple[int, int], BetweenSiteMark]],
+    pairs: dict[str, DrawnPair],
+    handed: float,
+) -> list[tuple[str, np.ndarray, np.ndarray, int]]:
+    """Every (side, g, t, near class) with U_board = g U_obs + t that puts a seen triangle and square on the drawing's.
 
-    A candidate map comes from every pairing of an observation with a drawing fiducial of the same form and level,
-    and is kept when every observed ring maps onto a drawing ring, every drawing fiducial whose position maps back
-    onto a tested position of its level was observed (absence evidence), and the handedness matches the side (front
-    seen directly: det of the board-index-to-image map > 0 in x-right, y-down image axes; back mirrored). Among the
-    kept maps those explaining the most observations win; at least MIN_FIDUCIALS must be explained.
+    The map must have the side's handedness (front seen directly: det of the board-index-to-image map > 0 in x-right,
+    y-down image axes; back mirrored). The triangle and the square must each be read on the level class that the map
+    puts on that fiducial's lattice, and the triangle must point the way TRIANGLE_TIP says.
     """
-    items = sorted(obs.items())
-    if len(items) < MIN_FIDUCIALS:
-        return []
-    cand = {}
-    for side, spec in sides.items():
+    out = []
+    for side, pair in pairs.items():
         want = 1 if side == FRONT_SIDE else -1
         for g in D4:
             if np.sign(handed * round(np.linalg.det(g))) != want:
                 continue
-            ginv = np.round(np.linalg.inv(g)).astype(int)
-            for u0, c0 in items:
-                for target, ct in spec.items():
-                    if ct != c0:
+            g_inv = np.round(np.linalg.inv(g)).astype(int)
+            for tri_cls, tri_marks in marks.items():
+                for u, mark in tri_marks.items():
+                    if mark.form != "asym":
                         continue
-                    t = np.array(target) - g @ np.array(u0)
-                    key = (side, tuple(g.ravel()), tuple(t))
-                    if key in cand:
+                    t = np.array(pair.triangle.u) - g @ np.array(u)
+                    cls_at = {
+                        c: tuple(int(v) % 2 for v in g @ np.array([c, c]) + t)
+                        for c in marks
+                    }
+                    if cls_at[tri_cls] != tuple(v % 2 for v in pair.triangle.lattice_u):
                         continue
-                    mapped = {u: spec.get(tuple(g @ np.array(u) + t)) for u, _ in items}
-                    if any(cc[0] == "ring" and mapped[u] != cc for u, cc in items):
+                    square = tuple(
+                        int(v) for v in g_inv @ (np.array(pair.square.u) - t)
+                    )
+                    square_parity = tuple(v % 2 for v in pair.square.lattice_u)
+                    seen = [
+                        c
+                        for c in marks
+                        if cls_at[c] == square_parity
+                        and square in marks[c]
+                        and marks[c][square].form == "sym"
+                    ]
+                    if not seen:
                         continue
-                    missed = False
-                    for su, (_, slev) in spec.items():
-                        back = tuple(int(x) for x in ginv @ (np.array(su) - t))
-                        if (back, slev) in tested and back not in obs:
-                            missed = True
-                            break
-                    if missed:
+                    error = _direction_error_deg(g @ mark.direction, TRIANGLE_TIP[side])
+                    if error > TRIANGLE_DIRECTION_TOL_DEG:
                         continue
-                    cand[key] = (side, g, t, sum(mapped[u] == cc for u, cc in items))
-    if not cand:
-        return []
-    best = max(v[3] for v in cand.values())
-    if best < MIN_FIDUCIALS:
-        return []
-    return [(sd, g, t) for sd, g, t, n in cand.values() if n == best]
+                    near = tri_cls if pair.triangle.level == 0 else seen[0]
+                    out.append((side, g, t, near))
+    return out
 
 
 def read_between_site_fiducials(
@@ -553,15 +627,17 @@ def read_between_site_fiducials(
     c: Candidates,
     all_marks: dict,
     union: bool,
-    near: int,
+    near: int | None,
     pol: int,
     lattice_rows: set,
-    sides: dict,
+    pairs: dict[str, DrawnPair],
     info: dict,
-) -> list:
-    """Between-site fiducials of every level class, then the anchoring. Returns [(side, g, t_U)].
+) -> tuple[list[tuple[str, np.ndarray, np.ndarray]], str]:
+    """The triangle and square of every level class, then the placements they allow.
 
-    near is the parity class nearest the camera (from parallax on a stepped A+B lattice; 0 on a flat board).
+    Returns ([(side, g, t_U)], reason). The shapes alone give the axes, the level and the face. near is the parity class
+    nearest the camera by parallax (None when parallax cannot say); a placement that puts the other class near is
+    dropped, and when that leaves none the reason says so. Otherwise the reason is empty.
     """
     M = UNION_BASIS if union else np.eye(2)
     classes: dict = {}
@@ -569,23 +645,17 @@ def read_between_site_fiducials(
         cls = (k[0] + k[1]) % 2 if union else 0
         X = M @ np.array(k, float) - 0.5 * cls
         classes.setdefault(cls, {})[tuple(int(v) for v in np.round(X))] = m
-    marks, tested = {}, set()
+    marks: dict[int, dict[tuple[int, int], BetweenSiteMark]] = {}
     for cls, cm in classes.items():
         contrasts = [
-            s
-            for s in (_sample_dot_contrast(f, m, pol) for m in cm.values())
-            if s is not None
+            v
+            for v in (_sample_dot_contrast(f, m, pol) for m in cm.values())
+            if v is not None
         ]
         if not contrasts:
             continue
         c_dot = float(np.median(contrasts))
-        level = 0 if cls == near else 1
-        found, t_cls = _between_site_marks(f, c, cm, cls, pol, lattice_rows, c_dot)
-        tested |= {(u, level) for u in t_cls}
-        for u, (form, dist) in found.items():
-            if u not in marks or dist < marks[u][2]:
-                marks[u] = (form, level, dist)
-    obs = {u: (_form_seen(form, level), level) for u, (form, level, _) in marks.items()}
+        marks[cls] = _between_site_marks(f, c, cm, cls, pol, lattice_rows, c_dot)
     ref_cls = min(classes)
     pts = {k: m.params[:2] for k, m in classes[ref_cls].items()}
     J = None
@@ -596,13 +666,23 @@ def read_between_site_fiducials(
             break
     if J is None:
         info["between_site"] = {"result": "no local map for the handedness"}
-        return []
+        return [], ""
     handed = float(np.sign(np.linalg.det(J)))
-    sols = _anchor_between(obs, tested, sides, handed)
+    found = _placements(marks, pairs, handed)
+    sols = [p for p in found if near is None or p[3] == near]
     info["between_site"] = {
-        "observed": {str(u): v for u, v in sorted(obs.items())},
-        "n_tested": len(tested),
+        "observed": {
+            str(cls): {str(u): mark.form for u, mark in sorted(seen.items())}
+            for cls, seen in marks.items()
+        },
         "handedness": handed,
-        "solutions": [(sd, g.tolist(), t.tolist()) for sd, g, t in sols],
+        "solutions": [(sd, g.tolist(), t.tolist()) for sd, g, t, _ in sols],
+        "dropped_by_parallax": len(found) - len(sols),
     }
-    return sols
+    reason = ""
+    if found and not sols:
+        reason = (
+            "the triangle and the square say one level is near the camera and the "
+            "parallax says the other"
+        )
+    return [(sd, g, t) for sd, g, t, _ in sols], reason
