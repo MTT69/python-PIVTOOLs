@@ -350,6 +350,12 @@ DATUM_UNLABELLED = (
     "camera {camera} image {frame}, the datum image, is not labelled: the board's "
     "fiducials do not label it and no pairing ties it to a labelled image; pair it with one"
 )
+# A datum image the detector found no board in (no dots, or a ChArUco view without its
+# corners): neither clicks nor a pairing can label it.
+DATUM_NOT_DETECTED = (
+    "camera {camera} image {frame}, the datum image, was not detected ({why}), so nothing "
+    "can label it; choose another Datum view"
+)
 DATUM_FRAME_REFUSED = (
     "camera {camera} image {frame}, the datum image, cannot set the world frame: {why}"
 )
@@ -517,7 +523,10 @@ def resolve_joint_grid(
     refused on a ChArUco board, on an image the fiducials label, on a datum with clicks
     (they set the frame its index counts from), when its clicks are not the ones its image
     was detected from, and when no frame is set; a pairing that would label a placed image
-    (its partner labelled without it) is refused. An image left unlabelled with no refusal
+    (its partner labelled without it) is refused. A datum with clicks whose detection was
+    refused names that detection's reason (:data:`DATUM_FRAME_REFUSED`); a datum in which
+    no board was found asks for another Datum view (:data:`DATUM_NOT_DETECTED`), and one
+    still unlabelled to be paired (:data:`DATUM_UNLABELLED`). An image left unlabelled with no refusal
     (not paired, not placed, not detected) is left out with its reason, not an error.
     """
     cams = sorted(int(c) for c in detections_by_cam)
@@ -551,7 +560,16 @@ def resolve_joint_grid(
         errors.append(DATUM_MISSING.format(camera=datum[0], frame=datum[1]))
     elif datum in skip:
         errors.append(DATUM_SKIPPED.format(camera=datum[0], frame=datum[1]))
-    elif datum_clicks is not None and datum_det.status == OK:
+    elif datum_clicks is not None and datum_det.status != OK:
+        # Its clicks could not label it (the detection from them was refused), or no board
+        # was found in it: that reason is why the frame cannot be set.
+        frame_blocked = True
+        errors.append(
+            DATUM_FRAME_REFUSED.format(
+                camera=datum[0], frame=datum[1], why=datum_det.reason
+            )
+        )
+    elif datum_clicks is not None:
         try:
             if CR.labelled_by_clicks(datum_det):
                 datum_record = _labelling_record(datum_det, datum_clicks, board)
@@ -751,7 +769,13 @@ def resolve_joint_grid(
     # The world frame, from the datum.
     frame: Optional[WorldFrame] = None
     if not frame_blocked:
-        if datum not in labelled and not datums_labels:
+        if datum not in labelled and current[datum].status not in (OK, NEEDS_CLICKS):
+            errors.append(
+                DATUM_NOT_DETECTED.format(
+                    camera=datum[0], frame=datum[1], why=current[datum].reason
+                )
+            )
+        elif datum not in labelled and not datums_labels:
             errors.append(DATUM_UNLABELLED.format(camera=datum[0], frame=datum[1]))
         else:
             try:

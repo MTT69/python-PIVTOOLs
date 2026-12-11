@@ -409,6 +409,20 @@ def test_a_clicked_datum_dot_the_quality_check_dropped_refuses_the_frame_naming_
     ]
 
 
+@pytest.mark.parametrize("custom", [False, True])
+def test_a_datum_whose_detection_from_its_clicks_was_refused_names_why(custom):
+    """The datum's clicks could not label it (the detection from them was refused): the
+    refusal names that reason, not a pairing that cannot help."""
+    imgs, dets = _labelled_rig(1, cameras=(1, 2))
+    _, record = J.clicked(imgs[(1, 1)], *DATUM_DOTS)
+    why = "the origin click now lands on a different dot; re-click"
+    dets[1][0] = dataclasses.replace(J.refused(), reason=why)
+    params = custom_dot_params(J.PITCH_MM) if custom else J.PARAMS
+    grid = _resolve(dets, datum_clicks=record, params=params)
+    assert grid.errors == [GG.DATUM_FRAME_REFUSED.format(camera=1, frame=1, why=why)]
+    assert grid.frame is None and grid.index == {}
+
+
 def test_datum_clicks_that_are_not_the_ones_the_datum_was_detected_from_are_refused():
     imgs = J.rig(1, cameras=(1, 2))
     params = custom_dot_params(J.PITCH_MM)
@@ -570,7 +584,9 @@ def test_a_charuco_datum_that_was_not_detected_is_refused_naming_it():
     dets, params = _charuco_rig()
     dets[1][0] = _failed_charuco_view()
     grid = _resolve(dets, params=params)
-    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    assert grid.errors == [
+        GG.DATUM_NOT_DETECTED.format(camera=1, frame=1, why="too few ChArUco corners")
+    ]
     assert grid.frame is None and grid.index == {}
 
 
@@ -578,7 +594,9 @@ def test_a_rig_without_camera_1_takes_its_frame_from_its_lowest_camera():
     dets, params = _charuco_rig(cameras=(2, 3))
     dets[2][0] = _failed_charuco_view()
     grid = _resolve(dets, params=params)
-    assert grid.errors == [GG.DATUM_UNLABELLED.format(camera=2, frame=1)]
+    assert grid.errors == [
+        GG.DATUM_NOT_DETECTED.format(camera=2, frame=1, why="too few ChArUco corners")
+    ]
 
 
 def test_a_datum_frame_the_rig_does_not_have_is_refused_naming_it():

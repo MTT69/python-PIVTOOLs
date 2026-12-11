@@ -1011,7 +1011,9 @@ def test_joint_resolve_grid_reports_an_undetected_datum_as_its_refusal(
     client, body = _joint_route(tmp_path, monkeypatch, failed_view=(1, 0))
     out = client.post("/calibration/joint/resolve_grid", json=body).get_json()
     assert out["success"], out
-    assert out["errors"] == [GG.DATUM_UNLABELLED.format(camera=1, frame=1)]
+    assert out["errors"] == [
+        GG.DATUM_NOT_DETECTED.format(camera=1, frame=1, why=_JOINT_FAILED_REASON)
+    ]
     by_image = {(v["camera"], v["frame"]): v for v in out["images"]}
     assert by_image[(1, 1)]["status"] == "refused"
     assert all(v["global_index"] is None for v in by_image.values())
