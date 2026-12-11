@@ -161,6 +161,18 @@ GRID_RECORD_PASS_MISSING = (
 # =============================================================================
 
 
+# scipy raises no single error for a file that is not a readable .mat file: MatReadError,
+# IndexError and ValueError are seen on garbage contents (scipy 1.16), TypeError on
+# some damaged headers and NotImplementedError on a MATLAB v7.3 (HDF5) file.
+UNREADABLE_MAT_ERRORS = (
+    MatReadError,
+    IndexError,
+    ValueError,
+    TypeError,
+    NotImplementedError,
+)
+
+
 def load_mat_for_transform(mat_file: Path) -> dict:
     """
     Load mat file with standardized options for transform operations.
@@ -170,8 +182,18 @@ def load_mat_for_transform(mat_file: Path) -> dict:
 
     Returns:
         Dictionary containing mat file contents
+
+    Raises:
+        ValueError: scipy cannot read the file (:data:`UNREADABLE_MAT_ERRORS`); the
+            message names it and scipy's error.
+        OSError: the file cannot be opened (missing, no permission).
     """
-    return loadmat(str(mat_file), **LOADMAT_OPTIONS)
+    try:
+        return loadmat(str(mat_file), **LOADMAT_OPTIONS)
+    except UNREADABLE_MAT_ERRORS as err:
+        raise ValueError(
+            f"{mat_file}: cannot be read as a .mat file ({type(err).__name__}: {err})"
+        ) from err
 
 
 def pending_transformations_to_saveable(names: List[str]) -> np.ndarray:
@@ -1353,9 +1375,10 @@ def process_frame_worker(
         or writable) is left as it was.
 
     Raises:
-        Any fault other than those refusals (``OSError``, ``ValueError``, scipy's
-        ``MatReadError``): it reaches the caller through ``future.result()``, never
-        reported as a refused frame.
+        Any fault other than those refusals (``OSError``, or ``ValueError``, which a
+        file scipy cannot read is raised as by :func:`load_mat_for_transform`): it
+        reaches the caller through ``future.result()``, never reported as a refused
+        frame.
     """
     mat_file = Path(mat_file)
     try:
@@ -1380,7 +1403,7 @@ def process_frame_worker(
             save_mat_from_transform(mat_file, mat_dict_to_saveable(mat, mat_file))
         return FrameOutcome(refused=None, already_transformed=False)
 
-    except (OSError, ValueError, MatReadError) as e:
+    except (OSError, ValueError) as e:
         # Not readable or writable, or refused by name: the reason goes back to the
         # caller, which names the frame.
         return FrameOutcome(

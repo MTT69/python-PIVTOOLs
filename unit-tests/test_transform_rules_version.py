@@ -477,20 +477,30 @@ def test_older_coordinates_are_refused_naming_the_frame_holding_the_transform(tr
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "content, error",
-    [(None, "FileNotFoundError"), (b"not a mat file", "MatReadError")],
-)
-def test_a_frame_that_cannot_be_read_is_refused_naming_why(tree, content, error):
+def test_a_missing_frame_is_refused_naming_why(tree):
     path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
-    if content is None:
-        path.unlink()
-    else:
-        path.write_bytes(content)
+    path.unlink()
 
     outcome = TO.process_frame_worker(path, ["flip_ud"], True)
 
-    assert outcome.refused.startswith(f"{error}: ")
+    assert outcome.refused.startswith("FileNotFoundError: ")
+    assert outcome.already_transformed is False
+
+
+# scipy raises no single error for a file that is not a .mat file: these contents
+# give MatReadError and IndexError (scipy 1.16).
+@pytest.mark.parametrize(
+    "content, error",
+    [(b"not a mat file", "MatReadError"), (b"this is not a mat file", "IndexError")],
+)
+def test_a_frame_that_is_no_mat_file_is_refused_naming_it(tree, content, error):
+    path = _cam_dir(tree, 1) / (VECTOR_FORMAT % 1)
+    path.write_bytes(content)
+
+    outcome = TO.process_frame_worker(path, ["flip_ud"], True)
+
+    assert outcome.refused is not None
+    assert f"{path}: cannot be read as a .mat file ({error}: " in outcome.refused
     assert outcome.already_transformed is False
 
 
