@@ -381,6 +381,13 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
 _LABEL_FIELDS = ("lattice", "level", "anchored", "anchored_by", "click_labels")
 # The keys of one clicked dot's label in ``click_labels``.
 _CLICK_LABEL_FIELDS = ("index", "lattice", "level")
+# A click detection labels every clicked dot (it is detected on a drawing with no
+# extent, click_records.clicked_board), so a stored clicked dot with no label, or a
+# label of other keys, is a damaged file.
+CLICK_LABELS_MALFORMED = (
+    "field 'labels_json' click_labels must be null or a list of {{index, lattice, "
+    "level}} labels, one per clicked dot, got {labels!r}"
+)
 
 # Fields of a stored detection that every writer since views carried a status emits.
 _DETECTION_STATUS_FIELDS = ("status", "reason", "labels_json")
@@ -410,14 +417,11 @@ def _labels_from(json_str: str) -> Dict[str, Any]:
     if click_labels is not None and not (
         isinstance(click_labels, list)
         and all(
-            c is None or (isinstance(c, dict) and set(c) == set(_CLICK_LABEL_FIELDS))
+            isinstance(c, dict) and set(c) == set(_CLICK_LABEL_FIELDS)
             for c in click_labels
         )
     ):
-        raise ValueError(
-            "field 'labels_json' click_labels must be null or a list of null or "
-            f"{{index, lattice, level}} labels, got {click_labels!r}"
-        )
+        raise ValueError(CLICK_LABELS_MALFORMED.format(labels=click_labels))
     anchored_by = labels["anchored_by"]
     if anchored_by is not None and not isinstance(anchored_by, str):
         raise ValueError(

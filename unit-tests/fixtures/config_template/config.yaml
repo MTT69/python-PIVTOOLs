@@ -161,7 +161,7 @@ ensemble_piv:
   fit_method: kspace
   # gaussian | kx4 | ky4 | kx4+ky4 — quartic kurtosis terms
   kspace_shape: gaussian
-  # coloured (analytic N0*P(k;f) pipeline floor) | flat (pre-2026-07 model)
+  # coloured (analytic N0*P(k;f) pipeline floor) | flat (the constant floor of earlier versions)
   kspace_floor: coloured
   # divide AA/BB/AB by the pair-count envelope
   envelope_divide: false

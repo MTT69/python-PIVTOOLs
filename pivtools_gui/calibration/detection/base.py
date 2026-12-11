@@ -66,7 +66,9 @@ class DetectionResult:
         fixed on, or a detector that does not report it.
     click_labels : the label of each clicked dot, in click order (origin, +X, +Y), read
         before any quality gate drops a dot: ``{"index": [i, j], "lattice", "level"}``,
-        or None for a click off the drawing (dot boards). None when the clicks did not
+        or None for a click off the drawing (dot boards detected on a drawing with an
+        extent; the app's click detections, on ``click_records.clicked_board``, label
+        every clicked dot, and a stored None is refused). None when the clicks did not
         label the view, or no clicks were given. The stored click record is built from it
         (``click_records.clicked_record``).
     """

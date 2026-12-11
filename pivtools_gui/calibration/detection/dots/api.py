@@ -523,7 +523,9 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         if isinstance(r, str):
             return _needs_clicks(r, info)
         labels_of, n_off = r
-        # the label of each clicked dot, read before any quality gate drops it (None: off the drawing)
+        # the label of each clicked dot, read before any quality gate drops it (None: off the drawing,
+        # which only a drawing with an extent and a typed origin_mm can give; the app clicks on a drawing
+        # with no extent, click_records.clicked_board, so every clicked dot there has a label)
         info["clicks"]["labels"] = [
             None
             if k not in labels_of

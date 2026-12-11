@@ -821,7 +821,7 @@ def fit_windows_kspace_lm(
     coefficients (8/8/9 parameters) that absorb displacement-PDF kurtosis.
 
     ``config.ensemble_kspace_floor`` selects the floor model: ``flat`` is the
-    pre-2026-07 behaviour (scalar N0 on 1/F_ref); ``coloured`` switches to
+    constant floor of earlier versions (scalar N0 on 1/F_ref); ``coloured`` switches to
     att = 1 - N0*P(k;fx,fy)/F_ref and REQUIRES ``P_win`` — the per-window
     analytic floor shape (n_windows, h*w) from ``kspace_floor_psd`` (built and
     interpolated by the caller, which holds the envelope/weights/predictor).
