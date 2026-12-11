@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import threading
 import time
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -2293,3 +2294,158 @@ def test_a_stepped_request_names_its_source_with_source_path_idx_alone(
     assert refused.get_json()["error"] == V.FIELD_NOT_READ.format(
         field="source_idx", why=sv.STEPPED_SOURCE_IDX_NOT_READ, value="3"
     )
+
+
+class _SourceListConfig(_FakeConfig):
+    """A config listing several sources by index, as the real one does: removing a
+    source from ``sources`` shifts the index of every source after it."""
+
+    def __init__(self, sources):
+        super().__init__(sources[0])
+        self.sources = list(sources)
+
+    def get_calibration_source(self, idx):
+        if not 0 <= int(idx) < len(self.sources):
+            raise CalibrationSourceError(f"no calibration source {idx}")
+        return self.sources[int(idx)]
+
+
+@pytest.fixture
+def three_sources(client, tmp_path, monkeypatch):
+    """Sources A, B, C, each with the scene's settings; C fits a polynomial, so a
+    generate that reads C's settings for B's detections is seen in its model type.
+    Every image read records the source index it was asked for."""
+    settings = cs.load_settings(tmp_path)
+    dirs = {name: tmp_path / name for name in "ABC"}
+    for name, path in dirs.items():
+        path.mkdir()
+        own = {**settings, "methods": {**settings["methods"]}}
+        if name == "C":
+            own["methods"]["planar"] = {"model_type": "polynomial"}
+        cs.save_settings(path, own)
+    cfg = _SourceListConfig([dirs["A"], dirs["B"], dirs["C"]])
+    monkeypatch.setattr(sv, "get_config", lambda: cfg)
+    monkeypatch.setattr(V, "get_config", lambda: cfg)
+    read_from: list = []
+    fake_read = sv.read_calibration_image
+
+    def _recording_read(frame, camera, config, source_idx, **kw):
+        read_from.append(int(source_idx))
+        return fake_read(frame, camera, config, source_idx, **kw)
+
+    monkeypatch.setattr(sv, "read_calibration_image", _recording_read)
+    return cfg, dirs, read_from
+
+
+def _detect_on(client, source_path_idx, cameras):
+    """Detect ``cameras`` on the source at ``source_path_idx``; (sequence id, result)."""
+    r = client.post(
+        "/calibration/stepped/detect_sequence",
+        json={
+            "source_path_idx": source_path_idx,
+            **_cameras_named(cameras),
+            "num_frames": len(FRAMES),
+            "start_frame_idx": 1,
+            "datum_frame_idx": 1,
+        },
+    )
+    body = r.get_json()
+    assert r.status_code == 200, body
+    done = _wait(
+        client, f"/calibration/stepped/detect_sequence/status/{body['job_id']}"
+    )
+    assert done["status"] == "completed", done
+    return body["sequence_id"], done
+
+
+def test_saved_detections_regenerate_on_the_requests_source_after_an_earlier_source_is_removed(
+    client, three_sources
+):
+    """The saved sequence lives in its source's own folder and names no source index:
+    detected on B, with A then removed from the list, a generate naming B (now index 0)
+    fits B's detections with B's settings into B's model folder, never C's."""
+    cfg, dirs, _read_from = three_sources
+    _detect_on(client, 1, [1])
+    sv._sequence_cache.clear()
+    cfg.sources.remove(dirs["A"])
+
+    done = _generated(client, None, False, source_path_idx=0, no_figures=True)
+
+    assert done["status"] == "completed", done
+    assert done["model_type"] == "pinhole", done
+    assert Path(done["model_path"]).is_relative_to(dirs["B"]), done["model_path"]
+
+
+def test_a_live_sequence_generates_on_the_requests_source_after_an_earlier_source_is_removed(
+    client, three_sources
+):
+    """A live sequence holds no source index either: detected on B, with A then removed,
+    a generate naming B (now index 0) and the sequence fits into B's model folder."""
+    cfg, dirs, _read_from = three_sources
+    sid, _done = _detect_on(client, 1, [1])
+    cfg.sources.remove(dirs["A"])
+
+    done = _generated(client, sid, False, source_path_idx=0, no_figures=True)
+
+    assert done["status"] == "completed", done
+    assert done["model_type"] == "pinhole", done
+    assert Path(done["model_path"]).is_relative_to(dirs["B"]), done["model_path"]
+
+
+def test_a_live_sequence_is_refused_on_a_source_it_was_not_detected_on(
+    client, three_sources
+):
+    """A generate naming a live sequence and another source is refused by name, rather
+    than fitting one source's detections into another's model folder."""
+    _cfg, _dirs, _read_from = three_sources
+    sid, _done = _detect_on(client, 1, [1])
+
+    r = _generate(client, sid, False, source_path_idx=2, no_figures=True)
+
+    assert r.status_code == 409, r.get_json()
+    assert r.get_json() == {"success": False, "error": sv.SEQUENCE_OF_ANOTHER_SOURCE}
+
+
+def test_a_cleared_pose_is_detected_again_on_the_requests_source_after_an_earlier_source_is_removed(
+    client, three_sources
+):
+    """inputs/save reads a cleared pose's image from the request's source: detected on B,
+    with A then removed, a clear naming B (now index 0) reads index 0, never C's frame."""
+    cfg, dirs, read_from = three_sources
+    _sid, done = _detect_on(client, 1, [1])
+    cfg.sources.remove(dirs["A"])
+    read_from.clear()
+
+    out = _inputs_save(client, done["detection_stamp"], {1: {2: None}}).get_json()
+
+    assert out["success"], out
+    assert read_from == [0], read_from
+
+
+def test_a_saved_sequence_without_its_datum_frame_is_refused_not_defaulted(
+    client, tmp_path
+):
+    """The writer always stores the datum frame, so a saved sequence without one is
+    damaged: restore refuses it by name rather than taking the window's first frame."""
+    from pivtools_gui.calibration import inputs_store as INP
+
+    _detect(client, [1])
+    sv._sequence_cache.clear()
+    model_dir = sv._sidecar_model_dir(tmp_path, [1])
+
+    def _drop_datum(prev):
+        coords = dict(prev.coords)
+        coords["sequence"] = {
+            k: v for k, v in coords["sequence"].items() if k != "datum_frame_idx"
+        }
+        return {"path_type": "stepped", "board_type": "stepped", "coords": coords}
+
+    INP.update_inputs(model_dir, _drop_datum)
+
+    r = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"source_path_idx": 0, "method": "planar", "camera": 1},
+    )
+
+    assert r.status_code == 410, r.get_json()
+    assert r.get_json()["error"] == sv.SEQUENCE_DESCRIPTOR_MISSING
