@@ -132,6 +132,12 @@ def _save(fig, output_path, dpi: int = 150) -> None:
         plt.close(fig)
 
 
+def _image_name(cam: int, view: int) -> str:
+    """A calibration image as the Calibration tab names it: its camera and its number
+    counted from 1. ``view`` is the image's 0-based position in the list the fit read."""
+    return f"camera {cam} image {view + 1}"
+
+
 def _is_2d_image(img) -> bool:
     """True if ``img`` is a usable 2-D (gray) or 3-D (colour) image array.
 
@@ -296,7 +302,7 @@ def write_detection_figure(
 
     fig = plt.figure(figsize=(18, 8))
     fig.suptitle(
-        f"{title or 'Detection'} — {status}{subtitle}",
+        f"{title or 'Detection'}: {status}{subtitle}",
         fontsize=13,
         color="darkgreen" if detection.success else "darkred",
     )
@@ -476,20 +482,26 @@ def write_reprojection_figure(
     pose_indices=None,
     title=None,
 ) -> None:
-    """Per-view RMS reprojection-error bar chart with the overall RMS line."""
+    """Per-view RMS reprojection-error bar chart with the overall RMS line.
+
+    ``pose_indices`` are the views' 0-based positions in the list the fit read (default
+    ``0..n-1``); each bar is labelled with its image number counted from 1, as the
+    Calibration tab numbers images.
+    """
     n_views = len(per_view)
     colors = plt.cm.tab10(np.linspace(0, 1, max(n_views, 1)))
     fig, ax = plt.subplots(figsize=(8, 6))
     fig.suptitle(
-        f"{title or 'Reprojection'} — {n_views} views, overall RMS={rms:.4f} px",
+        f"{title or 'Reprojection'}: {n_views} views, overall RMS={rms:.4f} px",
         fontsize=13,
     )
     labels = [
-        str(p) for p in (pose_indices if pose_indices is not None else range(n_views))
+        str(p + 1)
+        for p in (pose_indices if pose_indices is not None else range(n_views))
     ]
     ax.bar(labels, per_view, color=colors[: len(per_view)])
     ax.axhline(rms, color="red", ls="--", lw=1, label=f"overall {rms:.3f}")
-    ax.set_xlabel("view (pose index)")
+    ax.set_xlabel("image")
     ax.set_ylabel("RMS (px)")
     ax.set_title("Per-view RMS", fontsize=10)
     ax.legend(fontsize=8)
@@ -598,7 +610,7 @@ def write_boards_planes_3d(
     ax.set_ylabel("Y cam (mm)")
     ax.set_zlabel("Z cam (mm)")
     ax.set_title(
-        title or f"Boards in physical space — {len(planes)} poses (datum highlighted)",
+        title or f"Boards in physical space: {len(planes)} poses (datum highlighted)",
         fontsize=12,
     )
     ax.legend(fontsize=9, loc="upper left")
@@ -740,7 +752,7 @@ def write_cameras_3d(
         ax, recs, bw, board_alpha=0.45, scatter_alpha=0.7, board_label="datum board"
     )
     ax.set_title(
-        f"Cameras relative to board — baseline |T|={Tn:.1f} mm, "
+        f"Cameras relative to board: baseline |T|={Tn:.1f} mm, "
         f"stereo angle={ang:.2f} deg",
         fontsize=12,
     )
@@ -774,7 +786,7 @@ def write_cameras_planes_3d(
         scatter_alpha=0.6,
         board_label="released board",
     )
-    ax.set_title(f"Cameras relative to board — {len(cams)} cameras", fontsize=12)
+    ax.set_title(f"Cameras relative to board: {len(cams)} cameras", fontsize=12)
     ax.legend(fontsize=9, loc="upper left")
     _save(fig, output_path, dpi=150)
 
@@ -1376,6 +1388,7 @@ def write_mono_figures(
     per_view,
     rms,
     cam,
+    camera,
     wf,
     spacing,
     board_type,
@@ -1386,6 +1399,9 @@ def write_mono_figures(
     frame_arrows_px=None,
 ) -> Dict[str, str]:
     """All single-camera proof figures. ``used`` = list of (pose_index, DetectionResult).
+
+    ``cam`` is the fitted camera model and ``camera`` its camera number, which names each
+    image in the detection titles (:func:`_image_name`).
 
     ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
     other than the one that defined it; None draws the frame's own arrows.
@@ -1409,7 +1425,7 @@ def write_mono_figures(
     for i, d in used:
         out = figd / f"{prefix}detection_{i:02d}.png"
         with _named_if_unwritable(unwritten, out.name):
-            write_detection_figure(images[i], d, out, title=f"{prefix}pose {i}")
+            write_detection_figure(images[i], d, out, title=_image_name(camera, i))
     out = figd / f"{prefix}world_frame.png"
     with _named_if_unwritable(unwritten, out.name):
         write_world_frame_figure(
@@ -1543,6 +1559,7 @@ def write_stepped_figures(
     per_view,
     rms,
     cam,
+    camera,
     wf,
     spacing,
     datum_index,
@@ -1551,6 +1568,9 @@ def write_stepped_figures(
     frame_arrows_px=None,
 ) -> Dict[str, str]:
     """All single-camera proof figures for a STEPPED (dual-level) fit.
+
+    ``cam`` is the fitted camera model and ``camera`` its camera number, which names each
+    image in the detection titles (:func:`_image_name`).
 
     ``frame_arrows_px`` ((3, 2) origin, +X, +Y pixels) draws the world frame on a camera
     other than the one that defined it; None draws the frame's own arrows.
@@ -1581,7 +1601,7 @@ def write_stepped_figures(
             out = figd / f"{prefix}detection_{pose_idx:02d}.png"
             with _named_if_unwritable(unwritten, out.name):
                 write_detection_figure(
-                    images[pose_idx], det, out, title=f"{prefix}pose {pose_idx}"
+                    images[pose_idx], det, out, title=_image_name(camera, pose_idx)
                 )
         out = figd / f"{prefix}world_frame.png"
         with _named_if_unwritable(unwritten, out.name):
@@ -1678,7 +1698,7 @@ def write_polynomial_fit_figure(
 
     fig = plt.figure(figsize=(15, 6))
     fig.suptitle(
-        f"{title or 'Polynomial fit'} — {len(target)} dots, "
+        f"{title or 'Polynomial fit'}: {len(target)} dots, "
         f"RMS_x={rms_x:.4f} mm, RMS_y={rms_y:.4f} mm",
         fontsize=13,
     )
@@ -1712,7 +1732,7 @@ def write_polynomial_fit_figure(
     ax.set_aspect("equal", adjustable="datalim")
     ax.set_xlabel("X (mm)")
     ax.set_ylabel("Y (mm)")
-    ax.set_title(f"world frame — residual quiver (x{scale:.0f})", fontsize=10)
+    ax.set_title(f"world frame: residual quiver (x{scale:.0f})", fontsize=10)
     ax.legend(fontsize=8, loc="best")
 
     # Right: residual (dx,dy) scatter with RMS circle.
@@ -1811,7 +1831,7 @@ def write_scale_factor_figure(
         om_x, om_y = float(origin_mm[0]), float(origin_mm[1])
         om_txt = f" = ({om_x:g}, {om_y:g}) mm" if (om_x or om_y) else ""
         ax.set_title(
-            f"Scale-factor frame — origin ({ox:.1f}, {oy:.1f}) px{om_txt}, "
+            f"Scale-factor frame: origin ({ox:.1f}, {oy:.1f}) px{om_txt}, "
             f"{px_per_mm:.4f} px/mm ({mm_per_pixel:.5f} mm/px), dt={dt:g} s",
             fontsize=11,
         )
@@ -1947,9 +1967,7 @@ def write_joint_figures(
                 if img is not None:
                     out = figd / f"detection_cam{cam}_{v:02d}.png"
                     with _named_if_unwritable(unwritten, out.name):
-                        write_detection_figure(
-                            img, det, out, title=f"cam{cam} view {v}"
-                        )
+                        write_detection_figure(img, det, out, title=_image_name(cam, v))
         if objs:
             out = figd / f"reprojection_cam{cam}.png"
             with _named_if_unwritable(unwritten, out.name):

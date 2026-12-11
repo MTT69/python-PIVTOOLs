@@ -276,6 +276,7 @@ class Calibrator:
                     per_view=per_view,
                     rms=rms,
                     cam=cam,
+                    camera=camera,
                     wf=wf,
                     spacing=sp,
                     board_type=self.board_type,
