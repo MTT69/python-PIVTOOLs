@@ -57,9 +57,14 @@ TRIANGLE_TIP = {FRONT_SIDE: (1.0, 0.0), BACK_SIDE: (-1.0, 0.0)}
 TRIANGLE_PERIOD_DEG = (
     120.0  # an equilateral triangle looks the same every third of a turn
 )
-# Largest angle between the triangle's measured and drawn directions. The four quarter turns and the mirrored face that
-# also put the triangle and the square on their places turn it by 30 or 60 deg, so this is the midpoint to the nearest.
+# Largest angle between the triangle's measured and drawn directions. One wrong placement also puts the triangle and the
+# square on their places: the other face, mirrored about the line through both. It turns the triangle by 30 deg, so this
+# is the midpoint.
 TRIANGLE_DIRECTION_TOL_DEG = 15.0
+# Fewest pixels a triangle's direction is read from (a triangle about 10 px wide). Over 1500 simulated triangles a size
+# (any direction and sub-pixel place, 1 % noise, blur 1 px to a sixth of the width) the worst direction error was 11 deg
+# here, 15 deg at 25 px and 60 deg at 12 px, where a view could be labelled as the wrong face.
+MIN_TRIANGLE_AREA_PX = 40
 MIDPOINT = 0.5  # midpoint between the two hypotheses of a two-class decision
 MIN_FIDUCIAL_RADIUS = 0.5  # a region smaller than a disc of half the dots' radius is a speck, not a printed mark
 RING_INNER = 0.5  # centre disc of the dot-contrast sample, outline radii
@@ -98,7 +103,9 @@ class BetweenSiteMark:
     """A mark read at the midpoint of two neighbouring dots of one level class."""
 
     form: str  # "asym" (a triangle) or "sym" (a square, a rectangle or a cross)
-    direction: np.ndarray  # one of the triangle's three tip directions, unit vector in the class's index axes
+    # one of the triangle's three tip directions, unit vector in the class's index axes; None for a "sym" mark and for
+    # a triangle too small to read one from
+    direction: np.ndarray | None
 
 
 @dataclass(frozen=True)
@@ -112,10 +119,20 @@ class DrawnFiducial:
 
 @dataclass(frozen=True)
 class DrawnPair:
-    """The triangle and the square of one side of a drawing."""
+    """The triangle and the square (or any other centrally symmetric mark) of one side of a drawing."""
 
     triangle: DrawnFiducial
     square: DrawnFiducial
+
+
+@dataclass(frozen=True)
+class Placement:
+    """The drawing laid on the grid: U_board = g U_obs + t in doubled coordinates."""
+
+    side: str
+    g: np.ndarray
+    t: np.ndarray
+    near: int  # the level class this placement puts nearest the camera
 
 
 def is_number(v) -> bool:
@@ -570,7 +587,8 @@ def _between_site_marks(
         middle = apply_h(H, 0.5 * (bxy.min(axis=0) + bxy.max(axis=0))[None])[0]
         if np.hypot(*(middle - q)) > MIDPOINT * r_dot:
             continue
-        out[u] = BetweenSiteMark(form, _tip_direction(bxy))
+        readable = form == "asym" and reg.sum() >= MIN_TRIANGLE_AREA_PX
+        out[u] = BetweenSiteMark(form, _tip_direction(bxy) if readable else None)
     return out
 
 
@@ -578,13 +596,17 @@ def _placements(
     marks: dict[int, dict[tuple[int, int], BetweenSiteMark]],
     pairs: dict[str, DrawnPair],
     handed: float,
-) -> list[tuple[str, np.ndarray, np.ndarray, int]]:
-    """Every (side, g, t, near class) with U_board = g U_obs + t that puts a seen triangle and square on the drawing's.
+) -> list[Placement]:
+    """Every placement that puts a seen triangle and square on the drawing's.
 
     The map must have the side's handedness (front seen directly: det of the board-index-to-image map > 0 in x-right,
     y-down image axes; back mirrored). The triangle and the square must each be read on the level class that the map
     puts on that fiducial's lattice, and the triangle must point the way TRIANGLE_TIP says.
     """
+
+    def parity(u) -> tuple[int, int]:
+        return int(u[0]) % 2, int(u[1]) % 2
+
     out = []
     for side, pair in pairs.items():
         want = 1 if side == FRONT_SIDE else -1
@@ -594,23 +616,20 @@ def _placements(
             g_inv = np.round(np.linalg.inv(g)).astype(int)
             for tri_cls, tri_marks in marks.items():
                 for u, mark in tri_marks.items():
-                    if mark.form != "asym":
+                    if mark.direction is None:
                         continue
                     t = np.array(pair.triangle.u) - g @ np.array(u)
-                    cls_at = {
-                        c: tuple(int(v) % 2 for v in g @ np.array([c, c]) + t)
-                        for c in marks
-                    }
-                    if cls_at[tri_cls] != tuple(v % 2 for v in pair.triangle.lattice_u):
+                    # the parity of a class's dots on the board says which lattice they are
+                    cls_at = {c: parity(g @ np.array([c, c]) + t) for c in marks}
+                    if cls_at[tri_cls] != parity(pair.triangle.lattice_u):
                         continue
                     square = tuple(
                         int(v) for v in g_inv @ (np.array(pair.square.u) - t)
                     )
-                    square_parity = tuple(v % 2 for v in pair.square.lattice_u)
                     seen = [
                         c
                         for c in marks
-                        if cls_at[c] == square_parity
+                        if cls_at[c] == parity(pair.square.lattice_u)
                         and square in marks[c]
                         and marks[c][square].form == "sym"
                     ]
@@ -620,7 +639,7 @@ def _placements(
                     if error > TRIANGLE_DIRECTION_TOL_DEG:
                         continue
                     near = tri_cls if pair.triangle.level == 0 else seen[0]
-                    out.append((side, g, t, near))
+                    out.append(Placement(side, g, t, near))
     return out
 
 
@@ -634,12 +653,12 @@ def read_between_site_fiducials(
     lattice_rows: set,
     pairs: dict[str, DrawnPair],
     info: dict,
-) -> tuple[list[tuple[str, np.ndarray, np.ndarray]], str]:
-    """The triangle and square of every level class, then the placements they allow.
+) -> tuple[list[Placement], str | None]:
+    """The triangle and square of every level class, then (the placements they allow, why there is none).
 
-    Returns ([(side, g, t_U)], reason). The shapes alone give the axes, the level and the face. near is the parity class
-    nearest the camera by parallax (None when parallax cannot say); a placement that puts the other class near is
-    dropped, and when that leaves none the reason says so. Otherwise the reason is empty.
+    The shapes alone give the axes, the level and the face. near is the parity class nearest the camera by parallax
+    (None when parallax cannot say); a placement that puts the other class near is dropped. The reason is None unless
+    that dropped the last one, or every triangle seen is too small to read a direction from.
     """
     M = UNION_BASIS if union else np.eye(2)
     classes: dict = {}
@@ -668,23 +687,28 @@ def read_between_site_fiducials(
             break
     if J is None:
         info["between_site"] = {"result": "no local map for the handedness"}
-        return [], ""
+        return [], None
     handed = float(np.sign(np.linalg.det(J)))
     found = _placements(marks, pairs, handed)
-    sols = [p for p in found if near is None or p[3] == near]
+    sols = [p for p in found if near is None or p.near == near]
     info["between_site"] = {
         "observed": {
             str(cls): {str(u): mark.form for u, mark in sorted(seen.items())}
             for cls, seen in marks.items()
         },
         "handedness": handed,
-        "solutions": [(sd, g.tolist(), t.tolist()) for sd, g, t, _ in sols],
+        "solutions": [(p.side, p.g.tolist(), p.t.tolist()) for p in sols],
         "dropped_by_parallax": len(found) - len(sols),
     }
-    reason = ""
+    triangles = [
+        m for seen in marks.values() for m in seen.values() if m.form == "asym"
+    ]
+    reason = None
     if found and not sols:
         reason = (
             "the triangle and the square say one level is near the camera and the "
             "parallax says the other"
         )
-    return [(sd, g, t) for sd, g, t, _ in sols], reason
+    elif triangles and all(m.direction is None for m in triangles):
+        reason = "the triangle is too small in the image to tell which way it points"
+    return sols, reason

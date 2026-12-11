@@ -115,7 +115,7 @@ def _between_dots(r, a: tuple[int, int], b: tuple[int, int], lattice: str):
 
 
 def test_a_speck_where_the_square_should_be_is_not_taken_for_it():
-    """The square is painted out and a bright speck a tenth of its area put in its place: the triangle alone cannot
+    """The square is painted out and a bright speck, 5 px across to its 27, put in its place: the triangle alone cannot
     label the board, so the view asks for clicks."""
     board = _board("lavision-type-11")
     r = render_board(board, size=(1800, 1700), tilt_deg=(0.0, 0.0, 0.0), seed=3)
@@ -151,6 +151,20 @@ def test_a_drawing_without_a_pitch_asks_for_clicks_instead_of_reading_fiducials(
     det = detect_dots(r.image, {**board, "pitch_mm": None})
 
     assert det.status == NEEDS_CLICKS, (det.status, det.reason)
+
+
+@pytest.mark.parametrize(("side", "seed"), [("front", 0), ("front", 4), ("back", 32)])
+def test_a_triangle_a_few_pixels_wide_is_not_trusted(side, seed):
+    """18 px between dots, square-on: the triangle is about 4 px wide, its direction is lost in the pixels, and each of
+    these views used to come back labelled as the plate's other face."""
+    board = _board("lavision-type-11")
+    r = render_board(
+        board, size=(270, 225), tilt_deg=(0.0, 0.0, 0.0), side=side, seed=seed
+    )
+
+    det = detect_dots(r.image, board)
+
+    assert det.status == NEEDS_CLICKS, (det.status, det.info.get("side"))
 
 
 def test_a_face_that_is_neither_front_nor_back_asks_for_clicks():

@@ -26,7 +26,7 @@ have measured. So each DaVis test checks three things, and only the first is exa
   left after removing the view's own shift and isotropic scale.
 
 Views: ``andre`` (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Type 11 (seven views of a DaVis stereo run, front and back, world positions only),
+face), Type 11 (eight views of two DaVis stereo runs, front and back, world positions only),
 ``cx25_type11_type7_2026-12-11`` (a Type 11 and a Type 7 seen by our own camera, so no
 DaVis marks: the places of the triangle and the square were read off the images by eye,
 and a steel rule beside the Type 7 gives its scale), ``bailey_calibration`` (QR7, the

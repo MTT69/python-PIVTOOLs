@@ -443,7 +443,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         info["n_anchor_hypotheses_on_drawing"] = len(hyps)
     M = UNION_BASIS if union else np.eye(2)
     fid = None  # (labels, marks off the drawing, what anchored, side) from the fiducials, when they anchor uniquely
-    pair_problem = ""  # why a triangle and a square that were both read do not anchor
+    pair_problem = None  # why a triangle and a square that were seen do not anchor
     if len(hyps) == 1:
         side, g, tvec, off = hyps[0]
         lat_info = level_info(dict(board_side_levels(board))[side])
@@ -471,21 +471,23 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
             )
             timings["between_site"] = time.perf_counter() - t
             if len(sols) == 1:
-                side, g, tU = sols[0]
-                lat_info = level_info(dict(board_side_levels(board))[side])
+                placed = sols[0]
+                lat_info = level_info(dict(board_side_levels(board))[placed.side])
                 labels, n_off = {}, 0
                 for k in all_marks:
-                    lab = plate_label(g @ M @ np.array(k, float) + tU / 2.0, lat_info)
+                    lab = plate_label(
+                        placed.g @ M @ np.array(k, float) + placed.t / 2.0, lat_info
+                    )
                     if lab is None:
                         n_off += 1
                         continue
                     labels[k] = lab
-                fid = (labels, n_off, "between_site_fiducials", side)
+                fid = (labels, n_off, "between_site_fiducials", placed.side)
         else:
             info["between_site"] = {
                 "result": "not read: "
                 + (
-                    "the drawing has no triangle and square"
+                    "the drawing places no triangle and square on a front or back face"
                     if not pairs
                     else "only one level of the board is in the grid"
                 )
@@ -543,7 +545,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         info["anchored_by"] = fid[2]
         info["side"] = fid[3]
     else:
-        if pair_problem:
+        if pair_problem is not None:
             return _needs_clicks(pair_problem, info)
         n_rings = len(rings)
         return _needs_clicks(
