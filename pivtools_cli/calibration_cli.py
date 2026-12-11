@@ -328,6 +328,16 @@ def _print_figures_unwritten(figures_unwritten: Dict[str, str]) -> None:
         print(f"[calibration] proof figure not written: {name}: {reason}")
 
 
+def _stamp_applied(unit: Dict[str, Any], pointer: Dict[str, object]) -> None:
+    """Stamp what applied into the unit's run config snapshot (``runio.stamp_unit``),
+    printing its warning when the stamp failed: the vectors are written, so the apply
+    goes on, and the console says the calibration used was not recorded, as the GUI's
+    apply job does."""
+    warning = runio.stamp_unit(unit, pointer)
+    if warning is not None:
+        print(f"[calibration] warning: {warning}")
+
+
 def _model_rms_str(cm) -> str:
     """One-line RMS summary for the console.
 
@@ -1183,7 +1193,7 @@ def apply_calibration_command(args):
         total += len(written)
         # The run's archived config was written before this calibration was chosen —
         # stamp what actually applied over the stale pointer.
-        runio.stamp_unit(u, applied_pointer)
+        _stamp_applied(u, applied_pointer)
         print(
             f"[calibration] applied {board} {u['label']} -> {len(written)} frame(s) in {u['out']}"
         )
@@ -1314,7 +1324,7 @@ def apply_stereo_command(args, *, command: str = "apply-stereo"):
         total += len(written)
         # The run's archived config was written before this calibration was chosen —
         # stamp what actually applied over the stale pointer.
-        runio.stamp_unit(u, applied_pointer)
+        _stamp_applied(u, applied_pointer)
         print(
             f"[calibration] stereo 3C {u['label']} -> {len(written)} frame(s) in {u['out']}, "
             f"{n_skipped} skipped (reconstructed pass absent in one or both cameras)"

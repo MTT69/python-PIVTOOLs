@@ -430,6 +430,66 @@ def test_apply_stereo_resamples_with_the_sidecar_interpolator(source, monkeypatc
     assert _stereo_apply_kernel(monkeypatch, None) == "linear"
 
 
+STAMP_FAULT = "disk full"
+
+
+def _unstamped_unit(tmp_path: Path) -> dict:
+    """One planned apply unit of a run whose config snapshot cannot be stamped."""
+    return {
+        "record": SimpleNamespace(
+            sc_z_offset=0.0, sc_tilt_x=0.0, sc_tilt_y=0.0, board_meta={"dt": 1e-3}
+        ),
+        "base": tmp_path / "run",
+        "uncal": Path("u"),
+        "uncal1": Path("u1"),
+        "uncal2": Path("u2"),
+        "out": Path("out"),
+        "label": "run",
+    }
+
+
+def _stamp_fails(monkeypatch, unit: dict) -> None:
+    monkeypatch.setattr(cli.runio, "plan_apply_units", lambda *a, **k: [unit])
+    monkeypatch.setattr(cli.runio, "build_applied_pointer", lambda *a, **k: {})
+
+    def _fail(base, pointer):
+        raise OSError(STAMP_FAULT)
+
+    monkeypatch.setattr(cli.runio, "stamp_applied_calibration", _fail)
+
+
+@pytest.mark.parametrize("stereo", [False, True], ids=["mono", "stereo"])
+def test_apply_prints_that_the_calibration_used_was_not_recorded(
+    source, tmp_path, monkeypatch, capsys, stereo
+):
+    """The vectors are written but the run's config snapshot could not be stamped: the
+    CLI prints the warning the GUI shows in its apply job, rather than dropping it."""
+    unit = _unstamped_unit(tmp_path)
+    _stamp_fails(monkeypatch, unit)
+    if stereo:
+        cs.save_settings(source, {"rig": {"interpolator": "linear"}})
+        monkeypatch.setattr(
+            cli.runio, "reconstruct_stereo_run", lambda *a, **k: ([], 0)
+        )
+        cli.apply_stereo_command(
+            _apply_args(
+                camera_pair=None,
+                interpolator=None,
+                uncalibrated_dir_cam1=None,
+                uncalibrated_dir_cam2=None,
+            )
+        )
+    else:
+        monkeypatch.setattr(cli.runio, "calibrate_mono_run", lambda *a, **k: [])
+        cli.apply_calibration_command(_apply_args(method="planar"))
+
+    warning = (
+        f"run: vectors written, but the calibration used was not recorded in the "
+        f"run's config snapshot under {unit['base']} ({STAMP_FAULT})"
+    )
+    assert f"[calibration] warning: {warning}" in capsys.readouterr().out.splitlines()
+
+
 def test_apply_stereo_interpolator_flag_wins_over_the_sidecar(source, monkeypatch):
     cs.save_settings(source, {"rig": {"interpolator": "linear"}})
     assert _stereo_apply_kernel(monkeypatch, "cubic") == "cubic"
