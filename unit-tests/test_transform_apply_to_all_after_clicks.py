@@ -2,11 +2,12 @@
 
 The vector viewer previews a transform on the frame on screen: the frame keeps a
 backup of its result and its own pending list, and the run's coordinates.mat (shared
-by every frame) is turned with it. A user may click transforms on several frames, of
-one camera or of several, before pressing "apply to all". The source frame's list is
-then the one that counts: every frame of every camera transformed, and each camera's
-coordinates, must end as one application of that list to the original data, whatever
-was clicked before, and config.yaml must hold that list for the camera on screen.
+by every frame of the camera) is turned with it, so one frame of a camera at a time may
+hold a preview. A user may click transforms on a frame of each of several cameras
+before pressing "apply to all". The source frame's list is then the one that counts:
+every frame of every camera transformed, and each camera's coordinates, must end as one
+application of that list to the original data, whatever was clicked before, and
+config.yaml must hold that list for every camera transformed.
 
 The reference is the same run made again from the same seed and transformed once, from
 its originals, by ``pivtools-cli transform``'s processor with the source frame's list.
@@ -39,6 +40,7 @@ from pivtools_gui.transforms.transform_operations import (
     APPLIED_KEY,
     COORDINATES_FILENAME,
     GRID_PERMUTATION_BACKUP,
+    PREVIEW_HELD,
     TRANSFORM_RULES_KEY,
     TRANSFORM_RULES_VERSION,
     coords_mat_to_saveable,
@@ -208,14 +210,14 @@ def _applied_once(tmp_path: Path, monkeypatch, ops: List[str]) -> Dict:
 @pytest.mark.parametrize(
     "clicks",
     [
-        [(1, 1, "rotate_90_cw"), (1, 2, "flip_ud")],
-        [(1, 1, "rotate_90_cw"), (1, 2, "rotate_90_cw")],
-        [(1, 1, "rotate_90_cw"), (2, 3, "flip_lr")],
+        [(1, 1, "rotate_90_cw"), (2, 2, "flip_ud")],
+        [(1, 1, "rotate_90_cw"), (2, 2, "rotate_90_cw")],
+        [(2, 3, "flip_lr"), (1, 1, "rotate_90_cw")],
     ],
     ids=[
-        "different_transforms_on_two_frames",
-        "the_same_transform_on_two_frames",
-        "a_transform_on_another_camera",
+        "different_transforms_on_two_cameras",
+        "the_same_transform_on_two_cameras",
+        "a_transform_on_another_camera_first",
     ],
 )
 def test_apply_to_all_after_clicks_on_several_frames_applies_the_list_once(
@@ -232,25 +234,6 @@ def test_apply_to_all_after_clicks_on_several_frames_applies_the_list_once(
     _assert_same_tree(_tree(base), want)
 
 
-def test_apply_to_all_stores_the_source_frames_list_for_its_camera(
-    tmp_path, monkeypatch
-):
-    """The viewer saves each click's list to config.yaml, so after clicks on two
-    frames it holds the last one; the list applied is the source frame's, and the
-    CLI must find that one."""
-    base = _workspace(tmp_path / "viewer", monkeypatch)
-    _click(base, 1, 1, "rotate_90_cw")
-    _click(base, 1, 2, "flip_ud")
-    assert Config(str(base / "config.yaml")).get_camera_transforms(1) == ["flip_ud"]
-
-    res = _apply_to_all(base, source_frame=1, source_camera=1)
-    assert res["success"], res
-
-    assert Config(str(base / "config.yaml")).get_camera_transforms(1) == [
-        "rotate_90_cw"
-    ]
-
-
 def _files(base: Path) -> Dict[str, bytes]:
     """Every file a transform could write, as bytes."""
     paths = [base / "config.yaml"] + [
@@ -259,12 +242,60 @@ def _files(base: Path) -> Dict[str, bytes]:
     return {str(p): p.read_bytes() for p in paths}
 
 
+def _preview(base: Path, cam: int, frame: int, name: str) -> Dict:
+    return VectorTransformProcessor(
+        base_path=base, transformations=[name], camera=cam
+    ).transform_single_frame(frame=frame, camera=cam, transformation=name)
+
+
+def test_a_preview_on_a_second_frame_of_a_camera_is_refused_naming_the_first(
+    tmp_path, monkeypatch
+):
+    """The coordinates are shared by every frame of a camera: a preview on a second
+    frame would turn them again, so they would match neither frame. Nothing is
+    written."""
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    before = _files(base)
+
+    res = _preview(base, 1, 2, "flip_ud")
+
+    assert res == {
+        "success": False,
+        "error": PREVIEW_HELD.format(frames="frame 1 holds"),
+    }
+    assert _files(base) == before
+
+
+def test_a_preview_on_the_frame_holding_one_or_on_another_camera_is_accepted(
+    tmp_path, monkeypatch
+):
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+
+    assert _preview(base, 1, 1, "flip_ud")["success"]
+    assert _preview(base, 2, 2, "flip_lr")["success"]
+
+
+def test_a_preview_on_another_frame_is_accepted_once_the_first_is_cleared(
+    tmp_path, monkeypatch
+):
+    base = _workspace(tmp_path / "viewer", monkeypatch)
+    _click(base, 1, 1, "rotate_90_cw")
+    cleared = VectorTransformProcessor(
+        base_path=base, transformations=[], camera=1
+    ).clear_transformations(frame=1, camera=1)
+    assert cleared["success"], cleared
+
+    assert _preview(base, 1, 2, "flip_ud")["success"]
+
+
 def test_a_frame_refused_in_the_check_writes_nothing(tmp_path, monkeypatch):
     """Frames and coordinates are restored and transformed in memory first; a frame
     refused there leaves every file, and config.yaml, as it was."""
     base = _workspace(tmp_path / "viewer", monkeypatch)
     _click(base, 1, 1, "rotate_90_cw")
-    _click(base, 1, 2, "flip_ud")
+    _click(base, 2, 2, "flip_ud")
     refused = _cal_dir(base, 2) / (VECTOR_FORMAT % N_FRAMES)
     mat = load_mat_for_transform(refused)
     mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION + 1)
@@ -300,10 +331,10 @@ def _cli_transform(capsys) -> tuple:
 @pytest.mark.parametrize(
     "clicks",
     [
-        [(1, 1, "rotate_90_cw"), (1, 2, "flip_ud")],
-        [(1, 1, "rotate_90_cw"), (1, 2, "rotate_90_cw")],
+        [(1, 1, "rotate_90_cw"), (2, 2, "flip_ud")],
+        [(1, 1, "rotate_90_cw"), (2, 2, "rotate_90_cw")],
     ],
-    ids=["different_transforms_on_two_frames", "the_same_transform_on_two_frames"],
+    ids=["different_transforms_on_two_cameras", "the_same_transform_on_two_cameras"],
 )
 def test_the_cli_after_apply_to_all_leaves_one_application(
     tmp_path, monkeypatch, capsys, clicks

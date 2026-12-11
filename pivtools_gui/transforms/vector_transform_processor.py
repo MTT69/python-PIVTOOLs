@@ -27,10 +27,12 @@ from .transform_operations import (
     compose_into_grid_record,
     coordinate_runs_with_data,
     coords_mat_to_saveable,
+    frame_holds_transform,
     has_original_backup,
     load_mat_for_transform,
     load_required_coords_for_transform,
     mat_dict_to_saveable,
+    preview_held_refusal,
     process_frame_worker,
     read_applied_transformations,
     read_pending_transformations,
@@ -145,6 +147,17 @@ class VectorTransformProcessor:
         else:
             return data_dir / (self.config.vector_format % frame)
 
+    def _frame_files(self, data_dir: Path) -> Dict[int, Path]:
+        """Each frame's vector file in ``data_dir`` that exists, by 1-based frame: the
+        one ``ensemble_result.mat`` of an ensemble tree as frame 1."""
+        frames = (
+            [1]  # one ensemble_result.mat per tree
+            if self.type_name == "ensemble"
+            else range(1, self.config.num_frame_pairs + 1)
+        )
+        files = {n: self._get_mat_file_path(data_dir, n) for n in frames}
+        return {n: f for n, f in files.items() if f.exists()}
+
     def _get_piv_result_key(self) -> str:
         """Get the key name for piv_result based on type_name."""
         if self.type_name == "ensemble":
@@ -162,7 +175,11 @@ class VectorTransformProcessor:
         Transform a single frame with backup capability.
 
         Creates a backup on first transformation, allowing later restoration.
-        Subsequent transformations are cumulative.
+        Subsequent transformations are cumulative. The coordinates are shared by every
+        frame of the camera and turn with the preview, so a preview on a frame while
+        another frame of the camera holds one is refused, naming that frame
+        (``transform_operations.PREVIEW_HELD``), with nothing written: apply that
+        preview to all frames or clear it first.
 
         The camera's list in config.yaml, against the data the run was made
         with (what the frame's backup already holds, then its new pending list,
@@ -225,6 +242,18 @@ class VectorTransformProcessor:
             coords_file, coords_mat = load_required_coords_for_transform(data_dir)
             require_current_transform_rules(coords_mat, coords_file)
             coords = coords_mat["coordinates"]
+            # The coordinates hold a backup while a preview is held: one held by another
+            # frame would be turned again, to match neither frame.
+            if "coordinates_original" in coords_mat and not has_original_backup(mat):
+                held = [
+                    n
+                    for n, f in self._frame_files(data_dir).items()
+                    if n != frame and frame_holds_transform(f)
+                ]
+                return {
+                    "success": False,
+                    "error": preview_held_refusal(held, coords_file),
+                }
 
             # Create backups on first transformation
             mat, coords_mat = backup_original_data(mat, coords_mat)
@@ -483,16 +512,7 @@ class VectorTransformProcessor:
             trees = []
             for cam in all_cameras:
                 data_dir = Path(self._get_data_paths(cam)["data_dir"])
-                frames = (
-                    [1]  # one ensemble_result.mat per tree
-                    if self.type_name == "ensemble"
-                    else range(1, self.config.num_frame_pairs + 1)
-                )
-                vector_files = [
-                    f
-                    for f in (self._get_mat_file_path(data_dir, n) for n in frames)
-                    if f.exists()
-                ]
+                vector_files = list(self._frame_files(data_dir).values())
                 if not vector_files:
                     continue
                 coords_file, coords_mat = load_required_coords_for_transform(data_dir)

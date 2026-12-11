@@ -333,6 +333,19 @@ def read_pending_transformations(mat: Dict, mat_file: Path) -> List[str]:
 
 # The keys a transform leaves in a file until it is cleared or applied to every frame:
 # the backups clearing restores from (the pending list is read apart).
+# A viewer preview turns the coordinates every frame of a tree shares, so only one frame
+# of a tree may hold one: a second would turn them again, to match neither frame.
+# ``frames`` is "frame 3 holds" or "frames 3, 5 hold".
+PREVIEW_HELD = (
+    "{frames} a preview, and the coordinates every frame shares are turned with it: "
+    "apply it to all frames or clear it first"
+)
+# The coordinates hold a preview's backup that no frame holds (a batch stopped between its
+# frames and its coordinates): a preview would be laid over coordinates already turned.
+PREVIEW_HELD_BY_NO_FRAME = (
+    "{coords} holds a preview no frame of this camera holds, so a preview would be laid "
+    "over coordinates already turned: re-run the step that made the run"
+)
 _TRANSFORM_BACKUP_KEYS = (
     "piv_result_original",
     "ensemble_result_original",
@@ -407,20 +420,36 @@ def require_current_transform_rules(mat: Mapping, path: Path) -> None:
         raise ValueError(message)
 
 
+def frame_holds_transform(frame_file: Path) -> bool:
+    """Whether a frame's file holds a viewer transform: a backup, or a non-empty pending
+    list. Read with ``scipy.io.whosmat``, which lists a file's variables without loading
+    them."""
+    return any(
+        name in _TRANSFORM_BACKUP_KEYS
+        or (name == PENDING_KEY and int(np.prod(shape)) > 0)
+        for name, shape, _ in whosmat(str(frame_file))
+    )
+
+
+def preview_held_refusal(held: Sequence[int], coords_file: Path) -> str:
+    """Why a preview is refused while the coordinates ``coords_file`` hold another
+    frame's: :data:`PREVIEW_HELD` naming the 1-based frames ``held`` that hold one, or
+    :data:`PREVIEW_HELD_BY_NO_FRAME` when none does."""
+    if not held:
+        return PREVIEW_HELD_BY_NO_FRAME.format(coords=coords_file)
+    if len(held) == 1:
+        return PREVIEW_HELD.format(frames=f"frame {held[0]} holds")
+    return PREVIEW_HELD.format(frames=f"frames {', '.join(map(str, held))} hold")
+
+
 def _frames_holding_transform_text(data_dir: Path) -> str:
-    """Which frames of ``data_dir`` hold a transform (a backup, or a non-empty pending
-    list), for the refusal of its coordinates.mat: the frames to clear. Read with
-    ``scipy.io.whosmat``, which lists a file's variables without loading them."""
-    holding = []
-    for frame_file in sorted(data_dir.glob("*.mat")):
-        if frame_file.name == COORDINATES_FILENAME:
-            continue
-        for name, shape, _ in whosmat(str(frame_file)):
-            if name in _TRANSFORM_BACKUP_KEYS or (
-                name == PENDING_KEY and int(np.prod(shape)) > 0
-            ):
-                holding.append(frame_file.name)
-                break
+    """Which frames of ``data_dir`` hold a transform (:func:`frame_holds_transform`),
+    for the refusal of its coordinates.mat: the frames to clear."""
+    holding = [
+        frame_file.name
+        for frame_file in sorted(data_dir.glob("*.mat"))
+        if frame_file.name != COORDINATES_FILENAME and frame_holds_transform(frame_file)
+    ]
     if not holding:
         return (
             "No frame in its folder holds that transform, so it cannot be cleared: "
