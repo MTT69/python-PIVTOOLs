@@ -508,7 +508,7 @@ def _write_known_flow(data_dir: Path) -> None:
             result.UU_stress = uu.astype(np.float32)
             result.VV_stress = vv.astype(np.float32)
             result.UV_stress = uv.astype(np.float32)
-        save_mat_from_transform(path, mat_dict_to_saveable(mat))
+        save_mat_from_transform(path, mat_dict_to_saveable(mat, path))
 
 
 def _flow_in_new_frame(name: str, x_new: np.ndarray, y_new: np.ndarray):

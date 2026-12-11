@@ -27,7 +27,9 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from pivtools_gui.transforms.transform_operations import (
+    APPLIED_KEY,
     apply_transformation_to_piv_result,
+    mat_dict_to_saveable,
     parse_parametric_transform,
     simplify_transformations,
     validate_transformations,
@@ -420,3 +422,16 @@ class TestRefusedRelayoutChangesNothing:
 
         for key, value in before.items():
             np.testing.assert_array_equal(getattr(pr, key), value, err_msg=key)
+
+
+# ===========================================================================
+# Tests: a damaged record of the applied list names its file
+# ===========================================================================
+
+
+def test_a_frame_with_a_damaged_applied_list_is_refused_naming_its_file(tmp_path):
+    frame_file = tmp_path / "B00001.mat"
+    mat = {"piv_result": _make_piv_result(), APPLIED_KEY: np.array([1.0, 2.0])}
+
+    with pytest.raises(ValueError, match=re.escape(f"{frame_file}: {APPLIED_KEY}")):
+        mat_dict_to_saveable(mat, frame_file)

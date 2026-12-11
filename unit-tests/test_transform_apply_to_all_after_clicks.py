@@ -299,7 +299,7 @@ def test_a_frame_refused_in_the_check_writes_nothing(tmp_path, monkeypatch):
     refused = _cal_dir(base, 2) / (VECTOR_FORMAT % N_FRAMES)
     mat = load_mat_for_transform(refused)
     mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION + 1)
-    save_mat_from_transform(refused, mat_dict_to_saveable(mat))
+    save_mat_from_transform(refused, mat_dict_to_saveable(mat, refused))
     before = _files(base)
 
     res = _apply_to_all(base, source_frame=1, source_camera=1)
@@ -431,7 +431,9 @@ def test_the_cli_refuses_coordinates_it_cannot_restore_before_writing_a_frame(
     coords_file = _cal_dir(base, 1) / COORDINATES_FILENAME
     coords_mat = load_coords_for_transform(coords_file)
     del coords_mat[GRID_PERMUTATION_BACKUP]
-    save_mat_from_transform(coords_file, coords_mat_to_saveable(coords_mat))
+    save_mat_from_transform(
+        coords_file, coords_mat_to_saveable(coords_mat, coords_file)
+    )
     before = _files(base)
 
     code, out = _cli_transform(capsys)
@@ -453,7 +455,7 @@ def test_a_file_stamped_without_its_applied_list_is_refused(
     stamped = _cal_dir(base, 1) / (VECTOR_FORMAT % 2)
     mat = load_mat_for_transform(stamped)
     mat[TRANSFORM_RULES_KEY] = np.int32(TRANSFORM_RULES_VERSION)
-    save_mat_from_transform(stamped, mat_dict_to_saveable(mat))
+    save_mat_from_transform(stamped, mat_dict_to_saveable(mat, stamped))
     config = get_config()
     config.set_camera_transforms(1, ["rotate_90_cw"])
     config.save()
