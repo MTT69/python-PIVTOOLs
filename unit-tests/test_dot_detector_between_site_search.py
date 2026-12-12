@@ -99,7 +99,8 @@ def _figure(before: dict[str, int], now: dict[str, int]) -> None:
     ax.set_title(
         "Between-site fiducial search: isolation tests per view, before and after the speed-up"
     )
-    ax.legend()
+    ax.set_ylim(0, 1.4 * max(before.values()))  # headroom so the legend clears the bars
+    ax.legend(loc="upper center", ncols=2)
     fig.tight_layout()
     path = (
         debug_figure_dir()
