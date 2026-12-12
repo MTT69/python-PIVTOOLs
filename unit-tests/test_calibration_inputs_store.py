@@ -11,6 +11,7 @@ clobbering each other.
 from __future__ import annotations
 
 import dataclasses
+import json
 import re
 import threading
 import time
@@ -20,6 +21,7 @@ import pytest
 
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.dots import Fiducial
 from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
     OutdatedRecordError,
@@ -473,9 +475,92 @@ def test_an_inputs_file_from_a_newer_pivtools_is_refused(tmp_path):
     assert str(info.value).endswith("please update PIVTOOLs")
 
 
-def test_the_inputs_schema_is_version_5():
-    """5: a joint file holds the datum clicks, pairings and skips of the multi-camera calibration."""
-    assert INP.SCHEMA_VERSION == 5
+def test_the_inputs_schema_is_version_6():
+    """6: each stored detection lists the fiducials that labelled it, where they were found."""
+    assert INP.SCHEMA_VERSION == 6
+
+
+# The triangle and square of a Type 7 view, where the detector found them (pixels as the dots).
+FOUND_FIDUCIALS = (
+    Fiducial("triangle", 966.4999994555754, 849.4999509614076, 0),
+    Fiducial("rectangle", 1033.123456789012, 821.25, 1),
+)
+
+
+def test_the_fiducials_of_a_detection_round_trip_exactly(tmp_path):
+    dets = {
+        1: [
+            dataclasses.replace(
+                _labelled_dot_detection(),
+                anchored_by="between_site_fiducials",
+                fiducials=FOUND_FIDUCIALS,
+            ),
+            _labelled_dot_detection(),
+            _needs_clicks_detection(),
+        ]
+    }
+    save_inputs(tmp_path, path_type="mono", board_type="stepped", detections=dets)
+
+    read, without, needs_clicks = load_inputs(tmp_path).detections[1]
+
+    assert read.fiducials == FOUND_FIDUCIALS
+    assert read.anchored_by == "between_site_fiducials"
+    assert without.fiducials == () and needs_clicks.fiducials == ()
+
+
+def test_an_inputs_file_from_before_the_fiducials_were_stored_asks_to_detect_again(
+    tmp_path,
+):
+    """A sidecar of schema 5 stores no fiducials: it is refused, never read with none."""
+    save_inputs(
+        tmp_path,
+        path_type="stepped",
+        board_type="stepped",
+        detections={1: [_labelled_dot_detection()]},
+    )
+    _rewrite_version(tmp_path, 5)
+    with pytest.raises(OutdatedRecordError) as info:
+        try_load_inputs(tmp_path)
+    assert str(info.value) == (
+        f"{inputs_path(tmp_path)} was made by an older PIVTOOLs, please recalibrate "
+        "by detecting the views again, which replaces it"
+    )
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        None,
+        [{"kind": "triangle", "x": 1.0, "y": 2.0}],
+        [{"kind": "star", "x": 1.0, "y": 2.0, "level": 0}],
+        [{"kind": "triangle", "x": "1", "y": 2.0, "level": 0}],
+        [{"kind": "triangle", "x": 1.0, "y": 2.0, "level": 0.5}],
+    ],
+    ids=["null", "no-level", "unknown-form", "text-x", "fractional-level"],
+)
+def test_a_stored_fiducial_list_of_another_shape_is_refused(tmp_path, stored):
+    """The writer stores a list of {kind, x, y, level}: anything else is a damaged file."""
+    from scipy.io import loadmat, savemat
+
+    save_inputs(
+        tmp_path,
+        path_type="mono",
+        board_type="stepped",
+        detections={1: [_labelled_dot_detection()]},
+    )
+    path = inputs_path(tmp_path)
+    mat = loadmat(str(path), squeeze_me=True, struct_as_record=False)
+    det = mat["detections"]
+    labels = json.loads(det.labels_json)
+    labels["fiducials"] = stored
+    det.labels_json = json.dumps(labels)
+    out = {k: v for k, v in mat.items() if not k.startswith("__")}
+    out["detections"] = np.array(
+        [{f: getattr(det, f) for f in det._fieldnames}], dtype=object
+    )
+    savemat(str(path), out, oned_as="row")
+    with pytest.raises(InputsCorrupt, match="fiducials"):
+        try_load_inputs(tmp_path)
 
 
 def test_the_labels_of_a_clicked_detections_clicks_round_trip(tmp_path):

@@ -283,6 +283,13 @@ def _clickable(view, up: int) -> tuple:
     return min(ij for ij in seen if {(ij[0] + 1, ij[1]), (ij[0], ij[1] + up)} <= seen)
 
 
+def _fiducials_json(det) -> list:
+    """A detection's fiducials as the routes send them."""
+    return [
+        {"kind": f.kind, "x": f.x, "y": f.y, "level": f.level} for f in det.fiducials
+    ]
+
+
 def _inputs_save(client, stamp, clicks, **where):
     """POST inputs/save with ``clicks`` = {camera: {frame: request}}: on the stereo method
     for a ``camera_pair``, else on the planar method for camera 1."""
@@ -343,6 +350,10 @@ def test_every_pose_reports_its_status_and_the_dots_on_each_level(client, scene)
     assert payload["grid_indices"] == d.grid_indices.tolist()
     assert payload["lattice"] == d.lattice.tolist()
     assert payload["level"] == d.level.tolist()
+    # the rings that labelled the pose, where they were found, and what labelled it
+    assert payload["anchored_by"] == d.anchored_by == "rings"
+    assert payload["fiducials"] == _fiducials_json(d)
+    assert len(payload["fiducials"]) >= 2
     assert set(payload) == {
         "ok",
         "status",
@@ -353,6 +364,8 @@ def test_every_pose_reports_its_status_and_the_dots_on_each_level(client, scene)
         "grid_indices",
         "lattice",
         "level",
+        "fiducials",
+        "anchored_by",
     }
 
 
@@ -379,6 +392,9 @@ def test_a_pose_that_needs_clicks_or_cannot_be_read_says_why(client):
         "reason": clicks["reason"],
         "image_size": list(S.SIZE),
         "n_points": 0,
+        # no fiducial labelled it, and nothing did: the overlay says the fiducials were not read
+        "fiducials": [],
+        "anchored_by": None,
     }
 
 
@@ -1218,6 +1234,9 @@ def test_restore_sequence_rehydrates_from_sidecar(client, scene):
     assert datum1["ok"] and datum1["lattice"] == d.lattice.tolist()
     assert datum1["level"] == d.level.tolist()
     np.testing.assert_allclose(datum1["image_points"], d.image_points)
+    # the fiducials survive the sidecar exactly
+    assert datum1["fiducials"] == _fiducials_json(d) != []
+    assert datum1["anchored_by"] == "rings"
     assert "stereo_config" not in body
 
     pd = client.get(
@@ -1225,6 +1244,37 @@ def test_restore_sequence_rehydrates_from_sidecar(client, scene):
         query_string={"sequence_id": body["sequence_id"], "camera": 1, "frame_idx": 1},
     )
     assert pd.status_code == 200 and pd.get_json()["ok"]
+
+
+def test_a_sidecar_from_before_the_fiducials_were_stored_asks_to_detect_again(
+    client, tmp_path
+):
+    """A stepped inputs.mat of the previous schema stores no fiducials: restore shows no
+    overlay and says, in a sentence, to detect again."""
+    from scipy.io import loadmat, savemat
+
+    from pivtools_gui.calibration import inputs_store as INP
+
+    _detect(client, [1])
+    sv._sequence_cache.clear()
+    model_dir = sv._sidecar_model_dir(tmp_path, [1])
+    path = INP.inputs_path(model_dir)
+    mat = {k: v for k, v in loadmat(str(path)).items() if not k.startswith("__")}
+    mat["schema_version"] = INP.SCHEMA_VERSION - 1
+    savemat(str(path), mat, oned_as="row")
+
+    r = client.get(
+        "/calibration/stepped/restore_sequence",
+        query_string={"camera": 1, "source_path_idx": 0, "method": "planar"},
+    )
+    assert r.status_code == 200
+    assert r.get_json() == {
+        "exists": False,
+        "stale_reason": (
+            f"{path} was made by an older PIVTOOLs, please recalibrate by detecting "
+            "the views again, which replaces it"
+        ),
+    }
 
 
 def test_generate_after_reload_from_sidecar(client):

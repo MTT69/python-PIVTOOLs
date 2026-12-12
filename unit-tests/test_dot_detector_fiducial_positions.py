@@ -239,3 +239,17 @@ def test_a_result_built_without_fiducials_has_none_and_refuses_anything_else():
             board_local_points=np.empty((0, 3)),
             fiducials=({"kind": "triangle", "x": 1.0, "y": 2.0, "level": 0},),
         )
+
+
+def test_a_view_that_is_not_ok_cannot_carry_fiducials():
+    """Only fiducials that labelled a view are listed, and a view that is not ok was not labelled."""
+    with pytest.raises(ValueError, match="fiducials"):
+        DetectionResult(
+            success=False,
+            board_type="stepped",
+            image_points=np.empty((0, 2)),
+            board_local_points=np.empty((0, 3)),
+            status=NEEDS_CLICKS,
+            reason="fiducials not found: click",
+            fiducials=(Fiducial("opencircle", 1.0, 2.0, 0),),
+        )

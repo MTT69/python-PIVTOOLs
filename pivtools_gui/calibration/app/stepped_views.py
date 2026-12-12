@@ -76,7 +76,7 @@ from pivtools_gui.calibration.click_save import (
     save_clicks,
     stamp_refusal,
 )
-from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.base import DetectionResult, fiducials_json
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
@@ -363,8 +363,12 @@ def _level_counts(det: DetectionResult) -> Tuple[int, int]:
 def _detection_payload(det: DetectionResult, image_size: Tuple[int, int]) -> dict:
     """One pose's JSON-safe detection for the overlay.
 
-    Always its ``status`` and ``reason``; for a labelled pose also each dot's pixel,
-    drawing index (i, j), lattice ("A" or "B") and level (0 near the camera, 1 far).
+    Always its ``status`` and ``reason``, the fiducials that labelled it
+    (``fiducials``, ``[{kind, x, y, level}]`` in the dots' pixel convention, empty when
+    none did, :func:`~pivtools_gui.calibration.detection.base.fiducials_json`) and what
+    labelled it (``anchored_by``, null when nothing did); for a labelled pose also each
+    dot's pixel, drawing index (i, j), lattice ("A" or "B") and level (0 near the camera,
+    1 far).
     """
     out: Dict[str, Any] = {
         "ok": det.status == OK,
@@ -372,6 +376,8 @@ def _detection_payload(det: DetectionResult, image_size: Tuple[int, int]) -> dic
         "reason": det.reason,
         "image_size": list(image_size),
         "n_points": det.n,
+        "fiducials": fiducials_json(det),
+        "anchored_by": det.anchored_by,
     }
     if det.status != OK:
         return out

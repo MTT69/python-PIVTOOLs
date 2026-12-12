@@ -140,10 +140,36 @@ class DetectionResult:
             raise ValueError(
                 f"detection fiducials must be Fiducial records, got {self.fiducials!r}"
             )
+        if self.fiducials and self.status != OK:
+            raise ValueError(
+                f"a {self.status!r} detection was labelled by no fiducial, so its "
+                f"fiducials are empty, got {self.fiducials!r}"
+            )
 
     @property
     def n(self) -> int:
         return int(self.image_points.shape[0])
+
+
+# The detection ``board_type`` of a ChArUco board: its corners are labelled by marker ids,
+# so it has no fiducials to show.
+CHARUCO_BOARD_TYPE = "charuco"
+
+
+def fiducial_json(f: Fiducial) -> Dict[str, Any]:
+    """One found fiducial as the sidecar stores it and the routes send it:
+    ``{kind, x, y, level}``, x and y in the ``image_points`` pixel convention."""
+    return {"kind": f.kind, "x": float(f.x), "y": float(f.y), "level": int(f.level)}
+
+
+def fiducials_json(det: DetectionResult) -> Optional[List[Dict[str, Any]]]:
+    """A detection's fiducials as the routes send them: a list of :func:`fiducial_json`
+    for a dot board (empty when no fiducial labelled the view), and None for a ChArUco
+    board, which has no fiducials to read, so the overlay neither draws one nor says one
+    was missed."""
+    if det.board_type == CHARUCO_BOARD_TYPE:
+        return None
+    return [fiducial_json(f) for f in det.fiducials]
 
 
 class BoardDetector(Protocol):

@@ -101,7 +101,7 @@ from pivtools_gui.calibration.click_save import (
     stamp_refusal,
     stored_detection_stamp,
 )
-from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.base import DetectionResult, fiducials_json
 from pivtools_gui.calibration.detection.charuco import (
     GUI_ARUCO_DICTS,
     CharucoBoardDetector,
@@ -161,7 +161,7 @@ from pivtools_gui.calibration.pipeline import (
     build_scale_factor_record,
     fit_views,
 )
-from pivtools_gui.calibration.record import SELF_CAL_BLOCK_STALE
+from pivtools_gui.calibration.record import SELF_CAL_BLOCK_STALE, OutdatedRecordError
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
     gate_settings,
@@ -304,7 +304,11 @@ def _view_payload(det: DetectionResult) -> Dict[str, Any]:
     ``status`` ok | refused | needs_clicks and its ``reason`` ("" when ok); the points
     with their grid (drawing) indices, and for a dot board the lattice, level and
     anchoring of each (null for a detector that does not report them). A view that is
-    not ok carries no points.
+    not ok carries no points. ``fiducials`` are the fiducials that labelled the view,
+    ``[{kind, x, y, level}]`` in the pixels of ``image_points`` (empty when none did;
+    null for a ChArUco board, which has none,
+    :func:`~pivtools_gui.calibration.detection.base.fiducials_json`), and
+    ``anchored_by`` what labelled it (null when nothing did, and for ChArUco).
     """
     return {
         "status": det.status,
@@ -315,6 +319,8 @@ def _view_payload(det: DetectionResult) -> Dict[str, Any]:
         "lattice": None if det.lattice is None else det.lattice.tolist(),
         "level": None if det.level is None else det.level.tolist(),
         "anchored": det.anchored,
+        "fiducials": fiducials_json(det),
+        "anchored_by": det.anchored_by,
     }
 
 
@@ -2212,8 +2218,10 @@ def restore_detections():
     config, source or settings value the app answers (``APP_ANSWERED_CONFIG_ERRORS``) are
     the caller's to fix, answered by the app (400, or the refused file's answer).
 
-    - ``exists: false`` — nothing usable on disk: first use, unreadable sidecar, or
-      a camera the stored set does not cover.
+    - ``exists: false`` — nothing usable on disk: first use, or a camera the stored set
+      does not cover; with ``error``, the sentence of a sidecar made by an older PIVTOOLs
+      (detect again, which replaces it). A damaged sidecar is refused with its sentence
+      (HTTP 500) and left alone.
     - ``fresh: false`` — stored, but under a different ``det_key``. **No points are
       returned.** ``generate_model`` gates its own cache on the same key
       (:``cache_hit`` below), so drawing those dots would misrepresent what Generate
@@ -2264,7 +2272,12 @@ def restore_detections():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
-    side = try_load_inputs(model_dir)
+    try:
+        side = try_load_inputs(model_dir)
+    except OutdatedRecordError as exc:
+        # Every sidecar written before a format change, on the first tab open after an
+        # update: the sentence says to detect again.
+        return jsonify({"exists": False, "error": str(exc)}), 200
     if side is None or not side.detections:
         return jsonify({"exists": False}), 200
 
@@ -4845,8 +4858,10 @@ def joint_resolve_grid():
     (1-based), ``status``, ``labelled_by`` (``fiducials``, ``datum_clicks``, ``pairing``,
     ``placed``, ``skipped``, ``unlabelled``), ``partner`` (``[camera, frame]`` or null),
     ``moved_board``, ``n``, ``points`` (pixels), ``global_index`` (one per point, null when
-    the image is not placed under the world frame), ``reason`` (why it is left out, else
-    null), ``needs_tie`` (it is not labelled by the board, the datum's clicks, a placement
+    the image is not placed under the world frame), ``fiducials`` (the fiducials that
+    labelled the image, ``[{kind, x, y, level}]`` in the pixels of ``points``, empty when
+    none did, null on a ChArUco board), ``anchored_by`` (what labelled its detection, null
+    when nothing did), ``reason`` (why it is left out, else null), ``needs_tie`` (it is not labelled by the board, the datum's clicks, a placement
     or a pairing, nor skipped) and ``candidates``
     (``[[camera, frame]]``, every image labelled now that it can be paired with, any
     camera, any board position; empty unless ``needs_tie``,
@@ -4943,6 +4958,8 @@ def joint_resolve_grid():
                 ),
                 "levels": levels,
                 "lattices": lattices,
+                "fiducials": fiducials_json(det),
+                "anchored_by": det.anchored_by,
                 "reason": row.reason or None,
                 "needs_tie": (row.camera, row.frame) in ties,
                 "candidates": [list(k) for k in ties.get((row.camera, row.frame), [])],

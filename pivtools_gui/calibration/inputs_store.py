@@ -68,6 +68,7 @@ import numpy as np
 from scipy.io import loadmat, savemat
 
 from pivtools_core.atomic_write import write_atomically
+from pivtools_core.config_schema.board_preset import FIDUCIAL_FORMS
 
 from .click_records import (
     check_index,
@@ -75,9 +76,9 @@ from .click_records import (
     check_stored_record,
     stored_origin_mm,
 )
-from .detection.base import DetectionResult
+from .detection.base import DetectionResult, fiducial_json
 from .detection.charuco import CHARUCO_DETECTION_VERSION, CharucoBoardDetector
-from .detection.dots import DETECTOR_VERSION
+from .detection.dots import DETECTOR_VERSION, Fiducial
 from .record import (
     OutdatedRecordError,
     _empty_if_none,
@@ -86,9 +87,11 @@ from .record import (
     _scalar,
 )
 
-SCHEMA_VERSION = 5
-"""The ``inputs.mat`` format this build reads and writes (5: a joint file holds the datum
-clicks, pairings and skips of a multi-camera calibration, and no link-wizard coordinates; 4:
+SCHEMA_VERSION = 6
+"""The ``inputs.mat`` format this build reads and writes (6: each stored detection's labels
+list the fiducials that labelled it, where the detector found them, ``fiducials``; 5: a joint
+file holds the datum clicks, pairings and skips of a multi-camera calibration, and no
+link-wizard coordinates; 4:
 each stored detection's labels carry the label of each clicked dot, ``click_labels``; 3:
 they name what labelled its dots, ``anchored_by``; 2: each click stored with the label of
 the dot it snapped to). A file of another version is refused on read."""
@@ -372,13 +375,27 @@ def _detection_to_dict(camera: int, view: int, d: DetectionResult) -> Dict[str, 
                 "anchored": d.anchored,
                 "anchored_by": d.anchored_by,
                 "click_labels": d.click_labels,
+                "fiducials": [fiducial_json(f) for f in d.fiducials],
             }
         ),
     }
 
 
 # The keys of a stored detection's ``labels_json``.
-_LABEL_FIELDS = ("lattice", "level", "anchored", "anchored_by", "click_labels")
+_LABEL_FIELDS = (
+    "lattice",
+    "level",
+    "anchored",
+    "anchored_by",
+    "click_labels",
+    "fiducials",
+)
+# The keys of one found fiducial in ``fiducials``.
+_FIDUCIAL_FIELDS = ("kind", "x", "y", "level")
+FIDUCIALS_MALFORMED = (
+    "field 'labels_json' fiducials must be a list of {{kind, x, y, level}} records, kind "
+    "a fiducial form, x and y finite numbers and level a whole number, got {fiducials!r}"
+)
 # The keys of one clicked dot's label in ``click_labels``.
 _CLICK_LABEL_FIELDS = ("index", "lattice", "level")
 # A click detection labels every clicked dot (it is detected on a drawing with no
@@ -406,12 +423,12 @@ def _stored_field(obj, name: str) -> Any:
 
 def _labels_from(json_str: str) -> Dict[str, Any]:
     """Inverse of the ``labels_json`` field: lattice and level arrays (or None),
-    anchored, anchored_by and click_labels."""
+    anchored, anchored_by, click_labels and fiducials."""
     labels = _loads_field(json_str, "labels_json")
     if not isinstance(labels, dict) or set(labels) != set(_LABEL_FIELDS):
         raise ValueError(
             "field 'labels_json' must be an object with lattice, level, anchored, "
-            "anchored_by and click_labels"
+            "anchored_by, click_labels and fiducials"
         )
     click_labels = labels["click_labels"]
     if click_labels is not None and not (
@@ -428,6 +445,7 @@ def _labels_from(json_str: str) -> Dict[str, Any]:
             f"field 'labels_json' anchored_by must be a string or null, got {anchored_by!r}"
         )
     return {
+        "fiducials": _fiducials_from(labels["fiducials"]),
         "lattice": (
             None
             if labels["lattice"] is None
@@ -442,6 +460,35 @@ def _labels_from(json_str: str) -> Dict[str, Any]:
         "anchored_by": anchored_by,
         "click_labels": click_labels,
     }
+
+
+def _is_finite_number(v: Any) -> bool:
+    """A finite JSON number (a bool is not one)."""
+    return (
+        isinstance(v, (int, float)) and not isinstance(v, bool) and bool(np.isfinite(v))
+    )
+
+
+def _fiducials_from(stored: Any) -> Tuple[Fiducial, ...]:
+    """The stored ``fiducials`` list as :class:`Fiducial` records; ``ValueError``
+    (:data:`FIDUCIALS_MALFORMED`) for anything the writer does not store."""
+    if not (
+        isinstance(stored, list)
+        and all(
+            isinstance(f, dict)
+            and set(f) == set(_FIDUCIAL_FIELDS)
+            and f["kind"] in FIDUCIAL_FORMS
+            and _is_finite_number(f["x"])
+            and _is_finite_number(f["y"])
+            and isinstance(f["level"], int)
+            and not isinstance(f["level"], bool)
+            for f in stored
+        )
+    ):
+        raise ValueError(FIDUCIALS_MALFORMED.format(fiducials=stored))
+    return tuple(
+        Fiducial(f["kind"], float(f["x"]), float(f["y"]), f["level"]) for f in stored
+    )
 
 
 def _arr_or_none(obj, name: str) -> Optional[np.ndarray]:
