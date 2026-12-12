@@ -32,12 +32,19 @@ from . import source_diagnosis as sd
 from .path_utils import (
     FAMILY_SET,
     camera_subfolder_name,
+    container_file_name,
     detect_start_index,
     normalise_source_path,
     pattern_to_regex,
 )
 from .readers.im7_reader import get_im7_frame_count
-from .readers.pivraw_reader import DOUBLE_FRAME, TIME_RESOLVED, read_pivraw_header
+from .readers.pivraw_reader import (
+    DOUBLE_FRAME,
+    TIME_RESOLVED,
+    PivrawError,
+    read_pivraw_header,
+    run_cameras,
+)
 from .readers.set_reader import SetInfo, read_set_info
 
 # Rounds of "apply the top fix" before detection gives up. Each round applies one
@@ -387,21 +394,29 @@ def _finish_recording(ctx: sd.DiagnosisContext) -> _Fill:
 def _finish_container(ctx: sd.DiagnosisContext) -> _Fill:
     """``.cine`` and ``.pivraw`` sources: one camera per file, and a run's pairing.
 
-    The cameras are the numbers the files matching the pattern carry (a literal
-    pattern is one camera). A ``.pivraw`` run is paired by its recorded mode and
-    counts camera 1's frames; a ``.cine`` keeps the time-resolved start and its
-    frames are not counted.
+    A ``.cine``'s cameras are the numbers the files matching the pattern carry (a
+    literal pattern is one camera); it keeps the time-resolved start and its
+    frames are not counted. A ``.pivraw`` run's cameras are its
+    ``Camera<k>.pivraw`` files, found as the reader finds them
+    (``run_cameras``); it is paired by its recorded mode and counts its first
+    camera's frames.
     """
     pattern = ctx.image_format[0]
-    regex = pattern_to_regex(pattern)
-    names = _matching(ctx)
-    numbers = sorted(int(regex.match(n).group(1)) for n in names) if regex else [1]
+    if ctx.image_type == IMAGE_TYPE_CINE:
+        regex = pattern_to_regex(pattern)
+        names = _matching(ctx)
+        numbers = sorted(int(regex.match(n).group(1)) for n in names) if regex else [1]
+    else:
+        try:
+            numbers = list(run_cameras(ctx.source_path))
+        except PivrawError as exc:
+            raise _NoFill(str(exc)) from exc
     ctx = dataclasses.replace(
         ctx, camera_count=max(numbers), camera_numbers=tuple(numbers)
     )
     if ctx.image_type == IMAGE_TYPE_CINE:
         return _Fill(ctx, None, "frames")
-    first = ctx.source_path / (pattern % numbers[0] if regex else pattern)
+    first = ctx.source_path / container_file_name(pattern, ctx.image_type, numbers[0])
     try:
         header = read_pivraw_header(first)
     except (OSError, ValueError) as exc:

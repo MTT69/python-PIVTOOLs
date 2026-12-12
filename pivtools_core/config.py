@@ -1097,7 +1097,7 @@ class Config:
 
         format_str = image_format[0]  # Always tuple now
 
-        from .image_handling.path_utils import camera_path_for
+        from .image_handling.path_utils import camera_path_for, container_file_name
 
         camera_path = camera_path_for(self, source_path, camera_num)
 
@@ -1114,9 +1114,9 @@ class Config:
         elif img_type == "lavision_im7":
             file_path = camera_path / (format_str % start_idx)
         elif img_type in ("cine", "pivraw"):
-            # CINE / PIVRAW: format uses %d for camera number
-            container_filename = format_str % camera_num
-            file_path = camera_path / container_filename
+            file_path = camera_path / container_file_name(
+                format_str, img_type, camera_num
+            )
         else:
             # Standard files: frame A's file at start_index (the fixed file
             # when frame A is fixed), named by the reader's own rule.
