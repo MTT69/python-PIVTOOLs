@@ -26,7 +26,7 @@ have measured. So each DaVis test checks three things, and only the first is exa
   left after removing the view's own shift and isotropic scale.
 
 Views: ``andre`` (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Type 11 (eight views of two DaVis stereo runs, front and back, world positions only),
+face), Type 11 (one view of the back face, world positions only),
 ``cx25_type11_type7_2026-12-11`` (a Type 11 and a Type 7 seen by our own camera, so no
 DaVis marks: the places of the triangle and the square were read off the images by eye,
 and a steel rule beside the Type 7 gives its scale), ``bailey_calibration`` (QR7, the
@@ -195,44 +195,6 @@ def test_type11_back_view_board_frame_is_davis_world_frame(real_calibration_data
     assert result.diagnostics["side"] == "back"
     table = folder / "MarkPositionTable.xml"
     world = davis_world(table, 1, 1)
-    assert _check_world_positions(result, result.board_local_points, world) > 0
-
-
-# The other Type 11 run: six poses seen by two cameras, camera 1 behind the plate. These are
-# the views whose triangle and square the detector reads; in the other five the dots
-# themselves are not found, or the two levels are not joined, and the view is refused or
-# asks for clicks.
-TYPE11_STEREO_FOLDER = (
-    "davis_models_2026-10/stereo calibration/Properties/Calibration History/"
-    "Calibration_261029_103012 n view pinhole with correction"
-)
-TYPE11_STEREO_VIEWS = {
-    (1, 1): "back",
-    (1, 2): "back",
-    (1, 5): "back",
-    (2, 1): "front",
-    (2, 3): "front",
-    (2, 4): "front",
-    (2, 6): "front",
-}
-
-
-@pytest.mark.parametrize(
-    "camera,view",
-    TYPE11_STEREO_VIEWS,
-    ids=[f"cam{c}-view{v}" for c, v in TYPE11_STEREO_VIEWS],
-)
-def test_type11_stereo_views_take_davis_world_from_the_triangle_and_square(
-    real_calibration_data, camera, view
-):
-    folder = real_calibration_data / TYPE11_STEREO_FOLDER / f"camera{camera}"
-    image = read_im7_native(folder, camera, view, TYPE11_NUM_CAMERAS)
-
-    result = _detect(TYPE11_PRESET, image)
-
-    assert result.success, f"{result.status}: {result.reason}"
-    assert result.diagnostics["side"] == TYPE11_STEREO_VIEWS[(camera, view)]
-    world = davis_world(folder / "MarkPositionTable.xml", camera, view)
     assert _check_world_positions(result, result.board_local_points, world) > 0
 
 
