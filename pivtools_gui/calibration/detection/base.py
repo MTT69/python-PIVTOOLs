@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import numpy as np
 
-from .dots import NEEDS_CLICKS, OK, REFUSED
+from .dots import NEEDS_CLICKS, OK, REFUSED, Fiducial
 
 STATUSES = (OK, REFUSED, NEEDS_CLICKS)
 """What a detection can come to: a usable board (``ok``), a view the detector
@@ -71,6 +71,12 @@ class DetectionResult:
         every clicked dot, and a stored None is refused). None when the clicks did not
         label the view, or no clicks were given. The stored click record is built from it
         (``click_records.clicked_record``).
+    fiducials : the board's fiducials that labelled the view, each where the detector
+        found it in the image (:class:`~pivtools_gui.calibration.detection.dots.Fiducial`:
+        its drawing form, x and y in the ``image_points`` pixel convention, and level).
+        Empty when the fiducials did not label the view (clicks alone, or a view that is
+        not ok), and always for a ChArUco board, which has none; never a place predicted
+        from the dots.
     """
 
     success: bool
@@ -90,6 +96,7 @@ class DetectionResult:
     anchored: Optional[bool] = None
     anchored_by: Optional[str] = None
     click_labels: Optional[List[Optional[Dict[str, Any]]]] = None
+    fiducials: Tuple[Fiducial, ...] = ()
 
     def __post_init__(self) -> None:
         # Frozen: the status/success agreement checked here holds for the result's life.
@@ -128,6 +135,11 @@ class DetectionResult:
             put("lattice", np.asarray(self.lattice, dtype="<U1").reshape(-1))
         if self.level is not None:
             put("level", np.asarray(self.level, dtype=np.int64).reshape(-1))
+        put("fiducials", tuple(self.fiducials))
+        if not all(isinstance(f, Fiducial) for f in self.fiducials):
+            raise ValueError(
+                f"detection fiducials must be Fiducial records, got {self.fiducials!r}"
+            )
 
     @property
     def n(self) -> int:

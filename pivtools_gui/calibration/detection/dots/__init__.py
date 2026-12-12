@@ -8,6 +8,7 @@ from .api import (
     DotDetection,
     detect_dots,
 )
+from .fiducials import Fiducial
 
 DETECTOR_VERSION = 9
 """Version of what dot detection returns, folded into every detection cache key
@@ -29,5 +30,6 @@ __all__ = [
     "OK",
     "REFUSED",
     "DotDetection",
+    "Fiducial",
     "detect_dots",
 ]

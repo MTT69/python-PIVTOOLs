@@ -60,6 +60,12 @@ class Render:
     K: np.ndarray | None = None  # (3, 3) camera matrix, no distortion
     R: np.ndarray | None = None  # (3, 3) board (DaVis) frame -> camera rotation
     t: np.ndarray | None = None  # (3,) board (DaVis) frame -> camera translation, mm
+    # One row per fiducial drawn wholly inside the frame: its drawing form ("opencircle", "triangle", "rectangle"),
+    # the projection of its drawing position (a ring's circle centre; the middle of a triangle's or square's
+    # extent), and its level.
+    fiducial_kind: np.ndarray | None = None  # (M,)
+    fiducial_px: np.ndarray | None = None  # (M, 2)
+    fiducial_level: np.ndarray | None = None  # (M,)
 
 
 def _rotation(tilt_deg: tuple[float, float, float]) -> np.ndarray:
@@ -275,6 +281,7 @@ def _render(
     cover = np.zeros((H, W), np.float64)
     sub = (np.arange(SUPERSAMPLE) + 0.5) / SUPERSAMPLE - 0.5
     truth_px, truth_idx, truth_lat, truth_lev = [], [], [], []
+    fid_kind, fid_px, fid_lev = [], [], []
     shapes = [(kind, li, XY, (lat, idx)) for kind, li, lat, idx, XY in marks]
     shapes += [(form, li, XY, None) for form, li, XY in fid_between]
     for kind, li, XY, label in shapes:
@@ -304,11 +311,16 @@ def _render(
         y1 = int(np.ceil(ring[:, 1].max())) + FOOTPRINT_PAD_PX + 1
         c_img = Hm @ np.array([XY[0], XY[1], 1.0])
         c_img = c_img[:2] / c_img[2]
-        if label is not None and x0 >= 0 and y0 >= 0 and x1 <= W and y1 <= H:
+        in_frame = x0 >= 0 and y0 >= 0 and x1 <= W and y1 <= H
+        if label is not None and in_frame:
             truth_px.append(c_img)
             truth_idx.append(label[1])
             truth_lat.append(label[0])
             truth_lev.append(li)
+        if in_frame and kind != "dot":
+            fid_kind.append("opencircle" if kind == "ring" else kind)
+            fid_px.append(c_img)
+            fid_lev.append(li)
         x0, y0, x1, y1 = max(x0, 0), max(y0, 0), min(x1, W), min(y1, H)
         if x1 <= x0 or y1 <= y0:
             continue
@@ -356,4 +368,7 @@ def _render(
         K=K,
         R=R @ D,
         t=R @ (c - centre) + t,
+        fiducial_kind=np.array(fid_kind, dtype=str),
+        fiducial_px=np.array(fid_px, float).reshape(-1, 2),
+        fiducial_level=np.array(fid_lev, int),
     )
