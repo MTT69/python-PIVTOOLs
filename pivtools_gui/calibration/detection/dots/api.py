@@ -30,8 +30,8 @@ from .fiducials import (
     anchor_rings,
     board_side_levels,
     check_board,
-    drawing_between_site_facts,
     drawing_has_rings,
+    drawing_pairs,
     level_info,
     plate_label,
     read_between_site_fiducials,
@@ -443,6 +443,7 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         info["n_anchor_hypotheses_on_drawing"] = len(hyps)
     M = UNION_BASIS if union else np.eye(2)
     fid = None  # (labels, marks off the drawing, what anchored, side) from the fiducials, when they anchor uniquely
+    pair_problem = None  # why a triangle and a square that were seen do not anchor
     if len(hyps) == 1:
         side, g, tvec, off = hyps[0]
         lat_info = level_info(dict(board_side_levels(board))[side])
@@ -461,42 +462,34 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
                 )
         fid = (labels, len(off), "rings", side)
     elif not hyps and not drawing_has_rings(board):
-        sides_spec = drawing_between_site_facts(board)
-        # a between-site mark is read on its level, so the level of each class must be known: the only class of a
-        # flat board, the parallax near class of a stepped A+B lattice
-        near_cls = 0 if not stepped else (near if union else None)
-        if sides_spec and near_cls is not None:
+        pairs = drawing_pairs(board)
+        # the triangle and the square sit on different levels of a stepped board, so both must be in the grid
+        if pairs and (union or not stepped):
             t = time.perf_counter()
-            sols = read_between_site_fiducials(
-                f, c, all_marks, union, near_cls, pol, lattice_rows, sides_spec, info
+            sols, pair_problem = read_between_site_fiducials(
+                f, c, all_marks, union, near, pol, lattice_rows, pairs, info
             )
             timings["between_site"] = time.perf_counter() - t
             if len(sols) == 1:
-                side, g, tU = sols[0]
-                lat_info = level_info(dict(board_side_levels(board))[side])
+                placed = sols[0]
+                lat_info = level_info(dict(board_side_levels(board))[placed.side])
                 labels, n_off = {}, 0
                 for k in all_marks:
-                    cls = (k[0] + k[1]) % 2 if union else 0
-                    lab = plate_label(g @ M @ np.array(k, float) + tU / 2.0, lat_info)
+                    lab = plate_label(
+                        placed.g @ M @ np.array(k, float) + placed.t / 2.0, lat_info
+                    )
                     if lab is None:
                         n_off += 1
                         continue
-                    if lab[2] != (0 if cls == near_cls else 1):
-                        return _refuse(
-                            "the fiducials put the near level on the far lattice of the drawing; the "
-                            "level and the anchoring disagree",
-                            info,
-                        )
                     labels[k] = lab
-                fid = (labels, n_off, "between_site_fiducials", side)
+                fid = (labels, n_off, "between_site_fiducials", placed.side)
         else:
             info["between_site"] = {
                 "result": "not read: "
                 + (
-                    "the drawing has no between-site fiducials"
-                    if not sides_spec
-                    else "the level of each class is not known (parallax "
-                    "undecided or one level visible)"
+                    "the drawing places no triangle and square on a front or back face"
+                    if not pairs
+                    else "only one level of the board is in the grid"
                 )
             }
     if ck is not None:
@@ -552,6 +545,8 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         info["anchored_by"] = fid[2]
         info["side"] = fid[3]
     else:
+        if pair_problem is not None:
+            return _needs_clicks(pair_problem, info)
         n_rings = len(rings)
         return _needs_clicks(
             f"fiducials not found or not matching the drawing ({n_rings} ring"

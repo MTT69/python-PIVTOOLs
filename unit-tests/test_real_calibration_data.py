@@ -26,9 +26,11 @@ have measured. So each DaVis test checks three things, and only the first is exa
   left after removing the view's own shift and isotropic scale.
 
 Views: ``andre`` (309-15-3 stepped board, 3 projects x 2 cameras, camera 2 sees the back
-face), Type 11 (one view of the back face, world positions only), ``bailey_calibration``
-(QR7, the views whose fiducial rings the detector reads, and the views it asks clicks
-for).
+face), Type 11 (eight views of two DaVis stereo runs, front and back, world positions only),
+``cx25_type11_type7_2026-12-11`` (a Type 11 and a Type 7 seen by our own camera, so no
+DaVis marks: the places of the triangle and the square were read off the images by eye,
+and a steel rule beside the Type 7 gives its scale), ``bailey_calibration`` (QR7, the
+views whose fiducial rings the detector reads, and the views it asks clicks for).
 
 The ``merle`` QR7 run (3 cameras) is not tested here: every camera has overexposed views, with
 pixels clipped at the 12-bit maximum over 34-83 % of the frame on camera 3's views and
@@ -39,8 +41,10 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
+import tifffile
 from davis_compare import (
     DAVIS_MATCH_PITCH,
     DavisMarks,
@@ -192,6 +196,135 @@ def test_type11_back_view_board_frame_is_davis_world_frame(real_calibration_data
     table = folder / "MarkPositionTable.xml"
     world = davis_world(table, 1, 1)
     assert _check_world_positions(result, result.board_local_points, world) > 0
+
+
+# The other Type 11 run: six poses seen by two cameras, camera 1 behind the plate. These are
+# the views whose triangle and square the detector reads; in the other five the dots
+# themselves are not found, or the two levels are not joined, and the view is refused or
+# asks for clicks.
+TYPE11_STEREO_FOLDER = (
+    "davis_models_2026-10/stereo calibration/Properties/Calibration History/"
+    "Calibration_261029_103012 n view pinhole with correction"
+)
+TYPE11_STEREO_VIEWS = {
+    (1, 1): "back",
+    (1, 2): "back",
+    (1, 5): "back",
+    (2, 1): "front",
+    (2, 3): "front",
+    (2, 4): "front",
+    (2, 6): "front",
+}
+
+
+@pytest.mark.parametrize(
+    "camera,view",
+    TYPE11_STEREO_VIEWS,
+    ids=[f"cam{c}-view{v}" for c, v in TYPE11_STEREO_VIEWS],
+)
+def test_type11_stereo_views_take_davis_world_from_the_triangle_and_square(
+    real_calibration_data, camera, view
+):
+    folder = real_calibration_data / TYPE11_STEREO_FOLDER / f"camera{camera}"
+    image = read_im7_native(folder, camera, view, TYPE11_NUM_CAMERAS)
+
+    result = _detect(TYPE11_PRESET, image)
+
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.diagnostics["side"] == TYPE11_STEREO_VIEWS[(camera, view)]
+    world = davis_world(folder / "MarkPositionTable.xml", camera, view)
+    assert _check_world_positions(result, result.board_local_points, world) > 0
+
+
+# ---------------------------------------------------------------------------
+# Type 11 and Type 7 seen by our own camera
+# ---------------------------------------------------------------------------
+
+CX25_FOLDER = "cx25_type11_type7_2026-12-11"
+TYPE7_PRESET = "lavision-type-7"
+# Board-frame (x, y) of the triangle and the square, in pitches: the same on both plates.
+TRIANGLE_PITCHES, SQUARE_PITCHES = (0.5, 0.0), (0.0, 0.5)
+# Where the triangle and the square are in each image, px, read off the images.
+CX25_TYPE11_FIDUCIALS = {
+    1: ((4678, 621), (4516, 465)),
+    2: ((4735, 619), (4590, 464)),
+    3: ((4705, 621), (4537, 464)),
+    4: ((1316, 609), (1158, 453)),
+    5: ((1595, 608), (1427, 451)),
+    6: ((2240, 581), (2076, 421)),
+    7: ((2109, 649), (1958, 498)),
+    9: ((2782, 262), (2629, 89)),
+    10: ((2875, 289), (2721, 115)),
+    11: ((2825, 245), (2683, 69)),
+    12: ((2695, 260), (2537, 89)),
+    13: ((2903, 238), (2786, 99)),
+    14: ((2480, 316), (2304, 183)),
+}
+CX25_TYPE7_FIDUCIALS = {1: ((3416, 792), (3285, 664)), 2: ((3366, 786), (3235, 658))}
+# A dot is about 60 px wide and its neighbours are 259 px away or more.
+CX25_PLACE_TOL_PX = 12.0
+# The rule beside the Type 7 plate: its half-millimetre lines are 25.95 px apart. It stands
+# a little nearer the camera than the dots.
+CX25_RULE_PX_PER_MM = 2 * 25.95
+CX25_RULE_TOL = 0.01
+
+
+def _level_homography(result: DetectionResult, z_mm: float) -> np.ndarray:
+    """Board-frame (x, y) mm of the level at ``z_mm`` to pixels, from its detected dots."""
+    on = np.isclose(result.board_local_points[:, 2], z_mm)
+    H, _ = cv2.findHomography(
+        result.board_local_points[on, :2].astype(np.float64),
+        result.image_points[on].astype(np.float64),
+    )
+    return H
+
+
+@pytest.mark.parametrize(
+    "plate,preset,view",
+    [("type11", TYPE11_PRESET, v) for v in CX25_TYPE11_FIDUCIALS]
+    + [("type7", TYPE7_PRESET, v) for v in CX25_TYPE7_FIDUCIALS],
+)
+def test_the_drawn_triangle_and_square_land_on_the_real_ones(
+    real_calibration_data, plate, preset, view
+):
+    """The two marks sit side by side on a diagonal, on different levels, so landing both
+    fixes the axes, the levels and the face of every dot label."""
+    image = tifffile.imread(
+        real_calibration_data / CX25_FOLDER / plate / f"{view:05d}.tif"
+    )
+    board = boards.load_preset(preset)
+    seen = {"type11": CX25_TYPE11_FIDUCIALS, "type7": CX25_TYPE7_FIDUCIALS}[plate]
+
+    result = _detect(preset, image)
+
+    assert result.success, f"{result.status}: {result.reason}"
+    assert result.diagnostics["side"] == "front"
+    assert result.diagnostics["dropped_off_drawing"] == 0
+    for place, z_mm, px in (
+        (TRIANGLE_PITCHES, 0.0, seen[view][0]),
+        (SQUARE_PITCHES, -board["step_mm"], seen[view][1]),
+    ):
+        at = np.array([[place]], dtype=np.float64) * board["pitch_mm"]
+        drawn = cv2.perspectiveTransform(at, _level_homography(result, z_mm))[0, 0]
+        assert np.hypot(*(drawn - px)) < CX25_PLACE_TOL_PX, (drawn, px)
+
+
+def test_a_view_with_the_square_out_of_frame_asks_for_clicks(real_calibration_data):
+    image = tifffile.imread(real_calibration_data / CX25_FOLDER / "type11/00008.tif")
+    assert _detect(TYPE11_PRESET, image).status == "needs_clicks"
+
+
+@pytest.mark.parametrize("view", CX25_TYPE7_FIDUCIALS)
+def test_the_type7_scale_is_that_of_the_rule_beside_it(real_calibration_data, view):
+    """The Type 7 looks like a half-size Type 11, so only a scale tells them apart."""
+    image = tifffile.imread(
+        real_calibration_data / CX25_FOLDER / "type7" / f"{view:05d}.tif"
+    )
+    H = _level_homography(_detect(TYPE7_PRESET, image), 0.0)
+    ends = np.array([[[0.0, -10.0], [0.0, 10.0]]])
+    a, b = cv2.perspectiveTransform(ends, H)[0]
+    px_per_mm = np.hypot(*(b - a)) / 20.0
+    assert px_per_mm == pytest.approx(CX25_RULE_PX_PER_MM, rel=CX25_RULE_TOL)
 
 
 # ---------------------------------------------------------------------------
