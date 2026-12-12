@@ -9,6 +9,10 @@ config:
       serial: SIM1
       view_rotation: none
       save_region: null
+      alignment:
+        board: null
+        lens_mm: null
+        pixel_um: null
   timing:
     light: led
     trigger: daq
@@ -37,10 +41,11 @@ config:
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-12-12T01:45:19.687709+00:00'
-stopped_at: '2026-12-12T01:45:19.857809+00:00'
+started_at: '2026-12-12T13:36:45.199052+00:00'
+stopped_at: '2026-12-12T13:36:45.368940+00:00'
 trigger: daq
 simulated: true
 dark:
   id: dark_20261117_120000
   path: dark
+damaged_packets: null
