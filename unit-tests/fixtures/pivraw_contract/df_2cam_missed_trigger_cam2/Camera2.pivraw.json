@@ -10,7 +10,7 @@
   "mode": "double_frame",
   "exposure_us": 800.0,
   "exposure_effective_us": 809.0,
-  "max_rate_hz": 9.6,
+  "max_rate_hz": 50.0,
   "rate_hz": 25.0,
   "dt_s": 0.0002,
   "camera_settings": {
@@ -23,7 +23,7 @@
       "simulated": "true"
     }
   },
-  "created_at": "2026-12-12T13:36:43.854829+00:00",
+  "created_at": "2026-12-12T22:56:38.636372+00:00",
   "n_frames": 4,
   "finalised": true,
   "dropped_pairs": 0,

@@ -4,3 +4,5 @@ unit-tests/fixtures/pivraw_contract/** -text
 # The DaVis .attr fixtures are byte cuts of real recordings, and test_davis_attr.py checks their round trip byte
 # for byte: never convert their line endings.
 unit-tests/fixtures/davis_attr/** -text
+# The rig CX-25 .idx is an unedited copy of a real recording (README beside it): never convert its line endings.
+unit-tests/fixtures/pivraw_rig_cx25/** -text
