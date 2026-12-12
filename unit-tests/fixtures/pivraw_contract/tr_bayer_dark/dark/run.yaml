@@ -29,6 +29,7 @@ config:
     n: 1
     mode: stream
     roi_reduction: false
+    preview: true
   mics:
     chosen: []
     labels: []
@@ -36,8 +37,8 @@ config:
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-12-09T16:42:22.792452+00:00'
-stopped_at: '2026-12-09T16:42:22.796248+00:00'
+started_at: '2026-12-12T01:45:19.679476+00:00'
+stopped_at: '2026-12-12T01:45:19.683725+00:00'
 trigger: software
 simulated: true
 dark: null

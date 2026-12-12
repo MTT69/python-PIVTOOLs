@@ -33,6 +33,7 @@ config:
     n: 1
     mode: stream
     roi_reduction: true
+    preview: true
   mics:
     chosen: []
     labels: []
@@ -40,8 +41,8 @@ config:
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-12-09T16:42:22.978551+00:00'
-stopped_at: '2026-12-09T16:42:22.983527+00:00'
+started_at: '2026-12-12T01:45:19.869824+00:00'
+stopped_at: '2026-12-12T01:45:19.874816+00:00'
 trigger: software
 simulated: true
 dark: null
