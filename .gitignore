@@ -40,6 +40,8 @@ unit-tests/**/*.npz
 !unit-tests/fixtures/pivraw_contract/expected_arrays.npz
 # The dot detector's frozen research-oracle output on the real calibration views (test_dot_detector_oracle.py).
 !unit-tests/fixtures/dot_detector_oracle.npz
+# The dot detector's answer on four stepped-board renders before the faster between-site search (test_dot_detector_between_site_search.py).
+!unit-tests/fixtures/between_site_golden.npz
 unit-tests/**/*.mat
 # IDE
 .vscode/
