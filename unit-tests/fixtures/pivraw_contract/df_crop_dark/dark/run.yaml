@@ -45,8 +45,8 @@ config:
 pattern:
   mode: double_frame
   rate_hz: 25.0
-started_at: '2026-12-12T13:36:45.381244+00:00'
-stopped_at: '2026-12-12T13:36:45.386130+00:00'
+started_at: '2026-12-12T22:56:40.139108+00:00'
+stopped_at: '2026-12-12T22:56:40.141456+00:00'
 trigger: software
 simulated: true
 dark: null

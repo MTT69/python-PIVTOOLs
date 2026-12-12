@@ -1048,12 +1048,25 @@ def read_pivraw_pair(
 # period at which a one-trigger offset becomes ambiguous. Acquisition
 # ``export.TRIGGER_TOL_FRAC``.
 TRIGGER_TOL_FRAC = 0.25
-# Double-frame A/B phase on the camera clock: B->next A no longer than
-# (1 - margin) of A->B is a flip, A->B no longer than (1 - margin) of B->next A
-# is proven, and in between the phase is not provable (the CX-25 near its
-# 9.6 pairs/s maximum reads B out 52 ms after A and the next A 59 ms after B).
-# Acquisition ``export.AB_PHASE_MARGIN``.
-AB_PHASE_MARGIN = 0.2
+# Double-frame A/B order on the camera clock. The camera stamps each frame when
+# its read-out ends, and one read-out is half the camera's fastest pair period,
+# so in the recorded order A->B is 1 / (2 max_rate_hz) and B->next A is
+# 1 / rate_hz minus that; a run whose first frame was lost measures the two
+# swapped. The rig's CX-25 run of 12 Dec 2026 (2000 pairs, 9.0 of 9.6 pairs/s,
+# unit-tests/fixtures/pivraw_rig_cx25) measured A->B 52.0015 ms and B->next A
+# 59.1086 ms, 0.082 ms from the 52.0833 and 59.0278 ms its header predicts
+# (max_rate_hz is the camera's rounded read-back), with 0.0001 ms jitter.
+# A measured gap matches its prediction within AB_GAP_TOLERANCE_NS: six times
+# that header offset, so a correct run is not turned away, and far above the
+# jitter. Acquisition ``export.AB_GAP_TOLERANCE_NS``.
+AB_GAP_TOLERANCE_NS = 500_000
+# The two predicted gaps must differ by this much for the order to be provable:
+# four tolerances, so the recorded and swapped predictions never overlap and a
+# run is read the wrong way round only if its gaps are 1.5 ms (eighteen times
+# the rig's header offset) off their prediction. On a 9.6 pairs/s camera the
+# order is provable up to 9.419 pairs/s. Acquisition
+# ``export.AB_GAP_MIN_SEPARATION_NS``.
+AB_GAP_MIN_SEPARATION_NS = 4 * AB_GAP_TOLERANCE_NS
 # host_ns and camera_ns are nanoseconds; messages show milliseconds.
 _NS_PER_MS = 1e6
 _NS_PER_S = 1e9
@@ -1220,45 +1233,91 @@ def _camera_triggers(header: PivrawHeader) -> _CameraTriggers:
     )
 
 
-def _ab_phase_note(run_dir: Path, cam: _CameraTriggers) -> Optional[str]:
-    """None when the camera's A/B phase is proven, a note when it cannot be.
+def _ab_phase_note(
+    run_dir: Path, cam: _CameraTriggers, header: PivrawHeader
+) -> Optional[str]:
+    """None when the camera's A/B order is proven, a note when it cannot be.
 
-    Judged on the camera's own clock (``camera_ns``): its origin is arbitrary
-    and differs between cameras by hours, but within one camera it times
-    exposures without host delivery jitter. A ratio of two intervals is used,
-    so the clock's unit does not matter.
+    Judged on the camera's own clock (``camera_ns``, nanoseconds): its origin
+    is arbitrary and differs between cameras by hours, but within one camera
+    it times read-outs without host delivery jitter. The median A->B and
+    B->next A gaps are compared with the pair the header predicts
+    (:data:`AB_GAP_TOLERANCE_NS`) and with that pair swapped. The order is not
+    provable when the two predicted gaps differ by less than
+    :data:`AB_GAP_MIN_SEPARATION_NS` (a rate close to the camera's maximum),
+    when the measured pair matches neither prediction (the camera's timing is
+    not what its header says), or when the run has fewer than two pairs.
 
     Raises:
-        PivrawAlignmentError: ``ab_phase``, the phase is flipped: every file
-            pair is B of one trigger and A of the next.
+        PivrawError: The header's ``max_rate_hz`` is not positive, so the
+            read-out time is unknown.
+        PivrawAlignmentError: ``ab_phase``, the measured pair is the swapped
+            one: every file pair is B of one trigger and A of the next.
     """
+    name = f"Camera{cam.slot}"
+    if header.max_rate_hz <= 0:
+        raise PivrawError(
+            f"{header.path}{SIDECAR_SUFFIX}: max_rate_hz must be positive to time "
+            f"the camera's read-out, got {header.max_rate_hz!r}. The sidecar is "
+            "corrupt: re-record the run."
+        )
     a_to_b = [cam.camera_ns[k + 1] - cam.camera_ns[k] for k in cam.position.values()]
     b_to_next_a = [
         cam.camera_ns[cam.position[t + 1]] - cam.camera_ns[k + 1]
         for t, k in cam.position.items()
         if t + 1 in cam.position
     ]
-    name = f"Camera{cam.slot}"
     if not b_to_next_a:
         return (
             f"{name}: A/B phase not provable (fewer than two consecutive "
             "pairs); pairs are read as recorded."
         )
-    median_ab, median_ba = float(np.median(a_to_b)), float(np.median(b_to_next_a))
-    if median_ba <= (1 - AB_PHASE_MARGIN) * median_ab:
+    read_out = _NS_PER_S / (2 * header.max_rate_hz)
+    expected = (read_out, _NS_PER_S / header.rate_hz - read_out)
+    separation = abs(expected[1] - expected[0])
+    if separation < AB_GAP_MIN_SEPARATION_NS:
+        return (
+            f"{name}: A/B phase not provable at {header.rate_hz:g} pairs/s: the "
+            f"camera reads a frame out in {read_out / _NS_PER_MS:.2f} ms "
+            f"(max_rate_hz {header.max_rate_hz:g}), so A->B "
+            f"({expected[0] / _NS_PER_MS:.2f} ms) and B->next A "
+            f"({expected[1] / _NS_PER_MS:.2f} ms) differ by "
+            f"{separation / _NS_PER_MS:.2f} ms, under the "
+            f"{AB_GAP_MIN_SEPARATION_NS / _NS_PER_MS:.1f} ms that tells them apart; "
+            "pairs are read as recorded."
+        )
+    measured = (float(np.median(a_to_b)), float(np.median(b_to_next_a)))
+
+    def matches(want: Tuple[float, float]) -> bool:
+        return all(
+            abs(m - w) <= AB_GAP_TOLERANCE_NS
+            for m, w in zip(measured, want, strict=True)
+        )
+
+    gaps = (
+        f"A->B {measured[0] / _NS_PER_MS:.2f} ms and B->next A "
+        f"{measured[1] / _NS_PER_MS:.2f} ms on the camera clock"
+    )
+    predicted = (
+        f"A->B {expected[0] / _NS_PER_MS:.2f} ms, B->next A "
+        f"{expected[1] / _NS_PER_MS:.2f} ms"
+    )
+    if matches(expected):
+        return None
+    if matches(expected[::-1]):
         raise PivrawAlignmentError(
             "ab_phase",
-            f"{run_dir}: {name}: A->B {median_ab / _NS_PER_MS:.2f} ms is longer than "
-            f"B->next A {median_ba / _NS_PER_MS:.2f} ms on the camera clock: each file "
-            "pair is B of one trigger and A of the next (the run's first frame "
-            f"was lost). {_RERECORD}",
+            f"{run_dir}: {name}: {gaps} are the swapped order (recorded order: "
+            f"{predicted}): each file pair is B of one trigger and A of the next "
+            f"(the run's first frame was lost). {_RERECORD}",
         )
-    if median_ab <= (1 - AB_PHASE_MARGIN) * median_ba:
-        return None
     return (
-        f"{name}: A/B phase not provable (A->B {median_ab / _NS_PER_MS:.2f} ms and "
-        f"B->next A {median_ba / _NS_PER_MS:.2f} ms on the camera clock are within "
-        f"{AB_PHASE_MARGIN:.0%} of each other); pairs are read as recorded."
+        f"{name}: A/B phase not provable: {gaps} match neither the recorded "
+        f"order ({predicted}, from rate_hz {header.rate_hz:g} and max_rate_hz "
+        f"{header.max_rate_hz:g}) nor the swapped one, within "
+        f"{AB_GAP_TOLERANCE_NS / _NS_PER_MS:.1f} ms: the camera's frame timing "
+        "is not what its header says, a fault other than a lost frame; pairs "
+        "are read as recorded."
     )
 
 
@@ -1554,7 +1613,7 @@ def align_pivraw_run(
     notes = []
     for cam in cams.values():
         if mode == DOUBLE_FRAME:
-            note = _ab_phase_note(run_dir, cam)
+            note = _ab_phase_note(run_dir, cam, headers[cam.slot])
             if note is not None:
                 notes.append(note)
         else:

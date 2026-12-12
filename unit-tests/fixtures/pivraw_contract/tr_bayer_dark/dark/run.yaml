@@ -41,8 +41,8 @@ config:
 pattern:
   mode: time_resolved
   rate_hz: 25.0
-started_at: '2026-12-12T13:36:45.190585+00:00'
-stopped_at: '2026-12-12T13:36:45.194909+00:00'
+started_at: '2026-12-12T22:56:39.962079+00:00'
+stopped_at: '2026-12-12T22:56:39.964429+00:00'
 trigger: software
 simulated: true
 dark: null
