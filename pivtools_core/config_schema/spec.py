@@ -48,6 +48,9 @@ IMAGE_TYPES = (
 # Accepted everywhere, but named in messages only where the install offers
 # acquisition runs (PIVTOOLS_ACQUISITION=1): the .pivraw type is unadvertised.
 UNADVERTISED_IMAGE_TYPES = (IMAGE_TYPE_PIVRAW,)
+# The acquisition recorder names camera k's run file Camera<k>.pivraw, so a
+# .pivraw config's images.image_format is always this one pattern.
+PIVRAW_IMAGE_FORMAT = "Camera%d.pivraw"
 
 
 def _advertised_image_types() -> Tuple[str, ...]:
@@ -517,6 +520,26 @@ def _paths_agree(block: dict, path: str) -> List[Issue]:
     return issues
 
 
+def _pivraw_pattern_fixed(block: dict, path: str) -> List[Issue]:
+    """A .pivraw run's image_format is PIVRAW_IMAGE_FORMAT, the recorder's file names.
+
+    The reader finds a run's cameras from its Camera<k>.pivraw files, so no other
+    pattern names them; a literal name such as Camera1.pivraw is refused too.
+    """
+    formats = block.get("image_format")
+    if block.get("image_type") != IMAGE_TYPE_PIVRAW or formats == [PIVRAW_IMAGE_FORMAT]:
+        return []
+    return [
+        Issue(
+            f"{path}.image_format",
+            f"an acquisition run (.pivraw) is read as {[PIVRAW_IMAGE_FORMAT]}, "
+            f"not {formats!r}",
+            f"set it to {[PIVRAW_IMAGE_FORMAT]}: the recorder names camera k's file "
+            "Camera<k>.pivraw, and %d stands for the camera number",
+        )
+    ]
+
+
 # ---------------------------------------------------------------- list entries
 
 POSITIVE = dict(lo=0.0, lo_open=True)
@@ -944,6 +967,7 @@ SCHEMA = Block(
                 "num_loops": Field("int", default=1, in_template=False, lo=1),
             },
             removed=PAIRING_KEYS_REMOVED,
+            checks=(_pivraw_pattern_fixed,),
         ),
         "batches": Block({"size": Field("int", template=10, lo=1)}),
         "logging": Block(

@@ -160,7 +160,11 @@ def test_a_near_miss_of_pivraw_is_told_of_it_where_acquisition_runs_are_offered(
 def test_pivraw_is_accepted_where_acquisition_runs_are_not_offered(
     acquisition_off: None,
 ):
-    assert lines(_image_type("pivraw")) == []
+    def pivraw_run(doc: dict) -> None:
+        doc["images"]["image_type"] = "pivraw"
+        doc["images"]["image_format"] = [spec.PIVRAW_IMAGE_FORMAT]
+
+    assert lines(pivraw_run) == []
 
 
 def test_a_missing_key_names_the_fresh_config_value_without_calling_it_a_default():

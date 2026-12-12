@@ -34,6 +34,8 @@ from ..config_schema.spec import (
     IMAGE_TYPE_PIVRAW,
     IMAGE_TYPE_STANDARD,
     PAIRING_AB_FORMAT,
+    PIVRAW_IMAGE_FORMAT,
+    PRINTF_INT,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +59,63 @@ FAMILY_IMS = "ims"
 FAMILY_IM7 = "im7"
 FAMILY_CINE = IMAGE_TYPE_CINE
 FAMILY_PIVRAW = IMAGE_TYPE_PIVRAW
+
+
+class ImageFormatError(ValueError):
+    """An ``images.image_format`` the naming rule cannot name files with.
+
+    The message names the key, the patterns and what to change.
+    """
+
+
+# A .cine pattern with one camera-number field, %d or %0Nd, and no other %.
+_ONE_CAMERA_FIELD = re.compile(rf"[^%]*{PRINTF_INT}[^%]*")
+
+
+def container_file_name(image_format: str, image_type: str, camera: int) -> str:
+    """The file of camera ``camera`` in a one-camera-per-file container source.
+
+    The one naming rule for ``.cine`` and ``.pivraw`` files; every reader,
+    validator and scan names a container through it.
+
+    - ``.pivraw``: always ``PIVRAW_IMAGE_FORMAT`` (``Camera<k>.pivraw``), the
+      recorder's names; the config schema refuses any other pattern.
+    - ``.cine``: a pattern with no ``%`` names one file, read for every camera;
+      a pattern with one camera-number field (``%d``, ``%02d``) names camera
+      ``camera``'s file.
+
+    Raises
+    ------
+    ImageFormatError
+        A ``.pivraw`` pattern other than ``PIVRAW_IMAGE_FORMAT``, or a ``.cine``
+        pattern holding ``%`` but not exactly one camera-number field.
+    ValueError
+        An image type that is not one file per camera (a caller's mistake).
+    """
+    if image_type == IMAGE_TYPE_PIVRAW:
+        if image_format != PIVRAW_IMAGE_FORMAT:
+            raise ImageFormatError(
+                f"images.image_format {image_format!r} cannot name an acquisition "
+                f"run's files: a .pivraw run is read as {PIVRAW_IMAGE_FORMAT!r}, "
+                "where %d stands for the camera number (Camera1.pivraw, "
+                "Camera2.pivraw, ...)."
+            )
+        return PIVRAW_IMAGE_FORMAT % camera
+    if image_type != IMAGE_TYPE_CINE:
+        raise ValueError(
+            f"image type {image_type!r} is not one file per camera; only .cine "
+            "and .pivraw sources are named by camera"
+        )
+    if "%" not in image_format:
+        return image_format
+    if not _ONE_CAMERA_FIELD.fullmatch(image_format):
+        raise ImageFormatError(
+            f"images.image_format {image_format!r} cannot name camera {camera}'s "
+            ".cine file: for .cine files %d stands for the camera number "
+            "(Camera%d.cine reads Camera1.cine, Camera2.cine, ...), and a name "
+            "with no % reads that one file for every camera."
+        )
+    return image_format % camera
 
 
 def format_to_glob(fmt: str) -> str:
@@ -305,7 +364,7 @@ def resolve_file_path(
     Handles the different file path patterns for each image type:
     - lavision_set: camera_path IS the .set file (return directly)
     - lavision_im7: camera_path / (format_pattern % frame_idx)
-    - cine, pivraw: camera_path / (format_pattern % camera)
+    - cine, pivraw: camera_path / :func:`container_file_name`
     - standard: camera_path / (format_pattern % frame_idx)
 
     Args:
@@ -329,10 +388,7 @@ def resolve_file_path(
         return camera_path
 
     elif image_type in (IMAGE_TYPE_CINE, IMAGE_TYPE_PIVRAW):
-        # .cine / .pivraw files: pattern uses camera number
-        if "%" in format_pattern:
-            return camera_path / (format_pattern % camera)
-        return camera_path / format_pattern
+        return camera_path / container_file_name(format_pattern, image_type, camera)
 
     elif image_type == IMAGE_TYPE_LAVISION_IM7:
         # .im7 files: pattern uses frame index
@@ -744,19 +800,6 @@ def cine_extension_mismatch(cine_file: Path) -> Optional[str]:
     return f"Image type is CINE but the pattern names {kind} file: {cine_file}"
 
 
-def pivraw_extension_mismatch(pivraw_file: Path) -> Optional[str]:
-    """The error for a PIVRAW image type whose pattern names a non-``.pivraw`` file.
-
-    Twin of :func:`cine_extension_mismatch`: without it the reader would report a
-    missing ``<name>.json`` sidecar for, say, a ``.png``, which hides the real
-    mistake. None when the suffix is ``.pivraw``.
-    """
-    if pivraw_file.suffix.lower() == ".pivraw":
-        return None
-    kind = f"a {pivraw_file.suffix}" if pivraw_file.suffix else "an extension-less"
-    return f"Image type is PIVRAW but the pattern names {kind} file: {pivraw_file}"
-
-
 def _container_count_failure(
     result: Dict[str, Any], container: Path, exc: Exception
 ) -> Dict[str, Any]:
@@ -1052,10 +1095,11 @@ def _validate_core(
         return result
 
     if image_type == IMAGE_TYPE_CINE:
-        if "%" in image_format:
-            cine_filename = image_format % camera
-        else:
-            cine_filename = image_format
+        try:
+            cine_filename = container_file_name(image_format, image_type, camera)
+        except ImageFormatError as e:
+            result["error"] = str(e)
+            return result
         cine_file = camera_path / cine_filename
 
         if not cine_file.exists():
@@ -1105,25 +1149,19 @@ def _validate_core(
         return result
 
     elif image_type == IMAGE_TYPE_PIVRAW:
-        if "%" in image_format:
-            pivraw_filename = image_format % camera
-        else:
-            pivraw_filename = image_format
+        try:
+            pivraw_filename = container_file_name(image_format, image_type, camera)
+        except ImageFormatError as e:
+            result["error"] = str(e)
+            return result
         pivraw_file = camera_path / pivraw_filename
 
         if not pivraw_file.exists():
             result["error"] = f"PIVRAW file not found: {pivraw_file}"
-            # List the .pivraw files present (the pattern rule suggests a pattern).
+            # List the .pivraw files present: the cameras the run does hold.
             pivraw_files = glob_images(camera_path, "*.pivraw")
             if pivraw_files:
                 result["sample_files"] = [f.name for f in pivraw_files[:5]]
-            return result
-
-        mismatch = pivraw_extension_mismatch(pivraw_file)
-        if mismatch is not None:
-            # read_error too, for the same reason as the CINE branch above.
-            result["error"] = mismatch
-            result["read_error"] = mismatch
             return result
 
         result["format_detected"] = FAMILY_PIVRAW

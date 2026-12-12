@@ -728,11 +728,14 @@ def test_count_validation_surfaces_a_refused_index(tmp_path):
     assert "missing_indices and the .idx do not partition" in result["error"]
 
 
-def test_count_validation_names_extension_mismatch(tmp_path):
+def test_count_validation_refuses_a_pattern_other_than_the_fixed_one(tmp_path):
     (tmp_path / "Camera1.png").write_bytes(b"\x89PNG")
     result = _validate(tmp_path, 2, image_format="Camera%d.png")
+    assert result["valid"] is False
     assert result["error"] == (
-        f"Image type is PIVRAW but the pattern names a .png file: {tmp_path / 'Camera1.png'}"
+        "images.image_format 'Camera%d.png' cannot name an acquisition run's "
+        "files: a .pivraw run is read as 'Camera%d.pivraw', where %d stands for "
+        "the camera number (Camera1.pivraw, Camera2.pivraw, ...)."
     )
 
 
@@ -908,7 +911,7 @@ def test_scan_counts_containers_not_sidecars(tmp_path):
     scan = scan_source(run)
     assert scan.root_ext_counts == {".pivraw": 2}
     assert sorted(scan.root_names) == ["Camera1.pivraw", "Camera2.pivraw"]
-    assert pivraw_pattern(scan.root_names, run, 2, [1, 2]) == "Camera%d.pivraw"
+    assert pivraw_pattern(scan.root_names) == "Camera%d.pivraw"
 
 
 def test_wrong_type_suggests_pivraw_for_a_run_folder(tmp_path):
