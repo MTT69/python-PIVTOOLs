@@ -324,9 +324,18 @@ def test_ensemble_num_peaks_and_peak_finder_are_unknown_keys(template, key, valu
     "image_type", ["standard", "cine", "lavision_set", "lavision_im7", "pivraw"]
 )
 def test_each_image_type_is_accepted(template, image_type):
-    assert (
-        validate(changed(template, set_at(["images", "image_type"], image_type))) == []
-    )
+    doc = changed(template, set_at(["images", "image_type"], image_type))
+    if image_type == "pivraw":  # a run is read with its one fixed pattern
+        doc["images"]["image_format"] = [spec.PIVRAW_IMAGE_FORMAT]
+    assert validate(doc) == []
+
+
+def test_a_pivraw_run_with_another_pattern_is_refused(template):
+    doc = changed(template, set_at(["images", "image_type"], "pivraw"))
+    doc["images"]["image_format"] = ["Camera1.pivraw"]
+    (issue,) = validate(doc)
+    assert issue.path == "images.image_format"
+    assert issue.hint.startswith(f"set it to {[spec.PIVRAW_IMAGE_FORMAT]}")
 
 
 @pytest.mark.parametrize(

@@ -72,6 +72,7 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 import numpy as np
 import yaml
 
+from ...config_schema.spec import PIVRAW_IMAGE_FORMAT
 from .out_buffer import check_out
 from .set_reader import decode_mono12p
 
@@ -89,9 +90,8 @@ INDEX_DTYPE = np.dtype([("host_ns", "<i8"), ("frame_id", "<u8"), ("camera_ns", "
 INDEX_RECORD_BYTES = INDEX_DTYPE.itemsize
 # Frames start on 4096-byte boundaries so the recorder can write with direct I/O.
 STRIDE_ALIGNMENT = 4096
-# The recorder names camera k's files Camera<k>.pivraw; the sidecar's slot must be k.
-# PIVRAW_IMAGE_FORMAT is also the config's images.image_format for a run.
-PIVRAW_IMAGE_FORMAT = "Camera%d.pivraw"
+# The recorder names camera k's files Camera<k>.pivraw (PIVRAW_IMAGE_FORMAT, the
+# config's images.image_format for a run); the sidecar's slot must be k.
 _DATA_NAME = re.compile(r"^Camera(\d+)\.pivraw$")
 
 # The run description beside the camera files (CONTRACTS section 4).

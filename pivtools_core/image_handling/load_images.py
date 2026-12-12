@@ -21,7 +21,9 @@ from ..vector_loading import read_mask_from_mat
 from ..window_utils import compute_window_centers, compute_window_centers_single_mode
 from .path_utils import (
     CONTAINER_IMAGE_TYPES,
+    ImageFormatError,
     camera_path_for,
+    container_file_name,
     is_fixed_pattern,
     numbered_pattern,
 )
@@ -246,13 +248,6 @@ def is_colour_pair(pair: np.ndarray) -> bool:
     single-channel data.
     """
     return pair.ndim == 4 and pair.shape[-1] in (3, 4)
-
-
-class ImageFormatError(ValueError):
-    """An ``images.image_format`` the per-frame naming rule cannot name files with.
-
-    The message names the key, the patterns and what to change.
-    """
 
 
 # The two frames of a pair, in the order of an A/B ``images.image_format``.
@@ -583,8 +578,7 @@ def read_pair(
         from .readers.cine_reader import read_cine_pair
 
         # .cine: one video file per camera, frames A and B as the strides ask.
-        cine_filename = format_str % camera
-        cine_path = camera_path / cine_filename
+        cine_path = camera_path / container_file_name(format_str, image_type, camera)
         return _written(
             read_cine_pair(
                 str(cine_path), frame_a_idx, frame_b_idx=frame_b_idx, out=out
@@ -599,7 +593,7 @@ def read_pair(
         # camera come from the run's trigger alignment (above), so with unequal
         # drops pair n is the same trigger on every camera. Both are passed: the
         # reader honours frame B rather than assuming A + 1.
-        pivraw_path = camera_path / (format_str % camera)
+        pivraw_path = camera_path / container_file_name(format_str, image_type, camera)
         return _written(
             read_pivraw_pair(
                 pivraw_path, idx=frame_a_idx, frame_b_idx=frame_b_idx, out=out
@@ -682,7 +676,8 @@ def _frame_location(
     if image_type == IMAGE_TYPE_LAVISION_SET:
         return f"{camera_path} entry {index}"
     if image_type in CONTAINER_IMAGE_TYPES:
-        return f"{camera_path / (config.image_format[0] % camera)} frame {index}"
+        name = container_file_name(config.image_format[0], image_type, camera)
+        return f"{camera_path / name} frame {index}"
     names = pair_file_names(config, *frame_indices)
     if len(names) == 1:
         return f"{camera_path / names[0]} frame {frame}"

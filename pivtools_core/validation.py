@@ -26,7 +26,6 @@ from pivtools_core.fft_sizes import (
     SINGLE_MODE_WINDOW_SIZES,
 )
 from pivtools_core.image_handling.load_images import (
-    ImageFormatError,
     MaskError,
     checked_numbered_pattern,
     create_piv_frame_reader,
@@ -38,6 +37,7 @@ from pivtools_core.image_handling.load_images import (
 )
 from pivtools_core.image_handling.path_utils import (
     CONTAINER_IMAGE_TYPES,
+    ImageFormatError,
     camera_path_for,
     start_index_hint_message,
     validate_images_generic,

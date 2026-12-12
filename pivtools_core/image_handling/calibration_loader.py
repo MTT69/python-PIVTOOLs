@@ -43,6 +43,7 @@ from .path_utils import (
     CONTAINER_IMAGE_TYPES,
     build_calibration_camera_path,
     cine_extension_mismatch,
+    container_file_name,
     format_to_glob,
     glob_images,
     infer_image_type,
@@ -854,7 +855,7 @@ def get_calibration_frame_count(
         where = str(camera_path)
 
     elif image_type == "cine":
-        cine_path = camera_path / (fmt % camera if "%" in fmt else fmt)
+        cine_path = camera_path / container_file_name(fmt, image_type, camera)
         if not cine_path.is_file():
             raise ValueError(f"cine file for camera {camera} not found: {cine_path}")
         mismatch = cine_extension_mismatch(cine_path)

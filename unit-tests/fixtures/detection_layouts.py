@@ -432,7 +432,7 @@ DETECTION_LAYOUTS: List[Layout] = [
     ),
     Layout(
         "pivraw time-resolved",
-        pivraw_run("tr_bayer_clean", "Camera1.pivraw", [1], "time_resolved"),
+        pivraw_run("tr_bayer_clean", "Camera%d.pivraw", [1], "time_resolved"),
         False,
         "applied",
     ),

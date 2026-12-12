@@ -1174,6 +1174,8 @@ def test_path_case_silent_when_present_or_unmatched(tmp_path):
         (["run.cine"], 1, [1], "run.cine"),
         (["run.cine"], 2, [1, 2], None),
         (["a.cine", "b.cine"], 1, [1], None),
+        # A % in the one file's name is not a camera field: no reader can use it.
+        (["run_100%.cine"], 1, [1], None),
     ],
 )
 def test_cine_pattern_b8(tmp_path, names, count, numbers, expected):

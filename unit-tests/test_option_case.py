@@ -13,6 +13,7 @@ from fixtures.refusals import issues_at_read
 
 from pivtools_core.config import Config
 from pivtools_core.config_schema import Issue, defaults_for
+from pivtools_core.config_schema.spec import PIVRAW_IMAGE_FORMAT
 
 
 def _entry(kind: str, name: str) -> dict:
@@ -155,20 +156,21 @@ def test_removed_infill_name_is_refused_in_any_case(tmp_path):
 
 
 @pytest.mark.parametrize(
-    ("written", "read", "container"),
+    ("written", "read", "container", "pattern"),
     [
-        ("Cine", "cine", True),
-        ("LaVision_Set", "lavision_set", True),
-        ("PIVRAW", "pivraw", True),
-        ("Standard", "standard", False),
-        ("LaVision_IM7", "lavision_im7", False),
+        ("Cine", "cine", True, "B%05d.x"),
+        ("LaVision_Set", "lavision_set", True, "B%05d.x"),
+        ("PIVRAW", "pivraw", True, PIVRAW_IMAGE_FORMAT),
+        ("Standard", "standard", False, "B%05d.x"),
+        ("LaVision_IM7", "lavision_im7", False, "B%05d.x"),
     ],
 )
-def test_image_type_reads_as_lower_case(tmp_path, written, read, container):
+def test_image_type_reads_as_lower_case(tmp_path, written, read, container, pattern):
     """The image type alone decides a container. An .im7 is one file per
-    timestamp, so not a container, whether or not its pattern holds a ``%``."""
+    timestamp, so not a container, whether or not its pattern holds a ``%``.
+    A .pivraw run is read only with its fixed pattern."""
     cfg = _write(
-        tmp_path, {"images": {"image_type": written, "image_format": ["B%05d.x"]}}
+        tmp_path, {"images": {"image_type": written, "image_format": [pattern]}}
     )
     assert cfg.image_type == read
     assert cfg.is_container_format is container

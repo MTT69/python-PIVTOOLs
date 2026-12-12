@@ -48,12 +48,14 @@ from pivtools_core.config_schema import (
     normalised_document,
     refusal_text,
 )
-from pivtools_core.config_schema.spec import TEMPORAL_FILTER_TYPES
+from pivtools_core.config_schema.spec import (
+    IMAGE_TYPE_LAVISION_SET,
+    TEMPORAL_FILTER_TYPES,
+)
 from pivtools_core.console import write_console_as_utf8
 from pivtools_core.features import acquisition_runs_offered
 from pivtools_core.fft_sizes import BUILT_FFT_SIZES, SINGLE_MODE_WINDOW_SIZES
 from pivtools_core.image_handling.load_images import (
-    ImageFormatError,
     MaskError,
     checked_numbered_pattern,
     create_piv_frame_reader,
@@ -65,8 +67,10 @@ from pivtools_core.image_handling.load_images import (
     read_pair,
 )
 from pivtools_core.image_handling.path_utils import (
+    ImageFormatError,
     build_piv_camera_path,
     camera_path_for,
+    container_file_name,
     validate_images_generic,
 )
 from pivtools_core.image_handling.readers.pivraw_reader import PivrawError
@@ -1670,12 +1674,17 @@ def preview_frame_pairs():
             )
             if cfg.is_container_format:
                 # Container files (.cine, .pivraw, .set): frames come from within
-                # a single file, not separate files. Format string uses
-                # camera number (not frame index).
-                try:
-                    container_name = format_str % cfg.camera_numbers[0]
-                except TypeError:
+                # a single file, not separate files. A .set's pattern is its one
+                # file; a .cine / .pivraw is named per camera.
+                if cfg.image_type == IMAGE_TYPE_LAVISION_SET:
                     container_name = format_str
+                else:
+                    try:
+                        container_name = container_file_name(
+                            format_str, cfg.image_type, cfg.camera_numbers[0]
+                        )
+                    except ImageFormatError as e:
+                        return jsonify({"error": str(e)}), 400
                 if cfg.frame_stride == 0:
                     name_a = f"{container_name} frame {idx_a}"
                     name_b = INTERNAL_FRAME_B
