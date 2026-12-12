@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Protocol
+from typing import Any, Dict, List, Optional, Protocol, Tuple
 
 import numpy as np
 
-from .dots import NEEDS_CLICKS, OK, REFUSED
+from .dots import NEEDS_CLICKS, OK, REFUSED, Fiducial
 
 STATUSES = (OK, REFUSED, NEEDS_CLICKS)
 """What a detection can come to: a usable board (``ok``), a view the detector
@@ -71,6 +71,12 @@ class DetectionResult:
         every clicked dot, and a stored None is refused). None when the clicks did not
         label the view, or no clicks were given. The stored click record is built from it
         (``click_records.clicked_record``).
+    fiducials : the board's fiducials that labelled the view, each where the detector
+        found it in the image (:class:`~pivtools_gui.calibration.detection.dots.Fiducial`:
+        its drawing form, x and y in the ``image_points`` pixel convention, and level).
+        Empty when the fiducials did not label the view (clicks alone, or a view that is
+        not ok), and always for a ChArUco board, which has none; never a place predicted
+        from the dots.
     """
 
     success: bool
@@ -90,6 +96,7 @@ class DetectionResult:
     anchored: Optional[bool] = None
     anchored_by: Optional[str] = None
     click_labels: Optional[List[Optional[Dict[str, Any]]]] = None
+    fiducials: Tuple[Fiducial, ...] = ()
 
     def __post_init__(self) -> None:
         # Frozen: the status/success agreement checked here holds for the result's life.
@@ -128,10 +135,41 @@ class DetectionResult:
             put("lattice", np.asarray(self.lattice, dtype="<U1").reshape(-1))
         if self.level is not None:
             put("level", np.asarray(self.level, dtype=np.int64).reshape(-1))
+        put("fiducials", tuple(self.fiducials))
+        if not all(isinstance(f, Fiducial) for f in self.fiducials):
+            raise ValueError(
+                f"detection fiducials must be Fiducial records, got {self.fiducials!r}"
+            )
+        if self.fiducials and self.status != OK:
+            raise ValueError(
+                f"a {self.status!r} detection was labelled by no fiducial, so its "
+                f"fiducials are empty, got {self.fiducials!r}"
+            )
 
     @property
     def n(self) -> int:
         return int(self.image_points.shape[0])
+
+
+# The detection ``board_type`` of a ChArUco board: its corners are labelled by marker ids,
+# so it has no fiducials to show.
+CHARUCO_BOARD_TYPE = "charuco"
+
+
+def fiducial_json(f: Fiducial) -> Dict[str, Any]:
+    """One found fiducial as the sidecar stores it and the routes send it:
+    ``{kind, x, y, level}``, x and y in the ``image_points`` pixel convention."""
+    return {"kind": f.kind, "x": float(f.x), "y": float(f.y), "level": int(f.level)}
+
+
+def fiducials_json(det: DetectionResult) -> Optional[List[Dict[str, Any]]]:
+    """A detection's fiducials as the routes send them: a list of :func:`fiducial_json`
+    for a dot board (empty when no fiducial labelled the view), and None for a ChArUco
+    board, which has no fiducials to read, so the overlay neither draws one nor says one
+    was missed."""
+    if det.board_type == CHARUCO_BOARD_TYPE:
+        return None
+    return [fiducial_json(f) for f in det.fiducials]
 
 
 class BoardDetector(Protocol):

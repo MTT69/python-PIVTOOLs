@@ -107,6 +107,26 @@ Level = tuple[str, np.ndarray, list, int | None, int | None, list]
 
 
 @dataclass(frozen=True)
+class Fiducial:
+    """A fiducial the detector found in the image and labelled the view with.
+
+    kind   the drawing's form of the mark: "opencircle" (a ring), "triangle", "rectangle" or "cross"
+           (``board_preset.FIDUCIAL_FORMS``).
+    x, y   where it was found, in image pixels with the dots' convention ((0, 0) the centre of the top-left pixel,
+           x right, y down). A ring: the centre of its fitted outline. A triangle or square: the image of the middle of
+           its pixel region's extent along the board axes, the point the detector checks against the place between two
+           dots it should sit at; it lies inside the mark (a triangle's centroid is a sixth of its height away).
+    level  the drawing level of the side the view shows that the mark sits on, as the dots' ``level``: 0 the level
+           nearest the camera, 1 the far level (0 on a flat board).
+    """
+
+    kind: str
+    x: float
+    y: float
+    level: int
+
+
+@dataclass(frozen=True)
 class BetweenSiteMark:
     """A mark read at the midpoint of two neighbouring dots of one level class."""
 
@@ -114,6 +134,8 @@ class BetweenSiteMark:
     # one of the triangle's three tip directions, unit vector in the class's index axes; None for a "sym" mark and for
     # a triangle too small to read one from
     direction: np.ndarray | None
+    # x, y image pixels of the middle of the mark's extent along the board axes: the point the acceptance test reads
+    px: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -123,6 +145,7 @@ class DrawnFiducial:
     u: tuple[int, int]
     level: int
     lattice_u: tuple[int, int]  # doubled offset of its level's lattice
+    form: str  # the drawing's form name ("triangle", "rectangle", "cross")
 
 
 @dataclass(frozen=True)
@@ -141,6 +164,8 @@ class Placement:
     g: np.ndarray
     t: np.ndarray
     near: int  # the level class this placement puts nearest the camera
+    # the seen triangle and square this placement puts on the drawing's, with the drawing's form and level of each
+    marks: tuple[Fiducial, Fiducial]
 
 
 def is_number(v) -> bool:
@@ -500,6 +525,7 @@ def drawing_pairs(board: dict) -> dict[str, DrawnPair]:
                         (int(u[0]), int(u[1])),
                         li,
                         (int(lattice_u[0]), int(lattice_u[1])),
+                        str(f["form"]),
                     )
                 )
         if len(drawn["asym"]) == 1 and len(drawn["sym"]) == 1:
@@ -621,7 +647,11 @@ def _between_site_marks(
         if np.hypot(*(middle - q)) > MIDPOINT * r_dot:
             continue
         readable = form == "asym" and reg.sum() >= MIN_TRIANGLE_AREA_PX
-        out[u] = BetweenSiteMark(form, _tip_direction(bxy) if readable else None)
+        out[u] = BetweenSiteMark(
+            form,
+            _tip_direction(bxy) if readable else None,
+            (float(middle[0]), float(middle[1])),
+        )
     return out
 
 
@@ -672,7 +702,16 @@ def _placements(
                     if error > TRIANGLE_DIRECTION_TOL_DEG:
                         continue
                     near = tri_cls if pair.triangle.level == 0 else seen[0]
-                    out.append(Placement(side, g, t, near))
+                    found = tuple(
+                        Fiducial(
+                            drawn.form, seen_mark.px[0], seen_mark.px[1], drawn.level
+                        )
+                        for drawn, seen_mark in (
+                            (pair.triangle, mark),
+                            (pair.square, marks[seen[0]][square]),
+                        )
+                    )
+                    out.append(Placement(side, g, t, near, found))
     return out
 
 

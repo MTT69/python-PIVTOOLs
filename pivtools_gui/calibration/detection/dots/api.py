@@ -27,6 +27,7 @@ from .clicks import check_clicks, click_frame, click_labels, click_sites
 from .fiducials import (
     MIDPOINT,
     MIN_FIDUCIALS,
+    Fiducial,
     anchor_rings,
     board_side_levels,
     check_board,
@@ -94,6 +95,10 @@ class DotDetection:
     level       int (N,), 0 for the level nearest the camera, 1 for the far level (all 0 on a flat board).
     anchored    True when the indices are drawing indices fixed by fiducials or clicks (always True when ok).
     sigma_px    float64 (N, 2), the fit's 1-sigma uncertainty of each centre in x and y.
+    fiducials   the fiducials that labelled the view, each where it was found (`Fiducial`): its rings with a fitted
+                centre, or its triangle and square. Empty when the fiducials did not label it (clicks alone) and when
+                the view is not ok. A ring whose centre fit failed still anchors but is not listed: its only place is
+                the one its neighbours predict, not one found in the image.
     info        diagnostics: polarity, noise, mark radius, side, what anchored, drop counts, timings.
     """
 
@@ -105,6 +110,7 @@ class DotDetection:
     level: np.ndarray
     anchored: bool
     sigma_px: np.ndarray
+    fiducials: tuple[Fiducial, ...]
     info: dict
 
 
@@ -118,6 +124,7 @@ def _refuse(reason: str, info: dict, status: str = REFUSED) -> DotDetection:
         level=np.zeros(0, int),
         anchored=False,
         sigma_px=np.zeros((0, 2)),
+        fiducials=(),
         info=info,
     )
 
@@ -442,7 +449,9 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         hyps = [h for h in hyps if not h[3]]
         info["n_anchor_hypotheses_on_drawing"] = len(hyps)
     M = UNION_BASIS if union else np.eye(2)
-    fid = None  # (labels, marks off the drawing, what anchored, side) from the fiducials, when they anchor uniquely
+    # (labels, marks off the drawing, what anchored, side, the fiducials found) from the fiducials, when they anchor
+    # uniquely
+    fid = None
     pair_problem = None  # why a triangle and a square that were seen do not anchor
     if len(hyps) == 1:
         side, g, tvec, off = hyps[0]
@@ -460,7 +469,12 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
                     "the fiducials and the parallax disagree on which level is near",
                     info,
                 )
-        fid = (labels, len(off), "rings", side)
+        found = tuple(
+            Fiducial("opencircle", float(m.params[0]), float(m.params[1]), labels[k][2])
+            for k, m in sorted(ring_fits.items())
+            if k in labels
+        )
+        fid = (labels, len(off), "rings", side, found)
     elif not hyps and not drawing_has_rings(board):
         pairs = drawing_pairs(board)
         # the triangle and the square sit on different levels of a stepped board, so both must be in the grid
@@ -482,7 +496,13 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
                         n_off += 1
                         continue
                     labels[k] = lab
-                fid = (labels, n_off, "between_site_fiducials", placed.side)
+                fid = (
+                    labels,
+                    n_off,
+                    "between_site_fiducials",
+                    placed.side,
+                    placed.marks,
+                )
         else:
             info["between_site"] = {
                 "result": "not read: "
@@ -540,10 +560,13 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
             f" (agrees with {fid[2].replace('_', ' ')})" if fid is not None else ""
         )
         info["side"] = ck["side"]
+        # the fiducials count only when they labelled the view too
+        found_fiducials = () if fid is None else fid[4]
     elif fid is not None:
         labels_of, n_off = fid[0], fid[1]
         info["anchored_by"] = fid[2]
         info["side"] = fid[3]
+        found_fiducials = fid[4]
     else:
         if pair_problem is not None:
             return _needs_clicks(pair_problem, info)
@@ -629,5 +652,6 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
         level=lev,
         anchored=True,
         sigma_px=sig.astype(np.float64),
+        fiducials=found_fiducials,
         info=info,
     )

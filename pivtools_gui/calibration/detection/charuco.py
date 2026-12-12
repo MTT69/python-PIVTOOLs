@@ -15,7 +15,7 @@ from typing import Any, Dict, Optional, Tuple
 import cv2
 import numpy as np
 
-from .base import DetectionResult
+from .base import CHARUCO_BOARD_TYPE, DetectionResult
 
 # Oldest OpenCV whose ChArUco corners are trusted, as (major, minor). Before 4.14,
 # CharucoDetector added 0.5 px to every corner in x and y (opencv #28380), so a ChArUco
@@ -158,7 +158,7 @@ def _to_gray_u8(image: np.ndarray) -> np.ndarray:
 class CharucoBoardDetector:
     """Detect a ChArUco board -> DetectionResult (mm board points, grid indices)."""
 
-    board_type = "charuco"
+    board_type = CHARUCO_BOARD_TYPE
 
     def __init__(self, params: CharucoParams):
         _require_charuco_opencv()
