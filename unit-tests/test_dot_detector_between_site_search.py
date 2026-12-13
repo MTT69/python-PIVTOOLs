@@ -2,8 +2,9 @@
 speed-up, and runs fewer isolation tests to do it.
 
 The answers before the change are pinned in `fixtures/between_site_golden.npz` (made by
-`fixtures/between_site_golden.py` on python f2879247). On the Mac the new search gives the same bytes; positions are
-compared to machine precision so another machine's rounding of the same arithmetic does not fail the test.
+`fixtures/between_site_golden.py` on python f2879247). On the Mac the new search gives the same bytes. Marks are
+matched by label and positions compared within the bound measured between two machines (`fixtures/dot_labels.py`),
+since another machine returns the same labels in another row order and rounds the same arithmetic differently.
 """
 
 from __future__ import annotations
@@ -13,11 +14,8 @@ from datetime import date
 import numpy as np
 import pytest
 from fixtures import between_site_golden as G
+from fixtures.dot_labels import CENTRE_TOL_PX, frozen_order
 from fixtures.figure_dir import debug_figure_dir
-
-# Machine precision for a dot position compared with its golden, relative to the largest coordinate: a few thousand
-# float64 ulps, room for another machine's rounding and none for a dot that moved.
-MACHINE_RTOL = 1e-12
 
 
 @pytest.fixture(scope="module")
@@ -47,12 +45,11 @@ def test_a_stepped_board_is_labelled_exactly_as_before_the_faster_search(
     for field in ("index", "lattice", "level"):
         got = np.asarray(getattr(det, field))
         assert got.dtype == want[field].dtype, field
-        np.testing.assert_array_equal(got, want[field], err_msg=field)
     assert det.points_px.dtype == want["points_px"].dtype
     assert det.points_px.shape == want["points_px"].shape
-    scale = float(np.max(np.abs(want["points_px"])))
+    order = frozen_order(det, want["index"], want["lattice"], want["level"], name)
     np.testing.assert_allclose(
-        det.points_px, want["points_px"], rtol=0.0, atol=MACHINE_RTOL * scale
+        det.points_px[order], want["points_px"], rtol=0.0, atol=CENTRE_TOL_PX
     )
 
 

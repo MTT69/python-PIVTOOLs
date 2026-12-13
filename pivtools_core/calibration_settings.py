@@ -49,6 +49,8 @@ Seeding a missing file from the model records on disk is a GUI-layer concern
 from __future__ import annotations
 
 import copy
+import errno
+import os
 import threading
 from datetime import datetime
 from pathlib import Path
@@ -538,14 +540,22 @@ def _read_bytes(path: Path) -> bytes:
     (:func:`pivtools_core.atomic_write.retry_transient`).
 
     Raises:
-        OSError: The file cannot be read (``FileNotFoundError`` when it is absent).
+        OSError: The file cannot be read (``FileNotFoundError`` when it is absent,
+            including below a plain file such as an image picked as the source).
     """
 
     def read() -> bytes:
         with open(path, "rb") as f:
             return f.read()
 
-    return retry_transient(read, (PermissionError,))
+    try:
+        return retry_transient(read, (PermissionError,))
+    except NotADirectoryError as exc:
+        # A folder on the way is a plain file, so the file is absent. POSIX says
+        # ENOTDIR here where Windows says ENOENT; every caller reads ENOENT.
+        raise FileNotFoundError(
+            errno.ENOENT, os.strerror(errno.ENOENT), str(path)
+        ) from exc
 
 
 def _checked(path: Path, raw: bytes) -> Dict[str, Any]:
