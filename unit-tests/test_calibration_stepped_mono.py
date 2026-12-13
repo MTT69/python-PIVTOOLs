@@ -139,6 +139,8 @@ def _refused(view):
         reason="refused for the test",
         image_points=np.empty((0, 2)),
         board_local_points=np.empty((0, 3)),
+        anchored_by=None,
+        fiducials=(),
     )
     return dataclasses.replace(view, detection=det)
 
@@ -338,6 +340,8 @@ def _needs_clicks(d):
         lattice=np.zeros(0, "<U1"),
         level=np.zeros(0, int),
         anchored=False,
+        anchored_by=None,
+        fiducials=(),
     )
 
 

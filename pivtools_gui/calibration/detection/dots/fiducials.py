@@ -89,6 +89,14 @@ MEDIAN_SE_FACTOR = float(np.sqrt(np.pi / 2))
 PLATE_INDEX_TOL = (
     1e-6  # a plate position on a drawing site is an integer up to rounding
 )
+# Between-site pre-check: how far beyond the acceptance radius a candidate's 3x3 contrast patch can reach. The
+# candidate is within the radius, its rounded pixel within 0.5 px of it, the patch one pixel further: 1.5 px. The
+# other half pixel covers the rounding of the ball's own distance test.
+PATCH_REACH_PX = 2.0
+# Between-site pre-check: allowance for the rounding of the patch mean, as a fraction of the largest pixel magnitude.
+# A float64 mean of at most nine values is within about 9 * 2^-53 of the exact mean, which no pixel exceeds (Higham,
+# Accuracy and Stability of Numerical Algorithms, section 4.2); this is 14 times that.
+PEAK_ROUNDING_REL = 2.0**-46
 
 Site = tuple[int, int]
 """An index (i, j) of the grown grid."""
@@ -99,6 +107,26 @@ Level = tuple[str, np.ndarray, list, int | None, int | None, list]
 
 
 @dataclass(frozen=True)
+class Fiducial:
+    """A fiducial the detector found in the image and labelled the view with.
+
+    kind   the drawing's form of the mark: "opencircle" (a ring), "triangle", "rectangle" or "cross"
+           (``board_preset.FIDUCIAL_FORMS``).
+    x, y   where it was found, in image pixels with the dots' convention ((0, 0) the centre of the top-left pixel,
+           x right, y down). A ring: the centre of its fitted outline. A triangle or square: the image of the middle of
+           its pixel region's extent along the board axes, the point the detector checks against the place between two
+           dots it should sit at; it lies inside the mark (a triangle's centroid is a sixth of its height away).
+    level  the drawing level of the side the view shows that the mark sits on, as the dots' ``level``: 0 the level
+           nearest the camera, 1 the far level (0 on a flat board).
+    """
+
+    kind: str
+    x: float
+    y: float
+    level: int
+
+
+@dataclass(frozen=True)
 class BetweenSiteMark:
     """A mark read at the midpoint of two neighbouring dots of one level class."""
 
@@ -106,6 +134,8 @@ class BetweenSiteMark:
     # one of the triangle's three tip directions, unit vector in the class's index axes; None for a "sym" mark and for
     # a triangle too small to read one from
     direction: np.ndarray | None
+    # x, y image pixels of the middle of the mark's extent along the board axes: the point the acceptance test reads
+    px: tuple[float, float]
 
 
 @dataclass(frozen=True)
@@ -115,6 +145,7 @@ class DrawnFiducial:
     u: tuple[int, int]
     level: int
     lattice_u: tuple[int, int]  # doubled offset of its level's lattice
+    form: str  # the drawing's form name ("triangle", "rectangle", "cross")
 
 
 @dataclass(frozen=True)
@@ -133,6 +164,8 @@ class Placement:
     g: np.ndarray
     t: np.ndarray
     near: int  # the level class this placement puts nearest the camera
+    # the seen triangle and square this placement puts on the drawing's, with the drawing's form and level of each
+    marks: tuple[Fiducial, Fiducial]
 
 
 def is_number(v) -> bool:
@@ -492,6 +525,7 @@ def drawing_pairs(board: dict) -> dict[str, DrawnPair]:
                         (int(u[0]), int(u[1])),
                         li,
                         (int(lattice_u[0]), int(lattice_u[1])),
+                        str(f["form"]),
                     )
                 )
         if len(drawn["asym"]) == 1 and len(drawn["sym"]) == 1:
@@ -521,12 +555,13 @@ def _between_site_marks(
     """Between-site marks of one level class, {U: mark}, with U the half-site in doubled plate coordinates.
 
     class_marks maps the level's own integer index (m, n) to its mark. At the half-site of every labelled neighbour
-    pair the nearest isolated candidate within the acceptance radius is read: its contrast must exceed MIDPOINT of
-    the dots' median centre contrast c_dot; its pixels (the connected region beyond the midpoint between the
-    surroundings and its own level, not touching the window edge, not a speck) are mapped to board units by the local
-    homography. The drawing places a mark by the middle of its extent along the board's axes (a triangle's centroid is a
-    sixth of its height from there), so that middle must be within half a dot radius of the half-site. The form is 'asym'
-    when the symmetry offset exceeds half of the triangle's 1/6.
+    pair the nearest isolated candidate within the acceptance radius is read. Candidates are tried nearest first, and
+    not at all where no pixel a candidate's contrast patch can cover could pass the contrast test. The candidate's
+    contrast must exceed MIDPOINT of the dots' median centre contrast c_dot; its pixels (the connected region beyond
+    the midpoint between the surroundings and its own level, not touching the window edge, not a speck) are mapped to
+    board units by the local homography. The drawing places a mark by the middle of its extent along the board's axes
+    (a triangle's centroid is a sixth of its height from there), so that middle must be within half a dot radius of
+    the half-site. The form is 'asym' when the symmetry offset exceeds half of the triangle's 1/6.
     """
     pts = {k: m.params[:2] for k, m in class_marks.items()}
     tree = cKDTree(c.pos)
@@ -550,24 +585,48 @@ def _between_site_marks(
         q = apply_h(H, np.array([[m + dm / 2, n + dn / 2]]))[0]
         u = (2 * m + dm + cls, 2 * n + dn + cls)
         cap = ACCEPT_FRAC * _min_spacing(J)
-        near = [
-            j
-            for j in tree.query_ball_point(q, cap)
-            if j not in lattice_rows and _is_isolated_blob(img, c, int(j), polarity)
-        ]
-        if not near:
+        ball = [j for j in tree.query_ball_point(q, cap) if j not in lattice_rows]
+        if not ball:
             continue
-        j = min(near, key=lambda k: np.hypot(*(c.pos[k] - q)))
         half = 0.5 * _min_spacing(J)
         x0, x1 = int(max(q[0] - half, 0)), int(min(q[0] + half + 1, img.shape[1]))
         y0, y1 = int(max(q[1] - half, 0)), int(min(q[1] + half + 1, img.shape[0]))
         win = img[y0:y1, x0:x1].astype(np.float64)
         if win.size == 0:
             continue
+        bg = float(np.median(win))
+        # The contrast test below reads a mean of window pixels around the candidate, so it cannot pass unless the
+        # extreme pixel the patch of any candidate in the ball can cover passes it. Most half-sites hold no mark and
+        # stop here, before any isolation test.
+        bx0 = max(int(np.floor(q[0] - cap - PATCH_REACH_PX)), x0) - x0
+        bx1 = min(int(np.ceil(q[0] + cap + PATCH_REACH_PX)) + 1, x1) - x0
+        by0 = max(int(np.floor(q[1] - cap - PATCH_REACH_PX)), y0) - y0
+        by1 = min(int(np.ceil(q[1] + cap + PATCH_REACH_PX)) + 1, y1) - y0
+        reach = win[max(by0, 0) : max(by1, 0), max(bx0, 0) : max(bx1, 0)]
+        if reach.size == 0:
+            continue
+        allowance = PEAK_ROUNDING_REL * float(np.abs(reach).max())
+        extreme = (
+            float(reach.max()) + allowance
+            if polarity > 0
+            else float(reach.min()) - allowance
+        )
+        if not polarity * (extreme - bg) > MIDPOINT * c_dot:
+            continue
+        # the nearest isolated candidate: sorted() is stable, so equal distances keep the ball's order
+        j = next(
+            (
+                k
+                for k in sorted(ball, key=lambda k: np.hypot(*(c.pos[k] - q)))
+                if _is_isolated_blob(img, c, int(k), polarity)
+            ),
+            None,
+        )
+        if j is None:
+            continue
         cx, cy = int(round(c.pos[j, 0])) - x0, int(round(c.pos[j, 1])) - y0
         if not (0 <= cx < win.shape[1] and 0 <= cy < win.shape[0]):
             continue
-        bg = float(np.median(win))
         peak = float(win[max(cy - 1, 0) : cy + 2, max(cx - 1, 0) : cx + 2].mean())
         if not polarity * (peak - bg) > MIDPOINT * c_dot:
             continue
@@ -588,7 +647,11 @@ def _between_site_marks(
         if np.hypot(*(middle - q)) > MIDPOINT * r_dot:
             continue
         readable = form == "asym" and reg.sum() >= MIN_TRIANGLE_AREA_PX
-        out[u] = BetweenSiteMark(form, _tip_direction(bxy) if readable else None)
+        out[u] = BetweenSiteMark(
+            form,
+            _tip_direction(bxy) if readable else None,
+            (float(middle[0]), float(middle[1])),
+        )
     return out
 
 
@@ -639,7 +702,16 @@ def _placements(
                     if error > TRIANGLE_DIRECTION_TOL_DEG:
                         continue
                     near = tri_cls if pair.triangle.level == 0 else seen[0]
-                    out.append(Placement(side, g, t, near))
+                    found = tuple(
+                        Fiducial(
+                            drawn.form, seen_mark.px[0], seen_mark.px[1], drawn.level
+                        )
+                        for drawn, seen_mark in (
+                            (pair.triangle, mark),
+                            (pair.square, marks[seen[0]][square]),
+                        )
+                    )
+                    out.append(Placement(side, g, t, near, found))
     return out
 
 

@@ -17,8 +17,8 @@ Reported per fold scheme and model: RMS, median and 90th percentile of the 2D pr
 error norm in pixels, over every held-out dot.
 
 This is a k-fold hold-out reprojection metric, copied from the reference implementation
-it was developed in, so the tests need no outside code. It is numerically identical to that
-implementation (``test_holdout_scorer.py`` pins three real views to its numbers). One
+it was developed in, so the tests need no outside code. It gives that implementation's
+numbers to floating-point rounding (``test_holdout_scorer.py`` pins three real views to them). One
 deliberate difference: where the reference skips a lattice whose trimmed fit raises, this
 copy raises, so a ruler failure is seen.
 

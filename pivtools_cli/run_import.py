@@ -29,11 +29,14 @@ from pivtools_core import calibration_settings as cs
 from pivtools_core.atomic_write import write_atomically
 from pivtools_core.config import Config
 from pivtools_core.config_schema import template_document
-from pivtools_core.config_schema.spec import IMAGE_TYPE_PIVRAW, IMAGE_TYPE_STANDARD
+from pivtools_core.config_schema.spec import (
+    IMAGE_TYPE_PIVRAW,
+    IMAGE_TYPE_STANDARD,
+    PIVRAW_IMAGE_FORMAT,
+)
 from pivtools_core.image_handling.readers.pivraw_reader import (
     DOUBLE_FRAME,
     DOUBLE_FRAME_STRIDES,
-    PIVRAW_IMAGE_FORMAT,
     PivrawError,
     align_pivraw_run,
     pivraw_file_name,

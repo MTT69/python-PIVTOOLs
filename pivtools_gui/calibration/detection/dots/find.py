@@ -3,10 +3,14 @@
 The matched filter for a disc of unknown size is the scale-normalised Laplacian of Gaussian; its extremum over
 scale sits at sigma = r / sqrt(2) (Lindeberg 1998). Extrema of both signs are kept when they exceed the noise
 response at a false-alarm rate of one per image.
+
+The compiled functions release the GIL (nogil): they read only the arrays they are given and write only arrays they
+allocate, so the extremum scan can run on row bands in several threads at once (`find_candidates`).
 """
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 
 import cv2
@@ -44,6 +48,10 @@ PARABOLA_MAX_STEP = 0.5  # a 3-sample parabola vertex is trusted within half a s
 MIN_LEVEL_VAR = 0.25
 # Support of the impulse used to measure the LoG noise gain: 8 sigma either side holds the kernel to float32 precision.
 LOG_GAIN_SUPPORT_SIGMAS = 8
+# Run time only: a row band of the threaded extremum scan holds at least this many rows. Thinner bands cost more in
+# thread hand-off than they save (prototype, figures/debug/2026-12-12-dot-detection-threads/); the answer does not
+# depend on the band count (find_candidates).
+MIN_BAND_ROWS = 256
 
 
 @dataclass
@@ -67,7 +75,7 @@ def chauvenet_k(n: int) -> float:
     return float(ndtri(1.0 - 1.0 / (4.0 * n)))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_noise_hist(f, int_max, max_range):
     """Pass 1: min, max, and whether every value is an integer of magnitude <= int_max. Pass 2 (only then, and when
     the range is at most max_range): histogram of b - a over horizontal pairs with a and b strictly inside (min,
@@ -159,7 +167,7 @@ def _log_kernel_gain(sigma_local: float) -> float:
     return float(sigma_local**2 * np.sqrt(np.sum(lap.astype(np.float64) ** 2)))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _is_extremum(L0, L1, L2, n0, n1, n2, v, y, x, sgn):
     """Is v (= n1 * L1[y, x]) a 3x3x3 extremum of sign sgn? Bright (sgn > 0): v >= r1 and v > r0, r2 at all 9 pixels
     of the 3x3 neighbourhood; dark: the same inequalities reversed. r_l = n_l * L_l in float64."""
@@ -176,7 +184,7 @@ def _is_extremum(L0, L1, L2, n0, n1, n2, v, y, x, sgn):
     return True
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _scale_extrema(L0, L1, L2, n0, n1, n2, thr, border):
     """Pixels of scale level 1 that are 3x3x3 scale-space extrema above threshold, both polarities, row-major order.
 
@@ -222,59 +230,83 @@ def _scale_extrema(L0, L1, L2, n0, n1, n2, thr, border):
     )
 
 
-def find_candidates(f: np.ndarray, noise: float) -> dict[int, Candidates]:
-    """Scale-space extrema of the normalised LoG of the float32 image `f`, both polarities (+1 bright, -1 dark).
+def _run(pool: ThreadPoolExecutor | None, fn, jobs: list) -> list:
+    """[fn(j) for j in jobs], in the calling thread (pool None) or on the pool; results in job order either way."""
+    return [fn(j) for j in jobs] if pool is None else list(pool.map(fn, jobs))
 
-    The short side of `f` must be at least MIN_IMAGE_SIDE_PX (callers refuse smaller images first).
+
+def _band_edges(rows_from: int, rows_to: int, bands: int) -> list[int]:
+    """Edges of at most `bands` row bands covering rows rows_from .. rows_to - 1 in order, none thinner than
+    MIN_BAND_ROWS (one band, the whole range, when bands is 1 or the range is short)."""
+    rows = rows_to - rows_from
+    nb = max(1, min(bands, rows // MIN_BAND_ROWS))
+    return [rows_from + (rows * q) // nb for q in range(nb + 1)]
+
+
+def _octave_extrema(
+    g: np.ndarray,
+    octave: int,
+    ks_o: list[int],
+    sig: np.ndarray,
+    z: float,
+    noise: float,
+    shape: tuple[int, int],
+    pool: ThreadPoolExecutor | None,
+    bands: int,
+) -> list[tuple[int, tuple]]:
+    """The extrema of the scales ks_o (increasing) of one pyramid octave g, as (polarity, (positions, scales,
+    responses)) in increasing k and, within a k, bright then dark (`find_candidates`).
+
+    One scale level is read by up to three consecutive k at the same octave; its Laplacian is computed once per
+    level, kept as the float32 Laplacian L and the scalar n = -(s_loc^2), and every response read is formed as n * L.
+    The levels live only while their octave is scanned (they are never read again), so at most one octave's levels
+    are held at a time.
     """
-    h, w = f.shape
-    sigma_max = min(h, w) / (2.0 * MIN_SITES_ACROSS) / np.sqrt(2.0)
-    n_levels = int(np.floor(SCALES_PER_OCTAVE * np.log2(sigma_max / MIN_SIGMA_PX))) + 1
-    sig = MIN_SIGMA_PX * 2.0 ** (np.arange(-1, n_levels + 1) / SCALES_PER_OCTAVE)
-    n_tests = float(h * w) * n_levels
-    z = float(ndtri(1.0 - FALSE_ALARMS_PER_IMAGE / n_tests))
-    out: dict[int, list] = {+1: [], -1: []}
-    pyr: dict[int, np.ndarray] = {0: f}
-    # one scale level is read by up to three consecutive k at the same octave; its Laplacian is computed once per
-    # (octave, level), kept as the float32 Laplacian L and the scalar n = -(s_loc^2), and every response read is
-    # formed as n * L
-    level_cache: dict[tuple[int, int], tuple[np.ndarray, np.float64]] = {}
+    h, w = shape
+    fac = 2**octave
 
-    def level(octave: int, li: int):
-        key = (octave, li)
-        if key not in level_cache:
-            fac_ = 2**octave
-            s_loc = (
-                np.sqrt(max(sig[li] ** 2 - (fac_**2 - 1) / 12.0, MIN_LEVEL_VAR)) / fac_
-            )
-            b = cv2.GaussianBlur(
-                pyr[octave], (0, 0), s_loc, borderType=cv2.BORDER_REFLECT
-            )
-            lap = cv2.Laplacian(b, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REFLECT)
-            level_cache[key] = (lap, np.float64(-(s_loc**2)))
-        return level_cache[key]
+    def level(li: int):
+        s_loc = np.sqrt(max(sig[li] ** 2 - (fac**2 - 1) / 12.0, MIN_LEVEL_VAR)) / fac
+        b = cv2.GaussianBlur(g, (0, 0), s_loc, borderType=cv2.BORDER_REFLECT)
+        lap = cv2.Laplacian(b, cv2.CV_32F, ksize=1, borderType=cv2.BORDER_REFLECT)
+        return lap, np.float64(-(s_loc**2))
 
-    for k in range(1, len(sig) - 1):
-        octave = max(0, int(np.floor(np.log2(sig[k - 1] / MIN_SIGMA_PX))))
-        fac = 2**octave
-        if octave not in pyr:
-            pyr[octave] = cv2.resize(
-                f, (w // fac, h // fac), interpolation=cv2.INTER_AREA
-            )
-            # levels of finer octaves are not read again (octave only grows with k)
-            for key in [q for q in level_cache if q[0] < octave]:
-                del level_cache[key]
-        g = pyr[octave]
-        box_var = (
-            fac**2 - 1
-        ) / 12.0  # variance already applied by area averaging, original px^2
-        (L0, n0), (L1, n1), (L2, n2) = (level(octave, li) for li in (k - 1, k, k + 1))
+    lis = sorted({li for k in ks_o for li in (k - 1, k, k + 1)})
+    levels = dict(zip(lis, _run(pool, level, lis), strict=True))
+
+    box_var = (
+        fac**2 - 1
+    ) / 12.0  # variance already applied by area averaging, original px^2
+    scans, per_k = [], {}
+    for k in ks_o:
         s_loc_k = np.sqrt(max(sig[k] ** 2 - box_var, MIN_LEVEL_VAR)) / fac
         thr = z * (noise / fac) * _log_kernel_gain(s_loc_k)
         border = int(np.ceil(s_loc_k)) + 1
         if not thr >= 0.0:
             raise ValueError(f"LoG threshold {thr!r} is not >= 0")
-        yb, xb, yd, xd = _scale_extrema(L0, L1, L2, n0, n1, n2, np.float64(thr), border)
+        # the rows the scan tests are border .. h_o - border - 1; a band of them is scanned on a slice reaching
+        # `border` rows beyond it each side, so the slice's own border rows are the neighbours, never tested
+        edges = _band_edges(border, g.shape[0] - border, bands)
+        per_k[k] = range(len(scans), len(scans) + len(edges) - 1)
+        scans += [
+            (k, edges[q] - border, edges[q + 1] + border, border, np.float64(thr))
+            for q in range(len(edges) - 1)
+        ]
+
+    def scan(job):
+        k, lo, hi, border, thr = job
+        (L0, n0), (L1, n1), (L2, n2) = (levels[li] for li in (k - 1, k, k + 1))
+        yb, xb, yd, xd = _scale_extrema(
+            L0[lo:hi], L1[lo:hi], L2[lo:hi], n0, n1, n2, thr, border
+        )
+        return yb + lo, xb, yd + lo, xd
+
+    scanned = _run(pool, scan, scans)
+    found = []
+    for k in ks_o:
+        (L0, n0), (L1, n1), (L2, n2) = (levels[li] for li in (k - 1, k, k + 1))
+        parts = [scanned[q] for q in per_k[k]]
+        yb, xb, yd, xd = (np.concatenate([pt[q] for pt in parts]) for q in range(4))
         for pol, ys, xs in ((+1, yb, xb), (-1, yd, xd)):
             if len(xs) == 0:
                 continue
@@ -299,7 +331,59 @@ def find_candidates(f: np.ndarray, noise: float) -> dict[int, Candidates]:
             x = (xs + dx + 0.5) * sx - 0.5
             y = (ys + dy + 0.5) * sy - 0.5
             sk = sig[k] * 2.0 ** (ds / SCALES_PER_OCTAVE)
-            out[pol].append((np.c_[x, y], sk, c))
+            found.append((pol, (np.c_[x, y], sk, c)))
+    return found
+
+
+def find_candidates(
+    f: np.ndarray,
+    noise: float,
+    pool: ThreadPoolExecutor | None = None,
+    bands: int = 1,
+) -> dict[int, Candidates]:
+    """Scale-space extrema of the normalised LoG of the float32 image `f`, both polarities (+1 bright, -1 dark).
+
+    The short side of `f` must be at least MIN_IMAGE_SIDE_PX (callers refuse smaller images first).
+
+    pool, bands: with a thread pool, the pyramid octaves, the blurred Laplacian levels of an octave and the extremum
+    scan (in up to `bands` row bands per scale) run on it. The answer is the same as without a pool, value for value
+    and in the same order, for any pool and any band count, by construction:
+    - every OpenCV call is the same call on the same input, wherever it runs, and each output pixel is a fixed
+      function of its input pixels (OpenCV is re-entrant; resize, GaussianBlur and Laplacian split no sums by thread);
+    - the extremum test of a pixel reads only the 3 x 3 x 3 neighbourhood around it, which lies inside its band's
+      slice (each slice reaches `border` >= 2 rows beyond the band), and the threshold is the same scalar, so every
+      pixel gets the same verdict; each band lists its extrema in row-major order and the bands are joined in row
+      order, which is the row-major order of one scan of the whole level;
+    - the sub-pixel step and the joining of scales run in the calling thread, scale by scale, in increasing k.
+    """
+    h, w = f.shape
+    sigma_max = min(h, w) / (2.0 * MIN_SITES_ACROSS) / np.sqrt(2.0)
+    n_levels = int(np.floor(SCALES_PER_OCTAVE * np.log2(sigma_max / MIN_SIGMA_PX))) + 1
+    sig = MIN_SIGMA_PX * 2.0 ** (np.arange(-1, n_levels + 1) / SCALES_PER_OCTAVE)
+    n_tests = float(h * w) * n_levels
+    z = float(ndtri(1.0 - FALSE_ALARMS_PER_IMAGE / n_tests))
+    ks = list(range(1, len(sig) - 1))
+    # sig increases with k, so the octave of k never decreases: taking the octaves in increasing order and the k of
+    # each octave in increasing order visits every k in increasing order
+    octave_of = {
+        k: max(0, int(np.floor(np.log2(sig[k - 1] / MIN_SIGMA_PX)))) for k in ks
+    }
+    octaves = sorted(set(octave_of.values()))
+
+    def pyramid(octave: int) -> np.ndarray:
+        fac = 2**octave
+        if octave == 0:
+            return f
+        return cv2.resize(f, (w // fac, h // fac), interpolation=cv2.INTER_AREA)
+
+    pyr = dict(zip(octaves, _run(pool, pyramid, octaves), strict=True))
+    out: dict[int, list] = {+1: [], -1: []}
+    for octave in octaves:
+        ks_o = [k for k in ks if octave_of[k] == octave]
+        for pol, found in _octave_extrema(
+            pyr[octave], octave, ks_o, sig, z, noise, (h, w), pool, bands
+        ):
+            out[pol].append(found)
     res = {}
     for pol in (+1, -1):
         if out[pol]:

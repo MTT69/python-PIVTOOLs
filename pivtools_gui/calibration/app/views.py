@@ -16,7 +16,8 @@ model is the DaVis-matching pinhole (k1,k2,p1,p2) — there is no distortion cho
 Routes (prefix ``/calibration`` under the app's ``/backend``):
 - POST /calibration/validate        -> validate the image source (found-N, preview, suggested pattern)
 - POST /calibration/detect_datum    -> detect the datum view, cache it, return dot pixels
-- POST /calibration/detect_views    -> detect every view, write through to inputs.mat
+- POST /calibration/detect_views (+ /detect_views/status/<id>) -> detect every view,
+  write through to inputs.mat (job)
 - POST /calibration/restore_detections -> stored detections from inputs.mat, detecting nothing
 - POST /calibration/snap_fiducial   -> snap a click to the nearest detected dot
 - POST /calibration/generate_model  -> run the full calibration (mono/stereo), save + figures
@@ -39,7 +40,6 @@ import dataclasses
 import logging
 import math
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Mapping, NamedTuple, Optional, Tuple
 
@@ -101,7 +101,7 @@ from pivtools_gui.calibration.click_save import (
     stamp_refusal,
     stored_detection_stamp,
 )
-from pivtools_gui.calibration.detection.base import DetectionResult
+from pivtools_gui.calibration.detection.base import DetectionResult, fiducials_json
 from pivtools_gui.calibration.detection.charuco import (
     GUI_ARUCO_DICTS,
     CharucoBoardDetector,
@@ -110,6 +110,10 @@ from pivtools_gui.calibration.detection.charuco import (
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.detection.dots.fiducials import is_number
+from pivtools_gui.calibration.detection.set_detection import (
+    DETECTION_FAULTS,
+    detect_set,
+)
 from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
@@ -122,6 +126,7 @@ from pivtools_gui.calibration.global_grid import (
     tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
+    INPUTS_REFUSALS,
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsReadError,
@@ -161,7 +166,7 @@ from pivtools_gui.calibration.pipeline import (
     build_scale_factor_record,
     fit_views,
 )
-from pivtools_gui.calibration.record import SELF_CAL_BLOCK_STALE
+from pivtools_gui.calibration.record import SELF_CAL_BLOCK_STALE, OutdatedRecordError
 from pivtools_gui.calibration.settings_gate import (
     answers_on_a_refused_settings_file,
     gate_settings,
@@ -185,7 +190,6 @@ from pivtools_gui.utils import (
     location_from_body,
     numpy_to_base64,
 )
-from pivtools_gui.utils.worker_pool import get_max_workers
 
 calibration_bp = Blueprint("calibration", __name__)
 
@@ -196,34 +200,14 @@ gate_settings(calibration_bp, lambda params: _source_path(_source_idx(params.get
 
 logger = logging.getLogger(__name__)
 
+# The share of a detect_views job's progress (percent) its detections take; loading is
+# shown by its stage and the sidecar write fills the rest, as the stepped detect does.
+DETECT_VIEWS_PROGRESS_SHARE = 90
 
-def _detect_parallel(board, params, imgs, spacing_mm=None, on_done=None):
-    """Detect calibration targets in many views concurrently.
 
-    Detection is OpenCV-bound (the GIL is released inside cv2), so threads scale and
-    the pool honours the ``processing.post_processing_workers`` knob. Each task builds
-    its own detector — cv2 detector objects are not documented thread-safe. Results
-    return in image order; ``on_done()`` fires once per completed view (any order).
-    """
-    dets: List[Any] = [None] * len(imgs)
-    if not imgs:
-        return dets
-    max_workers = get_max_workers(len(imgs))
-
-    def _one(k):
-        d = build_detector(board, params).detect(imgs[k])
-        if spacing_mm is not None:
-            d = dataclasses.replace(d, spacing_mm=spacing_mm)
-        return k, d
-
-    with ThreadPoolExecutor(max_workers=max_workers) as executor:
-        futures = [executor.submit(_one, k) for k in range(len(imgs))]
-        for future in as_completed(futures):
-            k, d = future.result()
-            dets[k] = d
-            if on_done is not None:
-                on_done()
-    return dets
+def _view_names(camera: int, frames: List[int]) -> List[str]:
+    """How a failed detection names each view of ``camera``: ``camera <n> frame <f>``."""
+    return [f"camera {camera} frame {frame}" for frame in frames]
 
 
 def _clicks_model_dir(get: Callable[[str], Any], board: str, camera: int) -> Path:
@@ -304,7 +288,11 @@ def _view_payload(det: DetectionResult) -> Dict[str, Any]:
     ``status`` ok | refused | needs_clicks and its ``reason`` ("" when ok); the points
     with their grid (drawing) indices, and for a dot board the lattice, level and
     anchoring of each (null for a detector that does not report them). A view that is
-    not ok carries no points.
+    not ok carries no points. ``fiducials`` are the fiducials that labelled the view,
+    ``[{kind, x, y, level}]`` in the pixels of ``image_points`` (empty when none did;
+    null for a ChArUco board, which has none,
+    :func:`~pivtools_gui.calibration.detection.base.fiducials_json`), and
+    ``anchored_by`` what labelled it (null when nothing did, and for ChArUco).
     """
     return {
         "status": det.status,
@@ -315,6 +303,8 @@ def _view_payload(det: DetectionResult) -> Dict[str, Any]:
         "lattice": None if det.lattice is None else det.lattice.tolist(),
         "level": None if det.level is None else det.level.tolist(),
         "anchored": det.anchored,
+        "fiducials": fiducials_json(det),
+        "anchored_by": det.anchored_by,
     }
 
 
@@ -1536,18 +1526,25 @@ def _geometry_payload(board_meta, path: Path) -> dict:
 
 def _saved_frame_inputs(model_dir) -> dict:
     """The world-frame inputs saved in the model dir's ``inputs.mat``, for the GUI to
-    restore: ``clicks`` (``{"<camera>": {"<frame>": click record}}``) and the typed
-    ``origin_mm`` (or None). Both empty when no sidecar is stored; an unreadable one
-    raises (surfaced by the app's JSON error handler)."""
-    side = try_load_inputs(model_dir)
+    restore: ``clicks`` (``{"<camera>": {"<frame>": click record}}``), the typed
+    ``origin_mm`` (or None) and ``inputs_error``. Clicks and origin are empty when no
+    sidecar is stored, or when the store refuses it (``INPUTS_REFUSALS``: made by an
+    older or a newer PIVTOOLs, damaged, unread); ``inputs_error`` is then the file's
+    sentence, else None. The model beside it is a separate file, answered either way, as
+    the joint model's answer does; the restore routes show the detect-again sentence."""
+    try:
+        side = try_load_inputs(model_dir)
+    except INPUTS_REFUSALS as exc:
+        return {"clicks": {}, "origin_mm": None, "inputs_error": str(exc)}
     if side is None:
-        return {"clicks": {}, "origin_mm": None}
+        return {"clicks": {}, "origin_mm": None, "inputs_error": None}
     return {
         "clicks": {
             str(c): {str(f): r for f, r in views.items()}
             for c, views in side.clicks.items()
         },
         "origin_mm": side.origin_mm,
+        "inputs_error": None,
     }
 
 
@@ -1994,8 +1991,16 @@ def detect_views():
 
     Backs the "Detect Dots" button. The request shape mirrors ``generate_model``:
     ``camera`` for mono, ``camera_pair`` for the stereo method, so the detections land in
-    the same sidecar the solve will look in, under the same ``det_key``. The response carries
-    the successful views per camera for the overlay; the sidecar receives the full per-view
+    the same sidecar the solve will look in, under the same ``det_key``.
+
+    The detection runs as a background job: a request refused before it starts is
+    answered here (``success: false`` and ``error``); otherwise the answer is
+    ``{success: true, job_id, total}`` and ``/calibration/detect_views/status/<job_id>``
+    reports ``processed`` of ``total`` views as they are detected. The completed job
+    carries the detection answer: ``board``, ``cameras``, ``frame_total``,
+    ``frame_total_source``, ``by_camera``, ``persisted``, ``persist_skipped``,
+    ``clicks_ignored``, ``detection_stamp`` (:func:`_detect_views_set`); a failed one its
+    ``error``. The answer carries the successful views per camera for the overlay; the sidecar receives the full per-view
     list with failed detections kept in place (a board legitimately absent from a view is
     dropped by the solve, not an error). Each view that needs clicks and has a click
     record stored in the sidecar (``/calibration/clicks/save``) is labelled from it; a view
@@ -2015,10 +2020,10 @@ def detect_views():
     """
     data = request.get_json() or {}
     try:
-        # The detector instance is deliberately unused: detection runs through
-        # _detect_parallel, which builds one per task because cv2 detectors are
-        # not documented thread-safe. _resolve_board is still what validates the
-        # board geometry and yields the board name + params the pool needs.
+        # The detector instance is unused: detection runs through
+        # set_detection.detect_set, which builds a detector per view in its workers.
+        # _resolve_board is still what validates the board geometry and yields the
+        # board name + params the workers need.
         cfg, board, params, _ = _resolve_board(data.get)
         source_idx = _source_idx(data.get)
         image_format = _request_text(data.get, "image_format")
@@ -2072,11 +2077,87 @@ def detect_views():
         # not give up): its sentence, as a click save answers it.
         logger.warning("calibration detect_views: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
+    total = frame_total * len(cameras)
+    job_id = job_manager.create_job(
+        "calibration_detect_views",
+        board=board,
+        cameras=cameras,
+        frame_total=frame_total,
+        processed=0,
+        total=total,
+        stage="starting",
+    )
+
+    def _run() -> None:
+        try:
+            job_manager.update_job(job_id, status="running", stage="loading")
+            job_manager.complete_job(
+                job_id,
+                **_detect_views_set(
+                    job_id,
+                    board,
+                    params,
+                    cameras,
+                    stereo,
+                    frame_total,
+                    frame_total_source,
+                    source_idx,
+                    image_format,
+                    image_type,
+                    model_dir,
+                    records,
+                    ignored,
+                ),
+            )
+        except Exception as exc:
+            # The job's top level: it fails with the fault's type and message, as the app
+            # answers a request's fault (full traceback to the server log).
+            logger.exception("calibration detect_views job %s failed", job_id)
+            job_manager.fail_job(job_id, f"{type(exc).__name__}: {exc}")
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({"success": True, "job_id": job_id, "total": total})
+
+
+@calibration_bp.route("/calibration/detect_views/status/<job_id>", methods=["GET"])
+@answers_on_a_refused_config
+def detect_views_status(job_id: str):
+    """Poll a detect_views job: ``processed`` of ``total`` views detected while it runs,
+    the detection answer (:func:`_detect_views_set`) once ``status`` is ``completed``."""
+    return _job_status_response(job_id)
+
+
+def _detect_views_set(
+    job_id: str,
+    board: str,
+    params: BoardParams,
+    cameras: List[int],
+    stereo: bool,
+    frame_total: int,
+    frame_total_source: str,
+    source_idx: int,
+    image_format: Optional[str],
+    image_type: Optional[str],
+    model_dir: Path,
+    records: Dict[int, Dict[int, dict]],
+    ignored: Optional[str],
+) -> Dict[str, Any]:
+    """The detect_views job's work: every view of each camera detected, the sidecar
+    written, and the answer the completed job carries (see :func:`detect_views`).
+
+    One camera's images are held at a time and its views detected as one set
+    (``set_detection.detect_set``). The job's ``total`` is every view of every camera and
+    ``processed`` the views done, a view whose image could not be read counted as it is
+    met (as the stepped detect counts it), so the count ends at ``total`` of ``total``.
+    """
+    total = frame_total * len(cameras)
+    done = 0
     by_camera: dict[str, dict] = {}
     detections: dict[int, list] = {}
     image_size_by_cam: dict[int, tuple] = {}
     unloadable: list[str] = []
     for camera in cameras:
+        job_manager.update_job(job_id, stage=f"cam{camera}_loading")
         frames: dict[str, dict] = {}
         imgs: list = []
         loaded: list[int] = []
@@ -2092,24 +2173,39 @@ def detect_views():
                     normalize_uint8=False,
                 )
             except APP_ANSWERED_CONFIG_ERRORS:
-                raise  # the config's to fix, answered by the app: not the frame
+                raise  # the config's to fix: fails the job by name, not the frame
             except (OSError, ValueError) as exc:
                 unloadable.append(f"cam{camera} frame {frame}: {exc}")
+                done += 1
+                job_manager.update_job(
+                    job_id,
+                    processed=done,
+                    progress=int(done / total * DETECT_VIEWS_PROGRESS_SHARE),
+                )
                 continue
             imgs.append(img)
             loaded.append(frame)
             h, w = np.asarray(img).shape[:2]
             width, height = int(w), int(h)
 
-        # Detection is the expensive half and each view is independent, so the
-        # whole set goes through the shared pool — the same call generate_model
-        # already makes (and the reason detections are built there per task:
-        # cv2 detector objects are not documented thread-safe). Results come back
-        # in image order, so ``loaded`` still lines up with ``dets``. A 40-view
-        # Detect Dots was ~30 s sequential on gF_Ramp.
+        def _on_view(k, _done, _total, camera=camera, loaded=loaded):
+            nonlocal done
+            done += 1
+            job_manager.update_job(
+                job_id,
+                processed=done,
+                total=total,
+                progress=int(done / total * DETECT_VIEWS_PROGRESS_SHARE),
+                stage=f"cam{camera}_frame{loaded[k]}",
+            )
+
+        job_manager.update_job(job_id, stage=f"cam{camera}_detecting")
+        # Results come back in image order, so ``loaded`` still lines up with ``dets``.
         dets: list = CR.with_stored_clicks(
             params,
-            _detect_parallel(board, params, imgs),
+            detect_set(
+                board, params, imgs, _view_names(camera, loaded), on_view=_on_view
+            ),
             loaded,
             imgs,
             records.get(camera, {}),
@@ -2128,6 +2224,7 @@ def detect_views():
         detections[camera] = dets
         image_size_by_cam[camera] = (width, height)
 
+    job_manager.update_job(job_id, stage="saving")
     persisted = False
     persist_skipped: Optional[str] = None
     # The stamp of the detection set the user now clicks on: the one written here, or
@@ -2167,20 +2264,18 @@ def detect_views():
             persist_skipped = (
                 f"detections were not saved: inputs.mat could not be written ({exc})"
             )
-    return jsonify(
-        {
-            "success": True,
-            "board": board,
-            "cameras": cameras,
-            "frame_total": frame_total,
-            "frame_total_source": frame_total_source,
-            "by_camera": by_camera,
-            "persisted": persisted,
-            "persist_skipped": persist_skipped,
-            "clicks_ignored": ignored,
-            "detection_stamp": detection_stamp,
-        }
-    )
+    return {
+        "success": True,
+        "board": board,
+        "cameras": cameras,
+        "frame_total": frame_total,
+        "frame_total_source": frame_total_source,
+        "by_camera": by_camera,
+        "persisted": persisted,
+        "persist_skipped": persist_skipped,
+        "clicks_ignored": ignored,
+        "detection_stamp": detection_stamp,
+    }
 
 
 RESTORE_IMAGE_TYPE_NOT_READ = (
@@ -2212,8 +2307,10 @@ def restore_detections():
     config, source or settings value the app answers (``APP_ANSWERED_CONFIG_ERRORS``) are
     the caller's to fix, answered by the app (400, or the refused file's answer).
 
-    - ``exists: false`` — nothing usable on disk: first use, unreadable sidecar, or
-      a camera the stored set does not cover.
+    - ``exists: false`` — nothing usable on disk: first use, or a camera the stored set
+      does not cover; with ``error``, the sentence of a sidecar made by an older PIVTOOLs
+      (detect again, which replaces it). A damaged sidecar is refused with its sentence
+      (HTTP 500) and left alone.
     - ``fresh: false`` — stored, but under a different ``det_key``. **No points are
       returned.** ``generate_model`` gates its own cache on the same key
       (:``cache_hit`` below), so drawing those dots would misrepresent what Generate
@@ -2264,7 +2361,12 @@ def restore_detections():
         if stereo
         else rec.mono_model_dir_for_source(source, cameras[0], board)
     )
-    side = try_load_inputs(model_dir)
+    try:
+        side = try_load_inputs(model_dir)
+    except (OutdatedRecordError, NewerInputsError) as exc:
+        # Every sidecar written before a format change, on the first tab open after an
+        # update: the sentence says to detect again (a newer one's, to update).
+        return jsonify({"exists": False, "error": str(exc)}), 200
     if side is None or not side.detections:
         return jsonify({"exists": False}), 200
 
@@ -2811,7 +2913,12 @@ def _generate_mono_camera(
         if cache_hit
         else CR.with_stored_clicks(
             params,
-            _detect_parallel(board, params, imgs),
+            detect_set(
+                board,
+                params,
+                imgs,
+                _view_names(camera, list(range(1, frame_total + 1))),
+            ),
             list(range(1, frame_total + 1)),
             imgs,
             side.clicks.get(camera, {}) if side else {},
@@ -3033,14 +3140,14 @@ def generate_model():
             else:
                 det1 = CR.with_stored_clicks(
                     params,
-                    _detect_parallel(board, params, imgs1),
+                    detect_set(board, params, imgs1, _view_names(cam1, frames)),
                     frames,
                     imgs1,
                     stored.get(cam1, {}),
                 )
                 det2 = CR.with_stored_clicks(
                     params,
-                    _detect_parallel(board, params, imgs2),
+                    detect_set(board, params, imgs2, _view_names(cam2, frames)),
                     frames,
                     imgs2,
                     stored.get(cam2, {}),
@@ -3161,7 +3268,8 @@ def generate_model():
         )
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
-    except GENERATE_REFUSALS as exc:
+    except (*GENERATE_REFUSALS, *DETECTION_FAULTS) as exc:
+        # DETECTION_FAULTS: a view's detection raised, or a detection worker died (named).
         logger.warning("calibration generate_model refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
@@ -4756,24 +4864,31 @@ def _joint_detect(
         return None, None, None
 
     total = len(cameras) * int(n_views)
-    done = 0
     detections: dict = {}
     image_size_by_cam: dict = {}
     blank_hints: List[str] = []  # ChArUco failure hints for cameras with no detection
-    for cam in cameras:
+    # One camera's images at a time, each camera's views detected as one set: memory holds
+    # one camera's images, never the rig's, at the cost of starting a pool per camera.
+    for n_cam, cam in enumerate(cameras):
         imgs = _load_views(cam, n_views, source_idx, image_format, image_type)
         if not imgs:
             raise ValueError(f"joint: no images loaded for cam{cam}")
+        before = n_cam * int(n_views)
 
-        def _on_done():
-            nonlocal done
-            done += 1
+        def _on_view(_k, done, _total, before=before):
             if progress_cb is not None:
-                progress_cb(done, total)
+                progress_cb(before + done, total)
 
-        detections[cam] = _detect_parallel(
-            board, params, imgs, spacing_mm=spacing, on_done=_on_done
-        )
+        detections[cam] = [
+            dataclasses.replace(d, spacing_mm=spacing)
+            for d in detect_set(
+                board,
+                params,
+                imgs,
+                _view_names(cam, list(range(1, len(imgs) + 1))),
+                on_view=_on_view,
+            )
+        ]
         h, w = imgs[0].shape[:2]
         image_size_by_cam[cam] = (int(w), int(h))
         if detected_nothing(detections[cam]):
@@ -4845,8 +4960,10 @@ def joint_resolve_grid():
     (1-based), ``status``, ``labelled_by`` (``fiducials``, ``datum_clicks``, ``pairing``,
     ``placed``, ``skipped``, ``unlabelled``), ``partner`` (``[camera, frame]`` or null),
     ``moved_board``, ``n``, ``points`` (pixels), ``global_index`` (one per point, null when
-    the image is not placed under the world frame), ``reason`` (why it is left out, else
-    null), ``needs_tie`` (it is not labelled by the board, the datum's clicks, a placement
+    the image is not placed under the world frame), ``fiducials`` (the fiducials that
+    labelled the image, ``[{kind, x, y, level}]`` in the pixels of ``points``, empty when
+    none did, null on a ChArUco board), ``anchored_by`` (what labelled its detection, null
+    when nothing did), ``reason`` (why it is left out, else null), ``needs_tie`` (it is not labelled by the board, the datum's clicks, a placement
     or a pairing, nor skipped) and ``candidates``
     (``[[camera, frame]]``, every image labelled now that it can be paired with, any
     camera, any board position; empty unless ``needs_tie``,
@@ -4901,8 +5018,10 @@ def joint_resolve_grid():
         OSError,
         ValueError,
         InputsCorrupt,
+        *DETECTION_FAULTS,
     ) as exc:  # OSError: an image or the inputs.mat unread. ValueError: the inputs,
         # the images or the reader refused. InputsCorrupt: the joint inputs.mat damaged.
+        # DETECTION_FAULTS: a view's detection raised, or a detection worker died (named).
         return jsonify({"success": False, "error": str(exc)}), 200
 
     clicks, _ = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)
@@ -4943,6 +5062,8 @@ def joint_resolve_grid():
                 ),
                 "levels": levels,
                 "lattices": lattices,
+                "fiducials": fiducials_json(det),
+                "anchored_by": det.anchored_by,
                 "reason": row.reason or None,
                 "needs_tie": (row.camera, row.frame) in ties,
                 "candidates": [list(k) for k in ties.get((row.camera, row.frame), [])],

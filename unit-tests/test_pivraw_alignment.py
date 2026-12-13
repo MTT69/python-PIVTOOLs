@@ -9,11 +9,14 @@ aligners agree case by case. Edited copies of the fixtures cover the cases the
 recorder cannot be made to write (a software tick, a flipped camera clock).
 """
 
+import json
+
 import numpy as np
 import pytest
 from fixtures.diagnosis import make_ctx
 from fixtures.pivraw import (
     CONTRACT_DIR,
+    IDX_DTYPE,
     contract_cases,
     copy_case,
     edit_index,
@@ -261,19 +264,218 @@ def test_phase_is_judged_on_the_camera_clock(tmp_path):
     assert len(alignment.pairs) == 2 and alignment.notes == ()
 
 
-def test_unprovable_phase_is_a_note_not_a_refusal(tmp_path):
-    """Camera 1's A->B made 20 ms on its own clock, B->next A 20 ms: within the
-    margin, so the phase cannot be proven and the pairs are still read."""
-    run = copy_case(tmp_path, "df_2cam_clean")
-    cam = read_pivraw_header(run / "Camera1.pivraw").index["camera_ns"].copy()
-    cam[1] = cam[0] + 20_000_000
-    cam[2] = cam[1] + 20_000_000
-    cam[3] = cam[2] + 20_000_000
-    edit_index(run, 1, camera_ns=cam)
+# ---------------------------------------------------------------------------
+# A/B order from the absolute camera-clock gaps: the camera stamps each frame
+# when its read-out ends, so A->B is one read-out, 1 / (2 max_rate_hz), and
+# B->next A is the trigger period minus that.
+# ---------------------------------------------------------------------------
+
+# The CX-25's read-back maximum (pairs/s) in every rig header.
+CX25_MAX_RATE_HZ = 9.6
+# The rig run's measured A->B was this much shorter than the header predicts,
+# and B->next A this much longer (pivraw_rig_cx25/README.md).
+RIG_OFFSET_MS = 0.082
+RIG_INDEX = CONTRACT_DIR.parent / "pivraw_rig_cx25" / "Camera1.pivraw.idx"
+
+
+def _expected_gaps_ms(rate_hz, max_rate_hz=CX25_MAX_RATE_HZ):
+    """(A->B, B->next A) in ms that the header predicts for the recorded order."""
+    a_to_b = 1e3 / (2 * max_rate_hz)
+    return a_to_b, 1e3 / rate_hz - a_to_b
+
+
+def _gapped_run(
+    tmp_path, rate_hz, a_to_b_ms, b_to_next_a_ms, max_rate_hz=CX25_MAX_RATE_HZ
+):
+    """df_2cam_clean with both cameras' header rates set and their camera-clock
+    gaps A->B, B->next A, A->B (each camera keeps its own clock origin)."""
+    run = copy_case(tmp_path, "df_2cam_clean", "gapped")
+    ab, ba = a_to_b_ms * 1e6, b_to_next_a_ms * 1e6
+    for cam in (1, 2):
+        edit_sidecar(run, cam, rate_hz=rate_hz, max_rate_hz=max_rate_hz)
+        origin = int(
+            read_pivraw_header(run / f"Camera{cam}.pivraw").index["camera_ns"][0]
+        )
+        times = [0.0, ab, ab + ba, 2 * ab + ba]
+        edit_index(run, cam, camera_ns=[origin + round(t) for t in times])
+    return run
+
+
+@pytest.mark.parametrize("rate_hz", [5.0, 9.0])
+def test_recorded_order_is_proven_from_the_absolute_gaps(tmp_path, rate_hz):
+    """Gaps as the rig measured them (0.082 ms off the header's prediction):
+    the recorded order, no note."""
+    e_ab, e_ba = _expected_gaps_ms(rate_hz)
+    run = _gapped_run(tmp_path, rate_hz, e_ab - RIG_OFFSET_MS, e_ba + RIG_OFFSET_MS)
+    alignment = align_pivraw_run(run, 1, 2)
+    assert len(alignment.pairs) == 2 and alignment.notes == ()
+
+
+@pytest.mark.parametrize("rate_hz", [5.0, 9.0])
+def test_flipped_order_is_refused(tmp_path, rate_hz):
+    """Each file pair is B of one trigger and A of the next: A->B measures the
+    long gap and B->next A the read-out. Refused, the first frame was lost."""
+    e_ab, e_ba = _expected_gaps_ms(rate_hz)
+    run = _gapped_run(tmp_path, rate_hz, e_ba + RIG_OFFSET_MS, e_ab - RIG_OFFSET_MS)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "ab_phase"
+    message = str(info.value)
+    for word in [
+        str(run),
+        "Camera1",
+        "A->B",
+        "camera clock",
+        "swapped",
+        "first frame",
+        "Re-record",
+    ]:
+        assert word in message, message
+
+
+def test_order_at_the_camera_maximum_is_not_provable(tmp_path):
+    """At 9.6 pairs/s on a 9.6 pairs/s camera both gaps are one read-out, so
+    the order cannot be told: a note per camera, the pairs read as recorded."""
+    e_ab, e_ba = _expected_gaps_ms(9.6)
+    run = _gapped_run(tmp_path, 9.6, e_ab - RIG_OFFSET_MS, e_ba + RIG_OFFSET_MS)
     alignment = align_pivraw_run(run, 1, 2)
     assert len(alignment.pairs) == 2
-    [note] = alignment.notes
-    assert note.startswith("Camera1: A/B phase not provable") and "20.00 ms" in note
+    assert [n.split(":")[0] for n in alignment.notes] == ["Camera1", "Camera2"]
+    for note in alignment.notes:
+        assert "A/B phase not provable at 9.6 pairs/s" in note, note
+        assert "A->B (52.08 ms) and B->next A (52.08 ms) differ by 0.00 ms" in note, (
+            note
+        )
+        assert note.endswith("pairs are read as recorded."), note
+
+
+def test_gaps_that_match_neither_order_are_a_note_naming_the_fault(tmp_path):
+    """A->B 40 ms and B->next A 71.11 ms at 9 pairs/s fit neither order (52.08
+    and 59.03 ms, or swapped): the camera's timing is not what its header
+    says, a different fault from a lost frame, and the note says so."""
+    run = _gapped_run(tmp_path, 9.0, 40.0, 1e3 / 9.0 - 40.0)
+    alignment = align_pivraw_run(run, 1, 2)
+    assert len(alignment.pairs) == 2
+    note = alignment.notes[0]
+    for word in [
+        "Camera1: A/B phase not provable",
+        "40.00 ms",
+        "71.11 ms",
+        "match neither",
+        "52.08 ms",
+        "59.03 ms",
+        "pairs are read as recorded.",
+    ]:
+        assert word in note, note
+
+
+@pytest.mark.parametrize(
+    ("a_to_b_ms", "b_to_next_a_ms"),
+    [
+        (62.0, 49.11),  # A->B the longer gap by 12.89 ms
+        (57.0, 55.0),  # by exactly AB_GAP_MIN_SEPARATION_NS, 2 ms
+    ],
+)
+def test_gaps_that_match_neither_order_the_wrong_way_round_are_refused(
+    tmp_path, a_to_b_ms, b_to_next_a_ms
+):
+    """At 9 pairs/s a correct run has A->B 52.08 ms shorter than B->next A
+    59.03 ms. Gaps that fit neither that pair nor its swap, with A->B the
+    longer by 2 ms or more, are the opposite order to a correct run: refused
+    as the swapped order is."""
+    run = _gapped_run(tmp_path, 9.0, a_to_b_ms, b_to_next_a_ms)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "ab_phase"
+    message = str(info.value)
+    for word in [
+        str(run),
+        "Camera1",
+        f"A->B {a_to_b_ms:.2f} ms",
+        f"B->next A {b_to_next_a_ms:.2f} ms",
+        "match neither",
+        "A->B 52.08 ms",
+        "B->next A 59.03 ms",
+        "opposite order to a correctly recorded run",
+        "Re-record the run.",
+    ]:
+        assert word in message, message
+
+
+@pytest.mark.parametrize(
+    ("a_to_b_ms", "b_to_next_a_ms"),
+    [
+        (50.0, 1e3 / 9.0 - 50.0),  # A->B the shorter, as in a correct run
+        (56.0, 1e3 / 9.0 - 56.0),  # A->B the longer, by 0.89 ms (< 2 ms)
+    ],
+)
+def test_gaps_that_match_neither_order_and_are_not_plainly_reversed_are_a_note(
+    tmp_path, a_to_b_ms, b_to_next_a_ms
+):
+    """Gaps that fit neither order at 9 pairs/s but run the same way as a
+    correct run, or differ by under 2 ms, cannot show the order: a note, the
+    pairs read as recorded."""
+    run = _gapped_run(tmp_path, 9.0, a_to_b_ms, b_to_next_a_ms)
+    alignment = align_pivraw_run(run, 1, 2)
+    assert len(alignment.pairs) == 2
+    assert [n.split(":")[0] for n in alignment.notes] == ["Camera1", "Camera2"]
+    for note in alignment.notes:
+        assert "match neither" in note, note
+        assert note.endswith("pairs are read as recorded."), note
+
+
+@pytest.mark.parametrize("max_rate_hz", [0.0, -9.6])
+def test_a_header_without_a_positive_max_rate_cannot_time_the_order(
+    tmp_path, max_rate_hz
+):
+    run = _gapped_run(tmp_path, 9.0, 52.0, 59.1, max_rate_hz=max_rate_hz)
+    with pytest.raises(PivrawError, match="max_rate_hz") as info:
+        align_pivraw_run(run, 1, 2)
+    assert "Camera1.pivraw.json" in str(info.value)
+
+
+def _rig_run(tmp_path, records, name):
+    """A one-camera run holding ``records`` of the rig's index: df_2cam_clean's
+    camera 1 with the rig header's rates and frame count, and a sparse data
+    file of the size the reader requires (the frames are never read)."""
+    run = copy_case(tmp_path, "df_2cam_clean", name)
+    for suffix in ("", ".json", ".idx"):
+        (run / f"Camera2.pivraw{suffix}").unlink()
+    data = edit_sidecar(
+        run,
+        1,
+        n_frames=len(records),
+        first_frame_id=int(records["frame_id"][0]),
+        rate_hz=9.0,
+        max_rate_hz=CX25_MAX_RATE_HZ,
+    )
+    records.tofile(run / "Camera1.pivraw.idx")
+    stride = json.loads((run / "Camera1.pivraw.json").read_text(encoding="utf-8"))[
+        "frame_stride"
+    ]
+    with open(data, "r+b") as fh:
+        fh.truncate(len(records) * stride)
+    edit_run_yaml(run, record_n=len(records) // 2)
+    return run
+
+
+def test_the_rig_runs_recorded_order_is_proven(tmp_path):
+    """The real CX-25 index of 2000 pairs at 9 pairs/s: A->B 52.00 ms and
+    B->next A 59.11 ms against 52.08 and 59.03 ms from its header."""
+    records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)
+    alignment = align_pivraw_run(_rig_run(tmp_path, records, "rig"), 1, 2)
+    assert len(alignment.pairs) == 2000 and alignment.notes == ()
+
+
+def test_the_rig_run_with_its_first_frame_lost_is_refused(tmp_path):
+    """The same index without its first frame A (and its last B, so the file
+    ends on a whole pair): every file pair is B of one trigger and A of the
+    next, and the run is refused."""
+    records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)[1:-1]
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(_rig_run(tmp_path, records, "rig_lost_first"), 1, 2)
+    assert info.value.reason == "ab_phase", str(info.value)
+    assert "59.11 ms" in str(info.value) and "52.00 ms" in str(info.value)
 
 
 def test_phase_with_one_pair_per_run_is_a_note(tmp_path):

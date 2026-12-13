@@ -87,6 +87,7 @@ EXEMPT_ENDPOINTS = frozenset(
     {
         "calibration.apply_status",
         "calibration.apply_cancel",
+        "calibration.detect_views_status",
         "calibration.joint_generate_status",
         "calibration.self_cal_status",
         "calibration_stepped.detect_sequence_status",
@@ -246,6 +247,9 @@ EXEMPT_CALLS: Dict[str, ExemptCall] = {
         "POST",
         "/backend/calibration/apply/cancel/{job}",
         cancel_events=calibration_views._apply_cancel_events,
+    ),
+    "calibration.detect_views_status": _poll(
+        "/backend/calibration/detect_views/status/{job}"
     ),
     "calibration.joint_generate_status": _poll(
         "/backend/calibration/joint/generate/status/{job}"

@@ -31,6 +31,7 @@ from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration.board_setup import board_params
 from pivtools_gui.calibration.detection.dot_board import board_frame_points
+from pivtools_gui.calibration.detection.dots import Fiducial
 from pivtools_gui.calibration.joint_driver import (
     DATUM_CLICKS_ON_ANOTHER_CAMERA,
     DATUM_CLICKS_ON_ANOTHER_IMAGE,
@@ -92,12 +93,12 @@ class Rig:
         }
         self.detections[(2, 2)] = J.needs_clicks()
 
-    def detect(self, board, params, imgs, spacing_mm=None, on_done=None):
+    def detect(self, board, params, imgs, names, on_view=None):
         out = []
-        for shot in imgs:
+        for k, shot in enumerate(imgs):
             out.append(self.detections[(shot.truth.camera, shot.truth.frame)])
-            if on_done is not None:
-                on_done()
+            if on_view is not None:
+                on_view(k, k + 1, len(imgs))
         return out
 
 
@@ -142,7 +143,7 @@ def _serve(tmp_path, monkeypatch, rig, detect_clicked, board=None):
             rig.images[(cam, frame)]
         ),
     )
-    monkeypatch.setattr(V, "_detect_parallel", rig.detect)
+    monkeypatch.setattr(V, "detect_set", rig.detect)
     monkeypatch.setattr(
         V,
         "get_calibration_frame_count",
@@ -256,6 +257,8 @@ def test_the_rig_is_labelled_paired_skipped_and_solved_through_the_routes(client
                 "global_index",
                 "levels",
                 "lattices",
+                "fiducials",
+                "anchored_by",
                 "reason",
                 "needs_tie",
                 "candidates",
@@ -391,6 +394,36 @@ def test_datum_clicks_on_another_image_are_named_and_not_applied(client, rig, tm
     assert (status, cleared) == (200, {"success": True})
     assert _resolve(client)["errors"] == []
     assert _model(client)["datum_clicks"] is None
+
+
+def test_each_image_carries_the_fiducials_that_labelled_it_and_what_did(client, rig):
+    """The overlay draws each image's fiducials where they were found, through the
+    detection and the sidecar it is saved to and read back from; the image that needs
+    clicks has none, and nothing labelled it."""
+    for key, det in rig.detections.items():
+        if det.success:
+            x, y = (float(v) for v in det.image_points[0])
+            rig.detections[key] = dataclasses.replace(
+                det, fiducials=(Fiducial("opencircle", x, y, 0),)
+            )
+
+    detected = _by_image(_detect(client))
+    status, cached = _post(client, "resolve_grid", cached_only=True)
+    assert status == 200 and cached["success"], cached
+    restored = _by_image(cached)
+
+    for images in (detected, restored):
+        for key, row in images.items():
+            det = rig.detections[key]
+            assert row["anchored_by"] == det.anchored_by
+            assert row["fiducials"] == [
+                {"kind": f.kind, "x": f.x, "y": f.y, "level": f.level}
+                for f in det.fiducials
+            ]
+        assert images[(2, 2)]["fiducials"] == []
+        assert images[(2, 2)]["anchored_by"] is None
+        assert images[(1, 1)]["anchored_by"] == J.FIDUCIALS
+        assert len(images[(1, 1)]["fiducials"]) == 1
 
 
 def test_datum_clicks_are_stored_with_their_camera_and_never_read_on_another(

@@ -162,8 +162,8 @@ def _stop_at_the_solve(monkeypatch, board_type):
     monkeypatch.setattr(cli, "_load_views", _load_views)
     monkeypatch.setattr(
         cli,
-        "build_detector",
-        lambda board, params: SimpleNamespace(detect=lambda img: detected),
+        "detect_set",
+        lambda board, params, images, names, on_view=None: [detected for _ in images],
     )
     monkeypatch.setattr(cli, "_persist_joint_detections", lambda *a, **k: None)
 
@@ -291,11 +291,11 @@ def _detect_by_camera(monkeypatch, *outcomes):
     """Every view of the n-th camera detected gets ``outcomes[n]``, in the rig's camera order."""
     per_camera = iter(outcomes)
 
-    def _build_detector(board, params):
+    def _detect_set(board, params, images, names, on_view=None):
         outcome = next(per_camera)
-        return SimpleNamespace(detect=lambda img: outcome)
+        return [outcome for _ in images]
 
-    monkeypatch.setattr(cli, "build_detector", _build_detector)
+    monkeypatch.setattr(cli, "detect_set", _detect_set)
 
 
 @pytest.mark.parametrize(
@@ -342,11 +342,11 @@ def _detect_by_view(monkeypatch, *views_by_camera):
     """The k-th view of the n-th camera detected gets ``views_by_camera[n][k]``."""
     per_camera = iter(views_by_camera)
 
-    def _build_detector(board, params):
+    def _detect_set(board, params, images, names, on_view=None):
         views = iter(next(per_camera))
-        return SimpleNamespace(detect=lambda img: next(views))
+        return [next(views) for _ in images]
 
-    monkeypatch.setattr(cli, "build_detector", _build_detector)
+    monkeypatch.setattr(cli, "detect_set", _detect_set)
 
 
 def test_detect_joint_names_untied_images_that_need_clicks_apart_from_unusable_ones(

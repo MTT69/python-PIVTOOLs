@@ -16,6 +16,7 @@ for the reason given in ``test_conftest_real_data.py``.
 
 from __future__ import annotations
 
+import importlib.util
 from pathlib import Path
 
 import pytest
@@ -25,6 +26,14 @@ pytest_plugins = ["pytester"]
 REPO_ROOT = Path(__file__).resolve().parent.parent
 REAL_CONFTEST = REPO_ROOT / "unit-tests" / "conftest.py"
 REAL_PYPROJECT = REPO_ROOT / "pyproject.toml"
+
+# The ``-n`` cases need pytest-xdist in this interpreter (the subprocess runs the same
+# one). The package does not declare it, so an environment without it cannot run them;
+# they skip saying so rather than fail on pytest's "unrecognized arguments: -n".
+needs_xdist = pytest.mark.skipif(
+    importlib.util.find_spec("xdist") is None,
+    reason="pytest-xdist is not installed in this interpreter; the -n cases need it",
+)
 
 TIMING_TESTS = """
 import pytest
@@ -70,12 +79,14 @@ def test_a_serial_run_runs_them(project):
     result.stdout.no_fnmatch_line("*timing tests did not run*")
 
 
+@needs_xdist
 def test_a_single_xdist_worker_runs_them(project):
     result = _run(project, "-n", "1")
 
     result.assert_outcomes(passed=3)
 
 
+@needs_xdist
 def test_several_xdist_workers_skip_them_saying_why(project):
     result = _run(project, "-n", "2")
 
@@ -83,6 +94,7 @@ def test_several_xdist_workers_skip_them_saying_why(project):
     result.stdout.fnmatch_lines(["SKIPPED*2 xdist workers share the CPU*serially*"])
 
 
+@needs_xdist
 def test_several_xdist_workers_summary_counts_the_tests_that_did_not_run(project):
     result = _run(project, "-n", "2")
 

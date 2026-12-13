@@ -57,7 +57,7 @@ def test_single_tiff_sequence_summary_is_time_resolved(tmp_path):
         (L.tiff_from_zero, 5),
         (L.flat_im7(1, "time_resolved"), 3),
         (L.pivraw_run("df_2cam_clean", "Camera%d.pivraw", [1, 2], "skip_frames"), 4),
-        (L.pivraw_run("tr_bayer_clean", "Camera1.pivraw", [1], "time_resolved"), 3),
+        (L.pivraw_run("tr_bayer_clean", "Camera%d.pivraw", [1], "time_resolved"), 3),
     ],
     ids=["camera folders", "files from 0", "flat im7", "pivraw df", "pivraw tr"],
 )

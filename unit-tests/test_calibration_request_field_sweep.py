@@ -31,6 +31,7 @@ from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration.app import stepped_views as S
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.dot_board import detector_board
 from pivtools_gui.errors import API_PREFIX
 from pivtools_gui.services.job_manager import job_manager
@@ -428,6 +429,7 @@ ROWS: List[Row] = [
         {"camera_pair": PAIR, "model_type": STEREO_MODEL_TYPE},
         "stereo",
     ),
+    Row("GET", "/calibration/detect_views/status/<job_id>", {}),
     Row("GET", "/calibration/apply/status/<job_id>", {}),
     Row("POST", "/calibration/apply/cancel/<job_id>", {}),
     Row(
@@ -749,7 +751,7 @@ def backend(tmp_path, monkeypatch, renders):
         monkeypatch.setattr(
             module, "get_calibration_frame_count", lambda cam, cfg, src: count
         )
-    monkeypatch.setattr(V, "get_max_workers", lambda n_items: 1)
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: 1)
     monkeypatch.setattr(
         V, "_load_one", lambda cam, frame, *a, **k: renders[int(frame) - 1]
     )

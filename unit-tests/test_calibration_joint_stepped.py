@@ -4,7 +4,7 @@ A stepped board's dots lie on two levels, each its own lattice, so they are not 
 whole pitches. In the multi-camera solve each dot keeps its drawing label (index, level,
 lattice) as its identity, and the shared board is the drawing's 3D dot positions under camera
 1's world frame (each level at its own height) instead of a flat grid at z = 0. A flat board
-is placed and solved exactly as before (``fixtures.joint_flat_golden``).
+is labelled exactly and solved as before to floating-point rounding (``fixtures.joint_flat_golden``).
 
 Synthetic rigs (``fixtures.joint_views_stepped``): exact projections of the 309-15-3 preset's
 front face, so a solve recovers the truth.
@@ -65,10 +65,21 @@ STEP_TOL_MM = 1e-3
 NOISE_PX = 0.1
 NOISE_SEED = 3
 NOISY_STEP_SD_MM = 0.0061
-# Machine precision for a solve compared with its golden, relative to each array's largest
-# entry: a few thousand float64 ulps, room for another machine's BLAS rounding and none for
-# a change of the maths.
-MACHINE_RTOL = 1e-12
+# How far the flat solve's arrays may sit from their golden, relative to each array's largest
+# entry, by array name prefix. The solve magnifies rounding: on the Mac (OpenCV 4.14.0, numpy
+# 2.2.6, one OpenCV thread), moving every detected point by one float64 ulp (16 random draws)
+# moves dist by up to 7.2e-3, K, R and t by up to 1.2e-4, and rms and board_xyz by up to
+# 8.5e-6. The Mac against the golden frozen on Windows (python a3df7d62) differs by less in
+# every array (dist 5.1e-3, K 8.8e-5, rms 6.1e-6), so the golden stands; each bound is about
+# twice that one-ulp spread.
+ROUNDING_RTOL = {
+    "dist_": 1.5e-2,
+    "K_": 2.5e-4,
+    "R_": 2.5e-4,
+    "t_": 2.5e-4,
+    "rms": 2e-5,
+    "board_xyz": 2e-5,
+}
 
 
 def _labelled_rig(n_frames: int):
@@ -85,12 +96,13 @@ def _drawing_key(img: S.Image) -> np.ndarray:
     return np.column_stack([img.ij, img.level, lattice_no]).astype(np.int64)
 
 
-def test_a_flat_board_is_labelled_and_solved_exactly_as_before(
+def test_a_flat_board_is_labelled_exactly_and_solved_as_before_to_rounding(
     tmp_path, monkeypatch, single_opencv_thread
 ):
-    """The flat rig's labels are identical and its rig and intrinsics equal to machine
-    precision to those of the code before stepped boards joined (``joint_flat_golden.npz``).
-    One OpenCV thread: two runs on one machine then agree bit for bit (measured)."""
+    """The flat rig's labels are identical, and its rig, intrinsics, board and RMS equal to
+    rounding (``ROUNDING_RTOL``), to those of the code before stepped boards joined
+    (``joint_flat_golden.npz``). One OpenCV thread: two runs on one machine then agree bit
+    for bit (measured)."""
     monkeypatch.setattr(CR, "detect_clicked", J.detect_clicked)
     golden = np.load(FLAT.GOLDEN)
 
@@ -101,12 +113,13 @@ def test_a_flat_board_is_labelled_and_solved_exactly_as_before(
         if name.startswith("index_") or name == "board_index":
             np.testing.assert_array_equal(got[name], golden[name], err_msg=name)
         else:
+            (bound,) = [b for p, b in ROUNDING_RTOL.items() if name.startswith(p)]
             scale = float(np.max(np.abs(golden[name])))
             np.testing.assert_allclose(
                 got[name],
                 golden[name],
                 rtol=0.0,
-                atol=MACHINE_RTOL * scale,
+                atol=bound * scale,
                 err_msg=name,
             )
 

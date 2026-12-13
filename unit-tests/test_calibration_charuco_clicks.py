@@ -25,6 +25,7 @@ import numpy as np
 import pytest
 from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import charuco_board
+from fixtures.detect_views_job import detect_views
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_cli.generate_synthetic_charuco import charuco_canvas_corners
@@ -35,6 +36,7 @@ from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
 from pivtools_gui.calibration import world_frame as WF
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.charuco import (
     CharucoBoardDetector,
     CharucoParams,
@@ -170,7 +172,7 @@ def _client(tmp_path, monkeypatch, images: Dict[int, list], camera_count=1):
         },
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path, camera_count))
-    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",
@@ -505,9 +507,7 @@ def test_a_redetection_on_which_a_click_lands_on_another_corner_is_refused(
         "image_format": FMT,
         "frame_total": N_VIEWS,
     }
-    frame = client.post("/calibration/detect_views", json=body).get_json()["by_camera"][
-        "1"
-    ]["frames"]["1"]
+    frame = detect_views(client, body).get_json()["by_camera"]["1"]["frames"]["1"]
     assert (frame["status"], frame["reason"]) == (
         "refused",
         "the origin click now lands on a different corner; re-click",

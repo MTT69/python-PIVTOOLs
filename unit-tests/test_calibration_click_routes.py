@@ -17,6 +17,7 @@ import pytest
 from dot_board_render import render_board
 from fixtures.backend_app import backend_client
 from fixtures.calibration_boards import dot_board
+from fixtures.detect_views_job import detect_views
 
 import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
@@ -27,6 +28,7 @@ from pivtools_gui.calibration import board_setup, click_save
 from pivtools_gui.calibration import click_records as CR
 from pivtools_gui.calibration import inputs_store as INP
 from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.dot_board import detector_board
 from pivtools_gui.errors import REFUSED_FILE_STATUS
 
@@ -71,7 +73,7 @@ def env(tmp_path, monkeypatch, renders):
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     # The detection pool's worker count is the machine's config knob: fixed here.
-    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",
@@ -122,7 +124,7 @@ def _detect_views(client):
         "image_format": FMT,
         "frame_total": N_VIEWS,
     }
-    return client.post("/calibration/detect_views", json=body).get_json()
+    return detect_views(client, body).get_json()
 
 
 def test_saved_clicks_label_the_view_and_are_stored_with_their_labels(env, renders):
@@ -814,9 +816,11 @@ def test_an_indexing_fault_in_the_frame_route_is_not_answered_as_a_missing_image
     assert r.status_code == 500
 
 
-def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fault(
+def test_detect_views_lists_an_image_the_disk_refuses_and_fails_on_an_indexing_fault(
     env, renders, monkeypatch
 ):
+    """An image the disk refuses is listed and the set is not saved; a fault in reading
+    (a bug, not the disk) fails the detection job with its type and message."""
     client, _ = env
 
     def _one_locked(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
@@ -827,6 +831,8 @@ def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fau
     monkeypatch.setattr(V, "_load_one", _one_locked)
     body = _detect_views(client)
     assert "cam1 frame 2: cal_002.tif is locked" in body["persist_skipped"]
+    # the unread view is counted as met, so the job still ends at N of N
+    assert (body["processed"], body["total"]) == (N_VIEWS, N_VIEWS)
 
     def _bug(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
         raise IndexError("list index out of range")
@@ -838,7 +844,11 @@ def test_detect_views_lists_an_image_the_disk_refuses_and_raises_an_indexing_fau
         "image_format": FMT,
         "frame_total": N_VIEWS,
     }
-    assert client.post("/calibration/detect_views", json=body).status_code == 500
+    job = detect_views(client, body).get_json()
+    assert (job["status"], job["error"]) == (
+        "failed",
+        "IndexError: list index out of range",
+    )
 
 
 def test_detect_datum_answers_an_image_the_disk_refuses_and_raises_an_indexing_fault(
@@ -871,16 +881,6 @@ _IMAGE_READ_ROUTES = [
         {"source_path_idx": 0, "camera": 1, "datum_frame": 1, "image_format": FMT},
     ),
     ("GET", "/calibration/frame", {"source_path_idx": 0, "camera": 1, "idx": 1}),
-    (
-        "POST",
-        "/calibration/detect_views",
-        {
-            "source_path_idx": 0,
-            "camera": 1,
-            "image_format": FMT,
-            "frame_total": N_VIEWS,
-        },
-    ),
     (
         "POST",
         "/calibration/clicks/save",
@@ -926,6 +926,36 @@ def test_a_config_fault_in_an_image_read_is_the_apps_answer_not_an_unread_image(
     answer = r.get_json()
     assert r.status_code == status, answer
     assert answer["error"] == str(fault), answer
+
+
+@pytest.mark.parametrize(
+    "fault", [f for f, _ in _CONFIG_FAULTS], ids=["source", "config"]
+)
+def test_a_config_fault_in_an_image_read_fails_the_detect_job_by_name(
+    env, monkeypatch, fault
+):
+    """The Detect job reads its images after it starts, so a config fault met there
+    (the file refused or the source gone since the request was answered) fails the job
+    with the fault's type and message: never a frame not read, which sends the user to
+    the image."""
+    client, _ = env
+
+    def _faulted(cam, frame, src, fmt=None, typ=None, normalize_uint8=True):
+        raise fault
+
+    monkeypatch.setattr(V, "_load_one", _faulted)
+    body = {
+        "source_path_idx": 0,
+        "camera": 1,
+        "image_format": FMT,
+        "frame_total": N_VIEWS,
+    }
+    job = detect_views(client, body).get_json()
+    assert (job["status"], job["error"]) == (
+        "failed",
+        f"{type(fault).__name__}: {fault}",
+    )
+    assert "persist_skipped" not in job
 
 
 # ---------------------------------------------------------------------------
@@ -979,7 +1009,7 @@ def test_a_query_whose_stereo_flag_disagrees_with_its_method_is_refused(env, rou
 @pytest.mark.parametrize("flag", ["yes", 2, [True]])
 def test_a_stereo_flag_that_is_not_a_flag_is_refused(env, flag):
     client, _ = env
-    r = client.post("/calibration/detect_views", json={**_PAIR_BODY, "stereo": flag})
+    r = detect_views(client, {**_PAIR_BODY, "stereo": flag})
     assert r.status_code == 400
     assert r.get_json()["error"] == V.STEREO_FLAG_MALFORMED.format(flag=flag)
 
@@ -990,20 +1020,20 @@ def test_a_stereo_method_detects_the_pair_with_or_without_the_flag(env, flag):
     body = {**_PAIR_BODY, "method": "stereo"}
     if flag is not None:
         body["stereo"] = flag
-    r = client.post("/calibration/detect_views", json=body).get_json()
+    r = detect_views(client, body).get_json()
     assert sorted(r["by_camera"]) == ["1", "2"], r
 
 
 def test_a_stereo_method_with_a_mono_flag_is_refused(env):
     client, _ = env
     body = {**_PAIR_BODY, "method": "stereo", "stereo": False}
-    r = client.post("/calibration/detect_views", json=body).get_json()
+    r = detect_views(client, body).get_json()
     assert r["error"] == V.STEREO_FLAG_DISAGREES.format(flag=False, method="stereo")
 
 
 def test_a_planar_method_detects_one_camera_without_the_flag(env):
     client, _ = env
-    r = client.post("/calibration/detect_views", json=_PAIR_BODY).get_json()
+    r = detect_views(client, _PAIR_BODY).get_json()
     assert sorted(r["by_camera"]) == ["1"], r
 
 

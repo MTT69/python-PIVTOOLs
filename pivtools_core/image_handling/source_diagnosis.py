@@ -42,6 +42,7 @@ from ..config_schema.spec import (
     IMAGE_TYPE_LAVISION_SET,
     IMAGE_TYPE_PIVRAW,
     IMAGE_TYPE_STANDARD,
+    PIVRAW_IMAGE_FORMAT,
 )
 from .path_utils import (
     FAMILY_CINE,
@@ -51,12 +52,15 @@ from .path_utils import (
     FAMILY_RASTER,
     FAMILY_SET,
     RASTER_EXTENSIONS,
+    ImageFormatError,
+    container_file_name,
     detect_ab_pair_pattern,
     format_to_glob,
     is_calibration_output_dir,
     is_fixed_pattern,
     normalise_source_path,
     numbered_pattern,
+    pattern_to_regex,
     start_index_explains_failure,
     start_index_hint_message,
     suggest_pattern,
@@ -1190,34 +1194,8 @@ _FOLDER_FAMILIES = (FAMILY_RASTER, FAMILY_IM7)
 _CASE_SCAN_MAX = SCAN_MAX_ENTRIES * SCAN_HARD_STOP_FACTOR
 
 
-def _per_camera_container_pattern(
-    names: Sequence[str],
-    folder: Path,
-    camera_count: int,
-    camera_numbers: Sequence[int],
-    suffix: str,
-) -> Optional[str]:
-    """Filename pattern for one-file-per-camera containers ending in ``suffix``.
-
-    ``resolve_file_path`` formats a ``%`` pattern with the camera number and reads a
-    pattern without ``%`` as one literal file for every camera. So several names that
-    differ by a digit run give a ``%d`` pattern, accepted only when the file it names
-    exists for every selected camera. One file is suggested only for a single
-    camera. Anything else gives None (never a literal for ``camera_count > 1``).
-    """
-    files = sorted(n for n in names if n.lower().endswith(suffix))
-    if len(files) == 1 and camera_count == 1:
-        return files[0]
-    if len(files) < 2:
-        return None
-    pattern = suggest_pattern(files).pattern
-    if pattern is None:
-        return None
-    try:
-        paths = [folder / (pattern % camera) for camera in camera_numbers]
-    except (TypeError, ValueError):  # a literal ``%`` in the file name
-        return None
-    return pattern if all(path.exists() for path in paths) else None
+# A ``.pivraw`` run's data file, ``Camera<k>.pivraw`` (its sidecars never match).
+_PIVRAW_RUN_FILE = pattern_to_regex(PIVRAW_IMAGE_FORMAT)
 
 
 def cine_pattern(
@@ -1226,25 +1204,42 @@ def cine_pattern(
     camera_count: int,
     camera_numbers: Sequence[int],
 ) -> Optional[str]:
-    """Filename pattern for ``.cine`` files, or None when none is safe to suggest."""
-    return _per_camera_container_pattern(
-        names, folder, camera_count, camera_numbers, ".cine"
-    )
+    """Filename pattern for ``.cine`` files, or None when none is safe to suggest.
 
-
-def pivraw_pattern(
-    names: Sequence[str],
-    folder: Path,
-    camera_count: int,
-    camera_numbers: Sequence[int],
-) -> Optional[str]:
-    """Filename pattern for ``.pivraw`` files, or None when none is safe to suggest.
-
-    Only names ending in ``.pivraw`` count, so the ``.pivraw.json`` / ``.pivraw.idx``
-    sidecars beside each container never shape the pattern.
+    Named as :func:`container_file_name` names them: a pattern without ``%`` is one
+    literal file for every camera, so one file is suggested only for a single
+    camera; several names that differ by a digit run give a ``%d`` pattern. Either
+    is accepted only when the resolver can name, and the folder holds, the file of
+    every selected camera. Anything else gives None.
     """
-    return _per_camera_container_pattern(
-        names, folder, camera_count, camera_numbers, ".pivraw"
+    files = sorted(n for n in names if n.lower().endswith(".cine"))
+    if len(files) == 1 and camera_count == 1:
+        pattern: Optional[str] = files[0]
+    elif len(files) >= 2:
+        pattern = suggest_pattern(files).pattern
+    else:
+        return None
+    if pattern is None:
+        return None
+    try:
+        paths = [
+            folder / container_file_name(pattern, IMAGE_TYPE_CINE, camera)
+            for camera in camera_numbers
+        ]
+    except ImageFormatError:  # a ``%`` in a file name that is not a camera field
+        return None
+    return pattern if all(path.exists() for path in paths) else None
+
+
+def pivraw_pattern(names: Sequence[str]) -> Optional[str]:
+    """``PIVRAW_IMAGE_FORMAT`` when ``names`` hold a run file ``Camera<k>.pivraw``, else None.
+
+    A run is always read with the one fixed pattern, for one camera or several:
+    the reader finds the cameras from these files. A ``.pivraw`` named otherwise
+    is not a run file the reader opens, so nothing is suggested for it.
+    """
+    return (
+        PIVRAW_IMAGE_FORMAT if any(_PIVRAW_RUN_FILE.match(n) for n in names) else None
     )
 
 
@@ -1274,7 +1269,7 @@ def format_apply(
     elif image_type == IMAGE_TYPE_CINE:
         pattern = cine_pattern(names, folder, ctx.camera_count, ctx.camera_numbers)
     elif image_type == IMAGE_TYPE_PIVRAW:
-        pattern = pivraw_pattern(names, folder, ctx.camera_count, ctx.camera_numbers)
+        pattern = pivraw_pattern(names)
     else:
         return None
     return None if pattern is None else {"image_format": [pattern]}

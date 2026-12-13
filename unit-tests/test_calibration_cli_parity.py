@@ -115,6 +115,13 @@ def _stub_loading(monkeypatch):
             return SimpleNamespace(success=False)
 
     monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(
+        cli,
+        "detect_set",
+        lambda board, params, images, names, on_view=None: [
+            _Det().detect(i) for i in images
+        ],
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -1222,6 +1229,13 @@ def _stub_stereo_solve(monkeypatch, seen: list):
             return _stub_dots()
 
     monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(
+        cli,
+        "detect_set",
+        lambda board, params, images, names, on_view=None: [
+            _Det().detect(i) for i in images
+        ],
+    )
     model = SimpleNamespace(image_size=(8, 8), rms=0.1)
     record = SimpleNamespace(
         model1=model,
@@ -1296,6 +1310,13 @@ def _stub_mono_solve(monkeypatch, saved: list):
             return _stub_dots()
 
     monkeypatch.setattr(cli, "build_detector", lambda board, params: _Det())
+    monkeypatch.setattr(
+        cli,
+        "detect_set",
+        lambda board, params, images, names, on_view=None: [
+            _Det().detect(i) for i in images
+        ],
+    )
     record = SimpleNamespace(
         camera_model=SimpleNamespace(image_size=(8, 8), rms=0.1),
         board_meta={"geometry": {"board_type": "dotboard"}},

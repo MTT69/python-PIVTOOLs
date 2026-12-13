@@ -22,6 +22,7 @@ are exercised against one another rather than against a hand-built sidecar.
 
 from __future__ import annotations
 
+from fixtures.detect_views_job import detect_views
 from fixtures.frames import corner_clicks
 
 # ruff: noqa: F811  (the imported ``env`` pytest fixture is re-bound by every test's parameter)
@@ -121,7 +122,7 @@ def test_restore_opens_no_images_and_builds_no_detector(env, monkeypatch):
         raise AssertionError("restore_detections must not read images or detect")
 
     monkeypatch.setattr(V, "_load_one", _explode)
-    monkeypatch.setattr(V, "_detect_parallel", _explode)
+    monkeypatch.setattr(V, "detect_set", _explode)
 
     restored = _restore(client, camera=1)
 
@@ -150,10 +151,8 @@ def test_restore_reports_a_refused_view_with_its_reason_and_no_points(env, monke
     # detect_views detects through the pool, so the fake detector goes in there.
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
-            miss.detect(i) for i in imgs
-        ],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [miss.detect(i) for i in imgs],
     )
     _post_views(client, camera=1)
     side = INP.load_inputs(rec.mono_model_dir_for_source(base, 1, "dotboard"))
@@ -433,7 +432,7 @@ def test_a_corrupt_sidecar_is_refused_by_restore_and_replaced_by_detect(env):
     assert "Detect the views again, which replaces it" in data["error"]
     assert path.read_bytes() == _CORRUPT_BYTES
 
-    detected = client.post("/backend/calibration/detect_views", json=body).get_json()
+    detected = detect_views(client, body, prefix="/backend").get_json()
     assert detected["success"] and detected["persisted"], detected
     assert detected["clicks_ignored"].startswith(
         INP.STORED_CLICKS_NOT_USED.format(why=f"{path} could not be read (")
