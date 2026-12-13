@@ -12,11 +12,17 @@
 Every returned dot carries a drawing label. A dot that cannot be labelled with confidence is dropped; a view whose
 lattice is in doubt is refused with its reason; a view with no fiducial anchor and no clicks returns
 `needs_clicks`. The function holds no state between calls, so concurrent calls from several threads are safe.
+
+One detection can use several threads (`threads`): the find stage over pyramid levels and row bands, and the two
+lattice polarities side by side. The answer is the same for every thread count; the outline fits stay on the
+calling thread.
 """
 
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 
 import numpy as np
@@ -135,22 +141,31 @@ def _needs_clicks(reason: str, info: dict) -> DotDetection:
 
 
 def detect_dots(
-    image: np.ndarray, board: dict, clicks: dict | None = None
+    image: np.ndarray,
+    board: dict,
+    clicks: dict | None = None,
+    *,
+    threads: int = 1,
 ) -> DotDetection:
     """Find, label and measure the dots of a calibration board.
 
     image: 2D array, any integer or float dtype, row 0 at the top. board: the board drawing (a preset YAML dict, or a
     custom board in the same shape: kind, pitch_mm, mark.diameter_mm, sides.<side>.levels). clicks: None, or the
-    click record described in `clicks.py`. A malformed board or click record raises ValueError; everything the image
-    decides is a status and a reason.
+    click record described in `clicks.py`. threads: how many threads this one detection may use (an int >= 1). With
+    1 it runs on the calling thread alone and starts no thread pool (a process-pool worker detecting a set keeps the
+    default); with more, the find stage runs on that many threads and the two lattice polarities on two. The answer
+    is the same for every thread count, except the timings in info. A malformed board, click record or thread count
+    raises ValueError; everything the image decides is a status and a reason.
     """
+    if not isinstance(threads, int) or isinstance(threads, bool) or threads < 1:
+        raise ValueError(f"threads must be an integer >= 1, got {threads!r}")
     if not isinstance(board, dict):
         raise ValueError(
             f"board must be a board drawing dict, got {type(board).__name__}"
         )
     check_board(board)
     ck = None if clicks is None else check_clicks(clicks, board)
-    return _detect(np.asarray(image), board, ck)
+    return _detect(np.asarray(image), board, ck, threads)
 
 
 def consistent_marks(loo: dict) -> list:
@@ -173,7 +188,33 @@ def consistent_marks(loo: dict) -> list:
     return keep
 
 
-def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
+def _lattices(
+    cands: dict, stepped: bool, pool: ThreadPoolExecutor | None
+) -> tuple[list, dict]:
+    """The lattices of both polarities, bright first, and the seeds tried per polarity (`find_lattices`).
+
+    With a pool the dark polarity grows on a pool thread while the bright one grows on this one. The two share
+    nothing: each has its own candidates and its own `used` array, and the compiled growth holds no state between
+    calls. The lists are joined bright then dark whichever finishes first, so the answer is the one without a pool.
+    """
+
+    def grow(pol: int):
+        return find_lattices(
+            cands[pol], stepped, pol, np.zeros(len(cands[pol].pos), bool)
+        )
+
+    if pool is None:
+        found = {pol: grow(pol) for pol in (+1, -1)}
+    else:
+        dark = pool.submit(grow, -1)
+        found = {+1: grow(+1), -1: dark.result()}
+    lats = found[+1][0] + found[-1][0]
+    return lats, {pol: found[pol][1] for pol in (+1, -1)}
+
+
+def _detect(
+    img: np.ndarray, board: dict, ck: dict | None, threads: int
+) -> DotDetection:
     """The detection of a validated board and click record, in its stages.
 
     1. Image checks: two-dimensional, large enough, finite, with a measurable pixel noise.
@@ -213,21 +254,20 @@ def _detect(img: np.ndarray, board: dict, ck: dict | None) -> DotDetection:
     if board.get("pitch_mm") and (board.get("mark") or {}).get("diameter_mm"):
         d_over_p = board["mark"]["diameter_mm"] / board["pitch_mm"]
 
-    t = time.perf_counter()
-    cands = find_candidates(f, noise)
-    timings["find"] = time.perf_counter() - t
-    info["n_candidates"] = {pol: len(c.pos) for pol, c in cands.items()}
+    # the thread pool of this detection, for the find stage and the lattices only (threads = 1: none)
+    with (
+        ThreadPoolExecutor(max_workers=threads, thread_name_prefix="detect_dots")
+        if threads > 1
+        else nullcontext()
+    ) as pool:
+        t = time.perf_counter()
+        cands = find_candidates(f, noise, pool=pool, bands=threads)
+        timings["find"] = time.perf_counter() - t
+        info["n_candidates"] = {pol: len(c.pos) for pol, c in cands.items()}
 
-    t = time.perf_counter()
-    lats = []
-    seeds_tried = {}
-    for pol in (+1, -1):
-        found, seeds_tried[pol] = find_lattices(
-            cands[pol], stepped, pol, np.zeros(len(cands[pol].pos), bool)
-        )
-        lats += found
-    info["seeds_tried"] = seeds_tried
-    timings["lattice"] = time.perf_counter() - t
+        t = time.perf_counter()
+        lats, info["seeds_tried"] = _lattices(cands, stepped, pool)
+        timings["lattice"] = time.perf_counter() - t
     if not lats:
         return _refuse("no lattice of marks was found", info)
     lats.sort(key=lambda L: -L.energy)
