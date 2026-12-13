@@ -9,8 +9,10 @@ fixture stands unchanged.
 
 The detector began as an exact port of a research detector, and was proven equal to it on these views at commit
 30a846f. Since then it departs from that code on purpose, so this fixture no longer pins research equality. It
-pins the decided detector: any change to status, reason, labels or order, or to a centre or sigma beyond
-ORACLE_TOL_PX, is a change in behaviour and must come with a re-freeze and its reason.
+pins the decided detector: any change to status, reason or the set of labels, or to a centre or sigma beyond
+the bounds measured between two machines (`fixtures/dot_labels.py`), is a change in behaviour and must come with a
+re-freeze and its reason. Marks are matched by label, not by row: the row order differs between machines on the
+same code (`fixtures/dot_labels.py`).
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import numpy as np
 import pytest
 import tifffile
 import yaml
+from fixtures.dot_labels import CENTRE_TOL_PX, SIGMA_RTOL, frozen_order
 
 from pivtools_core.image_handling.readers.im7_reader import read_im7
 from pivtools_gui.calibration import boards
@@ -30,8 +33,6 @@ from pivtools_gui.calibration.detection.dots import detect_dots
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 ORACLE = np.load(FIXTURES / "dot_detector_oracle.npz")
 MANIFEST = json.loads(str(ORACLE["manifest"]))
-# The same code gives the same numbers; this bound only allows for a different BLAS summation order between machines.
-ORACLE_TOL_PX = 1e-9
 
 
 def _board(name: str) -> dict:
@@ -71,12 +72,22 @@ def test_the_detector_reproduces_its_frozen_output_on_a_real_view(
         row["anchored"],
     )
     key = row["id"]
-    np.testing.assert_array_equal(det.index, ORACLE[f"{key}|index"])
-    np.testing.assert_array_equal(det.lattice, ORACLE[f"{key}|lattice"])
-    np.testing.assert_array_equal(det.level, ORACLE[f"{key}|level"])
-    np.testing.assert_allclose(
-        det.points_px, ORACLE[f"{key}|points_px"], rtol=0, atol=ORACLE_TOL_PX
+    order = frozen_order(
+        det,
+        ORACLE[f"{key}|index"],
+        ORACLE[f"{key}|lattice"],
+        ORACLE[f"{key}|level"],
+        key,
     )
     np.testing.assert_allclose(
-        det.sigma_px, ORACLE[f"{key}|sigma_px"], rtol=0, atol=ORACLE_TOL_PX
+        np.asarray(det.points_px)[order],
+        ORACLE[f"{key}|points_px"],
+        rtol=0,
+        atol=CENTRE_TOL_PX,
+    )
+    np.testing.assert_allclose(
+        np.asarray(det.sigma_px)[order],
+        ORACLE[f"{key}|sigma_px"],
+        rtol=SIGMA_RTOL,
+        atol=0,
     )
