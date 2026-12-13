@@ -103,6 +103,19 @@ def test_missing_file_raises_actionable(tmp_path):
     assert cs.try_load_settings(src) is None
 
 
+def test_a_file_source_has_no_settings_file_on_every_os(tmp_path):
+    """A settings.yaml below a plain file cannot exist: absent, as on Windows.
+
+    POSIX opens ``image.im7/calibration/settings.yaml`` with ENOTDIR, Windows with
+    ENOENT; both mean the file is not there.
+    """
+    image = tmp_path / "B00003.im7"
+    image.touch()
+    assert cs.read_stored_settings(image) is None
+    with pytest.raises(cs.CalibrationSettingsMissing):
+        cs.load_settings(image)
+
+
 def test_missing_required_image_keys_raise(tmp_path):
     src = _source(tmp_path)
     cs.save_settings(src, {})  # template: required keys still None
