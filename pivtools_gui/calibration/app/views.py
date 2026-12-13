@@ -126,6 +126,7 @@ from pivtools_gui.calibration.global_grid import (
     tie_candidates,
 )
 from pivtools_gui.calibration.inputs_store import (
+    INPUTS_REFUSALS,
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
     InputsReadError,
@@ -1525,18 +1526,25 @@ def _geometry_payload(board_meta, path: Path) -> dict:
 
 def _saved_frame_inputs(model_dir) -> dict:
     """The world-frame inputs saved in the model dir's ``inputs.mat``, for the GUI to
-    restore: ``clicks`` (``{"<camera>": {"<frame>": click record}}``) and the typed
-    ``origin_mm`` (or None). Both empty when no sidecar is stored; an unreadable one
-    raises (surfaced by the app's JSON error handler)."""
-    side = try_load_inputs(model_dir)
+    restore: ``clicks`` (``{"<camera>": {"<frame>": click record}}``), the typed
+    ``origin_mm`` (or None) and ``inputs_error``. Clicks and origin are empty when no
+    sidecar is stored, or when the store refuses it (``INPUTS_REFUSALS``: made by an
+    older or a newer PIVTOOLs, damaged, unread); ``inputs_error`` is then the file's
+    sentence, else None. The model beside it is a separate file, answered either way, as
+    the joint model's answer does; the restore routes show the detect-again sentence."""
+    try:
+        side = try_load_inputs(model_dir)
+    except INPUTS_REFUSALS as exc:
+        return {"clicks": {}, "origin_mm": None, "inputs_error": str(exc)}
     if side is None:
-        return {"clicks": {}, "origin_mm": None}
+        return {"clicks": {}, "origin_mm": None, "inputs_error": None}
     return {
         "clicks": {
             str(c): {str(f): r for f, r in views.items()}
             for c, views in side.clicks.items()
         },
         "origin_mm": side.origin_mm,
+        "inputs_error": None,
     }
 
 
@@ -2355,9 +2363,9 @@ def restore_detections():
     )
     try:
         side = try_load_inputs(model_dir)
-    except OutdatedRecordError as exc:
+    except (OutdatedRecordError, NewerInputsError) as exc:
         # Every sidecar written before a format change, on the first tab open after an
-        # update: the sentence says to detect again.
+        # update: the sentence says to detect again (a newer one's, to update).
         return jsonify({"exists": False, "error": str(exc)}), 200
     if side is None or not side.detections:
         return jsonify({"exists": False}), 200

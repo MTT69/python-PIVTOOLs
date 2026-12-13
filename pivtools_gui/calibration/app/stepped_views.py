@@ -84,6 +84,7 @@ from pivtools_gui.calibration.inputs_store import (
     InputsCorrupt,
     InputsReadError,
     InputsRecord,
+    NewerInputsError,
     joint_det_key,
     load_inputs_for_detection,
     save_typed_origin_mm,
@@ -692,9 +693,9 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     Returns ``(entry, model_dir, side, None)`` or ``(None, None, None, error)``.
     Images are left ``None`` (the sidecar stores no pixels); call ``_reread_images``
     when figures are needed. Saved detections the current board drawing or 0/1 frame
-    numbering did not make (their det_key differs), and a sidecar made by an older
-    PIVTOOLs or damaged, are refused with :data:`_STALE_STATUS` and the reason (for the
-    sidecar, detect again), so no route fits or shows them.
+    numbering did not make (their det_key differs), and a sidecar made by an older or a
+    newer PIVTOOLs or damaged, are refused with :data:`_STALE_STATUS` and the reason (for
+    the sidecar, detect again, or for a newer one update), so no route fits or shows them.
     """
     try:
         source_idx = _source_idx(data)
@@ -706,7 +707,7 @@ def _entry_from_sidecar(data: dict, cameras: List[int]):
     model_dir = _sidecar_model_dir(source, cameras)
     try:
         side = try_load_inputs(model_dir)
-    except (OutdatedRecordError, InputsCorrupt) as exc:
+    except (OutdatedRecordError, NewerInputsError, InputsCorrupt) as exc:
         return (
             None,
             None,
