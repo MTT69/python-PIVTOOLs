@@ -15,11 +15,13 @@ from __future__ import annotations
 import dataclasses
 import multiprocessing
 import os
+import threading
 
 import cv2
 import numpy as np
 import pytest
 from dot_board_render import render_board
+from fixtures.set_detection_gate import HOLD_LIMIT_S, GatedView, started
 
 from pivtools_cli.generate_synthetic_charuco import generate_charuco_dataset
 from pivtools_gui.calibration.board_setup import build_detector
@@ -222,6 +224,75 @@ def test_a_worker_that_dies_fails_the_set_visibly(two_workers):
 
     with pytest.raises(SD.DetectionPoolBroken, match="stopped without an answer"):
         SD.detect_set(board, params, images, _names(len(images)))
+
+
+# Views in a set whose progress report fails on its first view. With two workers, at most view 1, the two views
+# the workers hold and the pool's queue of workers + 1 are started before the stop: 6 of 16.
+STOPPED_SET_VIEWS = 16
+
+
+class _ReportFailed(RuntimeError):
+    """The progress report raised (a job store that could not be written, say)."""
+
+
+@pytest.mark.parametrize(
+    "stop",
+    [_ReportFailed("the job could not be updated"), KeyboardInterrupt()],
+    ids=["report_raises", "ctrl_c"],
+)
+def test_a_report_that_raises_stops_the_pool_detecting_the_rest(
+    stop, two_workers, tmp_path
+):
+    """Anything leaving the collection, Ctrl-C included, cancels the views not started and surfaces as itself."""
+    marks = tmp_path / "started"
+    marks.mkdir()
+    release = tmp_path / "release"
+    board, params = "dotboard", DotBoardParams(board=load_preset("lavision-type-7"))
+    # View 1 detects at once; every other view is held until the report has fired.
+    images = [GatedView(marks, 0, None)] + [
+        GatedView(marks, k, release) for k in range(1, STOPPED_SET_VIEWS)
+    ]
+
+    def on_view(k, done, total):
+        release.touch()
+        raise stop
+
+    with pytest.raises(type(stop)) as caught:
+        SD.detect_set(board, params, images, _names(len(images)), on_view=on_view)
+
+    assert caught.value is stop
+    assert started(marks) < STOPPED_SET_VIEWS // 2, started(marks)
+
+
+def test_a_report_that_raises_stops_the_threads_detecting_the_rest(
+    two_workers, monkeypatch
+):
+    """The ChArUco thread pool: the same stop, the views not started are never detected."""
+    detected: list[int] = []
+    release = threading.Event()
+
+    def _held(board, params, image):
+        detected.append(image)
+        if image and not release.wait(HOLD_LIMIT_S):
+            raise TimeoutError(f"view {image} was never released")
+        return image
+
+    monkeypatch.setattr(SD, "_detect_view", _held)
+
+    def on_view(k, done, total):
+        release.set()
+        raise _ReportFailed("the job could not be updated")
+
+    with pytest.raises(_ReportFailed):
+        SD.detect_set(
+            "charuco",
+            CharucoParams(),
+            list(range(STOPPED_SET_VIEWS)),
+            _names(STOPPED_SET_VIEWS),
+            on_view=on_view,
+        )
+
+    assert len(detected) < STOPPED_SET_VIEWS // 2, detected
 
 
 def test_no_views_detect_nothing_and_start_no_pool(monkeypatch):

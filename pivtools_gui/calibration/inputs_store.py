@@ -711,6 +711,17 @@ def load_inputs(model_dir) -> InputsRecord:
     )
 
 
+# Every refusal :func:`try_load_inputs` raises for an ``inputs.mat`` it found, each with the one sentence the user
+# acts on: made by an older PIVTOOLs (detect again) or a newer one (update), damaged (detect again, which replaces
+# it), or not readable from disk.
+INPUTS_REFUSALS = (
+    OutdatedRecordError,
+    NewerInputsError,
+    InputsCorrupt,
+    InputsReadError,
+)
+
+
 def try_load_inputs(model_dir) -> Optional[InputsRecord]:
     """``load_inputs``, or ``None`` when the sidecar does not exist.
 

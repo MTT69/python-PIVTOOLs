@@ -23,6 +23,8 @@ How the pool is run, as ``calibration/runio.py`` runs the apply pool:
 - A view whose detection raises stops the set: views not started are cancelled, the running ones finish, and
   :class:`ViewDetectionFailed` names the view with the real exception chained. A worker process that dies
   (killed, out of memory, a crash in compiled code) stops the set with :class:`DetectionPoolBroken`.
+- Anything else that stops the set the same way (the progress callback raising, Ctrl-C) cancels the views not
+  started and lets the running ones finish before it propagates as itself.
 
 A ChArUco set is detected on a thread pool instead. Its detection is OpenCV calls that release the GIL and takes
 tens of milliseconds a view, so starting spawn workers costs more than it saves: on 12 rendered views (rough, on a
@@ -84,6 +86,12 @@ class ViewDetectionFailed(RuntimeError):
 
 class DetectionPoolBroken(RuntimeError):
     """A detection worker process stopped without answering (killed, out of memory, a crash in compiled code)."""
+
+
+# Every fault :func:`detect_set` raises for a view or a worker. Each route and CLI command that calls it answers
+# these in its own error shape (a route's ``{success: false, error}``, a command's ``SystemExit``), the message
+# naming the view; being RuntimeErrors, an ``OSError``/``ValueError`` clause does not catch them.
+DETECTION_FAULTS = (ViewDetectionFailed, DetectionPoolBroken)
 
 
 def available_memory_bytes() -> int:
@@ -176,27 +184,32 @@ def _collect(
 ) -> List[DetectionResult]:
     """Each future's detection in view order (``futures`` maps each to its view index), reporting each as it lands.
 
-    The first failure cancels the views not started and waits for the running ones before it raises, so no worker
-    is left detecting for a set that has already failed.
+    Anything that leaves the collection (a view's failure, ``on_view`` raising, Ctrl-C) cancels the views not started
+    and waits for the running ones before it propagates, so no worker is left detecting for a set that has stopped.
+    The executor's own exit shuts down without cancelling, which would detect every queued view first.
     """
     total = len(futures)
     results: List[Optional[DetectionResult]] = [None] * total
     done = 0
-    for future in as_completed(futures):
-        k = futures[future]
-        try:
-            results[k] = future.result()
-        except BrokenProcessPool as exc:
-            executor.shutdown(wait=True, cancel_futures=True)
-            lost = [names[i] for i in sorted(futures.values()) if results[i] is None]
-            raise DetectionPoolBroken(
-                f"a detection worker process stopped without an answer ({exc}); {done} of {total} views "
-                f"were detected and the set is stopped (views without a result: {', '.join(lost)})"
-            ) from exc
-        except Exception as exc:
-            executor.shutdown(wait=True, cancel_futures=True)
-            raise ViewDetectionFailed(names[k], exc) from exc
-        done += 1
-        if on_view is not None:
-            on_view(k, done, total)
+    try:
+        for future in as_completed(futures):
+            k = futures[future]
+            try:
+                results[k] = future.result()
+            except BrokenProcessPool as exc:
+                lost = [
+                    names[i] for i in sorted(futures.values()) if results[i] is None
+                ]
+                raise DetectionPoolBroken(
+                    f"a detection worker process stopped without an answer ({exc}); {done} of {total} views "
+                    f"were detected and the set is stopped (views without a result: {', '.join(lost)})"
+                ) from exc
+            except Exception as exc:
+                raise ViewDetectionFailed(names[k], exc) from exc
+            done += 1
+            if on_view is not None:
+                on_view(k, done, total)
+    except BaseException:
+        executor.shutdown(wait=True, cancel_futures=True)
+        raise
     return results  # type: ignore[return-value]

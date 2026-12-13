@@ -377,6 +377,30 @@ def test_detect_sequence_on_worker_processes_counts_every_pose_and_matches_the_d
             assert payload["fiducials"] == _fiducials_json(d)
 
 
+def test_detect_sequence_says_it_is_reading_then_detecting_then_names_each_pose(
+    client, scene, monkeypatch
+):
+    """The job's stage: ``loading`` while it reads every image, ``detecting`` once they
+    are handed to the detection (worker processes take seconds to start, no pose back
+    yet), then ``cam<n>_frame<f>`` as each pose lands. Both cameras' poses are one set,
+    so the detecting stage names no camera."""
+    stages: list = []
+    update = sv.job_manager.update_job
+
+    def _recording(job_id, **fields):
+        if "stage" in fields:
+            stages.append(fields["stage"])
+        return update(job_id, **fields)
+
+    monkeypatch.setattr(sv.job_manager, "update_job", _recording)
+
+    _detect(client, [1, 2])
+
+    assert stages == ["loading", "detecting"] + [
+        f"cam{camera}_frame{frame}" for camera in (1, 2) for frame in FRAMES
+    ]
+
+
 def test_every_pose_reports_its_status_and_the_dots_on_each_level(client, scene):
     sid, done = _detect(client, [1])
     poses = done["poses"]["1"]
