@@ -113,6 +113,11 @@ class RealRun:
             for c in run.cameras
         }
         assert len(set(counts.values())) == 1, counts
+        # An absent run folder counts no image in any camera; say so rather than test nothing.
+        assert counts[run.cameras[0]] > 0, (
+            f"no B?????.im7 image under {self.dir} (camera folders "
+            f"{[f'camera{c}' for c in run.cameras]}): the data volume lacks this run"
+        )
         self.n_frames = counts[run.cameras[0]]
         self._images: Dict[Tuple[int, int], np.ndarray] = {}
 
