@@ -1036,11 +1036,15 @@ def detect_sequence():
                     images[camera].append(img)
             total = num_frames * len(cameras)
             done = len(unread)
+            # Every image is read and the poses go to the detection, whose worker
+            # processes take seconds to start before the first pose lands. The cameras'
+            # poses are one set, so the stage names no camera (the flat job's is per camera).
             job_manager.update_job(
                 job_id,
                 processed=done,
                 total=total,
                 progress=int(done / max(total, 1) * 90),
+                stage="detecting",
             )
 
             def _on_view(k: int, _done: int, _total: int) -> None:
