@@ -239,6 +239,23 @@ def test_a_pattern_whose_case_differs_from_the_files_validates(tmp_path):
     assert valid, error
 
 
+def test_a_pattern_whose_case_differs_from_the_files_is_refused_where_case_counts(
+    tmp_path,
+):
+    """Linux (or case-sensitive APFS) opens no ``B00001_A.TIF`` for ``B00001_A.tif``."""
+    if _filesystem_ignores_case(tmp_path):
+        pytest.skip("this filesystem ignores case, so the reader would open the files")
+    _write_ab_pairs(tmp_path / "run")
+    cfg = _ab_config(
+        tmp_path,
+        [tmp_path / "run"],
+        images={"image_format": ["B%05d_A.TIF", "B%05d_B.TIF"]},
+    )
+    valid, error, _ = validate_config(cfg)
+    assert not valid
+    assert "First frame not found. Looking for: B00001_A.TIF" in error
+
+
 def test_a_pattern_with_two_frame_fields_is_refused(tmp_path):
     """Two frame-number fields: refused naming the key, never a TypeError.
 

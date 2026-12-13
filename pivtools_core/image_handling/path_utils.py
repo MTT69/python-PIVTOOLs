@@ -6,6 +6,7 @@ PIV image loading (load_images.py) and calibration image loading
 """
 
 import base64
+import fnmatch
 import io
 import logging
 import os
@@ -194,15 +195,49 @@ def infer_image_type(image_format: str) -> str:
 RASTER_EXTENSIONS: Tuple[str, ...] = (".tif", ".tiff", ".png", ".jpg", ".jpeg")
 
 
+def _filesystem_ignores_case(path: Path) -> bool:
+    """True when ``path``'s filesystem opens ``path`` under its case-swapped name.
+
+    Asks the filesystem through an existing file, writing nothing: the swapped name
+    must exist and be the same file (on a case-sensitive volume a second file may
+    differ only in case). ``path``'s name must hold a letter.
+    """
+    swapped = path.with_name(path.name.swapcase())
+    return swapped.exists() and os.path.samefile(path, swapped)
+
+
 def glob_images(directory: Path, pattern: str) -> List[Path]:
-    """glob() a directory, excluding dotfiles.
+    """The files in ``directory`` that ``pattern`` names, excluding dotfiles.
+
+    Letter case follows the directory's filesystem, as the readers do when they
+    open a formatted name: ``B%05d_A.TIF`` names ``B00001_A.tif`` on a
+    case-insensitive volume (Windows NTFS, macOS APFS by default) and not on a
+    case-sensitive one (Linux, case-sensitive APFS). The filesystem is asked, not
+    assumed from the platform, because ``Path.glob``'s own default follows the
+    platform and is case-sensitive on every POSIX system, macOS included.
 
     macOS writes AppleDouble sidecar files ("._foo.tif") next to real images on
     FAT/exFAT/network volumes. These sort before the real files (".") and would
     otherwise poison pattern suggestion (yielding "._foo%05d.tif") and file counts.
     Any leading-dot name (hidden file or AppleDouble sidecar) is excluded.
     """
-    return [f for f in directory.glob(pattern) if not f.name.startswith(".")]
+    found = [
+        f
+        for f in directory.glob(pattern, case_sensitive=False)
+        if not f.name.startswith(".")
+    ]
+    exact: List[Path] = []
+    folded: List[Path] = []
+    for f in found:
+        if fnmatch.fnmatchcase(f.relative_to(directory).as_posix(), pattern):
+            exact.append(f)
+        else:
+            folded.append(f)
+    if not folded:
+        return found
+    # A name that matched only with case folded holds a letter, so it can ask
+    # the filesystem; every file in one directory shares the answer.
+    return found if _filesystem_ignores_case(folded[0]) else exact
 
 
 def _raster_images(directory: Path) -> List[Path]:
