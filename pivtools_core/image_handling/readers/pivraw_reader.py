@@ -1246,13 +1246,17 @@ def _ab_phase_note(
     provable when the two predicted gaps differ by less than
     :data:`AB_GAP_MIN_SEPARATION_NS` (a rate close to the camera's maximum),
     when the measured pair matches neither prediction (the camera's timing is
-    not what its header says), or when the run has fewer than two pairs.
+    not what its header says) and is not the opposite way round, or when the
+    run has fewer than two pairs.
 
     Raises:
         PivrawError: The header's ``max_rate_hz`` is not positive, so the
             read-out time is unknown.
         PivrawAlignmentError: ``ab_phase``, the measured pair is the swapped
-            one: every file pair is B of one trigger and A of the next.
+            one (every file pair is B of one trigger and A of the next), or it
+            matches neither prediction but its two gaps differ by at least
+            :data:`AB_GAP_MIN_SEPARATION_NS` in the opposite order to the
+            predicted pair.
     """
     name = f"Camera{cam.slot}"
     if header.max_rate_hz <= 0:
@@ -1310,6 +1314,21 @@ def _ab_phase_note(
             f"{run_dir}: {name}: {gaps} are the swapped order (recorded order: "
             f"{predicted}): each file pair is B of one trigger and A of the next "
             f"(the run's first frame was lost). {_RERECORD}",
+        )
+    measured_lead = measured[0] - measured[1]
+    expected_lead = expected[0] - expected[1]
+    if (
+        np.sign(measured_lead) == -np.sign(expected_lead)
+        and abs(measured_lead) >= AB_GAP_MIN_SEPARATION_NS
+    ):
+        shorter = "shorter" if expected_lead < 0 else "longer"
+        raise PivrawAlignmentError(
+            "ab_phase",
+            f"{run_dir}: {name}: {gaps} match neither the recorded order "
+            f"({predicted}) nor the swapped one, within "
+            f"{AB_GAP_TOLERANCE_NS / _NS_PER_MS:.1f} ms, but are in the opposite "
+            f"order to a correctly recorded run, whose A->B is the {shorter} "
+            f"gap, so its file pairs cannot be read as A then B. {_RERECORD}",
         )
     return (
         f"{name}: A/B phase not provable: {gaps} match neither the recorded "

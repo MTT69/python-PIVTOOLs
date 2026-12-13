@@ -369,6 +369,61 @@ def test_gaps_that_match_neither_order_are_a_note_naming_the_fault(tmp_path):
         assert word in note, note
 
 
+@pytest.mark.parametrize(
+    ("a_to_b_ms", "b_to_next_a_ms"),
+    [
+        (62.0, 49.11),  # A->B the longer gap by 12.89 ms
+        (57.0, 55.0),  # by exactly AB_GAP_MIN_SEPARATION_NS, 2 ms
+    ],
+)
+def test_gaps_that_match_neither_order_the_wrong_way_round_are_refused(
+    tmp_path, a_to_b_ms, b_to_next_a_ms
+):
+    """At 9 pairs/s a correct run has A->B 52.08 ms shorter than B->next A
+    59.03 ms. Gaps that fit neither that pair nor its swap, with A->B the
+    longer by 2 ms or more, are the opposite order to a correct run: refused
+    as the swapped order is."""
+    run = _gapped_run(tmp_path, 9.0, a_to_b_ms, b_to_next_a_ms)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "ab_phase"
+    message = str(info.value)
+    for word in [
+        str(run),
+        "Camera1",
+        f"A->B {a_to_b_ms:.2f} ms",
+        f"B->next A {b_to_next_a_ms:.2f} ms",
+        "match neither",
+        "A->B 52.08 ms",
+        "B->next A 59.03 ms",
+        "opposite order to a correctly recorded run",
+        "Re-record the run.",
+    ]:
+        assert word in message, message
+
+
+@pytest.mark.parametrize(
+    ("a_to_b_ms", "b_to_next_a_ms"),
+    [
+        (50.0, 1e3 / 9.0 - 50.0),  # A->B the shorter, as in a correct run
+        (56.0, 1e3 / 9.0 - 56.0),  # A->B the longer, by 0.89 ms (< 2 ms)
+    ],
+)
+def test_gaps_that_match_neither_order_and_are_not_plainly_reversed_are_a_note(
+    tmp_path, a_to_b_ms, b_to_next_a_ms
+):
+    """Gaps that fit neither order at 9 pairs/s but run the same way as a
+    correct run, or differ by under 2 ms, cannot show the order: a note, the
+    pairs read as recorded."""
+    run = _gapped_run(tmp_path, 9.0, a_to_b_ms, b_to_next_a_ms)
+    alignment = align_pivraw_run(run, 1, 2)
+    assert len(alignment.pairs) == 2
+    assert [n.split(":")[0] for n in alignment.notes] == ["Camera1", "Camera2"]
+    for note in alignment.notes:
+        assert "match neither" in note, note
+        assert note.endswith("pairs are read as recorded."), note
+
+
 @pytest.mark.parametrize("max_rate_hz", [0.0, -9.6])
 def test_a_header_without_a_positive_max_rate_cannot_time_the_order(
     tmp_path, max_rate_hz
