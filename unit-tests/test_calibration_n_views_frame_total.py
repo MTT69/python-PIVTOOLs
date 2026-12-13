@@ -64,14 +64,12 @@ def one_view_fails(env, monkeypatch):
     monkeypatch.setattr(DVR, "TILTS", TILTS_4)
     miss = _MissLast(miss_camera=1)
     monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
-    # Detection runs through _detect_parallel (one detector per task), so the failing
-    # detector is injected at that seam too.
+    # Detection runs through detect_set (one detector per view, in its workers), so the
+    # failing detector is injected at that seam too.
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
-            miss.detect(i) for i in imgs
-        ],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [miss.detect(i) for i in imgs],
     )
     return client, base, params
 

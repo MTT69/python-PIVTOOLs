@@ -22,6 +22,7 @@ import pivtools_gui.calibration.app.views as V
 from pivtools_core import calibration_settings as cs
 from pivtools_core.config import CALIBRATION_SOURCE_OUT_OF_RANGE, CalibrationSourceError
 from pivtools_core.image_handling.calibration_loader import FrameCount
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.dot_board import detector_board
 
 FMT = "cal_%03d.tif"
@@ -70,7 +71,7 @@ def client(tmp_path, monkeypatch, renders):
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     # The detection pool's worker count is the machine's config knob: fixed here.
-    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",

@@ -19,6 +19,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from dot_board_render import render_board
+from fixtures.detect_views_job import detect_views, wait_for_job
 from flask import Flask
 
 import pivtools_gui.calibration.app.views as V
@@ -26,6 +27,7 @@ from pivtools_core import calibration_settings as cs
 from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_gui.calibration import boards
 from pivtools_gui.calibration import record as rec
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.dots import detect_dots
 from pivtools_gui.calibration.pipeline import view_outcomes
 
@@ -76,7 +78,7 @@ def client(tmp_path, monkeypatch, views):
     )
     monkeypatch.setattr(V, "get_config", lambda: _FakeConfig(tmp_path))
     # The detection pool's worker count is the machine's config knob: fixed here.
-    monkeypatch.setattr(V, "get_max_workers", lambda n_items: min(n_items, 2))
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: min(n_items, 2))
     monkeypatch.setattr(
         V,
         "_load_one",
@@ -132,7 +134,7 @@ def test_detect_datum_reports_a_refused_view_with_its_reason(client):
 
 
 def test_detect_views_and_restore_report_every_view_with_its_status(client):
-    detected = client.post("/calibration/detect_views", json=_body()).get_json()
+    detected = detect_views(client, _body()).get_json()
     assert detected["success"] and detected["persisted"], detected
     cam = detected["by_camera"]["1"]
     assert sorted(cam["frames"]) == ["1", "2", "3"]
@@ -145,6 +147,59 @@ def test_detect_views_and_restore_report_every_view_with_its_status(client):
     restored = client.post("/calibration/restore_detections", json=_body()).get_json()
     assert restored["fresh"] is True
     assert restored["by_camera"] == detected["by_camera"]
+
+
+# Free memory reported to the detection pool in the job tests: room for every worker, so
+# the views go to worker processes whatever else the machine is running.
+PLENTY_OF_MEMORY = 64 * 2**30
+
+
+def test_detect_views_is_a_job_that_counts_each_view_up_to_n_of_n(client, monkeypatch):
+    """The Detect button starts a job; its status counts the views detected so the page
+    can show "n of N", and the finished job carries the detection answer."""
+    monkeypatch.setattr(SD, "available_memory_bytes", lambda: PLENTY_OF_MEMORY)
+    started = client.post("/calibration/detect_views", json=_body()).get_json()
+    assert started["success"] is True and started["total"] == N_VIEWS
+    assert set(started) == {"success", "job_id", "total"}
+
+    answer = wait_for_job(client, started["job_id"])
+
+    job = answer.get_json()
+    assert job["status"] == "completed", job
+    assert (job["processed"], job["total"]) == (N_VIEWS, N_VIEWS)
+    counts = [p["processed"] for p in answer.polls]
+    assert counts == sorted(counts) and set(counts) <= set(range(N_VIEWS + 1))
+    assert {p["total"] for p in answer.polls} == {N_VIEWS}
+    assert job["success"] and job["persisted"], job
+    statuses = {f: v["status"] for f, v in job["by_camera"]["1"]["frames"].items()}
+    assert statuses == {"1": "ok", "2": "needs_clicks", "3": "refused"}
+
+
+def test_a_view_whose_detection_raises_fails_the_detect_job_by_name(
+    client, views, monkeypatch
+):
+    """A view the detector raises on (here an image of text) fails the job naming the
+    view with the real error; it is never dropped or left hanging."""
+    monkeypatch.setattr(SD, "available_memory_bytes", lambda: PLENTY_OF_MEMORY)
+    broken = {**views, 2: np.full((300, 300), "a")}
+    monkeypatch.setattr(
+        V,
+        "_load_one",
+        lambda cam, frame, src, fmt=None, typ=None, normalize_uint8=True: broken[frame],
+    )
+
+    job = detect_views(client, _body()).get_json()
+
+    assert job["status"] == "failed"
+    assert job["error"].startswith(
+        "ViewDetectionFailed: camera 1 frame 2: ValueError: could not convert string "
+        "to float"
+    ), job["error"]
+
+
+def test_the_detect_job_status_of_an_unknown_job_is_404(client):
+    r = client.get("/calibration/detect_views/status/no_such_job")
+    assert r.status_code == 404
 
 
 def test_generate_model_lists_each_views_status_and_solves_from_the_ok_view(client):

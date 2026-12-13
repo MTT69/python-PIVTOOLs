@@ -21,6 +21,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 from fixtures.calibration_boards import dot_board
+from fixtures.detect_views_job import detect_views
 from fixtures.frames import corner_clicks
 from flask import Flask
 from test_calibration_sidecar_resolve import (  # noqa: E402  (sibling-test reuse, as elsewhere)
@@ -133,10 +134,8 @@ def env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
-            detector.detect(i) for i in imgs
-        ],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [detector.detect(i) for i in imgs],
     )
     monkeypatch.setattr(
         V,
@@ -155,7 +154,7 @@ def _post_views(client, **extra):
         "frame_total": N_VIEWS,
         **extra,
     }
-    return client.post("/calibration/detect_views", json=body).get_json()
+    return detect_views(client, body).get_json()
 
 
 def _mono_key(params, n_views=N_VIEWS, cameras=(1,)):
@@ -222,15 +221,13 @@ def test_detect_views_failed_view_is_stored_as_failed(env, monkeypatch):
     client, base, params = env
     miss = _RefusesFrameTwo()
     monkeypatch.setattr(V, "_resolve_board", lambda get: ({}, "dotboard", params, miss))
-    # detect_views detects through _detect_parallel (which builds a detector per
-    # task -- cv2 detectors are not documented thread-safe), so a custom detector
-    # has to be injected at that seam, not only at _resolve_board.
+    # detect_views detects through set_detection.detect_set (which builds a detector
+    # per view in its workers), so a custom detector has to be injected at that seam,
+    # not only at _resolve_board.
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
-            miss.detect(i) for i in imgs
-        ],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [miss.detect(i) for i in imgs],
     )
     data = _post_views(client, camera=1)
 
@@ -429,12 +426,12 @@ def test_joint_detect_memory_cache_follows_source_path(tmp_path, monkeypatch):
     )
     runs = {"n": 0}
 
-    def _detect(board, params, imgs, spacing_mm=None, on_done=None):
+    def _detect(board, params, imgs, names, on_view=None):
         runs["n"] += 1
         # Each source has its own board pose, so a served-from-cache result is detectable.
         return [_detection(5.0 * runs["n"])[0] for _ in imgs]
 
-    monkeypatch.setattr(V, "_detect_parallel", _detect)
+    monkeypatch.setattr(V, "detect_set", _detect)
     V._joint_detect_cache.clear()
     params = DotBoardParams(detector_board(dot_board(pitch_mm=SPACING_MM)))
     args = ("dotboard", params, [1], 2, 0, FMT, "standard", SPACING_MM)

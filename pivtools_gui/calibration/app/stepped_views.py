@@ -78,6 +78,7 @@ from pivtools_gui.calibration.click_save import (
 )
 from pivtools_gui.calibration.detection.base import DetectionResult, fiducials_json
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
+from pivtools_gui.calibration.detection.set_detection import detect_set
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
     InputsCorrupt,
@@ -983,9 +984,8 @@ def detect_sequence():
     def _run():
         try:
             job_manager.update_job(
-                job_id, status="running", stage="detecting", progress=0
+                job_id, status="running", stage="loading", progress=0
             )
-            detector = build_detector("stepped", params)
             src = get_config().get_calibration_source(int(source_idx))
             # A source no frame can be read from fails the job once, by name, rather
             # than refusing every pose as an image that could not be read.
@@ -1001,12 +1001,14 @@ def detect_sequence():
             clicks_ignored = (
                 None if why is None else STORED_CLICKS_NOT_USED.format(why=why)
             )
-            detections: Dict[int, List[DetectionResult]] = {c: [] for c in cameras}
             images: Dict[int, List[Optional[np.ndarray]]] = {c: [] for c in cameras}
             image_size: Dict[int, Tuple[int, int]] = {}
             per_frame_status: Dict[str, str] = {}
-            done = 0
-            total = num_frames * len(cameras)
+            # Every pose's image first; a pose whose image cannot be read is refused by
+            # name and not detected. The rest are detected as one set across the cameras
+            # (set_detection.detect_set), each pose counted as its result lands.
+            unread: Dict[Tuple[int, int], DetectionResult] = {}
+            to_detect: List[Tuple[int, int]] = []
             for camera in cameras:
                 for frame in frame_indices:
                     img: Optional[np.ndarray] = None
@@ -1023,26 +1025,59 @@ def detect_sequence():
                             frame,
                             exc,
                         )
-                        det = _unread_det(f"the image could not be read: {exc}")
+                        unread[(camera, frame)] = _unread_det(
+                            f"the image could not be read: {exc}"
+                        )
                     else:
                         h, w = np.asarray(img).shape[:2]
                         image_size[camera] = (int(w), int(h))
-                        # A malformed board raises here and fails the job by name;
-                        # everything the image decides is the pose's status and reason.
-                        det = detector.detect(img)
-                    per_frame_status[f"{camera}:{frame}"] = _pose_status_text(det)
-                    detections[camera].append(det)
+                        to_detect.append((camera, frame))
                     images[camera].append(img)
-                    done += 1
-                    job_manager.update_job(
-                        job_id,
-                        processed=done,
-                        total=total,
-                        progress=int(done / max(total, 1) * 90),
-                        stage=f"cam{camera}_frame{frame}",
-                    )
+            total = num_frames * len(cameras)
+            done = len(unread)
+            job_manager.update_job(
+                job_id,
+                processed=done,
+                total=total,
+                progress=int(done / max(total, 1) * 90),
+            )
+
+            def _on_view(k: int, _done: int, _total: int) -> None:
+                nonlocal done
+                done += 1
+                camera, frame = to_detect[k]
+                job_manager.update_job(
+                    job_id,
+                    processed=done,
+                    total=total,
+                    progress=int(done / max(total, 1) * 90),
+                    stage=f"cam{camera}_frame{frame}",
+                )
+
+            # A malformed board raises in the detection and fails the job naming the
+            # pose; everything the image decides is the pose's status and reason.
+            detected = dict(
+                zip(
+                    to_detect,
+                    detect_set(
+                        "stepped",
+                        params,
+                        [images[c][frame_indices.index(f)] for c, f in to_detect],
+                        [f"camera {c} frame {f}" for c, f in to_detect],
+                        on_view=_on_view,
+                    ),
+                    strict=True,
+                )
+            )
+            detections: Dict[int, List[DetectionResult]] = {}
+            for camera in cameras:
                 detections[camera] = CR.apply_clicks(
-                    detections[camera],
+                    [
+                        unread[(camera, f)]
+                        if (camera, f) in unread
+                        else detected[(camera, f)]
+                        for f in frame_indices
+                    ],
                     frame_indices,
                     saved_clicks.get(camera, {}),
                     lambda f, c=camera: images[c][frame_indices.index(f)],

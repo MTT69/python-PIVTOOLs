@@ -73,10 +73,8 @@ def ring_env(env, monkeypatch):
     detector = _RingDetector()
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
-            detector.detect(i) for i in imgs
-        ],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [detector.detect(i) for i in imgs],
     )
     return client, base, params
 

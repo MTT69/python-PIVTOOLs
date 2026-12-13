@@ -51,6 +51,7 @@ from pivtools_core.image_handling.calibration_loader import FrameCount
 from pivtools_core.image_handling.load_images import read_image
 from pivtools_gui.calibration import boards, click_save
 from pivtools_gui.calibration import click_records as CR
+from pivtools_gui.calibration.detection import set_detection as SD
 from pivtools_gui.calibration.detection.dot_board import (
     DotBoardDetector,
     DotBoardParams,
@@ -137,6 +138,22 @@ class _ReplayDetector:
         return _needs_clicks(d) if (cam, k) in self.unlabelled else d
 
 
+def _replayed_set(scene, unlabelled):
+    """``detect_set`` replaying :class:`_ReplayDetector` view by view, each view reported
+    as it lands."""
+
+    def detect_set(board, params, images, names, on_view=None):
+        detector = _ReplayDetector(scene, unlabelled)
+        out = []
+        for k, image in enumerate(images):
+            out.append(detector.detect(image))
+            if on_view is not None:
+                on_view(k, k + 1, len(images))
+        return out
+
+    return detect_set
+
+
 @pytest.fixture
 def client(scene, tmp_path, monkeypatch):
     """Flask test client with the image reader, config and detector seams mocked.
@@ -185,6 +202,9 @@ def client(scene, tmp_path, monkeypatch):
         "build_detector",
         lambda board, params: _ReplayDetector(scene, unlabelled),
     )
+    # The set detection replays in this process too (the replay looks each render up by
+    # its object); test_detect_sequence_on_worker_processes_* runs the real pool.
+    monkeypatch.setattr(sv, "detect_set", _replayed_set(scene, unlabelled))
     # detect_sequence counts the frames (absent num_frames, and to refuse a window past
     # the last frame); the in-memory scene has one frame per pose for each camera.
     monkeypatch.setattr(
@@ -328,6 +348,35 @@ def _generated(client, sid, stereo, **extra):
 # ---------------------------------------------------------------------------
 
 
+# Free memory reported to the detection pool: room for both workers whatever else runs.
+PLENTY_OF_MEMORY = 64 * 2**30
+
+
+def test_detect_sequence_on_worker_processes_counts_every_pose_and_matches_the_detector(
+    client, scene, monkeypatch
+):
+    """The real set detection on two worker processes: the job counts every pose up to
+    N of N, and each pose's dots are the dot detector's own detection of its render."""
+    monkeypatch.setattr(sv, "detect_set", SD.detect_set)
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: min(n_items, 2))
+    monkeypatch.setattr(SD, "available_memory_bytes", lambda: PLENTY_OF_MEMORY)
+
+    sid, done = _detect(client, [1, 2])
+
+    assert (done["processed"], done["total"]) == (2 * len(FRAMES), 2 * len(FRAMES))
+    for camera in (1, 2):
+        for frame in FRAMES:
+            payload = client.get(
+                "/calibration/stepped/sequence_pose_detection",
+                query_string={"sequence_id": sid, "camera": camera, "frame_idx": frame},
+            ).get_json()
+            d = scene["views"][camera][frame - 1].detection
+            assert payload["status"] == d.status
+            np.testing.assert_array_equal(payload["image_points"], d.image_points)
+            assert payload["grid_indices"] == d.grid_indices.tolist()
+            assert payload["fiducials"] == _fiducials_json(d)
+
+
 def test_every_pose_reports_its_status_and_the_dots_on_each_level(client, scene):
     sid, done = _detect(client, [1])
     poses = done["poses"]["1"]
@@ -412,16 +461,21 @@ def test_a_damaged_image_is_a_refused_pose_not_a_failed_job(client):
 
 def test_a_detector_error_fails_the_job_by_name(client, monkeypatch):
     """An exception from the detector is not an unreadable image: the job fails,
-    naming the exception."""
+    naming the pose and the exception. The real set detection runs, in this process (one
+    worker), so the broken detector stands in for the one it builds."""
 
     class _Broken:
         def detect(self, image, clicks=None):
             raise RuntimeError("the detector broke")
 
-    monkeypatch.setattr(sv, "build_detector", lambda board, params: _Broken())
+    monkeypatch.setattr(sv, "detect_set", SD.detect_set)
+    monkeypatch.setattr(SD, "get_max_workers", lambda n_items: 1)
+    monkeypatch.setattr(SD, "build_detector", lambda board, params: _Broken())
     _sid, done = _start_detect(client, [1])
     assert done["status"] == "failed"
-    assert "RuntimeError: the detector broke" in done["error"]
+    assert done["error"] == (
+        "ViewDetectionFailed: camera 1 frame 1: RuntimeError: the detector broke"
+    )
 
 
 def test_detect_refuses_board_params_in_the_request(client):

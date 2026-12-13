@@ -41,6 +41,7 @@ import numpy as np
 import pytest
 from fixtures import joint_views as J
 from fixtures.calibration_boards import charuco_board, dot_board
+from fixtures.detect_views_job import detect_views
 from fixtures.frames import corner_clicks
 from flask import Flask
 from test_calibration_detect_views_routes import (  # noqa: E402  (sibling-test reuse)
@@ -448,16 +449,16 @@ def _clicked(det):
 
 def _label_by_clicks(monkeypatch, *views) -> None:
     """Detect each ``(camera, frame)`` in ``views`` as a view its clicks alone label."""
-    detect = V._detect_parallel
+    detect = V.detect_set
 
-    def _detect(board, p, imgs, spacing_mm=None, on_done=None):
-        dets = detect(board, p, imgs, spacing_mm, on_done)
+    def _detect(board, p, imgs, names, on_view=None):
+        dets = detect(board, p, imgs, names, on_view=on_view)
         return [
             _clicked(det) if (int(img[0, 1]), int(img[0, 0])) in views else det
             for img, det in zip(imgs, dets, strict=True)
         ]
 
-    monkeypatch.setattr(V, "_detect_parallel", _detect)
+    monkeypatch.setattr(V, "detect_set", _detect)
 
 
 @pytest.mark.parametrize(
@@ -779,9 +780,9 @@ def test_detect_views_stereo_without_camera_pair_is_an_error(env, monkeypatch):
     client, _base, _params = env
     monkeypatch.setattr(V, "_sidecar_rig", lambda get: {})
 
-    r = client.post(
-        "/calibration/detect_views",
-        json={
+    r = detect_views(
+        client,
+        {
             "source_path_idx": 0,
             "image_format": FMT,
             "frame_total": N_VIEWS,
@@ -812,9 +813,9 @@ def test_stereo_pair_never_comes_from_the_defaults_template(env, monkeypatch):
     monkeypatch.setattr(V, "_rig", lambda get: {"camera_pair": [1, 2]})
     monkeypatch.setattr(V.cs, "try_load_settings", lambda source: None)
 
-    r = client.post(
-        "/calibration/detect_views",
-        json={
+    r = detect_views(
+        client,
+        {
             "source_path_idx": 0,
             "image_format": FMT,
             "frame_total": N_VIEWS,
@@ -892,8 +893,8 @@ def _joint_env(tmp_path, monkeypatch):
     )
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [
             _detection(TILTS[0])[0] for _ in imgs
         ],
     )
@@ -963,7 +964,7 @@ def _joint_route(
     reads (the view count, ``rig.dt``, the Datum view, ``model_type``). ``_joint_env``
     supplies the source
     path and the per-(frame, camera) tagged images;
-    ``_detect_parallel`` is replaced to hand back the rig's detection for each tagged image.
+    ``detect_set`` is replaced to hand back the rig's detection for each tagged image.
     Figure writing is stubbed to write nothing (it is orthogonal to the reported fields).
     """
     from test_calibration_joint_charuco import _N_VIEWS as CH_VIEWS
@@ -1001,9 +1002,9 @@ def _joint_route(
     )
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
+        "detect_set",
         # _frame_image tags pixel (0,0) with the 1-based frame and (0,1) with the camera.
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
+        lambda board, p, imgs, names, on_view=None: [
             dets[int(i[0, 1])][int(i[0, 0]) - 1] for i in imgs
         ],
     )
@@ -1099,8 +1100,8 @@ def test_joint_detect_refuses_a_camera_with_no_usable_view_naming_each_views_rea
     )
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [refused for _ in imgs],
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [refused for _ in imgs],
     )
     with pytest.raises(ValueError) as info:
         V._joint_detect(*args)
@@ -1113,8 +1114,8 @@ def _detect_by_camera(monkeypatch, outcome_by_camera):
     """Detection stubbed per camera: every view of camera ``c`` gets ``outcome_by_camera[c]``."""
     monkeypatch.setattr(
         V,
-        "_detect_parallel",
-        lambda board, p, imgs, spacing_mm=None, on_done=None: [
+        "detect_set",
+        lambda board, p, imgs, names, on_view=None: [
             outcome_by_camera[int(img[0, 1])] for img in imgs
         ],
     )
