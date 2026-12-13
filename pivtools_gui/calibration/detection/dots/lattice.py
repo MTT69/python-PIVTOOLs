@@ -10,6 +10,10 @@ RATIO_LO <= sigma_a / sigma_b <= RATIO_HI and the response test; seeds by respon
 off-line test |a x v| > 2 ACCEPT_FRAC (a . a); Gauss reduction with written-out dot products and mu rounded half to
 even; local affine map by centred normal equations in the order of the neighbourhood scan. numba compiles without
 fastmath, so multiplications and additions are not fused or reordered.
+
+The compiled functions release the GIL (nogil). Each reads only the arrays and scalars it is given, writes only arrays
+it allocates, and keeps nothing between calls (module constants are compile-time literals), so two calls, the two
+polarities of one view or two views, can run at once on separate threads.
 """
 
 from __future__ import annotations
@@ -90,7 +94,7 @@ def scale_ok(s1: float, s2: float) -> bool:
     return abs(np.log2(s1 / s2)) <= 1.0 / SCALES_PER_OCTAVE
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_same(sig, resp, i, j, lo, hi):
     """Candidates i and j can be marks of one board: lo <= sig[i] / sig[j] <= hi, each response at least half the
     other's (0.5 * x is exact)."""
@@ -98,7 +102,7 @@ def _nb_same(sig, resp, i, j, lo, hi):
     return lo <= x and x <= hi and 0.5 * resp[j] <= resp[i] and 0.5 * resp[i] <= resp[j]
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_before(pos, d2a, ja, d2b, jb):
     """Row ja comes before row jb by key (d2, y, x, index)."""
     if d2a != d2b:
@@ -110,7 +114,7 @@ def _nb_before(pos, d2a, ja, d2b, jb):
     return ja < jb
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_grid(pos, rows, cell):
     """Uniform grid over pos[rows]: origin, cell size, shape, CSR cell start and the rows sorted by cell (rows keep
     their ascending order inside a cell)."""
@@ -150,7 +154,7 @@ def _grid_cell(pos: np.ndarray, rows: np.ndarray, per_cell: float) -> float:
     return max(float(np.sqrt(per_cell * area / max(len(rows), 1))), 1.0)
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_ball_nearest(pos, sig, resp, g, qx, qy, r2, src, lo, hi, first_only):
     """The row j first by key (d2, y, x, index) with d2(q, j) <= r2 that is the same mark as src, or -1. With first_only
     the first such row met is returned (an existence test)."""
@@ -180,7 +184,7 @@ def _nb_ball_nearest(pos, sig, resp, g, qx, qy, r2, src, lo, hi, first_only):
     return best
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_knn(
     pos, sig, resp, b_of, bin_ids, grids_meta, grids_start, grids_rows, n, lo, hi
 ):
@@ -310,7 +314,7 @@ def _nb_knn(
     return off, out[:n_out].copy()
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_round_half_even(x):
     """x rounded to the nearest integer, ties to even (Python's round(x) on a double); x - floor(x) is exact."""
     fl = np.floor(x)
@@ -322,7 +326,7 @@ def _nb_round_half_even(x):
     return fl if fl % 2.0 == 0.0 else fl + 1.0
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_gauss_reduce(a0, a1, b0, b1):
     """Lagrange-Gauss reduction of a 2D lattice basis in stated arithmetic."""
     if a0 * a0 + a1 * a1 > b0 * b0 + b1 * b1:
@@ -338,7 +342,7 @@ def _nb_gauss_reduce(a0, a1, b0, b1):
     raise RuntimeError("Lagrange-Gauss reduction did not end in GAUSS_MAX_ITER steps")
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_seed_bases(pos, sig, resp, off, nbr, g, acc2, offline, lo, hi):
     """Seed test and basis of every candidate: ok[i], the reduced basis (a0, a1, b0, b1) and the rows
     of the eight 3x3 sites in itertools.product((-1, 0, 1), repeat=2) order without (0, 0)."""
@@ -438,12 +442,12 @@ def _nb_seed_bases(pos, sig, resp, off, nbr, g, acc2, offline, lo, hi):
     return ok, basis, found
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_key(i, j):
     return (i + (1 << 30)) * (1 << 31) + (j + (1 << 30))
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_affine(ni, nj, nr, cnt, pos, ti, tj):
     """Least-squares affine map index -> position from the first cnt points (ni, nj) -> pos[nr], evaluated at
     (ti, tj), by centred normal equations in the order given. Returns
@@ -495,7 +499,7 @@ def _nb_affine(ni, nj, nr, cnt, pos, ti, tj):
     )
 
 
-@njit(cache=True)
+@njit(cache=True, nogil=True)
 def _nb_grow(
     pos, sig, resp, used, stepped, seed, a0, a1, b0, b1, frows, g, acc2, lo, hi, radius
 ):
