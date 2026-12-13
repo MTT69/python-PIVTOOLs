@@ -59,6 +59,7 @@ from davis_compare import (
     read_im7_native,
     spacing_px,
 )
+from fixtures.detect_views_job import detect_views
 from flask import Flask
 from scipy.spatial import cKDTree
 
@@ -251,7 +252,7 @@ def _flat_through_routes(root: Path, s: AcceptanceSet, source: Path) -> List[Rou
         app.register_blueprint(V.calibration_bp)
         client = app.test_client()
 
-        first = client.post("/calibration/detect_views", json=body).get_json()
+        first = detect_views(client, body).get_json()
         assert first["success"], first
         statuses = {
             int(f): p["status"]
@@ -279,7 +280,7 @@ def _flat_through_routes(root: Path, s: AcceptanceSet, source: Path) -> List[Rou
                 assert view["status"] == "ok", (s.name, f, view)
                 records[int(f)] = view["record"]
 
-        final = client.post("/calibration/detect_views", json=body).get_json()
+        final = detect_views(client, body).get_json()
         assert final["success"], final
         assert final["persisted"], final["persist_skipped"]
     assert depths and not any(depths), f"{s.name}: a route read a normalised frame"

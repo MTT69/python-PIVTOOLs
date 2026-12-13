@@ -93,12 +93,12 @@ class Rig:
         }
         self.detections[(2, 2)] = J.needs_clicks()
 
-    def detect(self, board, params, imgs, spacing_mm=None, on_done=None):
+    def detect(self, board, params, imgs, names, on_view=None):
         out = []
-        for shot in imgs:
+        for k, shot in enumerate(imgs):
             out.append(self.detections[(shot.truth.camera, shot.truth.frame)])
-            if on_done is not None:
-                on_done()
+            if on_view is not None:
+                on_view(k, k + 1, len(imgs))
         return out
 
 
@@ -143,7 +143,7 @@ def _serve(tmp_path, monkeypatch, rig, detect_clicked, board=None):
             rig.images[(cam, frame)]
         ),
     )
-    monkeypatch.setattr(V, "_detect_parallel", rig.detect)
+    monkeypatch.setattr(V, "detect_set", rig.detect)
     monkeypatch.setattr(
         V,
         "get_calibration_frame_count",

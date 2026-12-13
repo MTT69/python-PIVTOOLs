@@ -90,6 +90,7 @@ from pivtools_gui.calibration.board_setup import (
 from pivtools_gui.calibration.camera_model import DistortionModel
 from pivtools_gui.calibration.detection.base import DetectionResult
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS
+from pivtools_gui.calibration.detection.set_detection import detect_set
 from pivtools_gui.calibration.global_grid import placement_image
 from pivtools_gui.calibration.inputs_store import (
     STORED_CLICKS_NOT_USED,
@@ -136,6 +137,11 @@ FIRST_CALIBRATION_FRAME = 1
 def _view_frames(n_views: int) -> List[int]:
     """The logical frame numbers of the ``n_views`` views a detect command loads."""
     return list(range(FIRST_CALIBRATION_FRAME, FIRST_CALIBRATION_FRAME + int(n_views)))
+
+
+def _view_names(camera: int, frames: List[int]) -> List[str]:
+    """How a failed detection names each view of ``camera``: ``camera <n> frame <f>``."""
+    return [f"camera {camera} frame {frame}" for frame in frames]
 
 
 _METHOD_HELP = (
@@ -621,7 +627,12 @@ def detect_mono_command(args):
         if cache_hit
         else CR.with_stored_clicks(
             params,
-            [detector.detect(im) for im in images],
+            detect_set(
+                board,
+                params,
+                images,
+                _view_names(camera, _view_frames(n_views)),
+            ),
             _view_frames(n_views),
             images,
             stored.clicks.get(camera, {}) if stored else {},
@@ -765,14 +776,14 @@ def detect_stereo_command(args):
     else:
         det1 = CR.with_stored_clicks(
             params,
-            [detector.detect(im) for im in imgs1],
+            detect_set(board, params, imgs1, _view_names(cam1, frames)),
             frames,
             imgs1,
             records.get(cam1, {}),
         )
         det2 = CR.with_stored_clicks(
             params,
-            [detector.detect(im) for im in imgs2],
+            detect_set(board, params, imgs2, _view_names(cam2, frames)),
             frames,
             imgs2,
             records.get(cam2, {}),
@@ -984,7 +995,6 @@ def detect_joint_command(args) -> "Path | List[Path]":
     clicked_images = tied_images | {(min(cameras), datum_frame)}
     kept: Dict[Tuple[int, int], np.ndarray] = {}
     for cam in cameras:
-        detector = build_detector(board, params)
         images = _load_views(
             _cam_dir(scfg, source, cam, config.camera_count),
             image_format,
@@ -995,9 +1005,14 @@ def detect_joint_command(args) -> "Path | List[Path]":
         )
         if not images:
             raise SystemExit(f"detect-joint: no images loaded for cam{cam}")
-        dets: List[DetectionResult] = []
-        for frame, img in enumerate(images, start=FIRST_CALIBRATION_FRAME):
-            dets.append(replace(detector.detect(img), spacing_mm=spacing))
+        frames = list(
+            range(FIRST_CALIBRATION_FRAME, FIRST_CALIBRATION_FRAME + len(images))
+        )
+        dets: List[DetectionResult] = [
+            replace(d, spacing_mm=spacing)
+            for d in detect_set(board, params, images, _view_names(cam, frames))
+        ]
+        for frame, img in zip(frames, images, strict=True):
             if (cam, frame) in clicked_images:
                 kept[(cam, frame)] = img
         detections[cam] = dets
