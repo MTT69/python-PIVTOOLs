@@ -110,7 +110,10 @@ from pivtools_gui.calibration.detection.charuco import (
 from pivtools_gui.calibration.detection.dot_board import DotBoardParams
 from pivtools_gui.calibration.detection.dots import NEEDS_CLICKS, OK, REFUSED
 from pivtools_gui.calibration.detection.dots.fiducials import is_number
-from pivtools_gui.calibration.detection.set_detection import detect_set
+from pivtools_gui.calibration.detection.set_detection import (
+    DETECTION_FAULTS,
+    detect_set,
+)
 from pivtools_gui.calibration.global_grid import (
     DATUM_SKIPPED,
     NO_SUCH_IMAGE,
@@ -3257,7 +3260,8 @@ def generate_model():
         )
     except (RequestFieldRefused, *APP_ANSWERED_CONFIG_ERRORS):
         raise  # the request's or the config's to fix, answered by the app
-    except GENERATE_REFUSALS as exc:
+    except (*GENERATE_REFUSALS, *DETECTION_FAULTS) as exc:
+        # DETECTION_FAULTS: a view's detection raised, or a detection worker died (named).
         logger.warning("calibration generate_model refused: %s", exc)
         return jsonify({"success": False, "error": str(exc)}), 200
 
@@ -5006,8 +5010,10 @@ def joint_resolve_grid():
         OSError,
         ValueError,
         InputsCorrupt,
+        *DETECTION_FAULTS,
     ) as exc:  # OSError: an image or the inputs.mat unread. ValueError: the inputs,
         # the images or the reader refused. InputsCorrupt: the joint inputs.mat damaged.
+        # DETECTION_FAULTS: a view's detection raised, or a detection worker died (named).
         return jsonify({"success": False, "error": str(exc)}), 200
 
     clicks, _ = inputs.datum_clicks_at(min(s.cameras), s.datum_frame)

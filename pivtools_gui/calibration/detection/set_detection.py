@@ -88,6 +88,12 @@ class DetectionPoolBroken(RuntimeError):
     """A detection worker process stopped without answering (killed, out of memory, a crash in compiled code)."""
 
 
+# Every fault :func:`detect_set` raises for a view or a worker. Each route and CLI command that calls it answers
+# these in its own error shape (a route's ``{success: false, error}``, a command's ``SystemExit``), the message
+# naming the view; being RuntimeErrors, an ``OSError``/``ValueError`` clause does not catch them.
+DETECTION_FAULTS = (ViewDetectionFailed, DetectionPoolBroken)
+
+
 def available_memory_bytes() -> int:
     """Memory the system can give processes now without swapping (``psutil.virtual_memory().available``)."""
     return int(psutil.virtual_memory().available)
