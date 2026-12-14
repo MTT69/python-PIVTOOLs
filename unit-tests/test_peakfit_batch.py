@@ -239,6 +239,11 @@ class TestOracleAgreement:
         (PIVTOOLS_PEAKFIT_LIBM_EXP=1) agreement is exact (0 flips).
         This test pins both facts: no flips in the safe band, bounded
         jitter on the deliberately-marginal remainder.
+
+        Since a stalled fit counts as converged, the residual boundary
+        judges only fits cut off by the iteration cap or the solver, so the
+        marginal band is nearly empty of flips; the bounds above still hold
+        and are kept as the guard.
         """
         rng = np.random.RandomState(2000 + fit_type)
         sigma = 15.0
@@ -322,6 +327,11 @@ class TestFailureMasks:
                 f"{'NaN' if np.isnan(sloc[0]) else 'finite'} vs batch "
                 f"{'NaN' if np.isnan(bloc[0, lane]) else 'finite'}"
             )
+            if kinds[lane] in ("flat", "nan_window"):
+                assert np.isnan(bloc[0, lane]), (
+                    f"lane {lane} ({kinds[lane]}): a window with nothing to fit "
+                    "came back as a vector"
+                )
             if np.isnan(bloc[0, lane]):
                 assert bloc[2, lane] == 0 and np.all(bstd[:, lane] == 0)
 
@@ -343,3 +353,163 @@ class TestPartialBatch:
                 assert (a == b) or (np.isnan(a) and np.isnan(b))
         for lane in range(L, _LANES):
             assert np.isnan(part_loc[0, lane])
+
+
+# ---------------------------------------------------------------------------
+# A fit whose step control gives up at the best fit is a vector
+# ---------------------------------------------------------------------------
+
+
+def _noisy_peak_battery(fit_type, n, noise_over_amp, seed):
+    """Well-formed peaks of the fit type's own model with white noise added.
+
+    The noise puts the misfit above LM_ACCEPT_RESID_FRAC (0.1 % of
+    amplitude squared per pixel), so a fit that ends by stalling can only
+    become a vector through the stall rule.
+    """
+    rng = np.random.RandomState(seed)
+    planes = np.stack([_gauss_plane(rng, fit_type) for _ in range(n)])
+    amp = planes.reshape(n, -1).max(axis=1)
+    noise = rng.normal(0.0, 1.0, planes.shape).astype(np.float32)
+    return planes + noise * (noise_over_amp * amp)[:, None, None]
+
+
+class TestStalledFitIsAVector:
+    """Near the best fit the misfit sum moves by its own rounding noise, so
+    the step control can stop accepting steps before the convergence test
+    fires. Such a stall is the best fit, and the peak must become a vector.
+    Before the rule, about 1 % of good peaks were lost, a different 1 % in
+    each build.
+    """
+
+    N_PLANES = 1024
+    NOISE_OVER_AMP = 0.05
+    # What may still fail: a width on its limit. None occurs in this battery.
+    MAX_NO_VECTOR = 0
+
+    @pytest.mark.parametrize("fit_type", [4, 5, 6])
+    def test_scalar_keeps_every_good_peak(self, fit_type):
+        planes = _noisy_peak_battery(
+            fit_type, self.N_PLANES, self.NOISE_OVER_AMP, 4000 + fit_type
+        )
+        lost = sum(bool(np.isnan(_run_scalar(p, fit_type)[0][0])) for p in planes)
+        assert lost <= self.MAX_NO_VECTOR, (
+            f"type {fit_type}: scalar fitter returned no vector for {lost} of "
+            f"{self.N_PLANES} well-formed noisy peaks"
+        )
+
+    @needs_batch
+    @pytest.mark.parametrize("fit_type", [4, 5, 6])
+    def test_batch_keeps_every_good_peak(self, fit_type):
+        planes = _noisy_peak_battery(
+            fit_type, self.N_PLANES, self.NOISE_OVER_AMP, 4000 + fit_type
+        )
+        lost = 0
+        for k in range(0, self.N_PLANES, _LANES):
+            bloc, _ = _run_batch(planes[k : k + _LANES], _LANES, fit_type)
+            lost += int(np.isnan(bloc[0]).sum())
+        assert lost <= self.MAX_NO_VECTOR, (
+            f"type {fit_type}: batch fitter returned no vector for {lost} of "
+            f"{self.N_PLANES} well-formed noisy peaks"
+        )
+
+
+# ---------------------------------------------------------------------------
+# The fit patch is centred on the brightest compensated pixel
+# ---------------------------------------------------------------------------
+
+BROAD_SHAPE = (16, 32)
+
+
+def _broad_weighted_case():
+    """A raw plane and a loss-of-correlation weight for which the brightest
+    raw pixel (row 9) is not the brightest compensated pixel (row 10).
+
+    Compensated values down the peak column: 0.90, 0.95, 1.00, 0.92 on rows
+    8 to 11, a broad top. The weight is flat on rows 7 and 8 and grows away
+    from them, as nPx / (window correlated with itself) grows away from the
+    zero shift, steeply enough that the raw plane peaks one row nearer.
+    """
+    h, w = BROAD_SHAPE
+    col = w // 2
+    rows = np.arange(h)
+    target_rows = np.full(h, 0.05)
+    target_rows[[7, 8, 9, 10, 11, 12]] = [0.70, 0.90, 0.95, 1.00, 0.92, 0.70]
+    across = np.exp(-0.5 * ((np.arange(w) - col) / 0.8) ** 2)
+    target = (target_rows[:, None] * across[None, :]).astype(np.float64)
+    weight_rows = 1.0 + 0.15 * np.clip(rows - 9.0, 0.0, None) + 0.02 * (rows >= 9)
+    weight_rows += 0.15 * np.clip(7.0 - rows, 0.0, None)
+    weight = np.repeat(weight_rows[:, None], w, axis=1)
+    raw = (target / weight).astype(np.float32)
+    assert np.unravel_index(np.argmax(raw), raw.shape) == (9, col)
+    assert np.unravel_index(np.argmax(target), target.shape) == (10, col)
+    return raw, weight.astype(np.float32), (10, col)
+
+
+def _run_scalar_weighted(plane, weight, fit_type):
+    N = np.array(plane.shape, dtype=np.int32)
+    loc = np.zeros(3, dtype=np.float32)
+    std = np.zeros(3, dtype=np.float32)
+    _LIB.lsqpeaklocate_lm(
+        np.ascontiguousarray(plane),
+        N,
+        loc,
+        1,
+        fit_type,
+        std,
+        np.ascontiguousarray(weight).ctypes.data_as(ctypes.c_void_p),
+    )
+    return loc
+
+
+class TestPatchCentredOnCompensatedPeak:
+    """Detection runs on the raw plane; the fit sees the compensated patch.
+    On a broad peak the compensation can lift a neighbour above the pixel
+    the patch is centred on. The three-point formula is only bounded (half
+    a pixel) when its centre is the top of what it fits, so for that
+    estimator the patch moves to the brightest compensated pixel first. The
+    LM fits keep the searched centre.
+    """
+
+    def test_three_point_lands_within_half_a_pixel_of_the_compensated_top(self):
+        raw, weight, top = _broad_weighted_case()
+        loc = _run_scalar_weighted(raw, weight, 3)
+        assert abs(loc[0] - top[0]) <= 0.5 and abs(loc[1] - top[1]) <= 0.5, (
+            f"3-point position ({loc[0]:.2f}, {loc[1]:.2f}) is more than half a "
+            f"pixel from the brightest compensated pixel {top}"
+        )
+
+    def test_reported_height_stays_the_raw_plane_maximum(self):
+        raw, weight, _ = _broad_weighted_case()
+        loc = _run_scalar_weighted(raw, weight, 3)
+        assert loc[2] == pytest.approx(float(raw.max()))
+
+    @needs_batch
+    @pytest.mark.parametrize("fit_type", [4, 5, 6])
+    def test_batch_and_scalar_agree_with_a_weight(self, fit_type):
+        raw, weight, _ = _broad_weighted_case()
+        rng = np.random.RandomState(5000 + fit_type)
+        planes = np.stack(
+            [
+                raw * (1.0 + 0.01 * rng.standard_normal(raw.shape).astype(np.float32))
+                for _ in range(_LANES)
+            ]
+        ).astype(np.float32)
+        N = np.array(raw.shape, dtype=np.int32)
+        loc = np.zeros(3 * _LANES, dtype=np.float32)
+        std = np.zeros(3 * _LANES, dtype=np.float32)
+        _LIB.lsqpeaklocate_lm_batch(
+            np.ascontiguousarray(planes),
+            _LANES,
+            N,
+            fit_type,
+            loc,
+            std,
+            np.ascontiguousarray(weight).ctypes.data_as(ctypes.c_void_p),
+        )
+        bloc = loc.reshape(3, _LANES)
+        for lane in range(_LANES):
+            sloc = _run_scalar_weighted(planes[lane], weight, fit_type)
+            assert np.isnan(sloc[0]) == np.isnan(bloc[0, lane])
+            if not np.isnan(sloc[0]):
+                assert np.hypot(sloc[0] - bloc[0, lane], sloc[1] - bloc[1, lane]) < 1e-3
