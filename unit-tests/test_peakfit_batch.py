@@ -513,3 +513,36 @@ class TestPatchCentredOnCompensatedPeak:
             assert np.isnan(sloc[0]) == np.isnan(bloc[0, lane])
             if not np.isnan(sloc[0]):
                 assert np.hypot(sloc[0] - bloc[0, lane], sloc[1] - bloc[1, lane]) < 1e-3
+
+    def test_second_peak_is_not_the_remainder_of_the_first(self):
+        """With two peaks asked for, the first peak's fitted model is taken
+        off the plane before the second search. When the first patch moved
+        to the compensated top, the removal must still cover the patch
+        around the searched pixel, or the flank left behind there is found
+        as the second peak.
+        """
+        raw, weight, _ = _broad_weighted_case()
+        second = (9, 24)
+        rows = np.arange(raw.shape[0])[:, None]
+        cols = np.arange(raw.shape[1])[None, :]
+        bump = 0.45 * np.exp(
+            -0.5 * (((rows - second[0]) / 0.8) ** 2 + ((cols - second[1]) / 0.8) ** 2)
+        )
+        plane = (raw + bump.astype(np.float32)).astype(np.float32)
+        N = np.array(plane.shape, dtype=np.int32)
+        loc = np.zeros(6, dtype=np.float32)
+        std = np.zeros(6, dtype=np.float32)
+        _LIB.lsqpeaklocate_lm(
+            np.ascontiguousarray(plane),
+            N,
+            loc,
+            2,
+            3,
+            std,
+            np.ascontiguousarray(weight).ctypes.data_as(ctypes.c_void_p),
+        )
+        peak2 = loc.reshape(3, 2)[:2, 1]
+        assert abs(peak2[0] - second[0]) <= 1.0 and abs(peak2[1] - second[1]) <= 1.0, (
+            f"second peak reported at ({peak2[0]:.2f}, {peak2[1]:.2f}); the genuine "
+            f"second peak is at {second} and the first peak is at column 16"
+        )

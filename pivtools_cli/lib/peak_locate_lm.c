@@ -839,7 +839,11 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 		 * 3, and every peak after the first) the patch is centred on the
 		 * brightest compensated sample; i0, j0 become the centre used and
 		 * fPeakHeight stays the raw value at the searched peak. */
+		const int si0 = i0, sj0 = j0;   /* the searched peak, before any recentring */
 		peak_extract_patch(src, N, fPlaneWeight, (iPeak > 0 || iFitType < 4 || iFitType > 6), &i0, &j0, subxcorr);
+		/* The three-point model of this peak (amplitude and widths), kept for
+		 * the multi-peak subtraction below; the LM fits do not use it. */
+		float tpA = 0.0f, tpsx = 0.0f, tpsy = 0.0f;
 
 		/* Perform fit based on type - only use higher order fits for first peak */
 		int fit_status = 0;  /* LM fitters report failure; 3-point cannot fail past the gate */
@@ -863,6 +867,7 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 						sig[0] = sx;
 						sig[1] = sy;
 						sig[2] = 0.0f;
+						tpA = A; tpsx = sx; tpsy = sy;
 						for(i = 0; i < PKSIZE_X; ++i) {
 							float fi = (float)(i - (PKSIZE_X-1)/2);
 							for(j = 0; j < PKSIZE_Y; ++j) {
@@ -880,6 +885,7 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 			sig[0] = sx;
 			sig[1] = sy;
 			sig[2] = 0.0f;
+			tpA = A; tpsx = sx; tpsy = sy;
 			for(i = 0; i < PKSIZE_X; ++i) {
 				float fi = (float)(i - (PKSIZE_X-1)/2);
 				for(j = 0; j < PKSIZE_Y; ++j) {
@@ -913,13 +919,28 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 		 * peak; for nPeaks==1 there is no copy to write and no next search).
 		 * Runs with the last-best fitval even on a failed fit, so peak-2+
 		 * search behaviour is unchanged. */
-		if(nPeaks > 1) {
+		if(nPeaks > 1 && i0 == si0 && j0 == sj0) {
 			for(i = 0; i < PKSIZE_X; ++i) {
 				for(j = 0; j < PKSIZE_Y; ++j) {
 					idx = SUB2IND_2D(i0 + i - (PKSIZE_X-1)/2, j0 + j - (PKSIZE_Y-1)/2, N[1]);
 					/* fitval fits the COMPENSATED patch; the copy holds the
 					 * raw plane — un-compensate before subtracting. */
 					float f = fitval[i * PKSIZE_Y + j];
+					if(fPlaneWeight) f /= fPlaneWeight[idx];
+					xcorr_copy[idx] = MAX(0, xcorr_copy[idx] - f);
+				}
+			}
+		} else if(nPeaks > 1) {
+			/* The patch moved to the compensated top (three-point estimator
+			 * only). Take the model off the patch around the searched peak as
+			 * well as the one fitted, or the flank left around the searched
+			 * peak is found as the next peak. Both patches lie inside the
+			 * plane, so the box spanning them does too. */
+			const int ci = (PKSIZE_X-1)/2, cj = (PKSIZE_Y-1)/2;
+			for(i = MIN(i0, si0) - ci; i <= MAX(i0, si0) + ci; ++i) {
+				for(j = MIN(j0, sj0) - cj; j <= MAX(j0, sj0) + cj; ++j) {
+					idx = SUB2IND_2D(i, j, N[1]);
+					float f = eval_gauss5((float)(i - i0), (float)(j - j0), tpA, peak[0], peak[1], tpsx, tpsy);
 					if(fPlaneWeight) f /= fPlaneWeight[idx];
 					xcorr_copy[idx] = MAX(0, xcorr_copy[idx] - f);
 				}
