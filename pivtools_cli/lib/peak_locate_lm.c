@@ -10,11 +10,12 @@
  *
  * Supports 3-point, 4-DOF, 5-DOF, and 6-DOF Gaussian fits for PIV analysis
  *
- * FAILURE SEMANTICS: a FAILED LM fit (Cholesky breakdown,
- * max_iter exhausted without converging, or stagnation with a large residual)
- * writes the same NaN sentinel as a failed peak search: peak_loc row/col =
- * NaN, height = 0, std_dev = 0. Previously all LM exits wrote finite
- * last-best params, indistinguishable from convergence. Normal-equation
+ * FAILURE SEMANTICS: a FAILED LM fit (Cholesky breakdown, max_iter exhausted
+ * with a large residual, or a width on its clamp) writes the same NaN sentinel
+ * as a failed peak search: peak_loc row/col = NaN, height = 0, std_dev = 0.
+ * A fit that converges by tolerance, or whose step control stalls (no step
+ * however small lowers the residual), is at its best fit and is a vector.
+ * Normal-equation
  * accumulation, the Cholesky solve, AND the residual sum / improvement
  * statistic are double internally (params/data stay float —
  * the residual must be double because tol=1e-6 on a difference of two
@@ -392,17 +393,31 @@ static int solve_lm_step(const double *JtJ, const double *Jtr, float lambda, flo
 	return 0;
 }
 
-/* Residual threshold for trusting a fit that did NOT converge by tolerance.
- * The exit path alone cannot classify failure: on perfect data the residual
- * decays geometrically so the relative-improvement test never fires (loop
- * runs to max_iter with a superb fit), and lambda blow-up fires when the
- * 3-point seed is already exactly optimal. So the rule is: trust the fit iff
- * it converged by tolerance OR the summed squared residual is small relative
- * to the peak energy (A^2 * npix) — roughly RMS residual <= ~3% of peak
- * amplitude. A good fit sits orders of magnitude below this threshold, a
- * plateau/noise/garbage fit orders above. NaN residuals (NaN-poisoned
- * window) fail the comparison and are correctly rejected. */
+/* The three ways the LM loop ends, and what each means:
+ *
+ * - Converged: an accepted step improved the residual by less than tol.
+ * - Stalled: lambda passed LM_STALL_LAMBDA. From 0.01 that is about 27
+ *   rejected steps in a row, each half the size of the last, so no step
+ *   however small lowers the residual: the fit is at its minimum to the
+ *   precision of the residual sum. The sum is taken over float model values
+ *   and carries rounding noise of about 1e-6 of itself, the size of tol, so
+ *   near the minimum whether the convergence test fires or the fit stalls is
+ *   decided by rounding. Both are the best fit and both are a vector.
+ *   (Measured on 82,335 real planes: 85 % of the fits lost before this rule
+ *   were stalls, a different set in each build, with positions as close to
+ *   their neighbours as accepted fits.)
+ *   A NaN-poisoned window also ends here, because a NaN residual rejects
+ *   every step; it is told apart by its residual not being finite.
+ * - Iteration cap or solver breakdown: the loop was cut off, so the fit is
+ *   trusted only if the summed squared residual is small relative to the
+ *   peak energy (A^2 * npix), LM_ACCEPT_RESID_FRAC. On perfect data the
+ *   residual decays geometrically and the loop can reach the cap with a
+ *   superb fit; this keeps it. NaN residuals fail the comparison.
+ *
+ * Do not tighten tol: below the rounding noise of the residual sum the
+ * convergence test stops firing and fits run to the cap. */
 #define LM_ACCEPT_RESID_FRAC 1e-3f
+#define LM_STALL_LAMBDA 1e6f
 
 /* Fast Levenberg-Marquardt for 4-DOF Gaussian fitting (circular).
  * Returns 0 if the fit is trustworthy, -1 if it FAILED (Cholesky breakdown,
@@ -414,7 +429,7 @@ static int lm_gauss4_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	float A, i0, j0, s;
 	double JtJ[16], Jtr[4];
 	float delta[4];
-	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
+	int fit_ok = 0;   /* 1 = converged or stalled; stays 0 on the cap or a solver breakdown */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
 	/* residual/improvement in DOUBLE: summed float squares and
@@ -467,11 +482,11 @@ static int lm_gauss4_fit(const float *xcorr, const int *N, float *peak_loc, floa
 			if(improvement < tol) { fit_ok = 1; break; }  /* converged */
 		} else {
 			lambda *= 2.0f;
-			if(lambda > 1e6f) break;  /* stagnated: judged by residual below */
+			if(lambda > LM_STALL_LAMBDA) { fit_ok = (residual <= DBL_MAX); break; }  /* stalled at the best fit; a NaN residual rejects every step and is not one */
 		}
 	}
-	/* Trust the fit iff it converged by tolerance OR the residual is small
-	   (see LM_ACCEPT_RESID_FRAC — exit path alone cannot classify failure). */
+	/* A fit cut off by the iteration cap or a solver breakdown is trusted
+	   only on a small residual (see LM_ACCEPT_RESID_FRAC). */
 	if(!fit_ok)
 		fit_ok = (residual <= LM_ACCEPT_RESID_FRAC * A * A * (float)(N[0] * N[1]));
 	/* Degenerate-solution guard (the ONLY post-exit guard): a
@@ -510,7 +525,7 @@ static int lm_gauss5_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	float A, i0, j0, sx, sy;
 	double JtJ[25], Jtr[5];
 	float delta[5];
-	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
+	int fit_ok = 0;   /* 1 = converged or stalled; stays 0 on the cap or a solver breakdown */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
 	/* residual/improvement in DOUBLE: summed float squares and
@@ -562,10 +577,10 @@ static int lm_gauss5_fit(const float *xcorr, const int *N, float *peak_loc, floa
 			if(improvement < tol) { fit_ok = 1; break; }  /* converged */
 		} else {
 			lambda *= 2.0f;
-			if(lambda > 1e6f) break;  /* stagnated: judged by residual below */
+			if(lambda > LM_STALL_LAMBDA) { fit_ok = (residual <= DBL_MAX); break; }  /* stalled at the best fit; a NaN residual rejects every step and is not one */
 		}
 	}
-	/* Trust the fit iff it converged by tolerance OR the residual is small. */
+	/* Cut off by the cap or the solver: trusted only on a small residual. */
 	if(!fit_ok)
 		fit_ok = (residual <= LM_ACCEPT_RESID_FRAC * A * A * (float)(N[0] * N[1]));
 	/* Degenerate-solution guard: clamp-pinned widths are not a peak (see the
@@ -614,7 +629,7 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
 	float A, i0, j0, sx, sy, sxy;
 	double JtJ[36], Jtr[6];
 	float delta[6];
-	int fit_ok = 0;   /* 1 = trustworthy; stays 0 on max_iter fall-through */
+	int fit_ok = 0;   /* 1 = converged or stalled; stays 0 on the cap or a solver breakdown */
 	float pred_cache[PKSIZE_X * PKSIZE_Y];  /* Lever 2: model values shared trial->Jacobian */
 	float lambda = 0.01f;
 	/* residual/improvement in DOUBLE: summed float squares and
@@ -671,10 +686,10 @@ static int lm_gauss6_fit(const float *xcorr, const int *N, float *peak_loc, floa
 			if(improvement < tol) { fit_ok = 1; break; }  /* converged */
 		} else {
 			lambda *= 2.0f;
-			if(lambda > 1e6f) break;  /* stagnated: judged by residual below */
+			if(lambda > LM_STALL_LAMBDA) { fit_ok = (residual <= DBL_MAX); break; }  /* stalled at the best fit; a NaN residual rejects every step and is not one */
 		}
 	}
-	/* Trust the fit iff it converged by tolerance OR the residual is small. */
+	/* Cut off by the cap or the solver: trusted only on a small residual. */
 	if(!fit_ok)
 		fit_ok = (residual <= LM_ACCEPT_RESID_FRAC * A * A * (float)(N[0] * N[1]));
 	/* Degenerate-solution guard: clamp-pinned (inverse-covariance) widths are
@@ -751,7 +766,10 @@ PEAK_EXPORT int peak_search_fits_plane(const int *N)
  * plane coordinates — Westerweel/PIVware semantics. Detection (the peak
  * search) runs on the RAW plane: the envelope attenuates signal and noise at
  * a given displacement equally, so pre-multiplying the plane cannot aid
- * detection — it only lets boosted far-field noise win the argmax. NULL
+ * detection — it only lets boosted far-field noise win the argmax. For the
+ * three-point estimator the patch is then centred on the brightest compensated
+ * sample within PEAK_RECENTRE_MAX_STEPS of the searched peak
+ * (peak_extract_patch). NULL
  * disables compensation entirely (tests, callers with unweighted planes).
  *****************************************************************************/
 PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_loc, int nPeaks, int iFitType, float *std_dev, const float *fPlaneWeight)
@@ -816,13 +834,16 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 		/* Extract subwindow, applying the loss-of-correlation compensation
 		 * at each patch pixel's own plane coordinate (PIVware FI semantics:
 		 * the fit must see envelope-corrected values or the envelope's local
-		 * slope biases the sub-pixel position toward zero displacement). */
-		for(i = 0; i < PKSIZE_X; ++i) {
-			for(j = 0; j < PKSIZE_Y; ++j) {
-				idx = SUB2IND_2D(i0 + i - (PKSIZE_X-1)/2, j0 + j - (PKSIZE_Y-1)/2, N[1]);
-				subxcorr[i * PKSIZE_Y + j] = fPlaneWeight ? src[idx] * fPlaneWeight[idx] : src[idx];
-			}
-		}
+		 * slope biases the sub-pixel position toward zero displacement).
+		 * Where the three-point estimator gives this peak's result (fit type
+		 * 3, and every peak after the first) the patch is centred on the
+		 * brightest compensated sample; i0, j0 become the centre used and
+		 * fPeakHeight stays the raw value at the searched peak. */
+		const int si0 = i0, sj0 = j0;   /* the searched peak, before any recentring */
+		peak_extract_patch(src, N, fPlaneWeight, (iPeak > 0 || iFitType < 4 || iFitType > 6), &i0, &j0, subxcorr);
+		/* The three-point model of this peak (amplitude and widths), kept for
+		 * the multi-peak subtraction below; the LM fits do not use it. */
+		float tpA = 0.0f, tpsx = 0.0f, tpsy = 0.0f;
 
 		/* Perform fit based on type - only use higher order fits for first peak */
 		int fit_status = 0;  /* LM fitters report failure; 3-point cannot fail past the gate */
@@ -846,6 +867,7 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 						sig[0] = sx;
 						sig[1] = sy;
 						sig[2] = 0.0f;
+						tpA = A; tpsx = sx; tpsy = sy;
 						for(i = 0; i < PKSIZE_X; ++i) {
 							float fi = (float)(i - (PKSIZE_X-1)/2);
 							for(j = 0; j < PKSIZE_Y; ++j) {
@@ -863,6 +885,7 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 			sig[0] = sx;
 			sig[1] = sy;
 			sig[2] = 0.0f;
+			tpA = A; tpsx = sx; tpsy = sy;
 			for(i = 0; i < PKSIZE_X; ++i) {
 				float fi = (float)(i - (PKSIZE_X-1)/2);
 				for(j = 0; j < PKSIZE_Y; ++j) {
@@ -896,13 +919,28 @@ PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_
 		 * peak; for nPeaks==1 there is no copy to write and no next search).
 		 * Runs with the last-best fitval even on a failed fit, so peak-2+
 		 * search behaviour is unchanged. */
-		if(nPeaks > 1) {
+		if(nPeaks > 1 && i0 == si0 && j0 == sj0) {
 			for(i = 0; i < PKSIZE_X; ++i) {
 				for(j = 0; j < PKSIZE_Y; ++j) {
 					idx = SUB2IND_2D(i0 + i - (PKSIZE_X-1)/2, j0 + j - (PKSIZE_Y-1)/2, N[1]);
 					/* fitval fits the COMPENSATED patch; the copy holds the
 					 * raw plane — un-compensate before subtracting. */
 					float f = fitval[i * PKSIZE_Y + j];
+					if(fPlaneWeight) f /= fPlaneWeight[idx];
+					xcorr_copy[idx] = MAX(0, xcorr_copy[idx] - f);
+				}
+			}
+		} else if(nPeaks > 1) {
+			/* The patch moved to the compensated top (three-point estimator
+			 * only). Take the model off the patch around the searched peak as
+			 * well as the one fitted, or the flank left around the searched
+			 * peak is found as the next peak. Both patches lie inside the
+			 * plane, so the box spanning them does too. */
+			const int ci = (PKSIZE_X-1)/2, cj = (PKSIZE_Y-1)/2;
+			for(i = MIN(i0, si0) - ci; i <= MAX(i0, si0) + ci; ++i) {
+				for(j = MIN(j0, sj0) - cj; j <= MAX(j0, sj0) + cj; ++j) {
+					idx = SUB2IND_2D(i, j, N[1]);
+					float f = eval_gauss5((float)(i - i0), (float)(j - j0), tpA, peak[0], peak[1], tpsx, tpsy);
 					if(fPlaneWeight) f /= fPlaneWeight[idx];
 					xcorr_copy[idx] = MAX(0, xcorr_copy[idx] - f);
 				}

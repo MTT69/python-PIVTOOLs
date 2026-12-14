@@ -72,6 +72,7 @@ int peakfit_batch_lanes(void)     { return PK_LANES; }
 
 /* ── constants: MUST track peak_locate_lm.c ─────────────────────────────── */
 #define LM_ACCEPT_RESID_FRAC 1e-3f
+#define LM_STALL_LAMBDA 1e6f      /* a stall past this is the best fit: a vector (see peak_locate_lm.c) */
 #define LM_MAX_ITER 50            /* was 20 — see the DOUBLE-vector note below */
 #define LM_TOL 1e-6               /* double, compared against a double improve */
 
@@ -404,8 +405,11 @@ static pk_vi lm_gauss4_fit_batch(const pk_vf *sub, pk_vi active,
 		lambda = pk_self(accept, lambda * pk_vf_set1(0.5f),
 		         pk_self(~done, lambda * pk_vf_set1(2.0f), lambda));
 
-		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(1e6f));
-		done = done | stagn;                               /* judged by trust rule below */
+		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(LM_STALL_LAMBDA));
+		/* stalled at the best fit: a vector. A NaN residual rejects every
+		 * step and ends here too; its residual is not finite. */
+		fit_ok = fit_ok | (stagn & pk_mask_l2i(residual <= pk_vd_set1(DBL_MAX)));
+		done = done | stagn;
 
 		for (int p = 0; p < NSUB; ++p)                     /* THE Lever-2 blend */
 			pred_cur[p] = pk_self(accept, pred_trial[p], pred_cur[p]);
@@ -418,7 +422,8 @@ static pk_vi lm_gauss4_fit_batch(const pk_vf *sub, pk_vi active,
 		done = done | conv;
 	}
 
-	/* trust rule (verbatim scalar semantics): converged OR residual small.
+	/* trust rule (verbatim scalar semantics): converged or stalled, OR (cut
+	 * off by the cap or the solver) residual small.
 	 * NaN residuals fail the compare -> correctly rejected. Then the
 	 * degenerate-solution guard (the ONLY post-exit guard): clamp-pinned
 	 * widths are not a peak — everything else that converges becomes a
@@ -481,7 +486,8 @@ static pk_vi lm_gauss5_fit_batch(const pk_vf *sub, pk_vi active,
 		lambda = pk_self(accept, lambda * pk_vf_set1(0.5f),
 		         pk_self(~done, lambda * pk_vf_set1(2.0f), lambda));
 
-		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(1e6f));
+		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(LM_STALL_LAMBDA));
+		fit_ok = fit_ok | (stagn & pk_mask_l2i(residual <= pk_vd_set1(DBL_MAX)));
 		done = done | stagn;
 
 		for (int p = 0; p < NSUB; ++p)
@@ -560,7 +566,8 @@ static pk_vi lm_gauss6_fit_batch(const pk_vf *sub, pk_vi active,
 		lambda = pk_self(accept, lambda * pk_vf_set1(0.5f),
 		         pk_self(~done, lambda * pk_vf_set1(2.0f), lambda));
 
-		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(1e6f));
+		pk_vi stagn = ~done & ~accept & (lambda > pk_vf_set1(LM_STALL_LAMBDA));
+		fit_ok = fit_ok | (stagn & pk_mask_l2i(residual <= pk_vd_set1(DBL_MAX)));
 		done = done | stagn;
 
 		for (int p = 0; p < NSUB; ++p)
@@ -646,14 +653,11 @@ void lsqpeaklocate_lm_batch(const float *planes, int L_real,
 			continue;   /* lane stays dead -> NaN sentinel in phase 3 */
 		}
 
-		/* extract subwindow into SoA lane l, applying the patch-local
-		 * loss-of-correlation compensation (verbatim scalar logic) */
+		/* extract subwindow into SoA lane l: the scalar fitter's own
+		 * extraction (compensated; no recentring, the batch path only
+		 * serves the LM fits) */
 		float tmp[NSUB];
-		for (i = 0; i < PKSIZE_X; ++i)
-			for (j = 0; j < PKSIZE_Y; ++j) {
-				int idx = SUB2IND_2D(i0 + i - (PKSIZE_X-1)/2, j0 + j - (PKSIZE_Y-1)/2, N[1]);
-				tmp[i * PKSIZE_Y + j] = fPlaneWeight ? src[idx] * fPlaneWeight[idx] : src[idx];
-			}
+		peak_extract_patch(src, N, fPlaneWeight, 0, &i0, &j0, tmp);
 		for (p = 0; p < NSUB; ++p) sub[p][l] = tmp[p];
 
 		/* 3-point seed + the fit type's seed clamps (verbatim scalar) */

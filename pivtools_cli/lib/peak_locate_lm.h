@@ -46,6 +46,55 @@ static inline int peak_is_local_max_3x3(const float *xcorr, int i, int j, int n1
 	return 1;
 }
 
+/* How many times the fit patch may step to a brighter compensated neighbour.
+ * The compensation (nPx / (W conv W)) changes by a few percent per sample, so
+ * the compensated top lies within a sample or two of the raw one; two steps
+ * is the reach the rule was measured with. */
+#define PEAK_RECENTRE_MAX_STEPS 2
+
+/* Cut the PKSIZE_X x PKSIZE_Y fit patch around (*i0, *j0) from the raw plane
+ * src (n0 x n1), each sample multiplied by the loss-of-correlation
+ * compensation at its own plane coordinate (fPlaneWeight, nullable = none).
+ *
+ * The peak search runs on the raw plane, whose correlation values are reduced
+ * away from the zero shift. On a broad peak the compensation can therefore
+ * lift a neighbour above the sample the search chose. The three-point
+ * estimator is bounded to half a sample only when its centre is the top of
+ * the values it fits. With recentre != 0 (the three-point estimator is the
+ * result), while a sample of the centre 3x3 is brighter than the centre the
+ * patch steps onto the brightest one and is cut again from the raw plane
+ * (never weighted twice), at most PEAK_RECENTRE_MAX_STEPS times and never to
+ * where the patch would leave the plane. The LM fits pass recentre = 0: they
+ * fit the whole patch with a free centre, and on real planes moving their
+ * patch changed nothing for the better. *i0, *j0 return the centre used. One
+ * definition, so the scalar and batch fitters cannot drift apart. */
+static inline void peak_extract_patch(const float *src, const int *N, const float *fPlaneWeight,
+                                      int recentre, int *i0, int *j0, float *sub)
+{
+	const int ci = (PKSIZE_X - 1) / 2, cj = (PKSIZE_Y - 1) / 2;
+	for(int step = 0; ; ++step) {
+		for(int i = 0; i < PKSIZE_X; ++i) {
+			for(int j = 0; j < PKSIZE_Y; ++j) {
+				int idx = (*i0 + i - ci) * N[1] + (*j0 + j - cj);
+				sub[i * PKSIZE_Y + j] = fPlaneWeight ? src[idx] * fPlaneWeight[idx] : src[idx];
+			}
+		}
+		if(!recentre || step == PEAK_RECENTRE_MAX_STEPS) return;
+		int bi = 0, bj = 0;
+		float best = sub[ci * PKSIZE_Y + cj];
+		for(int di = -1; di <= 1; ++di) {
+			for(int dj = -1; dj <= 1; ++dj) {
+				float v = sub[(ci + di) * PKSIZE_Y + (cj + dj)];
+				if(v > best) { best = v; bi = di; bj = dj; }
+			}
+		}
+		if(bi == 0 && bj == 0) return;
+		int ni = *i0 + bi, nj = *j0 + bj;
+		if(ni < ci || ni >= N[0] - ci || nj < cj || nj >= N[1] - cj) return;
+		*i0 = ni; *j0 = nj;
+	}
+}
+
 /******************************************************************************
  * Fast Levenberg-Marquardt peak localization
  *
@@ -62,10 +111,14 @@ static inline int peak_is_local_max_3x3(const float *xcorr, int i, int j, int n1
  * the quarter-rule region |disp| <= N/4 are candidates; the largest is fitted.
  * fPlaneWeight (nullable): loss-of-correlation compensation nPx/(W conv W),
  * applied ONLY to the extracted PKSIZE fit patch at its own plane coordinates —
- * detection always runs on the raw plane. NULL = no compensation.
+ * detection always runs on the raw plane. For the three-point estimator the
+ * patch is then centred on the brightest compensated sample
+ * (peak_extract_patch). NULL = no compensation.
+ * The reported height stays the raw-plane value at the searched peak.
  * Invalid results are NaN: peak_loc row/col = NaN (height 0, std_dev 0) when
- * the peak search fails (flat/border/no-local-max) OR when the LM fit fails to
- * converge (since 2026-07-06). A finite result is a trustworthy fit. */
+ * the peak search fails (flat/border/no-local-max) OR when the LM fit fails
+ * (solver breakdown, iteration cap with a large misfit, or a width on its
+ * limit). A fit that converges or stalls at its best fit is a vector. */
 PEAK_EXPORT void lsqpeaklocate_lm(const float *xcorr, const int *N, float *peak_loc, int nPeaks, int iFitType, float *std_dev, const float *fPlaneWeight);
 
 /* Peak detectability (PIVware pwInterrogateDisplacement SNR type 2): ratio of
