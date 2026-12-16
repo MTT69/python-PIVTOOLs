@@ -21,8 +21,8 @@ from pivtools_core.image_handling.readers.pivraw_reader import clear_alignment_c
 from pivtools_gui import app as A
 from pivtools_gui.errors import register_json_error_handlers
 
-# df_2cam_missed_trigger_cam2: Camera2's ids count from a different trigger.
-REFUSAL = "Camera2 run trigger 1"
+# df_2cam_missed_trigger_cam2: Camera2 ignored a trigger, shown by its own clock.
+REFUSAL = "Camera2 run triggers 0 and 1"
 
 
 @pytest.fixture(autouse=True)

@@ -84,11 +84,19 @@ def test_alignment_matches_the_decided_outcome(case):
         ("df_lost_first_frame", ["Camera1", "A->B", "camera clock", "first frame"]),
         (
             "df_2cam_lost_first_pair_cam1",
-            ["Camera2 run trigger 0", "periods) from Camera1", "first frame(s) lost"],
+            [
+                "Camera2 reaches the PC typically -40.0 ms (-1.00 periods)",
+                "from Camera1 over 1 pair(s)",
+                "first frame(s) lost",
+            ],
         ),
         (
             "df_2cam_missed_trigger_cam2",
-            ["Camera2 run trigger 1", "+1.0", "a trigger ignored"],
+            [
+                "Camera2 run triggers 0 and 1",
+                "80.0 ms apart on the camera's clock, expected 40.0 ms",
+                "ignored a trigger",
+            ],
         ),
         ("df_2cam_cam2_empty", ["Camera2 holds no frames"]),
     ],
@@ -138,10 +146,13 @@ def test_a_camera_whose_frames_stop_early_is_refused_as_dropped(tmp_path):
     """Camera 2 holds triggers 0 and 1 of 3, with nothing in missing_indices:
     its last trigger never arrived. Stand-in: df_2cam_missed_trigger_cam2 with
     camera 2's host times moved onto camera 1's triggers 0 and 1, so only the
-    lost last trigger is wrong with it."""
+    lost last trigger is wrong with it: its own clock ticks as camera 1's does
+    (from its own origin)."""
     run = copy_case(tmp_path, "df_2cam_missed_trigger_cam2", "cam2_stops_early")
-    host = read_pivraw_header(run / "Camera1.pivraw").index["host_ns"]
-    edit_index(run, 2, host_ns=host[:4])
+    cam1 = read_pivraw_header(run / "Camera1.pivraw").index
+    origin = int(read_pivraw_header(run / "Camera2.pivraw").index["camera_ns"][0])
+    ticks = cam1["camera_ns"][:4].astype(np.int64) - int(cam1["camera_ns"][0])
+    edit_index(run, 2, host_ns=cam1["host_ns"][:4], camera_ns=origin + ticks)
     assert read_pivraw_header(run / "Camera2.pivraw").missing_indices == ()
     message = _refused_as_dropped(run)
     assert (
@@ -160,7 +171,7 @@ def test_a_time_resolved_lost_frame_is_refused_as_dropped(tmp_path):
     [
         ("df_lost_first_frame", "ab_phase"),  # also missing_indices [4, 5]
         ("df_2cam_lost_first_pair_cam1", "camera_offset"),  # Camera1 short
-        ("df_2cam_missed_trigger_cam2", "camera_offset"),  # Camera2 short
+        ("df_2cam_missed_trigger_cam2", "trigger_gap"),  # Camera2 short
     ],
 )
 def test_a_specific_reason_wins_over_dropped(case, reason):
@@ -478,6 +489,149 @@ def test_the_rig_run_with_its_first_frame_lost_is_refused(tmp_path):
     assert "59.11 ms" in str(info.value) and "52.00 ms" in str(info.value)
 
 
+# ---------------------------------------------------------------------------
+# Two cameras on one trigger: the cameras' own clocks say whether a camera
+# missed a trigger, and the typical host arrival difference says whether one
+# counts from another trigger. A single late host stamp is neither.
+# Stand-in: the rig's real 2000-pair index on both cameras (the second with its
+# own clock origin), edited to each fault.
+# ---------------------------------------------------------------------------
+
+RIG_PERIOD_NS = round(1e9 / 9.0)
+# Pairs the Lab 8-1 run of 15 Dec 2026 stamped more than a quarter period
+# apart (34 of 2000, each 28 to 40 ms, never two in a row).
+LATE_PAIRS = tuple(range(46, 2000, 58))[:34]
+
+
+def _two_camera_rig_run(tmp_path, name, camera2=None, trigger="daq"):
+    """A two-camera run of the rig's 2000 pairs. ``camera2(records)`` edits
+    camera 2's index records in place (its clock origin is an hour from
+    camera 1's, its host stamps 0.16 ms behind)."""
+    records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)
+    run = copy_case(tmp_path, "df_2cam_clean", name)
+    for cam in (1, 2):
+        rec = records.copy()
+        if cam == 2:
+            rec["camera_ns"] += 3_600_000_000_000
+            rec["host_ns"] -= 160_000
+            if camera2 is not None:
+                camera2(rec)
+        data = edit_sidecar(
+            run,
+            cam,
+            n_frames=len(rec),
+            first_frame_id=int(rec["frame_id"][0]),
+            rate_hz=9.0,
+            max_rate_hz=CX25_MAX_RATE_HZ,
+        )
+        rec.tofile(run / f"Camera{cam}.pivraw.idx")
+        stride = json.loads(
+            (run / f"Camera{cam}.pivraw.json").read_text(encoding="utf-8")
+        )["frame_stride"]
+        with open(data, "r+b") as fh:
+            fh.truncate(len(rec) * stride)
+    edit_run_yaml(run, record_n=len(records) // 2, trigger=trigger)
+    return run
+
+
+def _late_host_stamps(rec):
+    """Camera 2's pairs LATE_PAIRS reach the PC 40 ms late, the next on time."""
+    for pair in LATE_PAIRS:
+        rec["host_ns"][2 * pair : 2 * pair + 2] += 40_000_000
+    rec["host_ns"][:] = np.maximum.accumulate(rec["host_ns"])
+
+
+def test_late_host_stamps_on_steady_camera_clocks_align(tmp_path):
+    """34 single pairs stamped 40 ms late (a quarter period is 27.8 ms) while
+    both camera clocks tick steadily: every pair is the same trigger."""
+    run = _two_camera_rig_run(tmp_path, "late_stamps", _late_host_stamps)
+    alignment = align_pivraw_run(run, 1, 2)
+    assert len(alignment.pairs) == 2000
+    (note,) = alignment.notes
+    for word in ["34 of 2000", "Camera2", "Camera1", "+39.8 ms", "late"]:
+        assert word in note, note
+
+
+def test_a_camera_counting_from_the_next_trigger_is_refused(tmp_path):
+    """Camera 2 lost its first pair before the run: each of its pairs is the
+    next trigger, one period later on the host clock."""
+
+    def one_trigger_behind(rec):
+        rec["host_ns"] += RIG_PERIOD_NS
+        _late_host_stamps(rec)
+
+    run = _two_camera_rig_run(tmp_path, "next_trigger", one_trigger_behind)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "camera_offset"
+    message = str(info.value)
+    for word in ["Camera2", "typically +111.0 ms (+1.00 periods)", "Camera1"]:
+        assert word in message, message
+
+
+def _ignored_trigger_at(pair):
+    def edit(rec):
+        rec["camera_ns"][2 * pair :] += RIG_PERIOD_NS
+        rec["host_ns"][2 * pair :] += RIG_PERIOD_NS
+
+    return edit
+
+
+def test_a_trigger_ignored_late_in_the_run_is_refused_where_it_happens(tmp_path):
+    """Camera 2 ignores a trigger three quarters through (its ids stay
+    contiguous): the typical host difference is still zero, its own clock
+    shows the doubled gap."""
+    run = _two_camera_rig_run(tmp_path, "ignored_late", _ignored_trigger_at(1500))
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "trigger_gap"
+    message = str(info.value)
+    for word in [
+        "Camera2 run triggers 1499 and 1500",
+        "222.2 ms apart on the camera's clock, expected 111.1 ms",
+        "ignored a trigger",
+    ]:
+        assert word in message, message
+
+
+def test_one_camera_that_ignored_a_trigger_is_refused(tmp_path):
+    """The camera clock needs no second camera to show a doubled gap."""
+    records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)
+    _ignored_trigger_at(700)(records)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(_rig_run(tmp_path, records, "one_camera"), 1, 2)
+    assert info.value.reason == "trigger_gap"
+    assert "Camera1 run triggers 699 and 700" in str(info.value)
+
+
+def _uneven_tick(rec):
+    """Software ticks are uneven: pair 300 and all after it 40 ms late."""
+    rec["camera_ns"][600:] += 40_000_000
+    rec["host_ns"][600:] += 40_000_000
+
+
+def test_software_ticks_seen_by_both_cameras_align(tmp_path):
+    """A software-triggered run is spaced by the PC, unevenly, so a camera's
+    gaps are compared with the lowest camera's, not with the trigger period."""
+    records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)
+    _uneven_tick(records)
+    run = _two_camera_rig_run(tmp_path, "soft", _uneven_tick, trigger="software")
+    records.tofile(run / "Camera1.pivraw.idx")
+    assert len(align_pivraw_run(run, 1, 2).pairs) == 2000
+
+
+def test_a_software_tick_one_camera_missed_is_refused(tmp_path):
+    run = _two_camera_rig_run(
+        tmp_path, "soft_missed", _ignored_trigger_at(1500), trigger="software"
+    )
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "trigger_gap"
+    message = str(info.value)
+    for word in ["Camera2 run triggers 1499 and 1500", "Camera1"]:
+        assert word in message, message
+
+
 def test_phase_with_one_pair_per_run_is_a_note(tmp_path):
     """Stand-in for a run of one trigger: camera 1 of
     df_2cam_lost_first_pair_cam1 (one A/B pair) with run.yaml asking for 1."""
@@ -605,7 +759,7 @@ def test_validation_refuses_a_run_that_cannot_align(tmp_path):
     run = copy_case(tmp_path, "df_2cam_lost_first_pair_cam1")
     result = _validate(run, 1, (1, 2))
     assert result["valid"] is False
-    assert "Camera2 run trigger 0" in result["error"]
+    assert "Camera2 reaches the PC typically -40.0 ms" in result["error"]
     assert result["read_error"] == result["error"]
     assert result["pivraw_alignment"] is None
 
@@ -696,7 +850,7 @@ def test_validate_config_refuses_a_run_that_cannot_align(tmp_path):
     cfg = _config_with_base(tmp_path, run, num_images=4)
     ok, error, _warnings = validate_config(cfg)
     assert not ok
-    assert "Camera2 run trigger 1" in error and "a trigger ignored" in error
+    assert "Camera2 run triggers 0 and 1" in error and "ignored a trigger" in error
 
 
 def _config_with_base(tmp_path, run, num_images):

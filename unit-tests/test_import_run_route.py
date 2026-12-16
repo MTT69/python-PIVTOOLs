@@ -7,7 +7,7 @@ reloads the config. The GUI always has a config, so replacing it needs
 confirms. A run the reader refuses, or a request without a run folder, answers
 400 with the reason. Ground truth: the contract fixtures (``df_2cam_clean``
 records ``dt_s`` 0.0002 s and aligns 2 pairs; ``df_2cam_missed_trigger_cam2``
-is refused naming Camera2's run trigger 1).
+is refused naming Camera2's run triggers 0 and 1).
 """
 
 import pytest
@@ -22,7 +22,7 @@ from pivtools_core.image_handling.readers.pivraw_reader import clear_alignment_c
 from pivtools_gui import app as A
 from pivtools_gui.errors import register_json_error_handlers
 
-REFUSAL = "Camera2 run trigger 1"
+REFUSAL = "Camera2 run triggers 0 and 1"
 
 
 @pytest.fixture(autouse=True)
