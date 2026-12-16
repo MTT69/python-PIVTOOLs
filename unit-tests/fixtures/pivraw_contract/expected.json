@@ -376,7 +376,7 @@
   "df_2cam_missed_trigger_cam2": {
    "mode": "double_frame",
    "n_triggers_fired": 3,
-   "outcome": "must_raise:camera_offset",
+   "outcome": "must_raise:trigger_gap",
    "cameras": {
     "1": {
      "n_frames": 6,

@@ -96,7 +96,7 @@
   "df_lost_first_frame/Camera1.pivraw.idx": 96,
   "df_lost_first_frame/Camera1.pivraw.json": 744,
   "df_lost_first_frame/run.yaml": 915,
-  "expected.json": 11855,
+  "expected.json": 11853,
   "expected_arrays.npz": 51638,
   "tr_bayer_clean/Camera1.pivraw": 12288,
   "tr_bayer_clean/Camera1.pivraw.idx": 72,
@@ -119,5 +119,5 @@
   "tr_lost_frame/Camera1.pivraw.json": 739,
   "tr_lost_frame/run.yaml": 912
  },
- "total_bytes": 424060
+ "total_bytes": 424058
 }

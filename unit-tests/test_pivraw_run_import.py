@@ -121,7 +121,7 @@ def test_a_run_with_a_drop_is_refused_and_nothing_is_written(tmp_path):
 def test_a_run_that_cannot_align_is_refused_and_nothing_is_written(tmp_path):
     project, run = _project_run(tmp_path, "df_2cam_missed_trigger_cam2")
     config_path = tmp_path / "config.yaml"
-    with pytest.raises(PivrawAlignmentError, match="Camera2 run trigger 1"):
+    with pytest.raises(PivrawAlignmentError, match="Camera2 run triggers 0 and 1"):
         import_run(run, config_path)
     assert not config_path.exists()
     assert not (project / "calibration").exists()
@@ -306,7 +306,7 @@ def test_cli_refusal_exits_non_zero_with_the_reason(tmp_path, monkeypatch, capsy
     with pytest.raises(SystemExit) as excinfo:
         _cli(monkeypatch, work, "init", "--from-run", str(run))
     assert excinfo.value.code == 1
-    assert "Camera2 run trigger 1" in capsys.readouterr().err
+    assert "Camera2 run triggers 0 and 1" in capsys.readouterr().err
     assert not (work / "config.yaml").exists()
 
 

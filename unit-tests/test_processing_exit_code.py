@@ -61,7 +61,7 @@ def test_a_run_that_cannot_align_exits_non_zero_with_the_reason(tmp_path):
     result = _run_cli(work, "instantaneous")
     output = result.stdout + result.stderr
     assert result.returncode != 0, output
-    assert "Camera2 run trigger 1" in output and "a trigger ignored" in output
+    assert "Camera2 run triggers 0 and 1" in output and "ignored a trigger" in output
 
 
 @pytest.mark.parametrize("command", ["instantaneous", "ensemble"])
