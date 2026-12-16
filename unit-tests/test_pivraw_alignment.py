@@ -10,9 +10,11 @@ recorder cannot be made to write (a software tick, a flipped camera clock).
 """
 
 import json
+import shutil
 
 import numpy as np
 import pytest
+import yaml
 from fixtures.diagnosis import make_ctx
 from fixtures.pivraw import (
     CONTRACT_DIR,
@@ -498,16 +500,24 @@ def test_the_rig_run_with_its_first_frame_lost_is_refused(tmp_path):
 # ---------------------------------------------------------------------------
 
 RIG_PERIOD_NS = round(1e9 / 9.0)
-# Pairs the Lab 8-1 run of 15 Dec 2026 stamped more than a quarter period
-# apart (34 of 2000, each 28 to 40 ms, never two in a row).
+# 34 single pairs spread evenly through the run, never two in a row: as many
+# as the Lab 8-1 run of 15 Dec 2026 stamped more than a quarter period apart
+# (each 28 to 40 ms).
 LATE_PAIRS = tuple(range(46, 2000, 58))[:34]
 
 
-def _two_camera_rig_run(tmp_path, name, camera2=None, trigger="daq"):
+def _two_camera_rig_run(tmp_path, name, camera2=None, trigger="daq", rate_hz=9.0):
     """A two-camera run of the rig's 2000 pairs. ``camera2(records)`` edits
     camera 2's index records in place (its clock origin is an hour from
-    camera 1's, its host stamps 0.16 ms behind)."""
+    camera 1's, its host stamps 0.16 ms behind). ``rate_hz`` below the rig's
+    9 pairs/s moves each pair later by the longer period, keeping the camera's
+    A->B read-out gap."""
     records = np.fromfile(RIG_INDEX, dtype=IDX_DTYPE)
+    stretch = np.repeat(np.arange(len(records) // 2), 2) * (
+        round(1e9 / rate_hz) - RIG_PERIOD_NS
+    )
+    records["host_ns"] += stretch
+    records["camera_ns"] += stretch
     run = copy_case(tmp_path, "df_2cam_clean", name)
     for cam in (1, 2):
         rec = records.copy()
@@ -521,7 +531,7 @@ def _two_camera_rig_run(tmp_path, name, camera2=None, trigger="daq"):
             cam,
             n_frames=len(rec),
             first_frame_id=int(rec["frame_id"][0]),
-            rate_hz=9.0,
+            rate_hz=rate_hz,
             max_rate_hz=CX25_MAX_RATE_HZ,
         )
         rec.tofile(run / f"Camera{cam}.pivraw.idx")
@@ -570,6 +580,10 @@ def test_a_camera_counting_from_the_next_trigger_is_refused(tmp_path):
 
 
 def _ignored_trigger_at(pair):
+    """An index edit: the camera ignores the trigger before pair ``pair``, so that
+    pair and every later one is one period later on both clocks while the
+    frame ids stay contiguous."""
+
     def edit(rec):
         rec["camera_ns"][2 * pair :] += RIG_PERIOD_NS
         rec["host_ns"][2 * pair :] += RIG_PERIOD_NS
@@ -602,6 +616,50 @@ def test_one_camera_that_ignored_a_trigger_is_refused(tmp_path):
         align_pivraw_run(_rig_run(tmp_path, records, "one_camera"), 1, 2)
     assert info.value.reason == "trigger_gap"
     assert "Camera1 run triggers 699 and 700" in str(info.value)
+
+
+def test_the_limits_are_fractions_of_the_trigger_period(tmp_path):
+    """At 4.5 pairs/s the period is 222.2 ms and a quarter of it 55.6 ms: the
+    stamps 40 ms late that are a note at 9 pairs/s are within the limit, and an
+    ignored trigger is a gap of two of the longer periods."""
+    late = _two_camera_rig_run(tmp_path, "late_slow", _late_host_stamps, rate_hz=4.5)
+    alignment = align_pivraw_run(late, 1, 2)
+    assert len(alignment.pairs) == 2000 and alignment.notes == ()
+
+    def ignored(rec):
+        rec["camera_ns"][3000:] += round(1e9 / 4.5)
+        rec["host_ns"][3000:] += round(1e9 / 4.5)
+
+    run = _two_camera_rig_run(tmp_path, "ignored_slow", ignored, rate_hz=4.5)
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 2)
+    assert info.value.reason == "trigger_gap"
+    assert "444.4 ms apart on the camera's clock, expected 222.2 ms" in str(info.value)
+
+
+def test_a_time_resolved_run_still_refuses_on_one_stamp(tmp_path):
+    """No camera-clock check stands behind a median for a time-resolved run, so
+    one frame 15 ms late on camera 2 (a quarter of the 40 ms period is 10 ms)
+    refuses it. Stand-in: tr_bayer_clean with its camera copied as camera 2."""
+    run = copy_case(tmp_path, "tr_bayer_clean", "tr_two_cameras")
+    for suffix in ("", ".json", ".idx"):
+        shutil.copy(run / f"Camera1.pivraw{suffix}", run / f"Camera2.pivraw{suffix}")
+    edit_sidecar(run, 2, slot=2, camera_serial="SIM2")
+    run_yaml = yaml.safe_load((run / "run.yaml").read_text(encoding="utf-8"))
+    slots = run_yaml["config"]["cameras"]["slots"]
+    slots.append({**slots[0], "slot": 2, "serial": "SIM2"})
+    (run / "run.yaml").write_text(
+        yaml.safe_dump(run_yaml, sort_keys=False), encoding="utf-8"
+    )
+    assert len(align_pivraw_run(run, 1, 1).pairs) == 2
+    host = read_pivraw_header(run / "Camera2.pivraw").index["host_ns"].copy()
+    host[1] += 15_000_000
+    edit_index(run, 2, host_ns=host)
+    clear_alignment_cache()
+    with pytest.raises(PivrawAlignmentError) as info:
+        align_pivraw_run(run, 1, 1)
+    assert info.value.reason == "camera_offset"
+    assert "Camera2 run trigger 1 arrives +15.0 ms (+0.38 periods)" in str(info.value)
 
 
 def _uneven_tick(rec):

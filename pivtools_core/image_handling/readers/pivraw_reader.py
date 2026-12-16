@@ -1050,7 +1050,8 @@ def read_pivraw_pair(
 # becomes ambiguous. Single host stamps do run later than this on a busy PC
 # (Lab 8-1, 15 Dec 2026, two full-frame CX-25s at 9 pairs/s: up to 50 ms of a
 # 111 ms period on 7 to 34 of 2000 pairs, while the camera clocks held each
-# gap to 0.3 us), which is why ``camera_offset`` judges the median. Acquisition
+# gap to 0.3 us), which is why a double-frame ``camera_offset`` judges the
+# median, with ``trigger_gap`` behind it. Acquisition
 # ``export.TRIGGER_TOL_FRAC``.
 TRIGGER_TOL_FRAC = 0.25
 # Double-frame A/B order on the camera clock. The camera stamps each frame when
@@ -1356,9 +1357,10 @@ def _check_tr_spacing(
 ) -> None:
     """Time-resolved: the two frames of each pair are their triggers apart in host time.
 
-    Host time, as in the acquisition export: it is one nanosecond clock for
-    every camera, while the unit of a camera's own clock is not yet confirmed
-    on the rig.
+    Host time, as in the acquisition export: the camera that records
+    time-resolved runs (the JAI GO) has not had the unit of its own clock
+    confirmed on the rig. The CX-25's is nanoseconds, which the double-frame
+    checks rely on.
 
     Raises:
         PivrawAlignmentError: ``tr_interval``, naming the camera, the triggers
@@ -1393,27 +1395,39 @@ def _check_camera_offsets(
     slots: Tuple[int, ...],
     pairs: Sequence[AlignedPair],
     period_ns: float,
+    mode: str,
 ) -> List[str]:
     """Every camera counts its frames from the same trigger as the lowest slot.
 
-    Judged on the typical (median) difference in host arrival time over the
-    pairs every camera holds: a camera whose ids count from another trigger is
-    whole periods off on every pair, while a busy PC stamps single frames late
-    (the stamp is taken when the acquisition backend reaches the frame, not
-    when it arrives). Host time is the one clock all cameras share; a camera's
-    own clock has its own origin.
+    Judged on the difference in host arrival time of each pair's first frame
+    (host time is the one clock all cameras share; a camera's own clock has its
+    own origin), against :data:`TRIGGER_TOL_FRAC` of the period.
+
+    Double-frame: the typical (median) difference over the pairs. A camera
+    whose ids count from another trigger is whole periods off on every pair,
+    while a busy PC stamps single frames late (the stamp is taken when the
+    acquisition backend reaches the frame, not when it arrives); a trigger
+    ignored partway is :func:`_check_trigger_gaps`'s to refuse. A run of one
+    pair has only that pair's stamp to judge.
+
+    Time-resolved: every pair, because no camera-clock check stands behind the
+    median there, so a single stamp further off refuses the run.
 
     Returns:
-        One note per camera that has single pairs stamped more than
-        :data:`TRIGGER_TOL_FRAC` of the period from the lowest slot.
+        Double-frame: one note per camera that has single pairs stamped
+        further than the limit from the lowest slot.
 
     Raises:
         PivrawAlignmentError: ``camera_offset``, naming the camera and its
-            typical difference.
+            typical difference (double-frame) or its furthest pair.
     """
     notes: List[str] = []
     tolerance = TRIGGER_TOL_FRAC * period_ns
     ref = cams[slots[0]]
+    different_trigger = (
+        "its frame ids count from a different trigger (first frame(s) lost, or a "
+        f"trigger ignored), and the files cannot show which. {_RERECORD}"
+    )
     for cam in (cams[s] for s in slots[1:]):
         offsets = np.array(
             [
@@ -1423,25 +1437,35 @@ def _check_camera_offsets(
             ],
             dtype=np.float64,
         )
+        furthest = int(np.argmax(np.abs(offsets)))
+        furthest_ms = offsets[furthest] / _NS_PER_MS
+        furthest_trigger = pairs[furthest].run_triggers[0]
+        if mode != DOUBLE_FRAME:
+            if abs(offsets[furthest]) > tolerance:
+                raise PivrawAlignmentError(
+                    "camera_offset",
+                    f"{run_dir}: Camera{cam.slot} run trigger {furthest_trigger} "
+                    f"arrives {furthest_ms:+.1f} ms "
+                    f"({offsets[furthest] / period_ns:+.2f} periods) from "
+                    f"Camera{ref.slot} in host time: {different_trigger}",
+                )
+            continue
         typical = float(np.median(offsets))
         if abs(typical) > tolerance:
             raise PivrawAlignmentError(
                 "camera_offset",
                 f"{run_dir}: Camera{cam.slot} reaches the PC typically "
                 f"{typical / _NS_PER_MS:+.1f} ms ({typical / period_ns:+.2f} periods) "
-                f"from Camera{ref.slot} over {len(pairs)} pair(s): its frame ids "
-                "count from a different trigger (first frame(s) lost, or a trigger "
-                f"ignored), and the files cannot show which. {_RERECORD}",
+                f"from Camera{ref.slot} over {len(pairs)} pair(s): {different_trigger}",
             )
-        late = np.abs(offsets) > tolerance
-        if late.any():
-            k = int(np.argmax(np.abs(offsets)))
+        late = int((np.abs(offsets) > tolerance).sum())
+        if late:
             notes.append(
-                f"Camera{cam.slot}: {int(late.sum())} of {len(pairs)} pairs reached "
-                f"the PC more than {TRIGGER_TOL_FRAC:g} of the trigger period from "
-                f"Camera{ref.slot} (the furthest {offsets[k] / _NS_PER_MS:+.1f} ms, run "
-                f"trigger {pairs[k].run_triggers[0]}): single late arrival stamps on "
-                "a busy PC, not a trigger offset; pairs are read as recorded."
+                f"Camera{cam.slot}: {late} of {len(pairs)} pairs reached the PC more "
+                f"than {TRIGGER_TOL_FRAC:g} of the trigger period from "
+                f"Camera{ref.slot} (the furthest {furthest_ms:+.1f} ms, run trigger "
+                f"{furthest_trigger}): single late arrival stamps on a busy PC, not "
+                "a trigger offset; pairs are read as recorded."
             )
     return notes
 
@@ -1457,7 +1481,9 @@ def _check_trigger_gaps(
 
     Judged on each camera's own clock (``camera_ns``), which times its frames
     without host delivery jitter: a camera that ignores a trigger keeps its ids
-    contiguous, and the gap to its next frame A is one trigger longer. A
+    contiguous, and the gap to its next frame A is one trigger longer. The
+    clock is read as nanoseconds, as the A/B phase check reads it (the CX-25's
+    unit, the one camera that records double-frame runs). A
     DAQ-triggered run fires at the trigger period, so each gap between
     consecutive held triggers is their number apart times the period. A
     software-triggered run is spaced by the PC, unevenly, so each camera's gaps
@@ -1645,10 +1671,11 @@ def align_pivraw_run(
        number apart times the period (software-triggered: the same gap as on
        the lowest slot), within :data:`TRIGGER_TOL_FRAC` of the period, so a
        trigger ignored partway is refused where it happens; (b)
-       ``camera_offset``, the median host arrival difference between each
-       camera and the lowest slot over the pairs is within the same limit
-       (host time is the one clock all cameras share), and single pairs
-       stamped further apart are a note; (c) ``tr_interval``, time-resolved,
+       ``camera_offset``, the host arrival difference between each camera
+       and the lowest slot is within the same limit (host time is the one
+       clock all cameras share): double-frame, the median over the pairs, with
+       single pairs stamped further apart a note; time-resolved, every pair;
+       (c) ``tr_interval``, time-resolved,
        the two frames of a pair are their triggers apart in host time; (d)
        ``ab_phase``, double-frame, each camera's A/B phase on its own clock.
     4. ``run_file_count``: run.yaml requests fewer triggers than the cameras
@@ -1746,7 +1773,7 @@ def align_pivraw_run(
 
     if mode == DOUBLE_FRAME:
         _check_trigger_gaps(run_dir, cams, slots, period_ns, trigger_source)
-    notes = _check_camera_offsets(run_dir, cams, slots, pairs, period_ns)
+    notes = _check_camera_offsets(run_dir, cams, slots, pairs, period_ns, mode)
 
     pairs_t = tuple(pairs)
     for cam in cams.values():
